@@ -116,12 +116,22 @@ def test_blank_display_tells_look_alike_causes_apart():
             # the display's status is not the evidence
             "The display's own status is not this evidence", 'offering\nincompatible QoS',
             # recorded QoS is not what the player offers
-            'That compares what was recorded', 'falls back to its default publisher\nprofile',
-            '--qos-profile-overrides-path',
+            'That compares what was recorded, not what the player offers',
+            '`--qos-profile-overrides-path` comes first',
+            'a player that reads\nthe recorded profiles offers them only when',
+            'falls back\nto its default publisher profile when they differ',
+            'refused such a bag with `Exception on parsing info file`',
             # latest transform is not the transform at the stamp
             'a latest transform can exist while there is none at the time the message',
             '`std::stof`', 'hand `header.stamp` to the buffer unchanged',
             'Message Filter dropping message',
+            # a stamp of 0 is not a lookup at a stamp, and a clock that stood
+            # still is not a topic that is silent
+            'tf2 answers time 0 with the latest transform',
+            'They are left out of the lookup at the message stamp',
+            '`/clock` not being received and a paused replay look the same here',
+            'It is reported whether or not ROS time moves',
+            'clock=Clock(clock_type=ClockType.STEADY_TIME)',
             # one clock, and a latched message for a late subscriber
             'only when the subscriber requests\nTRANSIENT_LOCAL', 'only while the player is running',
             # the recording
@@ -140,15 +150,18 @@ def test_blank_display_fixes_no_default_and_needs_no_viewer():
             assert '<topic>' in line or '<bag>' in line or '/tf_static' in line, line
 
 
-def test_stamp_lookup_example_runs_its_logic_without_ros():
-    """The example looks a stamp up one period after its message arrived and
-    reports how many had a transform: exercised here with stand-in modules."""
+def _run_stamp_lookup_example():
+    """The example of the section, run with stand-in modules.
+
+    Returns the node, its sample callback, the log, the lookups made and a
+    switch for the node's clock."""
     import sys
     import types
 
     section = blank_display_section()
     (source,) = re.findall(r'```python\n(.*?)```', section, re.DOTALL)
     logged, calls = [], []
+    ros_time = [100]
 
     class Logger:
         def info(self, text):
@@ -157,6 +170,13 @@ def test_stamp_lookup_example_runs_its_logic_without_ros():
         def warning(self, text):
             logged.append(('warning', text))
 
+    class Clock:
+        def __init__(self, *, clock_type=None):
+            self.clock_type = clock_type
+
+        def now(self):
+            return ros_time[0]
+
     class Node:
         def __init__(self, name):
             self.timers = []
@@ -164,8 +184,11 @@ def test_stamp_lookup_example_runs_its_logic_without_ros():
         def create_subscription(self, *args):
             self.callback = args[2]
 
-        def create_timer(self, period, callback):
-            self.timers.append((period, callback))
+        def create_timer(self, period, callback, clock=None):
+            self.timers.append((period, callback, clock))
+
+        def get_clock(self):
+            return Clock(clock_type='ros')
 
         def get_logger(self):
             return Logger()
@@ -175,8 +198,8 @@ def test_stamp_lookup_example_runs_its_logic_without_ros():
 
     class Buffer:
         def lookup_transform(self, target, source, stamp):
-            calls.append((target, source, stamp))
-            if stamp == 'late':
+            calls.append((target, source, stamp.nanoseconds))
+            if stamp.nanoseconds == 999:
                 raise TransformException('Lookup would require extrapolation into the future')
 
     def module(name, **members):
@@ -184,12 +207,17 @@ def test_stamp_lookup_example_runs_its_logic_without_ros():
         vars(mod).update(members)
         return mod
 
+    def from_msg(stamp):
+        return types.SimpleNamespace(nanoseconds=stamp)
+
     spun = []
     stand_ins = {
         'rclpy': module('rclpy', init=lambda: None, spin=spun.append),
+        'rclpy.clock': module('rclpy.clock', Clock=Clock,
+                              ClockType=types.SimpleNamespace(STEADY_TIME='steady')),
         'rclpy.node': module('rclpy.node', Node=Node),
         'rclpy.qos': module('rclpy.qos', qos_profile_sensor_data=object()),
-        'rclpy.time': module('rclpy.time', Time=types.SimpleNamespace(from_msg=lambda stamp: stamp)),
+        'rclpy.time': module('rclpy.time', Time=types.SimpleNamespace(from_msg=from_msg)),
         'tf2_ros': module('tf2_ros', Buffer=Buffer, TransformException=TransformException,
                           TransformListener=lambda buffer, node: None),
         'sensor_msgs': module('sensor_msgs'),
@@ -206,24 +234,72 @@ def test_stamp_lookup_example_runs_its_logic_without_ros():
             else:
                 sys.modules[name] = old
     (node,) = spun
-    ((period, check),) = node.timers
+    ((period, check, clock),) = node.timers
     assert period == 1.0
+    # The sample period runs on a steady clock, not on the node's ROS clock.
+    assert clock is not None and clock.clock_type == 'steady'
 
-    def message(stamp):
-        header = types.SimpleNamespace(frame_id='lidar', stamp=stamp)
-        return types.SimpleNamespace(header=header)
+    def sample(*stamps, advance=True):
+        """One period: the messages that arrive in it, then the check."""
+        import types as _types
+        for stamp in stamps:
+            header = _types.SimpleNamespace(frame_id='lidar', stamp=stamp)
+            node.callback(_types.SimpleNamespace(header=header))
+        if advance:
+            ros_time[0] += 1
+        del logged[:], calls[:]
+        check()
+        return list(logged), list(calls)
 
-    node.callback(message('ok'))
-    node.callback(message('late'))
-    check()
-    assert calls == [] and logged == []          # not looked up at once
-    node.callback(message('ok'))
-    check()
-    assert calls == [('map', 'lidar', 'ok'), ('map', 'lidar', 'late')]
-    assert logged[0] == ('info', 'transform at the message stamp: 1 of 2')
-    assert logged[1][0] == 'warning' and 'extrapolation into the future' in logged[1][1]
-    del logged[:]
-    check()
-    assert logged == [('info', 'transform at the message stamp: 1 of 1')]
-    check()
-    assert len(logged) == 1                      # nothing due, nothing said
+    return sample
+
+
+CLOCK_STOOD = ('warning', 'ROS time did not change during the last sample period')
+NO_MESSAGE = ('info', 'no message on /points during the last sample period')
+
+
+def test_stamp_lookup_example_looks_a_stamp_up_one_period_after_it_arrived():
+    sample = _run_stamp_lookup_example()
+    said, looked = sample(5, 999)
+    assert said == [] and looked == []            # not looked up at once
+    said, looked = sample(7)
+    assert looked == [('map', 'lidar', 5), ('map', 'lidar', 999)]
+    assert said[0] == ('info', 'transform at the message stamp: 1 of 2')
+    assert said[1][0] == 'warning' and 'extrapolation into the future' in said[1][1]
+    said, looked = sample()
+    assert said == [NO_MESSAGE, ('info', 'transform at the message stamp: 1 of 1')]
+    assert sample() == ([NO_MESSAGE], [])
+
+
+def test_stamp_lookup_example_leaves_stamp_zero_out_of_the_count():
+    """tf2 answers time 0 with the latest transform, so a message without a
+    stamp is neither looked up nor counted as found."""
+    sample = _run_stamp_lookup_example()
+    sample(0, 0, 5)
+    said, looked = sample(0)
+    assert looked == [('map', 'lidar', 5)]
+    assert said == [('info', 'transform at the message stamp: 1 of 1'),
+                    ('info', 'stamp 0: 2, left out of the lookup')]
+    said, looked = sample(6)
+    assert looked == [] and said == [('info', 'stamp 0: 1, left out of the lookup')]
+
+
+def test_stamp_lookup_example_tells_a_clock_that_stood_from_a_topic_that_is_silent():
+    """The two are reported apart, and each whether or not the other holds."""
+    sample = _run_stamp_lookup_example()
+    # ROS time stands still and nothing arrives.
+    assert sample(advance=False) == ([CLOCK_STOOD, NO_MESSAGE], [])
+    # ROS time stands still while messages keep arriving: both the warning
+    # and the lookups.
+    sample(5, advance=False)
+    said, looked = sample(6, advance=False)
+    assert said == [CLOCK_STOOD, ('info', 'transform at the message stamp: 1 of 1')]
+    assert looked == [('map', 'lidar', 5)]
+    # ROS time moves and nothing arrives: only the silent topic.
+    said, looked = sample()
+    assert said == [NO_MESSAGE, ('info', 'transform at the message stamp: 1 of 1')]
+    assert sample() == ([NO_MESSAGE], [])
+    # ROS time moves and messages arrive: neither.
+    sample(8)
+    assert sample(9) == ([('info', 'transform at the message stamp: 1 of 1')],
+                         [('map', 'lidar', 8)])

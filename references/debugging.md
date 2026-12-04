@@ -810,11 +810,14 @@ playing:
 python3 scripts/rosbag2_qos_checker.py <bag> --sub reliable,volatile,keep_last,5
 ```
 
-That compares what was recorded. The player offers the recorded QoS only when
-the recorded publishers of the topic agree in reliability, durability, deadline
-and liveliness; when they differ it falls back to its default publisher
-profile, and a file given with `--qos-profile-overrides-path` replaces both. So
-confirm what is offered with `ros2 topic info -v <topic>` while the bag plays.
+That compares what was recorded, not what the player offers. A file given with
+`--qos-profile-overrides-path` comes first. Without one, a player that reads
+the recorded profiles offers them only when the recorded publishers of the
+topic agree in reliability, durability, deadline and liveliness, and falls back
+to its default publisher profile when they differ. So confirm what is offered
+with `ros2 topic info -v <topic>` while the bag plays. A recorded profile with a
+field left out or damaged is a different case: on Kilted `ros2 bag play` and
+`ros2 bag info` refused such a bag with `Exception on parsing info file`.
 
 **4. Whether there is a transform at the message's time.** The Fixed Frame has
 to exist and be connected to the message's `header.frame_id`. A Fixed Frame
@@ -830,11 +833,11 @@ and a latest transform can exist while there is none at the time the message
 was stamped. Its `-t <seconds>` option does not settle that either: from
 Humble to Lyrical the value is read with `std::stof`, a 32-bit float, so a
 stamp in seconds since the epoch is moved by up to about a minute. To look up
-exactly
-the message's time, hand `header.stamp` to the buffer unchanged:
+exactly the message's time, hand `header.stamp` to the buffer unchanged:
 
 ```python
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -843,37 +846,52 @@ from sensor_msgs.msg import PointCloud2  # the type of the topic under test
 
 FIXED_FRAME = 'map'    # the display's Fixed Frame
 TOPIC = '/points'      # the topic the display subscribes to
+PERIOD = 1.0           # seconds between samples
 
 
 class StampCheck(Node):
     """Looks up each message's frame in the fixed frame at the message stamp.
 
     A transform normally arrives a little after the data it belongs to, so a
-    stamp is looked up one period after its message arrived, not at once."""
+    stamp is looked up one period after its message arrived, not at once. The
+    period runs on a steady clock, so the check goes on while ROS time stands
+    still."""
 
     def __init__(self):
         super().__init__('stamp_check')
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         self.arrived, self.due = [], []
+        self.ros_time = self.get_clock().now()
         self.create_subscription(PointCloud2, TOPIC, self.on_message, qos_profile_sensor_data)
-        self.create_timer(1.0, self.check)
+        self.create_timer(PERIOD, self.check, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def on_message(self, msg):
         self.arrived.append((msg.header.frame_id, Time.from_msg(msg.header.stamp)))
 
     def check(self):
+        log = self.get_logger()
+        now = self.get_clock().now()
+        if now == self.ros_time:
+            log.warning('ROS time did not change during the last sample period')
+        self.ros_time = now
+        if not self.arrived:
+            log.info(f'no message on {TOPIC} during the last sample period')
+        # tf2 reads time 0 as "the latest transform": not a lookup at a stamp.
+        stamped = [(frame, stamp) for frame, stamp in self.due if stamp.nanoseconds]
         failures = []
-        for frame, stamp in self.due:
+        for frame, stamp in stamped:
             try:
                 self.buffer.lookup_transform(FIXED_FRAME, frame, stamp)
             except TransformException as error:
                 failures.append(f'{frame} -> {FIXED_FRAME}: {error}')
-        if self.due:
-            found = len(self.due) - len(failures)
-            self.get_logger().info(f'transform at the message stamp: {found} of {len(self.due)}')
+        if stamped:
+            found = len(stamped) - len(failures)
+            log.info(f'transform at the message stamp: {found} of {len(stamped)}')
+        if len(stamped) < len(self.due):
+            log.info(f'stamp 0: {len(self.due) - len(stamped)}, left out of the lookup')
         if failures:
-            self.get_logger().warning(failures[-1])
+            log.warning(failures[-1])
         self.due, self.arrived = self.arrived, []
 
 
@@ -882,7 +900,7 @@ rclpy.spin(StampCheck())
 ```
 
 Start it with `--ros-args -p use_sim_time:=true` when the viewer runs that way.
-Read the result by the reason tf2 gives:
+Each line reports one thing, and they are independent of each other:
 
 | Result | Reading |
 |---|---|
@@ -890,6 +908,9 @@ Read the result by the reason tf2 gives:
 | `extrapolation into the future`, by seconds or more | The data is stamped later than any transform: two clocks (live data with replayed transforms, `use_sim_time` on one side only), or the transforms stopped |
 | `extrapolation into the past` | The stamp is older than what the buffer holds: stale or wrongly stamped data, or the reverse of the row above |
 | frame does not exist, or the two frames are not connected | The tree, not the time: see `references/tf2-urdf.md` |
+| `stamp 0: K` | K messages carry no stamp. They are left out of the lookup at the message stamp, because tf2 answers time 0 with the latest transform, and the count says nothing of them. On Kilted a PointStamped display drew such a message like a stamped one |
+| `ROS time did not change during the last sample period` | The node's clock stood still. With `use_sim_time`, `/clock` not being received and a paused replay look the same here: step 5 |
+| `no message on <topic> during the last sample period` | Step 2, not a transform. It is reported whether or not ROS time moves |
 
 Looked up at once instead of a period later, a healthy live system fails on
 every message by the few tens of milliseconds the transform trails the data.
