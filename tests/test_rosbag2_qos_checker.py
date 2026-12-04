@@ -270,10 +270,17 @@ class TestParseMetadata:
         with pytest.raises(SystemExit):
             parse_metadata("/nonexistent/metadata.yaml")
 
-    def test_empty_yaml(self, tmp_path):
+    def test_empty_yaml(self, tmp_path, capsys):
         path = _write_yaml(tmp_path, "metadata.yaml", "")
-        topics = parse_metadata(path)
-        assert topics == []
+        with pytest.raises(SystemExit) as exc:
+            parse_metadata(path)
+        assert exc.value.code == 1
+        assert "the file holds no document" in capsys.readouterr().err
+
+    def test_explicit_empty_topic_list(self, tmp_path):
+        path = _write_yaml(tmp_path, "metadata.yaml",
+                           "rosbag2_bagfile_information:\n  topics_with_message_count: []\n")
+        assert parse_metadata(path) == []
 
 
 class TestCheckPlaybackCompatibility:
@@ -603,26 +610,23 @@ class TestMetadataInput:
         assert json.loads(result.stdout)["total_topics"] == 1
 
     @pytest.mark.parametrize("text", [
-        "rosbag2_bagfile_information:\n  version: 4\n",
         "rosbag2_bagfile_information:\n  topics_with_message_count: []\n",
-        "version: 4\n",
         "topics_with_message_count: []\n",
-        "",
     ])
-    def test_absent_or_empty_topic_list_is_an_empty_bag(self, tmp_path, text):
+    def test_an_explicit_empty_topic_list_is_an_empty_bag(self, tmp_path, text):
         meta = tmp_path / "metadata.yaml"
         meta.write_text(text, encoding="utf-8")
         result = self._run(meta, "--json")
         assert result.returncode == 0, (text, result.stderr)
         assert json.loads(result.stdout)["total_topics"] == 0
 
-    def test_both_metadata_layouts_and_empty_file_still_parse(self, tmp_path):
-        for text in (self.WRAPPED, self.UNWRAPPED, ""):
+    def test_both_metadata_layouts_parse(self, tmp_path):
+        for text in (self.WRAPPED, self.UNWRAPPED):
             meta = tmp_path / "metadata.yaml"
             meta.write_text(text, encoding="utf-8")
             result = self._run(meta, "--json")
             assert result.returncode == 0, (text, result.stderr)
-            assert json.loads(result.stdout)["total_topics"] == (0 if text == "" else 1)
+            assert json.loads(result.stdout)["total_topics"] == 1
 
     def test_utf8_metadata_is_read_independently_of_the_locale(self, tmp_path):
         meta = tmp_path / "metadata.yaml"
@@ -644,8 +648,14 @@ class TestMetadataInput:
         "just a string\n",
         "rosbag2_bagfile_information: 3\n",
         "topics_with_message_count: 'x'\n",
-        # Present but mistyped is not "no topics": none of these may read as
-        # an empty, passing bag.
+        # Neither a list that is left out nor one that is mistyped is "no
+        # topics": none of these may read as an empty, passing bag.
+        "",
+        "# nothing recorded\n",
+        "{}\n",
+        "version: 4\n",
+        "rosbag2_bagfile_information: {}\n",
+        "rosbag2_bagfile_information:\n  version: 4\n",
         "topics_with_message_count: null\n",
         "topics_with_message_count: ''\n",
         "topics_with_message_count: {}\n",
@@ -914,9 +924,53 @@ class TestParseMetadataKeepsTheReason:
                 f"        offered_qos_profiles: {qos_line}\n      message_count: 1\n")
         return parse_metadata(_write_yaml(tmp_path, "metadata.yaml", text))[0]
 
-    @pytest.mark.parametrize("line", ['""', "[]", "~", '"   "'])
+    @pytest.mark.parametrize("line", ['""', "''", "[]", '"[]"', "'[ ]'"])
     def test_an_empty_recording_is_not_an_error(self, tmp_path, line):
         topic = self.parse(tmp_path, line)
+        assert topic["qos_profiles"] == [] and topic["qos_error"] == ""
+
+    # rosbag2 takes an empty string as an empty list at once and decodes every
+    # other string as a YAML sequence: what the string holds after it is
+    # loaded does not make the recording an empty one.
+    @pytest.mark.parametrize("line", ['"null"', "'~'", '"   "', "'# x'", "'---'", '"\\n"'])
+    def test_a_string_that_holds_nothing_is_not_an_empty_recording(self, tmp_path, line):
+        topic = self.parse(tmp_path, line)
+        assert topic["qos_profiles"] == []
+        assert topic["qos_error"] == (
+            "offered_qos_profiles is a non-empty string that holds no list of profiles")
+
+    @pytest.mark.parametrize("line", ["\"''\"", "'\"\"'"])
+    def test_a_string_that_holds_an_empty_string_is_not_an_empty_recording(self, tmp_path, line):
+        topic = self.parse(tmp_path, line)
+        assert topic["qos_profiles"] == []
+        assert "neither a list of profiles nor a profile" in topic["qos_error"]
+
+    @pytest.mark.parametrize("line", ["~", "null", ""])
+    def test_null_is_not_an_empty_recording(self, tmp_path, line):
+        topic = self.parse(tmp_path, line)
+        assert topic["qos_profiles"] == []
+        assert topic["qos_error"] == "offered_qos_profiles is null"
+
+    def without_the_entry(self, tmp_path, version_line):
+        text = (f"rosbag2_bagfile_information:\n{version_line}  topics_with_message_count:\n"
+                "    - topic_metadata:\n        name: /t\n        type: x/msg/Y\n"
+                "      message_count: 1\n")
+        return parse_metadata(_write_yaml(tmp_path, "metadata.yaml", text))[0]
+
+    @pytest.mark.parametrize("version", ["4", "8", "9", "true", "'3'", "3.0", "~", "[3]"])
+    def test_an_entry_left_out_is_not_an_empty_recording(self, tmp_path, version):
+        topic = self.without_the_entry(tmp_path, f"  version: {version}\n")
+        assert topic["qos_profiles"] == []
+        assert topic["qos_error"] == ("the topic has no offered_qos_profiles entry, which "
+                                      "rosbag2 reads from metadata version 4 on")
+
+    def test_an_entry_left_out_without_a_version_is_not_an_empty_recording(self, tmp_path):
+        topic = self.without_the_entry(tmp_path, "")
+        assert "has no offered_qos_profiles entry" in topic["qos_error"]
+
+    @pytest.mark.parametrize("version", ["1", "3", "0"])
+    def test_metadata_older_than_recorded_qos_has_no_entry_to_read(self, tmp_path, version):
+        topic = self.without_the_entry(tmp_path, f"  version: {version}\n")
         assert topic["qos_profiles"] == [] and topic["qos_error"] == ""
 
     def test_a_string_that_is_not_yaml_is_kept_apart_from_an_empty_one(self, tmp_path):
@@ -1045,13 +1099,24 @@ def _bag(tmp_path, text):
     return str(path)
 
 
-def _bag_of(tmp_path, **topics):
+LEFT_OUT = object()                  # a topic without the offered_qos_profiles entry
+
+
+def _bag_of(tmp_path, version=None, **topics):
     """Topics given as Python values; a string is the QoS string Humble writes."""
-    entries = [{"topic_metadata": {"name": "/" + name, "type": "x/msg/Y",
-                                   "offered_qos_profiles": qos}, "message_count": 1}
-               for name, qos in topics.items()]
+    entries = []
+    for name, qos in topics.items():
+        meta = {"name": "/" + name, "type": "x/msg/Y"}
+        if qos is not LEFT_OUT:
+            meta["offered_qos_profiles"] = qos
+        entries.append({"topic_metadata": meta, "message_count": 1})
+    info = {} if version is None else {"version": version}
     return _bag(tmp_path, json.dumps({"rosbag2_bagfile_information": {
-        "topics_with_message_count": entries}}))
+        **info, "topics_with_message_count": entries}}))
+
+
+def _said(topic, phrase):
+    return [text for text in topic["warnings"] if phrase in text]
 
 
 def _main(monkeypatch, capsys, path, *args, encoding="utf-8"):
@@ -1237,16 +1302,45 @@ class TestMetadataThatCannotBeRead:
         pytest.param(HEAD.replace("topics_with_message_count:", "topics_with_message_count: 5"),
                      "is not rosbag2 metadata", id="structure"),
         pytest.param("- a\n- b\n", "is not rosbag2 metadata", id="not-a-mapping"),
+        # rosbag2 reads the list of topics without a default: a file that
+        # leaves it out is not a bag without topics.
+        pytest.param("", "the file holds no document", id="empty-file"),
+        pytest.param("# nothing recorded\n", "the file holds no document", id="only-a-comment"),
+        pytest.param("~\n", "the file holds no document", id="null-document"),
+        pytest.param("{}\n", "topics_with_message_count is missing", id="empty-mapping"),
+        pytest.param("version: 9\n", "topics_with_message_count is missing", id="no-list"),
+        pytest.param("rosbag2_bagfile_information: {}\n", "topics_with_message_count is missing",
+                     id="empty-information"),
+        pytest.param("rosbag2_bagfile_information:\n  version: 9\n",
+                     "topics_with_message_count is missing", id="no-list-in-information"),
     ]
 
     @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"],
-                                       ["--sub", "reliable", "--strict"]])
+                                       ["--sub", "reliable", "--strict"],
+                                       ["--sub", "reliable", "--strict", "--json"]])
     @pytest.mark.parametrize("text, reason", CASES)
     def test_no_result_is_written(self, tmp_path, monkeypatch, capsys, text, reason, extra):
         code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text), *extra)
         assert code == 1 and out == ""
         assert err.startswith("Error: ") and reason in err and "Traceback" not in err
         assert len(err) < 2000
+
+    @pytest.mark.parametrize("text", [
+        "rosbag2_bagfile_information:\n  version: 9\n  topics_with_message_count: []\n",
+        "topics_with_message_count: []\n",
+    ])
+    def test_an_explicit_empty_list_is_a_bag_without_topics(self, tmp_path, monkeypatch, capsys,
+                                                            text):
+        path = _bag(tmp_path, text)
+        for extra in ([], ["--sub", "reliable"], ["--sub", "reliable", "--strict"]):
+            code, out, err = _main(monkeypatch, capsys, path, "--json", *extra)
+            data = json.loads(out)
+            assert code == 0 and err == ""
+            assert data["topics"] == [] and data["total_topics"] == 0
+            assert (data["compatible_topics"], data["incompatible_topics"],
+                    data["inconclusive_topics"]) == (0, 0, 0)
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--strict")
+        assert code == 0 and err == "" and "0 topic(s)" in out
 
     @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"]])
     def test_a_file_that_is_not_there(self, tmp_path, monkeypatch, capsys, extra):
@@ -1278,6 +1372,17 @@ class TestAQoSStringThatCannotBeRead:
                      id="long-decimal", marks=needs_int_limit),
         pytest.param(DEEP, "nested too deeply", id="nested-too-deeply"),
         pytest.param("5", "neither a list of profiles nor a profile", id="no-profile"),
+        # A string that is not empty is decoded as a list of profiles, so
+        # one that holds nothing is not a recording without a profile.
+        pytest.param("null", "non-empty string that holds no list of profiles", id="null-string"),
+        pytest.param("~", "non-empty string that holds no list of profiles", id="tilde-string"),
+        pytest.param("   ", "non-empty string that holds no list of profiles", id="blank-string"),
+        pytest.param("# x", "non-empty string that holds no list of profiles", id="comment-string"),
+        pytest.param("---", "non-empty string that holds no list of profiles", id="marker-string"),
+        pytest.param("''", "neither a list of profiles nor a profile", id="quoted-empty-string"),
+        pytest.param('""', "neither a list of profiles nor a profile", id="quoted-empty-string-2"),
+        pytest.param(None, "offered_qos_profiles is null", id="null"),
+        pytest.param(LEFT_OUT, "the topic has no offered_qos_profiles entry", id="left-out"),
     ]
 
     @pytest.mark.parametrize("text, reason", CASES)
@@ -1290,12 +1395,18 @@ class TestAQoSStringThatCannotBeRead:
         assert damaged["verdict"] == "inconclusive" and sound["verdict"] == "compatible"
         (entry,) = damaged["inconclusive"]
         assert reason in entry["reason"] and len(entry["reason"]) < 400
+        assert entry["reason"].startswith("the recorded QoS could not be read: ")
+        # Nothing is said of what the player does with a recording it cannot read.
+        assert _said(damaged, "default QoS") == []
+        assert len(_said(damaged, "could not be read")) == 1
+        assert data["warnings"] == ["Topic '/damaged': recorded QoS could not be read."]
         assert (data["compatible_topics"], data["incompatible_topics"],
                 data["inconclusive_topics"]) == (1, 0, 1)
         code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--strict", "--json")
         assert code == 1 and json.loads(out)["topics"][0]["verdict"] == "inconclusive"
         code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable")
         assert code == 0 and "[INCONCLUSIVE] /damaged" in out and "[OK] /sound" in out
+        assert reason in out and "default QoS" not in out
         assert out.rstrip().splitlines()[-1].startswith("Scope: ")
 
     @pytest.mark.parametrize("text, reason", CASES)
@@ -1311,12 +1422,36 @@ class TestAQoSStringThatCannotBeRead:
             assert any("INCOMPATIBLE RELIABILITY" in text for text in data["topics"][1]["issues"])
 
 
+class TestARecordingWrittenAsEmpty:
+    """Only what is written as empty is a recording without a profile, and
+    only of that is it said that the player uses its default QoS."""
+
+    CASES = [
+        pytest.param({"damaged": ""}, id="empty-string"),
+        pytest.param({"damaged": "[]"}, id="empty-list-in-a-string"),
+        pytest.param({"damaged": []}, id="empty-list"),
+        pytest.param({"damaged": LEFT_OUT, "version": 3}, id="before-recorded-qos"),
+    ]
+
+    @pytest.mark.parametrize("bag", CASES)
+    def test_it_is_inconclusive_and_the_default_is_named(self, tmp_path, monkeypatch, capsys, bag):
+        path = _bag_of(tmp_path, **bag, sound=[dict(FULL)])
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--json")
+        data = json.loads(out)
+        damaged, sound = data["topics"]
+        assert code == 0 and err == ""
+        assert damaged["verdict"] == "inconclusive" and sound["verdict"] == "compatible"
+        (entry,) = damaged["inconclusive"]
+        assert entry["reason"] == "no QoS profile is recorded for the topic"
+        assert len(_said(damaged, "rosbag2 will use default QoS")) == 1
+        assert _said(damaged, "could not be read") == []
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--strict", "--json")
+        assert code == 1 and json.loads(out)["topics"][0]["verdict"] == "inconclusive"
+
+
 # ---------------------------------------------------------------------------
 # Profiles compared with each other, as rosbag2 compares them
 # ---------------------------------------------------------------------------
-
-def _said(topic, phrase):
-    return [text for text in topic["warnings"] if phrase in text]
 
 
 class TestProfilesComparedAsRecorded:
@@ -1461,3 +1596,16 @@ class TestExitStatusThatChanged:
         assert code == plain and err == ""
         code, out, err = _main(monkeypatch, capsys, path, "--sub", sub, "--strict", "--json")
         assert code == strict
+
+    @pytest.mark.parametrize("text", [
+        "",
+        "rosbag2_bagfile_information:\n  version: 9\n",
+        "version: 9\n",
+    ])
+    @pytest.mark.parametrize("extra", [[], ["--strict"]])
+    def test_metadata_without_a_list_of_topics_no_longer_passes(self, tmp_path, monkeypatch,
+                                                                capsys, text, extra):
+        # 0 -> 1: it used to read as a bag without topics.
+        code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text),
+                               "--sub", "reliable", "--json", *extra)
+        assert code == 1 and out == "" and "is not rosbag2 metadata" in err

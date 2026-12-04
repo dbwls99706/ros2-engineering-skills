@@ -24,8 +24,9 @@ Without --sub nothing is compared: the recorded profiles are listed.
 Exit status: 1 when the metadata was read and compared and a topic is
 incompatible, and with --strict when a topic is inconclusive; otherwise 0.
 Metadata that cannot be read as a whole is 1 as well, with the reason on
-stderr and nothing on stdout. A value inside it that cannot be read is
-reported in the result and never ends the run.
+stderr and nothing on stdout; a file without a list of topics is such
+metadata, while an empty list is a bag without topics. A value inside it
+that cannot be read is reported in the result and never ends the run.
 
 Usage:
     python rosbag2_qos_checker.py path/to/metadata.yaml
@@ -353,6 +354,9 @@ def _parse_yaml_qos(qos_dict: object, label: str = "") -> RecordedProfile:
     return RecordedProfile(label, policies)
 
 
+# Stands for a key the metadata does not hold, which is not a null value.
+_ABSENT: Any = object()
+
 # What loading YAML raises besides its own error: an integer too long to
 # convert (ValueError) and nesting deeper than the interpreter's stack.
 _UNLOADABLE: tuple[type[BaseException], ...] = (
@@ -411,7 +415,7 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         sys.exit(1)
 
     if data is None:
-        return []
+        malformed("the file holds no document")
     if not isinstance(data, dict):
         malformed("top level is not a mapping")
 
@@ -421,10 +425,18 @@ def parse_metadata(metadata_path: str) -> list[dict]:
     if not isinstance(bag_info, dict):
         malformed("rosbag2_bagfile_information is not a mapping")
 
+    # Metadata older than version 4 has no recorded QoS to read.
+    version = bag_info.get("version")
+    before_qos = (isinstance(version, int) and not isinstance(version, bool)
+                  and version < 4)
     topics_with_qos = []
-    # Only an absent key means "no topics". null, "", {}, 0 or false is a
-    # damaged file and must not read as an empty bag that passes.
-    topics = bag_info.get("topics_with_message_count", [])
+    # rosbag2 reads the list without a default. Only an explicit empty list
+    # is a bag without topics: a file that leaves the list out, or holds
+    # null, "", {}, 0 or false there, must not read as an empty bag that
+    # passes.
+    if "topics_with_message_count" not in bag_info:
+        malformed("topics_with_message_count is missing")
+    topics = bag_info["topics_with_message_count"]
     if not isinstance(topics, list):
         malformed("topics_with_message_count is not a list")
     for index, topic_entry in enumerate(topics):
@@ -439,25 +451,41 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         # QoS profiles can be a YAML string or a list of dicts
         offered_qos = topic_meta.get(
             "offered_qos_profiles",
-            topic_meta.get("qos_profile", ""))
+            topic_meta.get("qos_profile", _ABSENT))
 
         # A recording that cannot be read is kept apart from one that holds
-        # no profile: the reason goes into the report.
+        # no profile: the reason goes into the report. rosbag2 takes an
+        # empty string as an empty list at once and decodes every other
+        # string as a YAML sequence, so only what is written as empty is an
+        # empty recording. What a string holds after it is loaded does not
+        # make it one: 'null', '   ' and "''" are strings rosbag2 refuses.
         qos_error = ""
-        if isinstance(offered_qos, str) and offered_qos:
-            try:
-                offered_qos = yaml.safe_load(offered_qos)
-            except _UNLOADABLE as exc:
-                qos_error = f"offered_qos_profiles is not valid YAML: {_why_unloadable(exc)}"
-                offered_qos = None
         qos_profiles: list = []
-        if isinstance(offered_qos, list):
-            qos_profiles = offered_qos
-        elif isinstance(offered_qos, dict):
-            qos_profiles = [offered_qos]
-        elif offered_qos not in (None, "") and not qos_error:
-            qos_error = (f"offered_qos_profiles holds {_show(offered_qos)}, "
-                         "which is neither a list of profiles nor a profile")
+        if offered_qos is _ABSENT:
+            if not before_qos:
+                qos_error = ("the topic has no offered_qos_profiles entry, which "
+                             "rosbag2 reads from metadata version 4 on")
+        elif offered_qos is None:
+            qos_error = "offered_qos_profiles is null"
+        elif offered_qos != "":
+            held = offered_qos
+            if isinstance(offered_qos, str):
+                try:
+                    held = yaml.safe_load(offered_qos)
+                except _UNLOADABLE as exc:
+                    held = _ABSENT
+                    qos_error = ("offered_qos_profiles is not valid YAML: "
+                                 f"{_why_unloadable(exc)}")
+            if isinstance(held, list):
+                qos_profiles = held
+            elif isinstance(held, dict):
+                qos_profiles = [held]
+            elif held is None:
+                qos_error = ("offered_qos_profiles is a non-empty string that "
+                             "holds no list of profiles")
+            elif held is not _ABSENT:
+                qos_error = (f"offered_qos_profiles holds {_show(held)}, "
+                             "which is neither a list of profiles nor a profile")
 
         topics_with_qos.append({
             "topic": topic_name,
@@ -750,7 +778,8 @@ Examples:
 Exit status: 1 when the metadata was read and compared and a topic is
 incompatible; with --strict also when a topic is inconclusive; otherwise 0.
 Metadata that cannot be read as a whole is 1 too, with the reason on stderr
-and nothing on stdout.
+and nothing on stdout. A file without a list of topics is such metadata; an
+empty list is a bag without topics.
 
 The comparison is of the recorded publisher QoS. What `ros2 bag play` offers
 can differ (mixed recorded profiles, QoS overrides): confirm with
