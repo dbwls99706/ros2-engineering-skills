@@ -747,8 +747,185 @@ Fix: Create all subscriptions in constructor/on_configure, never in callbacks
 | GDB shows `<optimized out>` for variables | Release build | Build with `-DCMAKE_BUILD_TYPE=Debug` or `RelWithDebInfo` |
 | Bag playback too fast | Missing `--clock` flag | Add `--clock` and set `use_sim_time: true` on nodes |
 | Copied bag has no `metadata.yaml` or fewer messages | Copied while the recorder was still writing | Stop the recorder cleanly; verify with `ros2 bag info`; copy the finalized directory (§5) |
+| RViz or another viewer shows nothing, or a replay looks empty | Several causes look alike: no window, no publisher, a QoS mismatch, no transform at the message stamp, two clocks, data that was never recorded | Walk "Blank display or empty replay" below and stop at the first step that fails |
 | rqt_graph shows disconnected nodes | Nodes on different DDS domains | Verify `ROS_DOMAIN_ID` is the same on all machines |
 | valgrind reports leaks in rclcpp | Known ROS 2 library allocations (not true leaks) | Suppress ROS 2 internal allocations, focus on your code |
+
+### Blank display or empty replay
+
+"Nothing shows" has several causes that look the same on screen. Take them in
+order and stop at the first step that fails. Every step reads the graph or a
+file: no motion command is needed, and none of the steps needs the viewer
+itself. Put in the topic, type and frames under test; nothing below assumes a
+middleware, a domain, a topic name or a rate.
+
+**1. What output was asked for.** A desktop window, an off-screen capture and
+an offline replay have different producers. For a capture, open a saved frame
+before anything else: a process that exits normally has not thereby drawn
+anything. Where no display is set (`echo "$DISPLAY"` is empty: a container, a
+remote shell), a viewer has no window to draw in unless a virtual display was
+set up for it: RViz then fails to start rather than show an empty scene.
+
+**2. Whether data flows at all.**
+
+```bash
+ros2 topic list -t                 # is the topic there, with the expected type?
+ros2 bag info <bag>                # replay: is it in the bag, with messages?
+ros2 topic info -v <topic>         # every publisher and subscription with its QoS
+ros2 topic echo <topic> --once     # one message
+```
+
+A CLI subscriber is a subscriber with a QoS of its own. When it stays silent,
+read `ros2 topic info -v` before concluding that nothing is published. To ask
+whether a subscriber with the display's QoS would receive the topic, subscribe
+with that QoS:
+
+```bash
+ros2 topic echo <topic> --once --qos-reliability reliable --qos-durability transient_local
+```
+
+These options of `ros2 topic echo` exist from Humble to Lyrical. `ros2 topic
+hz` takes them on Kilted and Lyrical and not on Humble or Jazzy. A topic that
+is published once (`/tf_static`, a map) is checked with `echo --once`, not
+`hz`.
+
+**3. Whether the display's subscription matches.** Each RViz topic display has
+its own QoS under Topic: Depth, History Policy, Reliability Policy, Durability
+Policy. A Reliable display does not connect to a BEST_EFFORT publisher, which
+sensor drivers commonly are; a Transient Local display does not connect to a
+VOLATILE publisher; a Volatile display that starts after a latched message was
+published never receives it. While the viewer runs, `ros2 topic info -v <topic>`
+lists its subscription beside the publishers: compare the two.
+
+The display's own status is not this evidence. With a Reliable display on a
+BEST_EFFORT publisher, RViz on Kilted drew nothing and still showed
+`Status: Ok` for the display; what told the two apart was `ros2 topic info -v`
+and the line `New publisher discovered on topic '<topic>', offering
+incompatible QoS` in the viewer's log.
+
+For a bag, compare the recorded publishers with the display's QoS before
+playing:
+
+```bash
+python3 scripts/rosbag2_qos_checker.py <bag> --sub reliable,volatile,keep_last,5
+```
+
+That compares what was recorded. The player offers the recorded QoS only when
+the recorded publishers of the topic agree in reliability, durability, deadline
+and liveliness; when they differ it falls back to its default publisher
+profile, and a file given with `--qos-profile-overrides-path` replaces both. So
+confirm what is offered with `ros2 topic info -v <topic>` while the bag plays.
+
+**4. Whether there is a transform at the message's time.** The Fixed Frame has
+to exist and be connected to the message's `header.frame_id`. A Fixed Frame
+that does not exist shows as `Global Status: Error`, not on the display.
+
+```bash
+ros2 run tf2_tools view_frames                           # the tree as it is now
+ros2 run tf2_ros tf2_echo <fixed_frame> <message_frame>  # the latest transform
+```
+
+Both answer for now. `tf2_echo` without options looks up the latest transform,
+and a latest transform can exist while there is none at the time the message
+was stamped. Its `-t <seconds>` option does not settle that either: from
+Humble to Lyrical the value is read with `std::stof`, a 32-bit float, so a
+stamp in seconds since the epoch is moved by up to about a minute. To look up
+exactly
+the message's time, hand `header.stamp` to the buffer unchanged:
+
+```python
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
+from sensor_msgs.msg import PointCloud2  # the type of the topic under test
+
+FIXED_FRAME = 'map'    # the display's Fixed Frame
+TOPIC = '/points'      # the topic the display subscribes to
+
+
+class StampCheck(Node):
+    """Looks up each message's frame in the fixed frame at the message stamp.
+
+    A transform normally arrives a little after the data it belongs to, so a
+    stamp is looked up one period after its message arrived, not at once."""
+
+    def __init__(self):
+        super().__init__('stamp_check')
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.arrived, self.due = [], []
+        self.create_subscription(PointCloud2, TOPIC, self.on_message, qos_profile_sensor_data)
+        self.create_timer(1.0, self.check)
+
+    def on_message(self, msg):
+        self.arrived.append((msg.header.frame_id, Time.from_msg(msg.header.stamp)))
+
+    def check(self):
+        failures = []
+        for frame, stamp in self.due:
+            try:
+                self.buffer.lookup_transform(FIXED_FRAME, frame, stamp)
+            except TransformException as error:
+                failures.append(f'{frame} -> {FIXED_FRAME}: {error}')
+        if self.due:
+            found = len(self.due) - len(failures)
+            self.get_logger().info(f'transform at the message stamp: {found} of {len(self.due)}')
+        if failures:
+            self.get_logger().warning(failures[-1])
+        self.due, self.arrived = self.arrived, []
+
+
+rclpy.init()
+rclpy.spin(StampCheck())
+```
+
+Start it with `--ros-args -p use_sim_time:=true` when the viewer runs that way.
+Read the result by the reason tf2 gives:
+
+| Result | Reading |
+|---|---|
+| `N of N` | A transform exists at the message stamps. Look elsewhere |
+| `extrapolation into the future`, by seconds or more | The data is stamped later than any transform: two clocks (live data with replayed transforms, `use_sim_time` on one side only), or the transforms stopped |
+| `extrapolation into the past` | The stamp is older than what the buffer holds: stale or wrongly stamped data, or the reverse of the row above |
+| frame does not exist, or the two frames are not connected | The tree, not the time: see `references/tf2-urdf.md` |
+
+Looked up at once instead of a period later, a healthy live system fails on
+every message by the few tens of milliseconds the transform trails the data.
+That is not a fault, and RViz waits for it in the same way.
+
+In this case too the display kept `Status: Ok` on Kilted: with replayed
+transforms and live data stamped by the wall clock, the frames were drawn, the
+data was not, and the viewer's log had `Message Filter dropping message: frame
+'<frame>' at time <stamp>`.
+
+**5. Whether the replay and the viewer share a clock.** `ros2 bag play <bag>
+--clock` publishes `/clock`, and a node started with `use_sim_time:=true`
+follows it. A viewer draws a bag that holds both the data and its transforms
+either way, because both carry the stamps of the recording; a node that asks
+for a transform at its own current time needs the shared clock. What breaks
+the picture is a mix: replayed data beside a live node that stamps with the
+wall clock, or `use_sim_time` on one side only. Step 4 shows it as an
+extrapolation by the distance between the two clocks.
+
+`/tf_static` is published once. A subscriber that joins after the player has
+published it receives it only while the player is running, only when the
+player offers TRANSIENT_LOCAL, and only when the subscriber requests
+TRANSIENT_LOCAL, which a tf2 `TransformListener` does:
+
+```bash
+ros2 topic info -v /tf_static      # while playing: does the player offer TRANSIENT_LOCAL?
+ros2 topic echo /tf_static --once --qos-reliability reliable --qos-durability transient_local
+```
+
+**6. Whether the recording holds what is expected on screen.** `ros2 bag info`
+lists what was recorded. A bag of poses and markers replays poses and markers;
+a point cloud appears only if the point cloud, or the data it is computed
+from, was recorded. Say which of the two the replay is.
+
+Report the first step that failed with its evidence, and which observation
+would separate the explanations that remain.
 
 ## 10. Quick CLI reference
 
