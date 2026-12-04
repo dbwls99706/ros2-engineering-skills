@@ -2,7 +2,7 @@
 
 ![ros2-engineering-skills cover](docs/assets/cover.svg)
 
-Source version: **1.9.1**. See [release notes](CHANGELOG.md#191---2026-11-24) and
+Source version: **1.10.0**. See [release notes](CHANGELOG.md#1100---2026-12-04) and
 [release procedure](docs/RELEASING.md).
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
@@ -254,7 +254,7 @@ permission boundaries, protocol behavior, and context-budget limitations.
 | `create_package.py` | Generate package scaffolds | Build in the target distribution |
 | `qos_checker.py` | Compare offered/requested QoS | Compatibility is not delivery quality |
 | `qos_audit.py` | Pair QoS declarations across a package by topic and type | Static; unresolved values are never guessed, and a Python profile modified after construction is not judged from its constructor |
-| `rosbag2_qos_checker.py` | Inspect bag metadata QoS | Static metadata analysis |
+| `rosbag2_qos_checker.py` | Compare the QoS recorded in a bag with a subscriber's | The recorded publishers, not what the player offers; a policy the metadata does not establish makes the topic inconclusive and is never guessed |
 | `launch_validator.py` | Detect selected Python launch defects | Does not start a graph |
 | `workspace_checks.py` | Compare declarations between files of Python packages: console scripts, install rules, parameter files, `package.xml`, remappings, QoS, rclpy keywords and callback signatures, endpoint names, interface fields, and a few plain Python defects (a method without `self`, a `while` that cannot end, a name a module does not define) | Static; reads literals only, never guesses, reports only what fails on every supported distribution, and no finding is not a pass |
 | `launch_supervisor.py` | Run an authorized launch with owned SIGINT handling | POSIX; starts processes, not a hardware stop |
@@ -345,9 +345,10 @@ procedure for an actual plugin ON/OFF run with Claude Code is in
 [the benchmark runbook](docs/BENCHMARK_RUNBOOK.md).
 
 The separate [diagnostic review suite](evals/diagnostics/README.md) preregisters
-four synthetic offline-analysis cases with three paired trials each. Its controls,
-artifact-lineage questions, and state-semantics counterexample are evaluation
-inputs, not measured model improvements or a replay of a production recording.
+six synthetic offline-analysis cases with three paired trials each. Its controls,
+artifact-lineage questions, state-semantics counterexample, and the two display
+cases (an empty replay, a zero that was never measured) are evaluation inputs,
+not measured model improvements or a replay of a production recording.
 
 ## Safety, contribution, and maintenance
 
