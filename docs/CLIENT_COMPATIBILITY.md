@@ -1,6 +1,6 @@
 # Client compatibility and installation
 
-Reviewed against the primary sources below on 2026-09-07. A documented client
+Reviewed against the primary sources below on 2026-12-04. A documented client
 feature is not a recorded successful run of this repository on that client.
 
 ## Two different products
@@ -92,13 +92,18 @@ successful result means old-backup cleanup failed, not that installation failed.
 | Gemini CLI | `~/.gemini/skills/ros2-engineering-skills` | `.gemini/skills/ros2-engineering-skills` | Inspect `/skills list`; request the skill explicitly |
 
 The shared `.agents/skills` directory is also documented by Cursor and Gemini.
+Cursor's skills page now lives on `docs.grok.com`, where the product is called
+Grok Build. The Cursor row is what that page gives for its Agents Window; for
+its Terminal UI the page gives `.grok/skills` and `~/.grok/skills` and not
+`.cursor/skills`, and names `~/.agents/skills` as the one directory both read.
 Gemini gives `.agents` precedence over `.gemini` within the same scope. Avoid
 multiple copies with the same name; inspect the resolved path, not just the name.
 Codex discovers project skills along the path from the working directory to the
 repository root. Host policies and trust settings can still disable discovery.
 
-Cursor's personal skills are not automatically copied to every remote/cloud
-execution environment. A skill installed on a laptop is not proof that a remote
+Cursor's personal skills stay on the local machine unless its skill sync for
+cloud agents is turned on, and that sync covers `~/.cursor/skills` only, not
+`~/.agents/skills`. A skill installed on a laptop is not proof that a remote
 agent sees it. Install or commit the project-scoped bundle in the actual execution
 environment, and capture the selected path and revision there.
 
@@ -162,7 +167,7 @@ Claude's hook JSON and assume that another client's event protocol is identical.
 
 ## Model upgrades: share intent, not client settings
 
-The invocation and permission comparison here was reviewed on 2026-09-09 against
+The invocation and permission comparison here was reviewed on 2026-12-04 against
 [Codex skills](https://learn.chatgpt.com/docs/build-skills) and
 [Claude Code skills](https://code.claude.com/docs/en/skills). It is not a claim that
 any new model has passed this bundle's behavioral scenarios.
@@ -257,5 +262,5 @@ and [Gemini CLI skill listing implementation](https://github.com/google-gemini/g
 - [Claude plugin reference](https://code.claude.com/docs/en/plugins-reference)
 - [Claude hooks reference](https://code.claude.com/docs/en/hooks)
 - [OpenAI skill authoring and Codex installation](https://learn.chatgpt.com/docs/build-skills)
-- [Cursor skills](https://cursor.com/docs/skills)
+- [Cursor skills](https://docs.grok.com/build/agents-window/skills) (`cursor.com/docs/skills` redirects here)
 - [Gemini CLI skills](https://geminicli.com/docs/cli/skills/)

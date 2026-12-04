@@ -2,6 +2,157 @@
 
 All notable changes are documented here.
 
+## 1.10.0 - 2026-12-04
+
+Source bundle version 1.10.0. The rosbag2 QoS checker counted a topic as
+compatible when the metadata did not say what the publisher offered; it now
+reports that case on its own. The debugging reference gains a procedure for a
+viewer that shows nothing, the diagnostic review suite gains two cases for it,
+and the distribution table records that Kilted has reached end of life. The
+hook-report contract stays at 1.7.0; `rosbag2_qos_checker.py` is 0.2.0. Not run
+for this release: the Docker ROS jobs locally (CI runs them), the preregistered
+model benchmark, and any model run of the new review cases.
+
+rosbag2 QoS checker (`scripts/rosbag2_qos_checker.py`):
+
+- A recorded reliability of `unknown` or `system_default`, the numbers 0 and
+  4, and a profile without the key were read as RELIABLE, and the same was
+  done for durability, history and liveliness. Against a RELIABLE subscriber
+  such a topic was reported compatible with exit status 0 and no warning. A
+  topic with no recorded profile was counted compatible as well, and without
+  `--sub` every topic was.
+- Each policy of a recorded profile is now read on its own and nothing is
+  filled in. A policy that is left out, spelled `unknown`, `system_default` or
+  `best_available`, or damaged is not established, and the other policies of
+  the profile are still read.
+- A topic is `compatible` when every recorded profile is established to match
+  the subscriber, `incompatible` when an established policy does not match,
+  and `inconclusive` when no mismatch is established and a policy that decides
+  the answer is not. An established mismatch stands when another policy of the
+  profile, or another profile of the topic, is not established.
+- A policy decides the answer only when the subscriber requests something of
+  it. A BEST_EFFORT, VOLATILE subscriber without deadline or lease matches
+  every publisher, so an unknown reliability does not make that topic
+  inconclusive. A topic with no profile, and a profile that records none of
+  the deciding policies, is inconclusive whatever the subscriber.
+- Numbers are read per policy as rmw defines them: 3 is UNKNOWN for
+  reliability, durability and history and MANUAL_BY_TOPIC for liveliness,
+  whose UNKNOWN is 4 and BEST_AVAILABLE 5.
+- Deadline and liveliness lease are compared in whole nanoseconds. A recorded
+  deadline of 1.9 ms was cut to 1 ms and passed a subscriber that requests
+  1 ms. An explicit unspecified or infinite duration is an answer and does not
+  satisfy a subscriber that requests one; a missing or damaged duration, and
+  the value rmw reserves for BEST_AVAILABLE, are not established.
+- Without `--sub` the recorded profiles are listed, the result says
+  `"compared": false`, and no topic is counted compatible.
+- JSON output adds `compared`, `inconclusive_topics` and, per topic,
+  `verdict`, `profiles` and `inconclusive` (profile, policy, recorded value,
+  reason). `compatible_topics` now counts only topics established to match:
+  a consumer that read it as "no problem found" should read
+  `inconclusive_topics` too.
+- `--strict` exits 1 when a topic is inconclusive. It requires `--sub`.
+- Exit status 1 still means that the metadata was read and compared and a
+  topic is incompatible. What is established changed, so the status of one
+  bag can differ from 1.9.1 without `--strict`, in both directions:
+  - 0 to 1: a recorded deadline or lease longer than the requested one below
+    the millisecond (1.9 ms against 1 ms), which used to be cut; and an
+    established mismatch in a profile that holds a damaged value elsewhere
+    (`reliability: best_effort` with `depth: invalid`), which used to drop
+    the whole profile. Metadata without a list of topics, an empty file
+    among it, is 0 to 1 as well, with `--strict` or without: it used to read
+    as a bag without topics.
+  - 1 to 0: a recorded deadline or lease under a millisecond that satisfies
+    the request (0.5 ms against 1 ms), which used to be cut to "none"; and a
+    durability, liveliness, deadline or lease that is not established against
+    a subscriber that requests it, which used to be read as VOLATILE,
+    AUTOMATIC or "none" and is now inconclusive.
+  A script that gates on the exit status should pass `--strict`.
+- Metadata that cannot be read as a whole (a file that is absent or cannot be
+  opened, YAML that does not load, a structure that is not rosbag2 metadata)
+  is exit status 1 with the reason on stderr and nothing on stdout, with
+  `--json` as well. A file that leaves `topics_with_message_count` out is
+  such metadata, as rosbag2 reads the list without a default; only an
+  explicit empty list is a bag without topics. A QoS string of one topic that
+  cannot be read is reported in the result: that topic is inconclusive and
+  the others keep their answer.
+- A topic is said to have no recorded profile, and the player to use its
+  default QoS, only when the recording is written as empty: an empty string,
+  an empty list, or metadata older than version 4, which has no such entry.
+  rosbag2 takes an empty string as an empty list at once and decodes every
+  other string as a YAML sequence, so `'null'`, a blank string and a string
+  that holds an empty string are not empty recordings. These, a null value
+  and an entry that is left out are reported as a recording that could not be
+  read, with the reason; the topic stays inconclusive.
+- A recorded value is shown, never trusted. A date, bytes, a mapping where a
+  duration belongs, an integer of thousands of digits, a lone surrogate in a
+  policy value or a topic name, a value that contains itself, and a structure
+  that YAML aliases repeat do not end the report: what is shown is cut while
+  it is walked, and the mismatch established in the same profile is still
+  reported, in JSON and in text. Text output is written on a stream that
+  cannot encode a name.
+- The comparison is of the recorded publishers, not of what `ros2 bag play`
+  offers, and the output says so. Recorded profiles are compared with each
+  other by the recorded policy value, as rosbag2 compares them: 1 and
+  `reliable` are one value, AUTOMATIC and MANUAL_BY_NODE are two. A topic is
+  said to hold different QoS only when two established values of one policy
+  differ; a player that reads the recorded profiles then offers its default
+  profile unless a QoS override is given. Where a profile leaves a policy out
+  or does not establish it, the output says that it cannot be told whether
+  the publishers agreed. The sentence that promised a late subscriber the
+  last message of a TRANSIENT_LOCAL topic is replaced by one that says the
+  publisher was recorded as TRANSIENT_LOCAL and where to look during playback.
+- A warning is made only of what is established. Humble records history as
+  unknown with depth 0, which used to be warned of as a KEEP_LAST publisher of
+  depth 0.
+- A recorded QoS string that is not valid YAML is kept apart from an empty
+  one, and the reason is reported.
+
+Debugging reference (`references/debugging.md`, routed from `SKILL.md`):
+
+- New: "Blank display or empty replay". Six steps in order, each with the
+  commands that answer it: what output was asked for, whether data flows,
+  whether the display's subscription matches, whether a transform exists at
+  the message's time, whether replay and viewer share a clock, and what the
+  recording holds. It reads the graph or a file, sends no command to a robot
+  and does not need the viewer.
+- It keeps apart things that look alike: a process that exited and a frame
+  that was drawn; a silent CLI subscriber and an absent publisher; the QoS
+  recorded in a bag and the QoS the player offers; the latest transform and
+  the transform at the message stamp. `tf2_echo -t` reads its value as a
+  32-bit float, so the procedure hands the stamp to the buffer unchanged.
+- The stamp lookup example leaves a message with stamp 0 out of its count,
+  because tf2 answers time 0 with the latest transform, and reports it apart.
+  Its sample period runs on a steady clock, so it goes on while ROS time
+  stands still, and it reports a clock that did not change and a topic that
+  was silent as two things.
+- The display's status is not offered as evidence. With RViz on Kilted, a
+  display that did not connect for QoS and a display whose messages had no
+  transform at their stamp both showed `Status: Ok`; the evidence was in
+  `ros2 topic info -v` and in the viewer's log.
+
+Evaluation inputs:
+
+- Two synthetic cases join the diagnostic review suite, which now has six: a
+  replay that shows an empty screen, and a displayed zero that is an initial
+  value or was read at the wrong grid cell. Each prompt holds a second
+  situation that is a normal control. They are inputs for a paired run; no
+  model was run on them.
+
+Distribution status and sources:
+
+- Kilted is end of life. The final sync was completed on November 30, 2026,
+  and the notice followed on December 1. The distribution table, the note
+  under it and `docs/ROS_CI.md` say so instead of naming a planned date.
+- `docs/sources.json` registers the rosbag2, rmw, tf2, ros2cli and RViz
+  sources the checker and the new procedure rely on.
+- The source reviews that had come due were repeated. Eight pages still say
+  what the documents take from them. The Cursor skills page has moved to
+  `docs.grok.com`, where the product is called Grok Build:
+  `docs/CLIENT_COMPATIBILITY.md` links the new address, says that the
+  `.cursor/skills` paths are the ones given for the Agents Window, and says
+  that personal skills reach cloud agents only through the skill sync, which
+  covers `~/.cursor/skills`.
+
 ## 1.9.1 - 2026-11-24
 
 Source bundle version 1.9.1. One message of the workspace check let a real
