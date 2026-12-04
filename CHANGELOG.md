@@ -58,7 +58,9 @@ rosbag2 QoS checker (`scripts/rosbag2_qos_checker.py`):
     the millisecond (1.9 ms against 1 ms), which used to be cut; and an
     established mismatch in a profile that holds a damaged value elsewhere
     (`reliability: best_effort` with `depth: invalid`), which used to drop
-    the whole profile.
+    the whole profile. Metadata without a list of topics, an empty file
+    among it, is 0 to 1 as well, with `--strict` or without: it used to read
+    as a bag without topics.
   - 1 to 0: a recorded deadline or lease under a millisecond that satisfies
     the request (0.5 ms against 1 ms), which used to be cut to "none"; and a
     durability, liveliness, deadline or lease that is not established against
@@ -68,8 +70,19 @@ rosbag2 QoS checker (`scripts/rosbag2_qos_checker.py`):
 - Metadata that cannot be read as a whole (a file that is absent or cannot be
   opened, YAML that does not load, a structure that is not rosbag2 metadata)
   is exit status 1 with the reason on stderr and nothing on stdout, with
-  `--json` as well. A QoS string of one topic that cannot be read is reported
-  in the result: that topic is inconclusive and the others keep their answer.
+  `--json` as well. A file that leaves `topics_with_message_count` out is
+  such metadata, as rosbag2 reads the list without a default; only an
+  explicit empty list is a bag without topics. A QoS string of one topic that
+  cannot be read is reported in the result: that topic is inconclusive and
+  the others keep their answer.
+- A topic is said to have no recorded profile, and the player to use its
+  default QoS, only when the recording is written as empty: an empty string,
+  an empty list, or metadata older than version 4, which has no such entry.
+  rosbag2 takes an empty string as an empty list at once and decodes every
+  other string as a YAML sequence, so `'null'`, a blank string and a string
+  that holds an empty string are not empty recordings. These, a null value
+  and an entry that is left out are reported as a recording that could not be
+  read, with the reason; the topic stays inconclusive.
 - A recorded value is shown, never trusted. A date, bytes, a mapping where a
   duration belongs, an integer of thousands of digits, a lone surrogate in a
   policy value or a topic name, a value that contains itself, and a structure
