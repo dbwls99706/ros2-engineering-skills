@@ -13,14 +13,14 @@ These apply to every ROS 2 artifact you produce, regardless of domain.
 ### 1. Distro awareness
 
 <!-- LAST_UPDATED: 2026-07-15 — Review this table every 6 months or when a new distro is released. -->
-<!-- NEXT_REVIEW: 2026-12-01 -->
-<!-- EOL_ROW_CHECKED: 2026-11-19 — only the EOL row; the rest of the table keeps LAST_UPDATED. -->
+<!-- NEXT_REVIEW: 2027-01-15 -->
+<!-- EOL_ROW_CHECKED: 2026-12-04 — only the EOL row; the rest of the table keeps LAST_UPDATED. -->
 > **Staleness warning:** The table below was last verified on **2026-07-15**.
 > If the current date is more than 6 months past that, re-verify EOL dates and
 > feature support against https://docs.ros.org/en/rolling/Releases.html before
 > relying on this table. When you update it, change both `LAST_UPDATED` and
 > `NEXT_REVIEW` comments above. The EOL row alone was re-checked on
-> **2026-11-19**; check the final Kilted end-of-life notice on **2026-12-01**.
+> **2026-12-04**, after Kilted reached end of life.
 
 Detect the distro before generating code — do not ask first, and do not
 assume the newest release. Compare the applicable evidence below before selecting
@@ -46,7 +46,7 @@ does not have. Key differences:
 
 | Feature                   | Humble (LTS)       | Jazzy (LTS)        | Kilted (non-LTS)   | Lyrical (LTS)      | Rolling            |
 |---------------------------|--------------------|--------------------|--------------------|--------------------|--------------------|
-| EOL                       | May 2027           | May 2029           | Nov 30, 2026 (planned); Dec 2026 (release list) | May 2031 | Rolling            |
+| EOL                       | May 2027           | May 2029           | Ended Nov 30, 2026 (end of life) | May 2031 | Rolling            |
 | Ubuntu                    | 22.04              | 24.04              | 24.04              | 26.04              | Latest             |
 | Default DDS               | Fast DDS           | Fast DDS           | Fast DDS           | Fast DDS           | Fast DDS           |
 | Zenoh support             | —                  | —                  | Tier 1             | Tier 1             | Tier 1             |
@@ -57,12 +57,16 @@ does not have. Key differences:
 | ros2_control interface    | 2.x                | 4.x                | 5.x                | 6.x (verify installed) | Latest         |
 | CMake recommendation      | ament_target_deps  | either             | target_link_libs   | target_link_libs   | target_link_libs   |
 
-**Kilted end of life:** the [ROS PMC minutes](https://discourse.openrobotics.org/t/ros-pmc-minutes-for-november-03-2026/59490)
-give November 30, 2026, as the planned date. The [Kilted release lead](https://discourse.openrobotics.org/t/preparing-for-penultimate-kilted-sync-2026-11-18/59865)
-also announced the final planned sync for that date. The release list gives December 2026,
-while REP 2000 gives "May 2025 - November 2026". Confirm the final announcement
-before marking Kilted unsupported. Do not start new work on Kilted; after EOL it
-remains a legacy regression target, not a supported distribution.
+**Kilted end of life:** Kilted is end of life. The
+[final sync](https://discourse.openrobotics.org/t/preparing-for-final-kilted-sync-and-patch-release-2026-11-30/60246)
+was completed on November 30, 2026, and the
+[end-of-life notice](https://discourse.openrobotics.org/t/kilted-kaiju-officially-end-of-life-swag-sale/60473)
+followed on December 1, 2026: no further bug fixes, security patches or new
+binary packages, while the existing binaries stay available. REP 2000 gives
+"May 2025 - November 2026"; the release list prints the date as
+"November 31, 2026". Do not start new work on Kilted; it remains a legacy
+regression target, not a supported distribution, and the notice points Kilted
+users to Lyrical.
 
 Foxy (EOL June 2023, Ubuntu 20.04, ros2_control not bundled) is a migration
 reference only — see the migration notes below. The pre-Lyrical
