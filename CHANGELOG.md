@@ -51,14 +51,43 @@ rosbag2 QoS checker (`scripts/rosbag2_qos_checker.py`):
   a consumer that read it as "no problem found" should read
   `inconclusive_topics` too.
 - `--strict` exits 1 when a topic is inconclusive. It requires `--sub`.
-  Without it the exit status is as before: 1 only for an incompatible topic.
+- Exit status 1 still means that the metadata was read and compared and a
+  topic is incompatible. What is established changed, so the status of one
+  bag can differ from 1.9.1 without `--strict`, in both directions:
+  - 0 to 1: a recorded deadline or lease longer than the requested one below
+    the millisecond (1.9 ms against 1 ms), which used to be cut; and an
+    established mismatch in a profile that holds a damaged value elsewhere
+    (`reliability: best_effort` with `depth: invalid`), which used to drop
+    the whole profile.
+  - 1 to 0: a recorded deadline or lease under a millisecond that satisfies
+    the request (0.5 ms against 1 ms), which used to be cut to "none"; and a
+    durability, liveliness, deadline or lease that is not established against
+    a subscriber that requests it, which used to be read as VOLATILE,
+    AUTOMATIC or "none" and is now inconclusive.
+  A script that gates on the exit status should pass `--strict`.
+- Metadata that cannot be read as a whole (a file that is absent or cannot be
+  opened, YAML that does not load, a structure that is not rosbag2 metadata)
+  is exit status 1 with the reason on stderr and nothing on stdout, with
+  `--json` as well. A QoS string of one topic that cannot be read is reported
+  in the result: that topic is inconclusive and the others keep their answer.
+- A recorded value is shown, never trusted. A date, bytes, a mapping where a
+  duration belongs, an integer of thousands of digits, a lone surrogate in a
+  policy value or a topic name, a value that contains itself, and a structure
+  that YAML aliases repeat do not end the report: what is shown is cut while
+  it is walked, and the mismatch established in the same profile is still
+  reported, in JSON and in text. Text output is written on a stream that
+  cannot encode a name.
 - The comparison is of the recorded publishers, not of what `ros2 bag play`
-  offers, and the output says so. A topic whose recorded publishers differ in
-  reliability, durability, deadline or liveliness is pointed out: the player
-  then offers its default profile, and a QoS override replaces both. The
-  sentence that promised a late subscriber the last message of a
-  TRANSIENT_LOCAL topic is replaced by one that says the publisher was
-  recorded as TRANSIENT_LOCAL and where to look during playback.
+  offers, and the output says so. Recorded profiles are compared with each
+  other by the recorded policy value, as rosbag2 compares them: 1 and
+  `reliable` are one value, AUTOMATIC and MANUAL_BY_NODE are two. A topic is
+  said to hold different QoS only when two established values of one policy
+  differ; a player that reads the recorded profiles then offers its default
+  profile unless a QoS override is given. Where a profile leaves a policy out
+  or does not establish it, the output says that it cannot be told whether
+  the publishers agreed. The sentence that promised a late subscriber the
+  last message of a TRANSIENT_LOCAL topic is replaced by one that says the
+  publisher was recorded as TRANSIENT_LOCAL and where to look during playback.
 - A warning is made only of what is established. Humble records history as
   unknown with depth 0, which used to be warned of as a KEEP_LAST publisher of
   depth 0.
@@ -78,6 +107,11 @@ Debugging reference (`references/debugging.md`, routed from `SKILL.md`):
   recorded in a bag and the QoS the player offers; the latest transform and
   the transform at the message stamp. `tf2_echo -t` reads its value as a
   32-bit float, so the procedure hands the stamp to the buffer unchanged.
+- The stamp lookup example leaves a message with stamp 0 out of its count,
+  because tf2 answers time 0 with the latest transform, and reports it apart.
+  Its sample period runs on a steady clock, so it goes on while ROS time
+  stands still, and it reports a clock that did not change and a topic that
+  was silent as two things.
 - The display's status is not offered as evidence. With RViz on Kilted, a
   display that did not connect for QoS and a display whose messages had no
   transform at their stamp both showed `Status: Ok`; the evidence was in
