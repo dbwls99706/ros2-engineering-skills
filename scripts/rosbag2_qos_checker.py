@@ -7,11 +7,11 @@ profile by the request/offered rules of DDS, and says so when the metadata
 does not establish the answer.
 
 Scope: the recorded publisher QoS against the given subscriber. It is not
-what `ros2 bag play` offers. The player adapts its publisher to the recorded
-profiles only when they agree in reliability, durability, deadline and
-liveliness; when they differ it falls back to its default publisher profile,
-and a QoS override given for the topic replaces both. Confirm what the player
-offers with `ros2 topic info -v <topic>` while it plays.
+what `ros2 bag play` offers. A QoS override given for the topic comes first.
+Without one, a player that reads the recorded profiles offers them only when
+they agree in reliability, durability, deadline and liveliness, and falls
+back to its default publisher profile when they differ. Confirm what the
+player offers with `ros2 topic info -v <topic>` while it plays.
 
 Verdicts per topic:
     compatible     every recorded profile is established to match the subscriber
@@ -20,6 +20,12 @@ Verdicts per topic:
                    answer is not established (unknown, system_default,
                    best_available, missing, unreadable, or no profile at all)
 Without --sub nothing is compared: the recorded profiles are listed.
+
+Exit status: 1 when the metadata was read and compared and a topic is
+incompatible, and with --strict when a topic is inconclusive; otherwise 0.
+Metadata that cannot be read as a whole is 1 as well, with the reason on
+stderr and nothing on stdout. A value inside it that cannot be read is
+reported in the result and never ends the run.
 
 Usage:
     python rosbag2_qos_checker.py path/to/metadata.yaml
@@ -105,6 +111,15 @@ _BEST_AVAILABLE_NS = _INFINITE_NS - 1
 
 _NOT_RECORDED = "(not recorded)"
 
+# A recorded value is shown, never trusted: it is cut while it is walked, so
+# that no alias, nesting, number or character of the file can end the report.
+_SHOWN = 60          # characters of a value
+_NAME_SHOWN = 256    # characters of a topic name or type
+_WALK_DEPTH = 4      # levels of nesting
+_WALK_ITEMS = 24     # entries, over the whole value
+_INT_BITS = 128      # str() of a longer integer can raise
+_SIZE_MAX = 2 ** 64 - 1
+
 # Stand-ins for a policy the metadata does not establish. A sentence of the
 # shared comparison is kept only when it is produced with both, that is,
 # whatever the publisher offered for that policy.
@@ -118,13 +133,20 @@ _WEAKEST = {"reliability": Reliability.BEST_EFFORT, "durability": Durability.VOL
 class Policy:
     """One policy of a recorded profile: what the metadata establishes.
 
-    *value* is the offered value, or None when the metadata does not
-    establish it; *why* then says what stands in the way. A duration is held
-    in nanoseconds: 0 when unspecified, math.inf when infinite.
+    *value* is the offered value as the request/offered rules read it, or
+    None when the metadata does not establish it; *why* then says what stands
+    in the way. A duration is held in nanoseconds: 0 when unspecified,
+    math.inf when infinite.
+
+    *key* is the recorded policy value as rosbag2 compares profiles with each
+    other: the rmw name of an enum, the nanoseconds of a duration. It keeps
+    apart what *value* does not (MANUAL_BY_NODE and AUTOMATIC) and is None
+    when the metadata holds no rmw value for the policy.
     """
     value: Any = None
     recorded: str = _NOT_RECORDED
     why: str = ""
+    key: Any = None
 
     @property
     def established(self) -> bool:
@@ -146,6 +168,11 @@ class RecordedProfile:
         """True when none of the policies that decide a match is recorded."""
         return all(self.policies[name].recorded == _NOT_RECORDED for name in _DECIDING)
 
+    @property
+    def incomplete(self) -> bool:
+        """True when a policy is left out or holds no rmw value."""
+        return bool(self.unreadable) or any(policy.key is None for policy in self.policies.values())
+
     def summary(self) -> dict[str, str]:
         return {name: policy.recorded for name, policy in self.policies.items()}
 
@@ -161,9 +188,85 @@ class RecordedProfile:
                           liveliness=pick("liveliness"))
 
 
+def _spell_int(number: int) -> str:
+    """The digits, unless there are too many to matter: str() of a very long
+    integer raises, and YAML reads a hexadecimal of any length."""
+    if number.bit_length() > _INT_BITS:
+        return f"<integer of {number.bit_length()} bits>"
+    return str(number)
+
+
+def _spell_text(text: str, limit: int = _SHOWN) -> str:
+    """Bounded and printable: a lone surrogate or a control character would
+    end text output where it stands, so it is written as its escape."""
+    spelled = "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+                      for char in text[:limit])
+    return spelled + "..." if len(text) > limit else spelled
+
+
+def _plain(raw: object, budget: list[int], depth: int = 0) -> Any:
+    """*raw* as JSON can write it, cut while it is walked.
+
+    *budget* is shared by the whole value: a structure that aliases repeat
+    is not expanded, and one that contains itself ends."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > _WALK_DEPTH:
+        return "..."
+    if raw is None or isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw if raw.bit_length() <= _INT_BITS else _spell_int(raw)
+    if isinstance(raw, float):
+        return raw if math.isfinite(raw) else str(raw)
+    if isinstance(raw, str):
+        return _spell_text(raw)
+    if isinstance(raw, dict):
+        mapping: dict[str, Any] = {}
+        for key, value in raw.items():
+            if budget[0] <= 0:
+                mapping["..."] = "..."
+                break
+            mapping[_spell_key(key)] = _plain(value, budget, depth + 1)
+        return mapping
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        items: list[Any] = []
+        for value in raw:
+            if budget[0] <= 0:
+                items.append("...")
+                break
+            items.append(_plain(value, budget, depth + 1))
+        # A set has no order of its own; its members are scalars.
+        return sorted(items, key=repr) if isinstance(raw, (set, frozenset)) else items
+    return _spell_scalar(raw)
+
+
+def _spell_scalar(raw: object) -> str:
+    """A date, a timestamp, bytes: what YAML reads and JSON does not write."""
+    if isinstance(raw, (bytes, bytearray)):
+        return _spell_text(repr(bytes(raw[:_SHOWN])))
+    return _spell_text(str(raw))
+
+
+def _spell_key(key: object) -> str:
+    """A mapping key of YAML is a scalar; JSON takes text only."""
+    if isinstance(key, str):
+        return _spell_text(key)
+    if key is None or isinstance(key, bool):
+        return json.dumps(key)
+    if isinstance(key, int):
+        return _spell_int(key)
+    return _spell_scalar(key)
+
+
 def _show(raw: object) -> str:
-    text = json.dumps(raw, default=str)
-    return text if len(text) <= 60 else text[:57] + "..."
+    """A recorded value for a message. Never raises."""
+    text = json.dumps(_plain(raw, [_WALK_ITEMS]))
+    return text if len(text) <= _SHOWN else text[:_SHOWN - 3] + "..."
+
+
+def _name(raw: object) -> str:
+    """A topic name or type as the report writes it."""
+    return _spell_text(raw, _NAME_SHOWN) if isinstance(raw, str) else _show(raw)
 
 
 def _enum_policy(name: str, raw: object) -> Policy:
@@ -172,14 +275,16 @@ def _enum_policy(name: str, raw: object) -> Policy:
     if isinstance(raw, int):
         word = _NUMBERS[name].get(raw)
         if word is None:
-            return Policy(recorded=str(raw), why=f"is not a number rmw defines for {name}")
+            return Policy(recorded=_spell_int(raw), why=f"is not a number rmw defines for {name}")
         recorded = f"{word} ({raw})"
     else:
         word = raw.strip().lower()
-        recorded = word
+        recorded = _spell_text(word)
     if word in _VALUES[name]:
-        return Policy(value=_VALUES[name][word], recorded=recorded)
-    return Policy(recorded=recorded, why=_UNSETTLED.get(word, f"is not a {name} value"))
+        return Policy(value=_VALUES[name][word], recorded=recorded, key=word)
+    if word in _NUMBERS[name].values():
+        return Policy(recorded=recorded, why=_UNSETTLED[word], key=word)
+    return Policy(recorded=recorded, why=f"is not a {name} value")
 
 
 def _whole(raw: object) -> Optional[int]:
@@ -212,19 +317,19 @@ def _duration_policy(raw: object) -> Policy:
     if total is None or total < 0 or total > _INFINITE_NS:
         return Policy(recorded=_show(raw), why="is not a duration")
     if total == 0:
-        return Policy(value=0, recorded="unspecified")
+        return Policy(value=0, recorded="unspecified", key=0)
     if total == _INFINITE_NS:
-        return Policy(value=math.inf, recorded="infinite")
+        return Policy(value=math.inf, recorded="infinite", key=total)
     if total == _BEST_AVAILABLE_NS:
-        return Policy(recorded="best_available", why=_UNSETTLED["best_available"])
-    return Policy(value=total, recorded=_spell_ns(total))
+        return Policy(recorded="best_available", why=_UNSETTLED["best_available"], key=total)
+    return Policy(value=total, recorded=_spell_ns(total), key=total)
 
 
 def _depth_policy(raw: object) -> Policy:
     depth = _whole(raw)
-    if depth is None or depth < 0:
+    if depth is None or depth < 0 or depth > _SIZE_MAX:
         return Policy(recorded=_show(raw), why="is not a depth")
-    return Policy(value=depth, recorded=str(depth))
+    return Policy(value=depth, recorded=str(depth), key=depth)
 
 
 def _parse_yaml_qos(qos_dict: object, label: str = "") -> RecordedProfile:
@@ -246,6 +351,23 @@ def _parse_yaml_qos(qos_dict: object, label: str = "") -> RecordedProfile:
         policies[name] = _duration_policy(qos_dict[name]) if name in qos_dict else replace(missing)
     policies["depth"] = _depth_policy(qos_dict["depth"]) if "depth" in qos_dict else replace(missing)
     return RecordedProfile(label, policies)
+
+
+# What loading YAML raises besides its own error: an integer too long to
+# convert (ValueError) and nesting deeper than the interpreter's stack.
+_UNLOADABLE: tuple[type[BaseException], ...] = (
+    (yaml.YAMLError, ValueError, RecursionError) if HAS_YAML else (ValueError, RecursionError))
+
+
+def _why_unloadable(exc: BaseException, whole: bool = False) -> str:
+    """Why YAML did not load. For the file as a whole the lines that say
+    where are kept; for a QoS string of one topic the problem alone."""
+    if isinstance(exc, RecursionError):
+        return "it is nested too deeply to read"
+    lines = str(exc).splitlines() or [type(exc).__name__]
+    if whole:
+        return "\n".join(_spell_text(line, 200) for line in lines[:8])
+    return _spell_text(str(getattr(exc, "problem", None) or lines[0]), 200)
 
 
 def parse_metadata(metadata_path: str) -> list[dict]:
@@ -277,9 +399,15 @@ def parse_metadata(metadata_path: str) -> list[dict]:
     # Bytes: PyYAML detects UTF-8/UTF-16 itself, while read_text() would use
     # the locale codec (cp949/cp1252 on Windows) and misread rosbag2's UTF-8.
     try:
-        data = yaml.safe_load(path.read_bytes())
-    except yaml.YAMLError as exc:
-        print(f"Error: {path} is not valid YAML: {exc}", file=sys.stderr)
+        content = path.read_bytes()
+    except OSError as exc:
+        print(f"Error: cannot read {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        data = yaml.safe_load(content)
+    except _UNLOADABLE as exc:
+        print(f"Error: {path} is not valid YAML: {_why_unloadable(exc, whole=True)}",
+              file=sys.stderr)
         sys.exit(1)
 
     if data is None:
@@ -305,8 +433,8 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         topic_meta = topic_entry.get("topic_metadata", topic_entry)
         if not isinstance(topic_meta, dict):
             malformed(f"topic_metadata of entry {index} is not a mapping")
-        topic_name = topic_meta.get("name", topic_meta.get("topic", ""))
-        msg_type = topic_meta.get("type", "")
+        topic_name = _name(topic_meta.get("name", topic_meta.get("topic", "")))
+        msg_type = _name(topic_meta.get("type", ""))
 
         # QoS profiles can be a YAML string or a list of dicts
         offered_qos = topic_meta.get(
@@ -319,9 +447,8 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         if isinstance(offered_qos, str) and offered_qos:
             try:
                 offered_qos = yaml.safe_load(offered_qos)
-            except yaml.YAMLError as exc:
-                problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
-                qos_error = f"offered_qos_profiles is not valid YAML: {problem}"
+            except _UNLOADABLE as exc:
+                qos_error = f"offered_qos_profiles is not valid YAML: {_why_unloadable(exc)}"
                 offered_qos = None
         qos_profiles: list = []
         if isinstance(offered_qos, list):
@@ -436,12 +563,29 @@ def _unsettled(index: int, profile: RecordedProfile, subscriber: QoSProfile) -> 
     return found
 
 
-def _differing(profiles: list[RecordedProfile]) -> list[str]:
-    """The deciding policies in which the recorded profiles differ."""
-    readable = [profile for profile in profiles if not profile.unreadable]
-    return [name for name in _DECIDING
-            if len({policy.value if policy.established else ("?", policy.recorded)
-                    for policy in (profile[name] for profile in readable)}) > 1]
+def _differing(profiles: list[RecordedProfile]) -> tuple[list[str], list[str]]:
+    """The deciding policies in which the recorded profiles differ, and those
+    of which it cannot be told.
+
+    Compared are the recorded policy values, as rosbag2 compares them: 1 and
+    `reliable` are one value, AUTOMATIC and MANUAL_BY_NODE are two. A
+    difference is one between two established values. Where a profile does
+    not establish the policy and the profiles do not record the same thing,
+    nothing is known of whether the publishers agreed."""
+    if len(profiles) < 2:
+        return [], []
+    differ: list[str] = []
+    untold: list[str] = []
+    for name in _DECIDING:
+        found = [profile[name] for profile in profiles if not profile.unreadable]
+        if len({policy.key for policy in found if policy.established}) > 1:
+            differ.append(name)
+        elif len(found) < len(profiles) or (
+                not all(policy.established for policy in found)
+                and len({policy.key if policy.key is not None else ("?", policy.recorded)
+                         for policy in found}) > 1):
+            untold.append(name)
+    return differ, untold
 
 
 def check_playback_compatibility(
@@ -458,7 +602,7 @@ def check_playback_compatibility(
     counts = {"compatible": 0, "incompatible": 0, "inconclusive": 0}
 
     for topic_info in topics_qos:
-        topic_name = topic_info["topic"]
+        topic_name = _name(topic_info["topic"])
         qos_error = topic_info.get("qos_error", "")
         profiles = [_parse_yaml_qos(qos_dict, label=f"Recorded[{topic_name}][{i}]")
                     for i, qos_dict in enumerate(topic_info["qos_profiles"])]
@@ -493,13 +637,21 @@ def check_playback_compatibility(
                 issues.extend(text for text in found_issues if text not in issues)
                 warnings.extend(text for text in found_warnings if text not in warnings)
 
-        differing = _differing(profiles)
-        if differing:
+        differ, untold = _differing(profiles)
+        if differ:
             warnings.append(
-                f"The recorded publishers offered different QoS ({', '.join(differing)}). "
-                "On playback rosbag2 does not choose among them: it falls back to its default "
-                "publisher profile unless a QoS override is given for the topic. Confirm what "
-                "the player offers with `ros2 topic info -v` while it plays.")
+                f"The recorded publishers offered different QoS ({', '.join(differ)}). A player "
+                "that reads the recorded profiles does not choose among them: without a QoS "
+                "override for the topic it falls back to its default publisher profile."
+                + (" A recorded profile leaves out or damages a field, so the player may not "
+                   "be able to read it." if any(profile.incomplete for profile in profiles)
+                   else "")
+                + " Confirm what the player offers with `ros2 topic info -v` while it plays.")
+        elif untold:
+            warnings.append(
+                "Whether the recorded publishers offered the same QoS cannot be told: not "
+                f"every recorded profile establishes {', '.join(untold)}. What the player "
+                "offers depends on it: confirm with `ros2 topic info -v` while it plays.")
         if any(profile["durability"].value == Durability.TRANSIENT_LOCAL for profile in profiles):
             warnings.append(
                 "A TRANSIENT_LOCAL publisher was recorded. Whether the player offers "
@@ -519,7 +671,7 @@ def check_playback_compatibility(
             counts[verdict] += 1
         topic_results.append({
             "topic": topic_name,
-            "type": topic_info["type"],
+            "type": _name(topic_info["type"]),
             "recorded_profiles": len(profiles),
             "profiles": [profile.summary() for profile in profiles],
             "verdict": verdict,
@@ -547,34 +699,41 @@ _SCOPE = ("Scope: the QoS recorded for each publisher against the given subscrib
           "confirm with `ros2 topic info -v` while it plays.")
 
 
+def _say(line: str = "") -> None:
+    """Write a line whatever the stream can encode: a character it cannot is
+    written as its escape, so that the lines after it are still written."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    sys.stdout.write(line.encode(encoding, "backslashreplace").decode(encoding) + "\n")
+
+
 def _print_text(results: dict) -> None:
-    print(f"Rosbag2 QoS Check: {results['total_topics']} topic(s)")
-    print("=" * 60)
+    _say(f"Rosbag2 QoS Check: {results['total_topics']} topic(s)")
+    _say("=" * 60)
     for topic in results["topics"]:
-        print(f"\n  [{_STATUS[topic['verdict']]}] {topic['topic']} ({topic['type']})")
-        print(f"         Recorded QoS profiles: {topic['recorded_profiles']}")
+        _say(f"\n  [{_STATUS[topic['verdict']]}] {topic['topic']} ({topic['type']})")
+        _say(f"         Recorded QoS profiles: {topic['recorded_profiles']}")
         for index, profile in enumerate(topic["profiles"]):
             spelled = ", ".join(f"{name}={value}" for name, value in profile.items()
                                 if value != _NOT_RECORDED)
-            print(f"         #{index}: {spelled or 'no policy recorded'}")
+            _say(f"         #{index}: {spelled or 'no policy recorded'}")
         for issue in topic["issues"]:
-            print(f"         [ERROR] {issue}")
+            _say(f"         [ERROR] {issue}")
         for entry in topic["inconclusive"]:
-            print(f"         [UNKNOWN] {entry['reason']}")
+            _say(f"         [UNKNOWN] {entry['reason']}")
         for warn in topic["warnings"]:
-            print(f"         [WARN]  {warn}")
-    print()
+            _say(f"         [WARN]  {warn}")
+    _say()
     if results["compared"]:
-        print(f"Summary: {results['compatible_topics']} compatible, "
-              f"{results['incompatible_topics']} incompatible, "
-              f"{results['inconclusive_topics']} inconclusive")
+        _say(f"Summary: {results['compatible_topics']} compatible, "
+             f"{results['incompatible_topics']} incompatible, "
+             f"{results['inconclusive_topics']} inconclusive")
     else:
-        print(f"Summary: {results['total_topics']} topic(s) listed. No subscriber profile was "
-              "given (--sub), so nothing was compared.")
+        _say(f"Summary: {results['total_topics']} topic(s) listed. No subscriber profile was "
+             "given (--sub), so nothing was compared.")
     if results["warnings"]:
-        print(f"         {len(results['warnings'])} global warning(s)")
+        _say(f"         {len(results['warnings'])} global warning(s)")
     if results["compared"]:
-        print(_SCOPE)
+        _say(_SCOPE)
 
 
 def main():
@@ -588,8 +747,10 @@ Examples:
   %(prog)s path/to/metadata.yaml --sub reliable --strict
   %(prog)s path/to/metadata.yaml --json
 
-Exit status: 0, or 1 when a topic is incompatible. With --strict a topic
-whose answer the metadata does not establish is 1 as well.
+Exit status: 1 when the metadata was read and compared and a topic is
+incompatible; with --strict also when a topic is inconclusive; otherwise 0.
+Metadata that cannot be read as a whole is 1 too, with the reason on stderr
+and nothing on stdout.
 
 The comparison is of the recorded publisher QoS. What `ros2 bag play` offers
 can differ (mixed recorded profiles, QoS overrides): confirm with

@@ -1011,3 +1011,453 @@ class TestExitAndOutput:
                 main()
             assert exc.value.code == code
         assert "[INCONCLUSIVE] /cmd_vel" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Values that are not QoS at all: the report is written to its end
+# ---------------------------------------------------------------------------
+
+BIG_HEX = "0x" + "f" * 5000          # loads; str() of the integer raises
+BIG_DECIMAL = "9" * 5000             # does not load: int() of the text raises
+# The limit on integer text came with a security release; without it the
+# decimal loads and there is nothing to refuse.
+needs_int_limit = pytest.mark.skipif(
+    not getattr(sys, "get_int_max_str_digits", lambda: 0)(),
+    reason="this interpreter converts an integer of any length")
+DEEP = "[" * 5000 + "]" * 5000       # does not load: deeper than the stack
+HEAD = "rosbag2_bagfile_information:\n  version: 9\n  topics_with_message_count:\n"
+FULL = {"history": "keep_last", "depth": 10, "reliability": "reliable",
+        "durability": "transient_local", "deadline": 1_000_000, "lifespan": 0,
+        "liveliness": "manual_by_topic", "liveliness_lease_duration": 1_000_000}
+EVERYTHING = "reliable,transient_local,keep_last,10,1,0,manual_by_topic,1"
+
+
+def _entry(name, *profiles, kind="x/msg/Y"):
+    """One topic in raw YAML, so that a profile can hold what JSON cannot."""
+    listed = "".join(f"\n          - {profile}" for profile in profiles)
+    return (f"    - topic_metadata:\n        name: {name}\n        type: {kind}\n"
+            f"        offered_qos_profiles:{listed}\n      message_count: 1\n")
+
+
+def _bag(tmp_path, text):
+    path = tmp_path / "metadata.yaml"
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def _bag_of(tmp_path, **topics):
+    """Topics given as Python values; a string is the QoS string Humble writes."""
+    entries = [{"topic_metadata": {"name": "/" + name, "type": "x/msg/Y",
+                                   "offered_qos_profiles": qos}, "message_count": 1}
+               for name, qos in topics.items()]
+    return _bag(tmp_path, json.dumps({"rosbag2_bagfile_information": {
+        "topics_with_message_count": entries}}))
+
+
+def _main(monkeypatch, capsys, path, *args, encoding="utf-8"):
+    """main() in this process: (exit status, stdout, stderr)."""
+    import io
+    from rosbag2_qos_checker import main
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding)
+    monkeypatch.setattr("sys.argv", ["rosbag2_qos_checker.py", path, *args])
+    monkeypatch.setattr("sys.stdout", stream)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    stream.flush()
+    return exc.value.code, raw.getvalue().decode(encoding), capsys.readouterr().err
+
+
+ODD_VALUES = [
+    pytest.param("{2024-01-01: 5}", id="date-key"),
+    pytest.param("2024-01-01", id="date"),
+    pytest.param("2024-01-01T10:00:00Z", id="timestamp"),
+    pytest.param("!!binary aGVsbG8=", id="binary"),
+    pytest.param("!!set {a, b}", id="set"),
+    pytest.param("{null: 1, true: 2, 1.5: 3}", id="scalar-keys"),
+    pytest.param("[[[[[[[[[[[[1]]]]]]]]]]]]", id="nested"),
+    pytest.param(BIG_HEX, id="long-integer"),
+    pytest.param("{sec: " + BIG_HEX + ", nsec: 0}", id="long-integer-seconds"),
+    pytest.param("{? " + BIG_HEX + " : 1}", id="long-integer-key"),
+    pytest.param('"\\ud800 \\x07"', id="lone-surrogate"),
+    pytest.param(".nan", id="nan"),
+]
+
+
+class TestAValueThatIsNotQoSDoesNotEndTheReport:
+    """A mismatch that is established is still reported, in JSON and in text,
+    when another value of the same profile cannot even be shown as it is."""
+
+    def test_a_date_key_in_the_deadline_keeps_the_reliability_mismatch(
+            self, tmp_path, monkeypatch, capsys):
+        path = _bag(tmp_path, HEAD + _entry(
+            "/t", "{reliability: best_effort, deadline: {2024-01-01: 5}}"))
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--json")
+        topic = json.loads(out)["topics"][0]
+        assert code == 1 and err == ""
+        assert topic["verdict"] == "incompatible" and topic["inconclusive"] == []
+        (issue,) = topic["issues"]
+        assert "INCOMPATIBLE RELIABILITY" in issue and "BEST_EFFORT" in issue
+        assert topic["profiles"][0]["deadline"] == '{"2024-01-01": 5}'
+
+    @pytest.mark.parametrize("policy", ["deadline", "liveliness_lease_duration", "lifespan",
+                                        "depth", "history", "liveliness", "durability"])
+    @pytest.mark.parametrize("odd", ODD_VALUES)
+    def test_json_and_text_hold_the_mismatch(self, tmp_path, monkeypatch, capsys, policy, odd):
+        path = _bag(tmp_path, HEAD + _entry("/t", f"{{reliability: best_effort, {policy}: {odd}}}"))
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING, "--json")
+        topic = json.loads(out)["topics"][0]
+        assert code == 1 and err == ""
+        assert topic["verdict"] == "incompatible"
+        assert any("INCOMPATIBLE RELIABILITY" in text for text in topic["issues"])
+        if policy in ("deadline", "liveliness_lease_duration", "liveliness", "durability"):
+            assert policy in [entry["policy"] for entry in topic["inconclusive"]]
+        assert len(topic["profiles"][0][policy]) <= 60
+        for encoding in ("utf-8", "cp1252", "ascii"):
+            code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING,
+                                   encoding=encoding)
+            assert code == 1 and err == ""
+            assert "[ERROR] INCOMPATIBLE RELIABILITY" in out
+            assert out.rstrip().splitlines()[-1].startswith("Scope: ")
+
+    @pytest.mark.parametrize("odd", [BIG_HEX, '"\\ud800"', "{2024-01-01: 5}", "[1]"])
+    def test_a_reliability_that_cannot_be_read_leaves_the_durability_mismatch(
+            self, tmp_path, monkeypatch, capsys, odd):
+        path = _bag(tmp_path, HEAD + _entry("/t", f"{{reliability: {odd}, durability: volatile}}"))
+        sub = "reliable,transient_local,keep_last,10"
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", sub, "--json")
+        topic = json.loads(out)["topics"][0]
+        assert code == 1 and err == ""
+        assert topic["verdict"] == "incompatible"
+        (issue,) = topic["issues"]
+        assert "INCOMPATIBLE DURABILITY" in issue
+        (unknown,) = topic["inconclusive"]
+        assert unknown["policy"] == "reliability" and "reliability" in unknown["reason"]
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", sub)
+        assert code == 1 and err == ""
+        assert "[ERROR] INCOMPATIBLE DURABILITY" in out
+        assert "[UNKNOWN] profile #0: reliability" in out
+        assert out.rstrip().splitlines()[-1].startswith("Scope: ")
+
+    def test_a_long_integer_is_named_by_its_size(self):
+        number = int(BIG_HEX, 16)
+        for name in ("reliability", "liveliness"):
+            policy = _parse_yaml_qos({name: number})[name]
+            assert policy.recorded == "<integer of 20000 bits>" and not policy.established
+        for name in ("depth", "deadline"):
+            policy = _parse_yaml_qos({name: number})[name]
+            assert policy.recorded == '"<integer of 20000 bits>"' and not policy.established
+        assert _parse_yaml_qos({"depth": 2 ** 64})["depth"].why == "is not a depth"
+        assert _parse_yaml_qos({"depth": 2 ** 64 - 1})["depth"].value == 2 ** 64 - 1
+
+    @pytest.mark.parametrize("name, kind", [
+        ('"/t\\ud800"', '"x\\udfff"'), ("2024-01-01", "2024-01-01"),
+        ("{a: 1}", "[x, y]"), (BIG_HEX, BIG_HEX), ('"/\\x1b[31mred"', "~"),
+    ])
+    def test_a_topic_name_or_type_that_is_not_text(self, tmp_path, monkeypatch, capsys,
+                                                   name, kind):
+        path = _bag(tmp_path, HEAD + _entry(name, "{reliability: best_effort}", kind=kind))
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--json")
+        topic = json.loads(out)["topics"][0]
+        assert code == 1 and err == ""
+        assert topic["verdict"] == "incompatible"
+        for shown in (topic["topic"], topic["type"]):
+            assert isinstance(shown, str) and shown.isprintable() and len(shown) <= 259
+        for encoding in ("utf-8", "cp1252"):
+            code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable",
+                                   encoding=encoding)
+            assert code == 1 and "[ERROR] INCOMPATIBLE RELIABILITY" in out
+            assert out.rstrip().splitlines()[-1].startswith("Scope: ")
+
+    def test_a_name_is_written_as_it_is_when_it_is_text(self, tmp_path, monkeypatch, capsys):
+        path = _bag(tmp_path, HEAD + _entry("/로봇/scan", "{reliability: best_effort}"))
+        code, out, _ = _main(monkeypatch, capsys, path, "--sub", "reliable", "--json")
+        assert json.loads(out)["topics"][0]["topic"] == "/로봇/scan"
+        code, out, _ = _main(monkeypatch, capsys, path, "--sub", "reliable")
+        assert "[INCOMPATIBLE] /로봇/scan" in out
+        # A stream that cannot encode the name writes its escape and goes on.
+        code, out, _ = _main(monkeypatch, capsys, path, "--sub", "reliable", encoding="cp1252")
+        assert "[INCOMPATIBLE] /\\ub85c\\ubd07/scan" in out
+        assert out.rstrip().splitlines()[-1].startswith("Scope: ")
+
+    def test_a_value_that_contains_itself_ends(self, tmp_path, monkeypatch, capsys):
+        path = _bag(tmp_path, HEAD + _entry(
+            "/t", "&a {reliability: best_effort, deadline: [*a, *a]}"))
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING, "--json")
+        topic = json.loads(out)["topics"][0]
+        assert code == 1 and topic["verdict"] == "incompatible"
+        assert topic["profiles"][0]["deadline"].endswith("...")
+
+    def test_a_structure_that_aliases_repeat_is_not_expanded(self, tmp_path, monkeypatch, capsys):
+        import time
+        # Twelve levels of ten references each: 10**13 leaves when written out.
+        levels = "  a: &a [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+            f"  {chr(98 + i)}: &{chr(98 + i)} [{', '.join(['*' + chr(97 + i)] * 10)}]\n"
+            for i in range(12))
+        path = _bag(tmp_path, "anchors:\n" + levels + HEAD + _entry(
+            "*m", "{reliability: best_effort, deadline: *m, depth: *m}", kind="*m"))
+        started = time.monotonic()
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING, "--json")
+        topic = json.loads(out)["topics"][0]
+        assert code == 1 and topic["verdict"] == "incompatible"
+        assert len(topic["topic"]) <= 60 and len(topic["type"]) <= 60
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING)
+        assert "[ERROR] INCOMPATIBLE RELIABILITY" in out
+        assert time.monotonic() - started < 10
+
+    def test_what_is_shown_is_cut_while_it_is_walked(self):
+        from rosbag2_qos_checker import _show, _spell_text
+        wide = list(range(100_000))
+        assert len(_show(wide)) <= 60 and _show(wide).startswith("[0, 1, 2")
+        assert len(_show({str(i): i for i in range(100_000)})) <= 60
+        assert len(_show("x" * 100_000)) <= 70
+        assert _show(b"\x00" * 100_000).startswith('"b\'\\\\x00')
+        assert _show(float("inf")) == '"inf"' and _show(None) == "null"
+        assert _show({1: {2: {3: {4: {5: {6: 7}}}}}}).count("...") == 1
+        assert _spell_text("a\ud800b\n") == "a\\ud800b\\n"
+        assert _spell_text("x" * 61) == "x" * 60 + "..."
+
+    def test_text_is_written_to_a_stream_that_names_no_encoding(self, monkeypatch):
+        import io
+        from rosbag2_qos_checker import _say
+        stream = io.StringIO()
+        monkeypatch.setattr("sys.stdout", stream)
+        _say("/로봇")
+        assert stream.getvalue() == "/로봇\n"
+
+
+class TestMetadataThatCannotBeRead:
+    """The whole file: exit status 1, the reason on stderr, nothing on stdout."""
+
+    CASES = [
+        pytest.param("name: [unclosed", "is not valid YAML", id="not-yaml"),
+        pytest.param("a: " + BIG_DECIMAL, "is not valid YAML", id="long-decimal",
+                     marks=needs_int_limit),
+        pytest.param("a: " + DEEP, "nested too deeply", id="nested-too-deeply"),
+        pytest.param(HEAD.replace("topics_with_message_count:", "topics_with_message_count: 5"),
+                     "is not rosbag2 metadata", id="structure"),
+        pytest.param("- a\n- b\n", "is not rosbag2 metadata", id="not-a-mapping"),
+    ]
+
+    @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"],
+                                       ["--sub", "reliable", "--strict"]])
+    @pytest.mark.parametrize("text, reason", CASES)
+    def test_no_result_is_written(self, tmp_path, monkeypatch, capsys, text, reason, extra):
+        code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text), *extra)
+        assert code == 1 and out == ""
+        assert err.startswith("Error: ") and reason in err and "Traceback" not in err
+        assert len(err) < 2000
+
+    @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"]])
+    def test_a_file_that_is_not_there(self, tmp_path, monkeypatch, capsys, extra):
+        for path in (tmp_path / "absent.yaml", tmp_path):
+            code, out, err = _main(monkeypatch, capsys, str(path), *extra)
+            assert code == 1 and out == "" and err.startswith("Error: File not found")
+
+    @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"]])
+    def test_a_file_that_cannot_be_opened(self, tmp_path, monkeypatch, capsys, extra):
+        from pathlib import Path
+        path = _bag(tmp_path, HEAD + _entry("/t", "{reliability: reliable}"))
+
+        def denied(self):
+            raise PermissionError(13, "Permission denied", str(self))
+        monkeypatch.setattr(Path, "read_bytes", denied)
+        code, out, err = _main(monkeypatch, capsys, path, *extra)
+        assert code == 1 and out == ""
+        assert err.startswith("Error: cannot read ") and "Permission denied" in err
+        assert "Traceback" not in err
+
+
+class TestAQoSStringThatCannotBeRead:
+    """One topic: the result is written, the topic is inconclusive, and the
+    other topics keep their answer."""
+
+    CASES = [
+        pytest.param("- [unclosed", "is not valid YAML", id="not-yaml"),
+        pytest.param("- {reliability: 1, depth: " + BIG_DECIMAL + "}", "is not valid YAML",
+                     id="long-decimal", marks=needs_int_limit),
+        pytest.param(DEEP, "nested too deeply", id="nested-too-deeply"),
+        pytest.param("5", "neither a list of profiles nor a profile", id="no-profile"),
+    ]
+
+    @pytest.mark.parametrize("text, reason", CASES)
+    def test_alone_it_fails_only_with_strict(self, tmp_path, monkeypatch, capsys, text, reason):
+        path = _bag_of(tmp_path, damaged=text, sound=[dict(FULL)])
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--json")
+        data = json.loads(out)
+        damaged, sound = data["topics"]
+        assert code == 0 and err == ""
+        assert damaged["verdict"] == "inconclusive" and sound["verdict"] == "compatible"
+        (entry,) = damaged["inconclusive"]
+        assert reason in entry["reason"] and len(entry["reason"]) < 400
+        assert (data["compatible_topics"], data["incompatible_topics"],
+                data["inconclusive_topics"]) == (1, 0, 1)
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--strict", "--json")
+        assert code == 1 and json.loads(out)["topics"][0]["verdict"] == "inconclusive"
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable")
+        assert code == 0 and "[INCONCLUSIVE] /damaged" in out and "[OK] /sound" in out
+        assert out.rstrip().splitlines()[-1].startswith("Scope: ")
+
+    @pytest.mark.parametrize("text, reason", CASES)
+    def test_beside_a_mismatch_the_run_fails_either_way(self, tmp_path, monkeypatch, capsys,
+                                                        text, reason):
+        path = _bag_of(tmp_path, damaged=text, wrong=[{**FULL, "reliability": "best_effort"}])
+        for extra in ([], ["--strict"]):
+            code, out, err = _main(monkeypatch, capsys, path, "--sub", "reliable", "--json", *extra)
+            data = json.loads(out)
+            assert code == 1 and err == ""
+            assert [topic["verdict"] for topic in data["topics"]] == ["inconclusive", "incompatible"]
+            assert reason in data["topics"][0]["inconclusive"][0]["reason"]
+            assert any("INCOMPATIBLE RELIABILITY" in text for text in data["topics"][1]["issues"])
+
+
+# ---------------------------------------------------------------------------
+# Profiles compared with each other, as rosbag2 compares them
+# ---------------------------------------------------------------------------
+
+def _said(topic, phrase):
+    return [text for text in topic["warnings"] if phrase in text]
+
+
+class TestProfilesComparedAsRecorded:
+    def test_policies_that_different_profiles_leave_out_are_not_a_difference(self):
+        topic = _verdict("reliable", {"reliability": "reliable"}, {"durability": "volatile"})
+        assert topic["verdict"] == "inconclusive"
+        assert _said(topic, "different QoS") == [] and _said(topic, "default publisher") == []
+        (said,) = _said(topic, "cannot be told")
+        assert "not every recorded profile establishes reliability, durability." in said
+        assert "ros2 topic info -v" in said
+
+    @pytest.mark.parametrize("first, second", [(1, 2), ("automatic", "manual_by_node"),
+                                               ("AUTOMATIC", 2), (2, 3)])
+    def test_manual_by_node_is_not_automatic_to_the_player(self, first, second):
+        topic = _verdict(WEAKEST, {**FULL, "liveliness": first}, {**FULL, "liveliness": second})
+        (said,) = _said(topic, "different QoS")
+        assert "(liveliness)" in said and _said(topic, "cannot be told") == []
+        # For a subscriber the two are one answer.
+        assert topic["verdict"] == "compatible"
+
+    @pytest.mark.parametrize("policy, first, second", [
+        ("reliability", 1, "reliable"), ("reliability", "RELIABLE", " reliable "),
+        ("durability", 2, "volatile"), ("liveliness", 3, "manual_by_topic"),
+        ("deadline", 1_000_000, {"sec": 0, "nsec": 1_000_000}),
+        ("deadline", INFINITE, 9_223_372_036_854_775_807),
+        ("liveliness_lease_duration", 0, {"sec": 0, "nanosec": 0}),
+    ])
+    def test_two_spellings_of_one_value_are_one_value(self, policy, first, second):
+        topic = _verdict(WEAKEST, {**FULL, policy: first}, {**FULL, policy: second})
+        assert _said(topic, "different QoS") == [] and _said(topic, "cannot be told") == []
+
+    def test_a_difference_between_complete_profiles(self):
+        topic = _verdict(WEAKEST, dict(FULL), {**FULL, "reliability": "best_effort",
+                                               "deadline": 2_000_000})
+        (said,) = _said(topic, "different QoS")
+        assert "(reliability, deadline)" in said
+        assert "A player that reads the recorded profiles does not choose among them" in said
+        assert "without a QoS override for the topic it falls back to its default" in said
+        assert "may not be able to read" not in said and "ros2 topic info -v" in said
+
+    @pytest.mark.parametrize("damage", [{"deadline": "soon"}, {"depth": "invalid"},
+                                        {"history": 9}, {"lifespan": None}])
+    def test_a_difference_beside_a_field_the_player_may_not_read(self, damage):
+        topic = _verdict(WEAKEST, {**FULL, **damage}, {**FULL, "reliability": "best_effort"})
+        (said,) = _said(topic, "different QoS")
+        assert "(reliability)" in said and _said(topic, "cannot be told") == []
+        assert "leaves out or damages a field, so the player may not be able to read it" in said
+        missing = {key: value for key, value in FULL.items() if key != "lifespan"}
+        topic = _verdict(WEAKEST, missing, {**FULL, "reliability": "best_effort"})
+        assert "may not be able to read" in _said(topic, "different QoS")[0]
+
+    @pytest.mark.parametrize("first, second", [
+        ("unknown", 3), ("unknown", "unknown"), ("system_default", 0), ("bogus", "bogus")])
+    def test_profiles_that_record_the_same_unsettled_value_say_nothing(self, first, second):
+        topic = _verdict(WEAKEST, {**FULL, "reliability": first}, {**FULL, "reliability": second})
+        assert _said(topic, "different QoS") == [] and _said(topic, "cannot be told") == []
+
+    @pytest.mark.parametrize("first, second", [
+        ("reliable", "unknown"), ("best_effort", 0), ("unknown", "system_default"),
+        ("reliable", "bogus"), ("bogus", "other"), ("reliable", [1])])
+    def test_an_unsettled_value_beside_another_is_not_called_a_difference(self, first, second):
+        topic = _verdict(WEAKEST, {**FULL, "reliability": first}, {**FULL, "reliability": second})
+        assert _said(topic, "different QoS") == []
+        (said,) = _said(topic, "cannot be told")
+        assert "not every recorded profile establishes reliability." in said
+
+    def test_a_profile_that_cannot_be_read_beside_one_that_can(self):
+        topic = _verdict(WEAKEST, "oops", dict(FULL))
+        assert _said(topic, "different QoS") == []
+        (said,) = _said(topic, "cannot be told")
+        assert ("establishes reliability, durability, deadline, liveliness, "
+                "liveliness_lease_duration.") in said
+
+    def test_an_established_difference_is_said_alone(self):
+        topic = _verdict(WEAKEST, {**FULL, "durability": "unknown"},
+                         {**FULL, "reliability": "best_effort", "durability": "volatile"})
+        (said,) = _said(topic, "different QoS")
+        assert "(reliability)" in said and _said(topic, "cannot be told") == []
+
+    @pytest.mark.parametrize("profiles", [[dict(FULL)], [{"reliability": "unknown"}], ["oops"],
+                                          [dict(FULL), dict(FULL)], [{}, {}], []])
+    def test_nothing_is_said_of_one_profile_or_of_equal_ones(self, profiles):
+        topic = _verdict(WEAKEST, *profiles)
+        assert _said(topic, "different QoS") == [] and _said(topic, "cannot be told") == []
+
+    def test_the_verdict_is_not_changed_by_what_is_said(self):
+        topic = _verdict("reliable", {"reliability": "best_effort"}, {"reliability": "unknown"})
+        assert topic["verdict"] == "incompatible" and len(topic["inconclusive"]) == 1
+        assert len(_said(topic, "cannot be told")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Exit status where it differs from the checker of 1.9.1
+# ---------------------------------------------------------------------------
+
+class TestExitStatusThatChanged:
+    """Without --strict the exit status is 1 for an established mismatch only.
+    What is established changed, so the status of one bag can differ."""
+
+    @pytest.mark.parametrize("change, sub, verdict, plain, strict", [
+        # 0 -> 1: a duration longer than requested below the millisecond.
+        ({"deadline": 1_900_000}, "best_effort,volatile,keep_last,10,1,0,automatic,0",
+         "incompatible", 1, 1),
+        ({"deadline": {"sec": 0, "nsec": 1_900_000}},
+         "best_effort,volatile,keep_last,10,1,0,automatic,0", "incompatible", 1, 1),
+        ({"liveliness_lease_duration": 1_900_000},
+         "best_effort,volatile,keep_last,10,0,0,automatic,1", "incompatible", 1, 1),
+        # 0 -> 1: a mismatch beside a damaged value, which used to drop the profile.
+        ({"reliability": "best_effort", "depth": "invalid"}, "reliable", "incompatible", 1, 1),
+        ({"reliability": "best_effort", "deadline": {"sec": "x"}}, "reliable",
+         "incompatible", 1, 1),
+        ({"durability": "volatile", "reliability": [1]}, "reliable,transient_local,keep_last,10",
+         "incompatible", 1, 1),
+        # 1 -> 0: a duration under a millisecond that satisfies the request.
+        ({"deadline": 500_000}, "best_effort,volatile,keep_last,10,1,0,automatic,0",
+         "compatible", 0, 0),
+        ({"liveliness_lease_duration": 500_000},
+         "best_effort,volatile,keep_last,10,0,0,automatic,1", "compatible", 0, 0),
+        # 1 -> 0: a policy that is not established used to be read as the weaker value.
+        ({"durability": "unknown"}, "reliable,transient_local,keep_last,10", "inconclusive", 0, 1),
+        ({"durability": 0}, "reliable,transient_local,keep_last,10", "inconclusive", 0, 1),
+        ({"durability": "bogus"}, "reliable,transient_local,keep_last,10", "inconclusive", 0, 1),
+        ({"durability": None}, "reliable,transient_local,keep_last,10", "inconclusive", 0, 1),
+        ({"liveliness": "unknown"}, MANUAL, "inconclusive", 0, 1),
+        ({"liveliness": 5}, MANUAL, "inconclusive", 0, 1),
+        ({"liveliness": None}, MANUAL, "inconclusive", 0, 1),
+        ({"deadline": None}, "best_effort,volatile,keep_last,10,1,0,automatic,0",
+         "inconclusive", 0, 1),
+        ({"deadline": "bogus"}, "best_effort,volatile,keep_last,10,1,0,automatic,0",
+         "inconclusive", 0, 1),
+        ({"deadline": BEST_AVAILABLE}, "best_effort,volatile,keep_last,10,1,0,automatic,0",
+         "inconclusive", 0, 1),
+        ({"liveliness_lease_duration": None},
+         "best_effort,volatile,keep_last,10,0,0,automatic,1", "inconclusive", 0, 1),
+    ])
+    def test_status_and_verdict(self, tmp_path, monkeypatch, capsys, change, sub, verdict,
+                                plain, strict):
+        profile = {key: value for key, value in {**FULL, **change}.items() if value is not None}
+        path = _bag_of(tmp_path, sample=[profile])
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", sub, "--json")
+        assert json.loads(out)["topics"][0]["verdict"] == verdict
+        assert code == plain and err == ""
+        code, out, err = _main(monkeypatch, capsys, path, "--sub", sub, "--strict", "--json")
+        assert code == strict
