@@ -91,3 +91,6 @@ Keep each pull request focused. Describe:
 - files and behavior changed;
 - tests run and their results;
 - verification level and skipped levels.
+
+If you used AI tools, describe their role in the pull request and explain how
+you verified the resulting changes.
