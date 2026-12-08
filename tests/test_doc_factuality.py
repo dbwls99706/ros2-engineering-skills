@@ -259,15 +259,20 @@ class TestDistroMatrix:
         assert 'Lyrical (LTS)' in rows['EOL'], (
             'engineering-principles.md distro table must carry a Lyrical (LTS) column')
 
-    def test_kilted_eol_cell_records_both_published_dates(self):
-        # The release list (December 2026) and REP 2000 (November 2026)
-        # disagree, so the cell names the window instead of choosing a month.
+    def test_kilted_eol_cell_records_the_end_of_life(self):
+        # Kilted is past its end of life: the cell says it ended, and the
+        # note names the final sync and the notice instead of a planned date.
         cell = self._distro_table()['EOL']['Kilted (non-LTS)']
-        assert 'Nov' in cell and 'Dec 2026' in cell and '2025' not in cell
+        assert cell == 'Ended Nov 30, 2026 (end of life)'
         note = _read(PRINCIPLES_MD).split('**Kilted end of life:**', 1)[1].split('\n\n', 1)[0]
         flat = ' '.join(note.split())
-        assert 'release list gives December 2026' in flat
+        assert 'Kilted is end of life' in flat
+        assert 'completed on November 30, 2026' in flat and 'December 1, 2026' in flat
         assert 'REP 2000 gives "May 2025 - November 2026"' in flat
+        assert 'planned' not in flat and 'Confirm the final announcement' not in flat
+        assert 'legacy regression target, not a supported distribution' in flat
+        ci = ' '.join(_read(os.path.join(ROOT, 'docs', 'ROS_CI.md')).split())
+        assert 'Kilted moved from the first group to the second' in ci and 'planned for' not in ci
 
     def test_distro_table_review_is_enforced_by_the_source_registry(self):
         # A comment date nothing checks is easily missed. The two sources for
