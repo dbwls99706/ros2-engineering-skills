@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## 1.10.0 - 2026-12-04
+## 1.10.0 - 2026-12-08
 
 Source bundle version 1.10.0. The rosbag2 QoS checker counted a topic as
 compatible when the metadata did not say what the publisher offered; it now
