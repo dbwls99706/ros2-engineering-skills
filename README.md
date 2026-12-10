@@ -2,7 +2,7 @@
 
 ![ros2-engineering-skills cover](docs/assets/cover.svg)
 
-Source version: **1.10.0**. See [release notes](CHANGELOG.md#1100---2026-12-08) and
+Source version: **1.11.0**. See [release notes](CHANGELOG.md#1110---2026-12-10) and
 [release procedure](docs/RELEASING.md).
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
@@ -145,16 +145,21 @@ undeclared dependency, a callback rclpy cannot call, a keyword `create_timer`
 does not have, a service name one character from the one that is offered, and
 similar defects that build cleanly and fail at bring-up. It records what it
 finds when a conversation starts and says nothing. When the model is about to
-finish, it hands over what is still reported, including what the session itself
-broke, and names the tests of packages the session changed and did not run;
-the model continues once to deal with it. The hook runs nothing itself. It is
+finish, it hands over what the session can be held to: findings in packages it
+changed and findings that were not there at the start, with the tests of the
+packages it changed and did not run; the model continues once to deal with
+it. What was already there, in a package the session did not touch, is shown
+to you once and does not continue the turn. The hook runs nothing itself. It is
 a mechanical check of declarations, not a review. While code is written, the PreToolUse hook
 also adds, once per session, what a message type such as `LaserScan` or `Imu`
 means beyond its fields. What is compared, what cannot be seen and why the
 findings come at the end are described in the
 [skill contract](docs/SKILL_CONTRACT.md#workspace-check). Set
 `ROS2_SKILL_WORKSPACE=advise` to have the findings shown to you instead, or
-`off` to turn the check off.
+`off` to turn the check off. The check skips a directory that holds a
+`COLCON_IGNORE` file, as colcon does; to leave out an archive or a copy of the
+sources without one, list it, relative to the workspace, in
+`ROS2_SKILL_WORKSPACE_EXCLUDE`.
 
 The PreToolUse hook also reports `ros2` commands that can move hardware, such as
 `ros2 topic pub /cmd_vel ...`, a navigation goal, a controller switch, or an
@@ -215,6 +220,7 @@ python3 scripts/validate_skill.py --check-sources
 python3 scripts/validate_skill.py --root /path/to/ros2-engineering-skills --installed --portable
 python3 scripts/install_skill.py --verify --client codex
 python3 scripts/workspace_checks.py /path/to/ros2_ws
+python3 scripts/workspace_checks.py /path/to/ros2_ws --exclude artifacts --full
 python3 scripts/skill_validate_hook.py --file src/my_node.py
 python3 scripts/skill_validate_hook.py --command 'ros2 topic list'
 python3 scripts/skill_validate_hook.py --command 'ros2 topic pub /cmd_vel geometry_msgs/msg/Twist "{}"'
@@ -272,6 +278,8 @@ permission boundaries, protocol behavior, and context-budget limitations.
 The JSON `version` emitted by the three hooks is the hook-report contract
 version, not the source bundle version. It changes only when that report contract
 changes; standalone utility versions follow the same independent-interface rule.
+`bundle_version` in the same reports is the release of the installed copy that
+wrote them, or `null` when it cannot be read.
 
 ## Verification levels
 
