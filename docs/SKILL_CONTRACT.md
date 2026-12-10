@@ -79,8 +79,10 @@ findings of the workspace check when it is about to finish.
 | PreToolUse, command that can move hardware | Warning in `additionalContext`, exit 0; never a block |
 | The same, with `ROS2_SKILL_ACTUATION=ask` | `permissionDecision: "ask"` with the reason, plus the same context; never `allow` |
 | PreToolUse, `ros2` command the analysis cannot read | `Skipped:` line in the context; in `ask` mode, a confirmation request |
-| Stop, workspace findings not yet handed over in this session | `decision: "block"` with the findings as the reason, once; the model continues the turn |
+| Stop, workspace findings the session can be held to, not yet handed over | `decision: "block"` with the findings as the reason, once; the model continues the turn |
+| Stop, workspace findings that were already there, in a package the session did not change or whose change cannot be told | User-facing `systemMessage` once, exit 0; the turn ends |
 | Stop, workspace findings with `ROS2_SKILL_WORKSPACE=advise`, or no usable session record | User-facing `systemMessage`, exit 0; the turn ends |
+| Stop, a workspace check that was partial and has nothing else to say | User-facing `systemMessage` with the `Skipped:` lines, once per line; the turn ends |
 | Stop, findings of the changed-file check | User-facing `systemMessage`, exit 0; never a stop block |
 | Repeated Stop (`stop_hook_active`) | Advisory skip; never continues the turn and does not rescan |
 | Invalid payload, timeout, malformed child output | Explicit skipped advisory, not a pass |
@@ -94,25 +96,52 @@ errors of the launch validator. Nothing is built, imported or run.
 
 The plugin runs it twice. When a new conversation starts it records what is
 reported and says nothing. When the model is about to finish it runs again and
-hands over what is still reported and has not been shown in this session: the
-turn continues once, with the findings and what to do with them: a request to
-fix or debug the code that names no file covers every finding the model
-verifies, and a request for one specific change leaves the other files alone
-and lists the findings in the reply. A finding that was not there when the
-conversation started is marked as such, so a package the session has just made
-is checked like any other. A repeated Stop never continues the turn, and the
-same finding is not handed over twice in a session. The check of the files
-the session changed runs at the same Stop: its advisory goes to the user as
-before, and when the turn continues it is added to what the model is handed,
-so neither check hides the other.
+sorts what is still reported and has not been given in this session:
+
+- Handed to the model: a finding in a package the session changed, and a
+  finding that was not reported when the conversation started. The turn
+  continues once, with the findings and what to do with them: a request to fix
+  or debug the code that names no file covers every finding the model
+  verifies, and a request for one specific change leaves the other files alone
+  and lists the findings in the reply. A finding that was not there at the
+  start is marked as such, so a package the session has just made is checked
+  like any other.
+- Shown to the user once: a finding that was already there, in a package the
+  session did not change or whose change cannot be told. It is not the
+  session's to fix, and the turn is not continued for it. If the session
+  changes that package later, the finding is handed to the model then.
+
+Without the record from the start, nothing can be told apart, and every
+finding is handed over once, as before. A repeated Stop never continues the
+turn, and the same finding is not given twice in a session. Only what was
+actually given counts as given: a finding left out by a limit of the handover
+comes back at the next Stop. A finding reported at several lines of one file
+is one line with the line numbers. The check of the files the session changed
+runs at the same Stop: its advisory goes to the user as before, and when the
+turn continues it is added to what the model is handed, so neither check hides
+the other.
+
+A start that was not seen whole (a limit, a file that could not be read, the
+time) cannot say which findings and packages were there: something it did not
+list may have been there all along. Then no finding is called new and no
+package counts as made in the session. A package whose files were all listed
+both at the start and now still counts as changed when its fingerprint
+differs, so a session that edits its sources is held to them even when an
+archive beside them makes the start partial. A package listed whole at one end
+only is neither changed nor unchanged. A record written by 1.10.0 or earlier
+is read as a partial start, and none of its findings is carried over: its keys
+do not say which copy of a package a finding came from, so such a finding is
+shown to the user once more rather than hidden.
 
 The same handover names the tests of packages the session changed. The
 workspace report carries, for each package, a fingerprint of its files (path,
 size and modification time; nothing is read) and the directory of its own
-tests, if it has any besides the lint tests (`package_state`). A package whose
-fingerprint differs from the one recorded when the conversation started, or
-that did not exist then, counts as changed, and so does a package that holds a
-finding handed over now: the turn continues only once, so the tests of what is
+tests, if it has any besides the lint tests (`package_state`); a package with
+more files than the limit, or a directory that could not be listed, has none.
+A package whose fingerprint differs from the one recorded when the
+conversation started, or that did not exist then (when the start was seen
+whole), counts as changed, and so does a package that holds a finding handed
+over now: the turn continues only once, so the tests of what is
 about to be fixed are named in the same handover. If such a package has tests
 and no test command of the session reached it, the handover names the tests
 the way colcon runs them, with pytest started in the package directory. A
@@ -146,6 +175,33 @@ handed over as if it were the workspace. The recorded directory is used while
 the session is still inside it, then the client's project directory, then the
 reported working directory.
 
+What is searched follows colcon. A directory that holds a `COLCON_IGNORE`,
+`AMENT_IGNORE` or `CATKIN_IGNORE` file is not searched, at the top as well. A
+symbolic link to a directory inside the workspace is followed, once however
+many links lead there; a link that leads outside the workspace is not followed
+(name that directory itself to check it). `src/` is searched first, so where a
+limit stops the search, the sources are what was searched. When the package
+limit is reached, the packages found are checked first; only the time left
+afterwards is spent counting, by top-level directory, the `package.xml` files
+the search did not reach. They are counted, not read, and a count the time
+cut short says "at least". `ROS2_SKILL_WORKSPACE_EXCLUDE` lists directories,
+relative to the workspace and separated like `PATH`, that the hook does not
+search; a path is matched as a whole, not by name or pattern. Markers and the
+variable narrow this check only: the check of the files a session changed is
+not affected. Setting `SKILL_WORKSPACE` instead also narrows that check and
+turns off its ROS context filter for launch-named files, so it is not the way
+to leave an archive out.
+
+Findings name their file from the workspace root (`src/driver/package.xml`),
+so two copies of a package are two places, not one finding. Two packages of
+one name are both checked, and a `Skipped:` line names their directories:
+colcon refuses such a workspace, and checks that find a package or module by
+name are not decided for that name. That line does not make the result
+partial. A file that could not be read or parsed (too large, unreadable, not
+UTF-8, Python, XML or YAML that does not parse, a directory that cannot be
+listed) is named in a `Skipped:` line with the first five, so what it declares
+is not taken as checked.
+
 The check compares declarations between files of `ament_python` packages and
 their Python launch files:
 
@@ -156,7 +212,7 @@ their Python launch files:
 | `entry-point` | A console script points at a module or function the package does not contain |
 | `parameter-section` | A parameter file given to a node, directly or as the default of the launch argument it reads, has no section that applies to the node. A section applies to the node whose fully qualified name it matches: `demo` is `/demo` and does not apply to `/robot1/demo`, `*` stands for one token and `**` for any number. A `namespace` written with a leading slash is taken as the whole namespace; a relative one, or none, may sit under namespaces pushed around the node, which is allowed for |
 | `parameter-name` | A section that applies to the node as it is written sets a parameter the node's source does not declare. A section that would apply only under a pushed namespace may belong to another robot and is not read for this |
-| `dependencies` | The code imports a ROS package that `package.xml` does not declare, or an `ament_python` package imports, unconditionally at module level, one of a fixed list of third-party modules (`serial`, `cv2`, `scipy`, `requests` and others) and declares nothing that provides it. `yaml` and `numpy` are not reported for a package that declares `rclpy`, which brings both |
+| `dependencies` | The code imports a ROS package that `package.xml` does not declare, or an `ament_python` package imports, unconditionally at module level, one of a fixed list of third-party modules (`serial`, `cv2`, `scipy`, `requests` and others) and declares nothing that provides it. `yaml` and `numpy` are not reported for a package that declares `rclpy`, which brings both. An import is optional, and not reported, when the `except` that catches its `ImportError` or `ModuleNotFoundError` by name gives a replacement (binds the imported name, a flag set to `None`, `True` or `False`, or imports the name from elsewhere) or leaves the function or loop; an import under `if TYPE_CHECKING:` is not one at run time. When that `except` only passes or logs, later code may still use the module, and the finding is `info`: declare it, or give the branch a fallback. A broad `except`, a branch that raises something else or exits, and a `try` around a function, which does not guard what the function imports when it runs, leave the import required; a bare `raise` hands it to the `try` around |
 | `missing-qos` | `create_publisher` or `create_subscription` is called without the QoS argument |
 | `timer-period` | A literal `create_timer` period contradicts the rate written in the comment on that call |
 | `blocking-call` | A synchronous service call or `rclpy.spin*` is inside a subscription, timer or service callback |
@@ -224,23 +280,31 @@ Without a usable session id or a writable cache the turn is never continued,
 because the same list would otherwise come back at every turn end.
 
 Limits. At most 200 packages, 300 files per package and 512 KiB per file are
-read, within 8 seconds. The report holds at most 40 findings, of which 24 and
-7000 characters reach the model. A run that stops at a limit says so in a
-`Skipped:` line; a partial result is labelled as partial. A home directory and
-the filesystem root are not searched. In a directory with no `package.xml`
-under it the check does nothing, so other projects are left alone.
+read, within 8 seconds, of which the search may use half. The report holds at
+most 40 findings, of which 24 and 7000 characters reach the model. A run that
+stops at a limit says so in a `Skipped:` line; a partial result is labelled as
+partial. A home directory and the filesystem root are not searched. In a
+directory with no `package.xml` under it the check does nothing, so other
+projects are left alone.
 
-The same checks run by hand, in any client:
+The same checks run by hand, in any client, without the time limit:
 
 ```bash
 python3 scripts/workspace_checks.py path/to/workspace
 python3 scripts/workspace_checks.py path/to/workspace --json
+python3 scripts/workspace_checks.py path/to/workspace --exclude artifacts --full
 ```
 
-The exit status is 1 when a finding has severity `error`, 2 when the path is
-not a directory, and 0 otherwise. The start report uses the hook-report
-contract (version 1.7.0): it adds `packages`, and each finding carries the
-`check` identifier from the table above.
+`--exclude DIR` (repeatable) leaves a directory out, as the variable does for
+the hook. `--full` lifts the limits on packages and on files per package; a
+file over 512 KiB is still not read, and ignore markers and exclusions still
+apply. The text output lists every file that could not be read (`[UNREAD]`) and
+every directory left out on purpose (`[NOT SEARCHED]`); `--json` adds `unread`
+and `not_searched`. The exit status is 1 when a finding has severity `error`, 2
+when the path is not a directory, and 0 otherwise. The start report uses the
+hook-report contract (version 1.8.0): it adds `packages`, `package_state` and
+`bundle_version`, and each finding carries the `check` identifier from the
+table above.
 
 ### Message conventions
 

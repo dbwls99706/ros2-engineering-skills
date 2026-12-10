@@ -126,10 +126,15 @@ reload plugins or restart the client. Skill-text live reload is a different path
 The plugin registers SessionStart, PreToolUse and Stop. SessionStart has no
 matcher: for a new conversation the adapter records what the
 [workspace check](SKILL_CONTRACT.md#workspace-check) reports and returns
-nothing. At Stop it hands the findings to the model once per session with
+nothing. At Stop it hands the findings the session can be held to (in a
+package it changed, or new since the start) to the model once per session with
 `decision: "block"`, which continues the turn; a client that ignores that field
 simply ends the turn, and the check can be run by hand with
-`scripts/workspace_checks.py`. The changed-file check runs at the same Stop and
+`scripts/workspace_checks.py`. A finding that was already there, in a package
+the session did not change, is shown to the user once with `systemMessage`.
+`ROS2_SKILL_WORKSPACE_EXCLUDE` (directories relative to the workspace,
+separated like `PATH`) and colcon's ignore marker files leave directories out
+of this check only. The changed-file check runs at the same Stop and
 stays advisory to the user; its findings are added to a handover.
 For PreToolUse, `Bash` is the primary
 shell tool; extra matcher names are compatibility aliases, not a claim that every

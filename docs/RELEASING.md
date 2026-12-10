@@ -11,9 +11,12 @@ Update these together for a bundle release: `SKILL.md` metadata,
 the README source version, and the first versioned release heading in
 `CHANGELOG.md`. `TestVersionConsistency` checks those surfaces.
 
-The JSON `version` emitted by `skill_validate_hook.py` and `skill_stop_hook.py`
-describes the hook-report contract and is intentionally independent of bundle
-semver. Bump it only when that report contract changes. Standalone utility
+The JSON `version` emitted by `skill_validate_hook.py`, `skill_stop_hook.py`
+and `skill_workspace_hook.py` describes the hook-report contract and is
+intentionally independent of bundle semver. Bump it only when that report
+contract changes: it is `CONTRACT_VERSION` in `scripts/hook_contract.py`, with
+the same value as the fallback in each hook. `bundle_version` in the same
+reports is read from `SKILL.md` at run time and needs no edit. Standalone utility
 `--version` values likewise describe their own interfaces; generated user packages
 start at 0.1.0. Third-party versions must never be changed as part of a bundle bump.
 
