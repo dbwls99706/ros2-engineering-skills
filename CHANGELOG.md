@@ -37,6 +37,25 @@ What the workspace check searches (`scripts/workspace_checks.py`,
   entered, so one directory with more files than the whole limit was read in
   full and the package was not marked as cut short. The limit now counts
   files: the 301st is not read, and the note says so.
+- The time limit was checked between packages only. The listing of one
+  package's directories, its files, the comparison of endpoint names across
+  the workspace, the search for late joiners among QoS endpoints and the
+  pairing within one crowded topic could each run past it, and past the 12
+  seconds the adapter allows, so that nothing was recorded. The search now
+  ends at its share of the time, even while one listing of a slow disk keeps
+  it waiting; a package whose files were only partly listed is not checked
+  (part of its files would hold it to files it has) and a `Skipped:` line
+  names it; no file is parsed after the deadline; a package cut short inside
+  is not counted as checked; the name comparison and the QoS comparison
+  report nothing when cut short and say so; late joiners are looked up, not
+  searched for.
+- The 512 KiB limit did not hold for every reader: the hook validated launch
+  files of any size (a file of 12 MB passed the adapter's 12 seconds), and the
+  QoS comparison read files up to 1 MiB, so a finding could come from a file
+  the report named as not read. Both now skip such a file; only files a
+  check reads are measured, so a large mesh or image leaves the result whole.
+  A `package.xml` without a name is named as not read instead of dropped in
+  silence.
 - `ROS2_SKILL_WORKSPACE_EXCLUDE` lists directories, relative to the workspace
   and separated like `PATH`, that the hook does not search. Paths are matched
   whole, not by name or pattern. Markers and the variable narrow this check
@@ -44,7 +63,13 @@ What the workspace check searches (`scripts/workspace_checks.py`,
   `SKILL_WORKSPACE`, the earlier workaround, also narrows that check and
   turns off its ROS context filter, which the contract now says.
 - A symbolic link to a directory inside the workspace is followed once, as
-  colcon follows it; a link that leads outside the workspace is not followed.
+  colcon follows it, also inside a package (a linked `launch/` was not read,
+  and its edits did not change the package's fingerprint); a link that leads
+  outside the workspace is not followed. Inside a package, links are followed
+  after the package's own directories, so a directory keeps its own path, and
+  a link to the package, to a directory that holds it or to another package is
+  not followed. Where `src` is a link, the directory it leads to is still
+  searched first.
 - The QoS comparison read the whole directory tree again, hidden and ignored
   directories included, and had no deadline, and the package fingerprints
   searched the tree a second time without one: together they could pass the
@@ -113,7 +138,15 @@ What reaches the model at Stop (`scripts/claude_hook.py`):
   shown to the user, each once per session.
 - What a limit of the handover (24 findings, 7000 characters) cut off was
   recorded as given and never came back. Only what was given is recorded now,
-  and the rest comes at the next Stop.
+  and the rest comes at the next Stop. The same holds for `Skipped:` lines
+  past the room of one message and for packages past the five whose tests are
+  named in one handover (since 1.9.0 the rest were never named). A note too
+  long for the room alone is shortened rather than held back with every note
+  after it. When the record cannot be written, or the findings are only
+  advised, the list and the notes are sized for the one user message they go
+  to, with the line that says what was left out.
+- In a workspace that is itself a package, a QoS finding named the publisher
+  without the package directory that its own file carries.
 - The record of a session that started on 1.10.0 or earlier is read once in
   the new form. Its keys do not say which copy a finding came from, so none is
   carried over: such a finding is shown to the user once more rather than

@@ -177,10 +177,13 @@ reported working directory.
 
 What is searched follows colcon. A directory that holds a `COLCON_IGNORE`,
 `AMENT_IGNORE` or `CATKIN_IGNORE` file is not searched, at the top as well. A
-symbolic link to a directory inside the workspace is followed, once however
-many links lead there; a link that leads outside the workspace is not followed
-(name that directory itself to check it). `src/` is searched first, so where a
-limit stops the search, the sources are what was searched. When the package
+symbolic link to a directory inside the workspace, also inside a package, is
+followed, once however many links lead there; a link that leads outside the
+workspace is not followed (name that directory itself to check it). Inside a
+package, a link to the package, to a directory that holds it or to another
+package is not followed. `src/` is
+searched first, so where a limit stops the search, the sources are what was
+searched. When the package
 limit is reached, the packages found are checked first, then their launch
 files and fingerprints; only the time left after that is spent counting, by
 top-level directory, the `package.xml` files the search did not reach. They are counted, not read, and a count the time
@@ -280,8 +283,12 @@ Without a usable session id or a writable cache the turn is never continued,
 because the same list would otherwise come back at every turn end.
 
 Limits. At most 200 packages, 300 files per package and 512 KiB per file are
-read, within 8 seconds, of which the search may use half. The report holds at
-most 40 findings, of which 24 and 7000 characters reach the model. A run that
+read, within 8 seconds, of which the search may use half; the search ends
+then even while a slow disk keeps one listing waiting, and a package whose
+files were only partly listed is named and not checked. Every reader of the
+check holds the 512 KiB limit, launch validation included, and no file is
+parsed after the deadline. The report holds at most 40 findings, of which 24
+and 7000 characters reach the model. A run that
 stops at a limit says so in a `Skipped:` line; a partial result is labelled as
 partial. A home directory and the filesystem root are not searched. In a
 directory with no `package.xml` under it the check does nothing, so other
