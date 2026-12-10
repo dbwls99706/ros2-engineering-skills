@@ -65,10 +65,10 @@ class TestSourcesFirst:
         monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
         archive(tmp_path, 4)
         source(tmp_path)
-        rest, notes = [], ["more than 1 packages: only the first 1 were checked"]
-        checks._discover(tmp_path, rest=rest)
-        rest[3] = 0
-        checks._count_rest(tmp_path, rest, notes, time.monotonic() - 1)
+        scope, notes = checks.Scope(), ["more than 1 packages: only the first 1 were checked"]
+        checks._discover(tmp_path, rest=scope.rest)
+        checks.count_unsearched(tmp_path, scope, notes, time.monotonic() - 1)
+        assert scope.rest == []  # counted once
         assert "not checked: at least 1 in artifacts/" in notes[0]
         assert "the count stopped at the time limit" in notes[0]
 
@@ -354,3 +354,53 @@ class TestCommandLine:
         source(tmp_path)
         checks.main([str(tmp_path), "--full"])
         assert "Checked 3 package(s)" in capsys.readouterr().out
+
+
+class TestFileLimitWithinOneDirectory:
+    """The limit counts files, not directories: one directory can hold more than all of it."""
+
+    def package(self, root):
+        # 301 files in demo/: __init__.py, driver.py, 298 modules, and last the defect.
+        files = {f"demo/item_{number:03d}.py": "VALUE = 1\n" for number in range(298)}
+        files["demo/zz_late.py"] = "import go2_msgs\n"
+        return make_package(root / "src", files=files)
+
+    def test_the_301st_file_of_one_directory_is_not_read_and_that_is_said(self, tmp_path):
+        package = self.package(tmp_path)
+        assert len(list((package / "demo").iterdir())) == 301
+        issues, skipped, (loaded,) = checks.check_workspace(tmp_path)
+        assert loaded.truncated and len(loaded.files) == checks.MAX_FILES_PER_PACKAGE
+        assert issues == [] and skipped == ["demo: more than 300 files, not all were read"]
+
+    def test_full_reads_it(self, tmp_path):
+        self.package(tmp_path)
+        issues, skipped, (loaded,) = checks.check_workspace(tmp_path, full=True)
+        assert not loaded.truncated and skipped == []
+        issue, = issues
+        assert issue["check"] == "dependencies" and "imports go2_msgs" in issue["message"]
+
+    def test_exactly_the_limit_is_whole(self, tmp_path, monkeypatch):
+        package = make_package(tmp_path)
+        count = sum(1 for path in package.rglob("*") if path.is_file())
+        monkeypatch.setattr(checks, "MAX_FILES_PER_PACKAGE", count)
+        loaded, = checks.find_packages(tmp_path)
+        assert not loaded.truncated and len(loaded.files) == count
+        monkeypatch.setattr(checks, "MAX_FILES_PER_PACKAGE", count - 1)
+        assert checks.find_packages(tmp_path)[0].truncated
+
+
+class TestQosPairingWithinOneTopic:
+    def test_a_crowded_topic_is_cut_at_the_deadline(self, tmp_path):
+        import qos_audit
+        lines = ["from std_msgs.msg import String", "def setup(node):"]
+        lines += [f"    node.create_publisher(String, '/crowded', 10)  # {number}" for number in range(450)]
+        lines += [f"    node.create_subscription(String, '/crowded', cb, 10)  # {number}"
+                  for number in range(450)]
+        (tmp_path / "crowd.py").write_text("\n".join(lines) + "\n")
+        report = qos_audit.scan(tmp_path)
+        assert len(report.pairs) == 450 * 450 and not report.cut_short
+        report.pairs = []
+        start = time.monotonic()
+        qos_audit.pair_endpoints(report, deadline=start + 0.01)
+        assert report.cut_short and len(report.pairs) < 450 * 450
+        assert time.monotonic() - start < 0.5

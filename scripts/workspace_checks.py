@@ -183,6 +183,11 @@ class Scope:
     """
     pruned: list = field(default_factory=list)
     unread: dict = field(default_factory=dict)
+    # What the package limit kept out of the search, to be counted later (see
+    # count_unsearched). With defer_count, check_workspace() leaves the count
+    # to its caller, which has work of its own to finish first.
+    rest: list = field(default_factory=list)
+    defer_count: bool = False
 
 
 # The Scope of the run in progress, or None outside check_workspace().
@@ -396,7 +401,7 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
 
     Without *full* the search stops at MAX_PACKAGES. *rest*, when given, then
     receives what is needed to count, later and only while time is left, the
-    package.xml files the search did not reach (see _count_rest).
+    package.xml files the search did not reach (see count_unsearched).
     """
     packages: list = []
     notes = []
@@ -414,7 +419,7 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
             notes.append(f"more than {MAX_PACKAGES} packages: only the first {MAX_PACKAGES} "
                          "were checked")
             if rest is not None:
-                rest.extend([walker, current, dirs, len(notes) - 1])
+                rest[:] = [walker, current, dirs]
             break
         package = _load_package(Path(current), full=full, exclude=exclude, base=root)
         if package is not None:
@@ -436,15 +441,23 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
     return packages, notes
 
 
-def _count_rest(root: Path, rest: list, notes: list, deadline: Optional[float]) -> None:
+def count_unsearched(root, scope: Scope, notes: list, deadline: Optional[float]) -> None:
     """Name, in the note of the package limit, the package.xml files the search did not reach.
 
     The files are counted, not read, so they are candidates; where the time
-    runs out first, the count is a lower bound.
+    runs out first, the count is a lower bound. Only time that is left is used:
+    call this after everything else the run has to do. It counts once.
     """
-    if not rest or deadline is None:
+    rest, scope.rest = scope.rest, []
+    _count_rest(Path(root).resolve(), rest, notes, deadline)
+
+
+def _count_rest(root: Path, rest: list, notes: list, deadline: Optional[float]) -> None:
+    head = f"more than {MAX_PACKAGES} packages:"
+    index = next((number for number, note in enumerate(notes) if note.startswith(head)), None)
+    if not rest or deadline is None or index is None:
         return
-    walker, first, first_dirs, index = rest
+    walker, first, first_dirs = rest
     counts: dict = {}
     complete = True
 
@@ -493,9 +506,6 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
         _unread(Path(exc.filename or root), f"directory that cannot be listed: {exc.strerror or exc}")
 
     for current, dirs, names in os.walk(root, onerror=unlisted):
-        if not full and len(package.files) > MAX_FILES_PER_PACKAGE:
-            package.truncated = True
-            break
         kept = []
         for directory in sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")):
             relative = os.path.relpath(os.path.join(current, directory), base or root).replace(os.sep, "/")
@@ -504,7 +514,12 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
             elif _SCOPE is not None:
                 _SCOPE.pruned.append(f"{relative}/ (excluded)")
         dirs[:] = kept
-        package.files.extend(Path(current) / name for name in sorted(names))
+        for name in sorted(names):
+            # Counted per file: one directory may hold more than the whole limit.
+            if not full and len(package.files) >= MAX_FILES_PER_PACKAGE:
+                package.truncated = True
+                return package
+            package.files.append(Path(current) / name)
     return package
 
 
@@ -2427,12 +2442,11 @@ def check_workspace(root, deadline: Optional[float] = None, exclude=(), full: bo
 
 def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool, scope: Scope) -> tuple:
     issues: list = []
-    rest: list = []
     # The search may use half of the time that is left: on a slow disk the
     # packages found first (src/ first) are then still checked.
     search_deadline = None if deadline is None else (
         time.monotonic() + max(deadline - time.monotonic(), 0.0) * SEARCH_SHARE)
-    packages, skipped = _discover(root, search_deadline, exclude, full, scope.pruned, rest)
+    packages, skipped = _discover(root, search_deadline, exclude, full, scope.pruned, scope.rest)
     checked = 0
     roots = _python_roots(packages)
     _resolve_module.cache_clear()  # files may have changed since the last run in this process
@@ -2472,8 +2486,9 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
         issues.extend(found)
         skipped.extend(missed)
     # Only now, with the checks done, is time left over spent on what the
-    # package limit kept out of the search.
-    _count_rest(root, rest, skipped, deadline)
+    # package limit kept out of the search; a caller with more to do counts later.
+    if not scope.defer_count:
+        count_unsearched(root, scope, skipped, deadline)
     note = _unread_note(scope.unread, root)
     if note:
         skipped.append(note)

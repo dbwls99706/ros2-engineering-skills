@@ -252,7 +252,7 @@ class TestLimits:
     def test_main_runs_under_the_time_limit(self, workspace, monkeypatch, capsys):
         seen = []
 
-        def survey(path, deadline=None):
+        def survey(path, deadline=None, scope=None):
             seen.append(deadline - time.monotonic())
             listed = SimpleNamespace(truncated=True, unlisted=False)
             return [], ['time limit reached: 1 of 2 packages were checked'], [listed, listed]
@@ -436,3 +436,44 @@ class TestVersions:
     def test_partial_notes(self, notes, partial):
         from scripts import hook_contract
         assert hook_contract.is_partial(notes) is partial
+
+
+class TestOrderUnderTheTimeLimit:
+    def test_counting_an_archive_comes_after_the_states(self, workspace, monkeypatch, capsys):
+        workspace_checks = hook._modules()[0]
+        for number in range(3):
+            make_package(workspace / 'artifacts' / f'run_{number:03d}', name='demo')
+        monkeypatch.setattr(workspace_checks, 'MAX_PACKAGES', 2)
+        order = []
+        states, count = hook._states, workspace_checks._count_rest
+        monkeypatch.setattr(hook, '_states', lambda *args, **kwargs: order.append('states') or states(*args, **kwargs))
+        monkeypatch.setattr(workspace_checks, '_count_rest', lambda *args: order.append('count') or count(*args))
+        monkeypatch.setattr(hook, '_launch_issues', lambda *args, **kwargs: (order.append('launch'), ([], True))[1])
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        hook.main()
+        assert order == ['launch', 'states', 'count']
+        report = json.loads(capsys.readouterr().out)
+        assert any('not checked: 2 in artifacts/' in note for note in report['checks_skipped'])
+
+    def test_a_slow_archive_does_not_cost_the_sources_their_state(self, workspace, monkeypatch, capsys):
+        # On a slow disk the count of an archive can use up the time that is
+        # left: the sources' fingerprints must be taken before it starts.
+        workspace_checks = hook._modules()[0]
+        for number in range(40):
+            make_package(workspace / 'artifacts' / f'run_{number:03d}', name='demo')
+        monkeypatch.setattr(workspace_checks, 'MAX_PACKAGES', 2)
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 1.5)
+        scandir = os.scandir
+
+        def slow(path='.'):
+            if 'artifacts' in str(path) and 'run_000' not in str(path):
+                time.sleep(0.02)
+            return scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', slow)
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        hook.main()
+        report = json.loads(capsys.readouterr().out)
+        assert 'src/demo' in [state['path'] for state in report['package_state']]
+        note, = [note for note in report['checks_skipped'] if note.startswith('more than 2 packages')]
+        assert 'at least' in note and 'the count stopped at the time limit' in note

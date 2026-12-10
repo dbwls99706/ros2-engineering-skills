@@ -190,12 +190,16 @@ def survey(workspace, deadline=None):
     return issues, skipped, [package.root.name for package in packages]
 
 
-def _survey(workspace, deadline=None):
-    """(issues, checks_skipped, packages) for *workspace*."""
+def _survey(workspace, deadline=None, scope=None):
+    """(issues, checks_skipped, packages) for *workspace*.
+
+    *scope*, a workspace_checks.Scope, defers the count of what the package
+    limit kept out of the search to the caller (see main).
+    """
     if _too_broad(workspace):
         return [], [], []
     workspace_checks, launch_validator, _contract = _modules()
-    issues, skipped, packages = workspace_checks.check_workspace(workspace, deadline, exclusions())
+    issues, skipped, packages = workspace_checks.check_workspace(workspace, deadline, exclusions(), scope=scope)
     if not packages:
         # Nothing is claimed about a directory with no package in it, but a
         # search that was cut short is still recorded as cut short.
@@ -212,13 +216,20 @@ def _survey(workspace, deadline=None):
 def main():
     workspace = _resolve_workspace()
     deadline = time.monotonic() + TIME_LIMIT
-    issues, skipped, packages = _survey(workspace, deadline)
+    workspace_checks = _modules()[0]
+    scope = workspace_checks.Scope(defer_count=True)
+    issues, skipped, packages = _survey(workspace, deadline, scope)
     # The state of a package is its fingerprint at this moment; a package left
     # out (too many files, a directory not listed, no time left) is neither
     # changed nor unchanged for the adapter, and no test is asked for it.
     states, left = (_states(packages, os.path.realpath(workspace), deadline) if packages else ([], 0))
     if left:
         skipped = skipped + [f'time limit reached: the file state of {left} packages was not recorded']
+    # Last, and only with the time that is left: the package.xml files the
+    # package limit kept out of the search are counted, so that counting an
+    # archive never costs the findings or the states of the sources.
+    skipped = list(skipped)
+    workspace_checks.count_unsearched(workspace, scope, skipped, deadline)
     if len(issues) > MAX_ISSUES:
         skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed']
         issues = issues[:MAX_ISSUES]

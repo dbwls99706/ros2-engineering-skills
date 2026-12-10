@@ -1569,8 +1569,14 @@ def pair_endpoints(report: AuditReport, deadline: Optional[float] = None) -> Non
             has_counterpart = endpoint.msg_type in common
             if not has_counterpart:
                 report.unpaired.append(endpoint)
+        compared = 0
         for pub in pubs:
             for sub in subs:
+                # One topic can hold hundreds of endpoints on each side.
+                compared += 1
+                if compared % 64 == 0 and _expired(deadline):
+                    report.cut_short = True
+                    return
                 if pub.msg_type != sub.msg_type:
                     continue
                 report.pairs.append(_pair(relation, topic, pub, sub))
