@@ -181,9 +181,9 @@ symbolic link to a directory inside the workspace is followed, once however
 many links lead there; a link that leads outside the workspace is not followed
 (name that directory itself to check it). `src/` is searched first, so where a
 limit stops the search, the sources are what was searched. When the package
-limit is reached, the packages found are checked first; only the time left
-afterwards is spent counting, by top-level directory, the `package.xml` files
-the search did not reach. They are counted, not read, and a count the time
+limit is reached, the packages found are checked first, then their launch
+files and fingerprints; only the time left after that is spent counting, by
+top-level directory, the `package.xml` files the search did not reach. They are counted, not read, and a count the time
 cut short says "at least". `ROS2_SKILL_WORKSPACE_EXCLUDE` lists directories,
 relative to the workspace and separated like `PATH`, that the hook does not
 search; a path is matched as a whole, not by name or pattern. Markers and the

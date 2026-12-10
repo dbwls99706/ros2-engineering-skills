@@ -26,12 +26,17 @@ What the workspace check searches (`scripts/workspace_checks.py`,
   only that the limit was reached. A directory with `COLCON_IGNORE`,
   `AMENT_IGNORE` or `CATKIN_IGNORE` is now skipped, at the top as well, and
   `src/` is searched first.
-- When the package limit is reached, the packages found are checked first.
-  Only the time left afterwards is spent counting, per top-level directory, the
+- When the package limit is reached, the packages found are checked first,
+  their launch files validated and their fingerprints taken. Only the time
+  left after all of that is spent counting, per top-level directory, the
   `package.xml` files the search did not reach; the note names them as files
   counted, not read, and says "at least" when the count was cut short. The
   search may use half of the 8-second budget, so on a slow disk the packages
   found are still checked.
+- The limit of 300 files per package was checked when a directory was
+  entered, so one directory with more files than the whole limit was read in
+  full and the package was not marked as cut short. The limit now counts
+  files: the 301st is not read, and the note says so.
 - `ROS2_SKILL_WORKSPACE_EXCLUDE` lists directories, relative to the workspace
   and separated like `PATH`, that the hook does not search. Paths are matched
   whole, not by name or pattern. Markers and the variable narrow this check
@@ -45,7 +50,9 @@ What the workspace check searches (`scripts/workspace_checks.py`,
   searched the tree a second time without one: together they could pass the
   12 seconds the adapter allows, and then nothing was recorded. Both now use
   the packages the search found, and the QoS deadline covers reading and
-  pairing; a comparison cut short reports nothing and says so.
+  pairing, within one topic as well: a topic with hundreds of publishers and
+  subscriptions was paired in full past the deadline. A comparison cut short
+  reports nothing and says so.
 - Two packages of one name are both checked, and a note names their
   directories: colcon refuses such a workspace, and checks that find a package
   or module by name are not decided for it.
