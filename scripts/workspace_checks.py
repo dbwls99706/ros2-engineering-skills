@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import tokenize
 import xml.etree.ElementTree as ElementTree
@@ -170,6 +171,7 @@ class Package:
     files: list = field(default_factory=list)
     truncated: bool = False  # more files than MAX_FILES_PER_PACKAGE: not all were read
     unlisted: bool = False  # a directory of the package could not be listed
+    cut_short: bool = False  # the time ran out while its files were listed
     base: Optional[Path] = None  # the directory that was searched; paths are shown relative to it
 
 
@@ -192,6 +194,9 @@ class Scope:
 
 # The Scope of the run in progress, or None outside check_workspace().
 _SCOPE: Optional[Scope] = None
+# The deadline of the run in progress. Past it no further file is parsed, so a
+# check that reads many files ends near the deadline, whichever check it is.
+_DEADLINE: Optional[float] = None
 
 
 @dataclass
@@ -208,10 +213,22 @@ class LaunchNode:
     lifecycle_action: bool
 
 
+# A search under a deadline runs in a thread of its own (see _discover), which
+# records into a Scope of its own: once the deadline has passed, what it still
+# does cannot change what the run reports.
+_LOCAL = threading.local()
+
+
+def _scope() -> Optional[Scope]:
+    """The Scope this thread records into."""
+    return getattr(_LOCAL, "scope", _SCOPE)
+
+
 def _unread(path: Path, reason: str) -> None:
     """Record that *path* was looked at and could not be used, so a result is not taken as whole."""
-    if _SCOPE is not None:
-        _SCOPE.unread.setdefault(str(path), reason)
+    scope = _scope()
+    if scope is not None:
+        scope.unread.setdefault(str(path), reason)
 
 
 def _read(path: Path) -> Optional[str]:
@@ -234,7 +251,7 @@ def _read(path: Path) -> Optional[str]:
 
 def _source_tree(path: Optional[Path]) -> tuple:
     """(source, tree) of a Python file; a file that does not parse is recorded as unread."""
-    if path is None:
+    if path is None or _expired(_DEADLINE):
         return None, None
     source = _read(path)
     tree = _parse(source)
@@ -363,9 +380,27 @@ def _walk(root: Path, exclude: frozenset = frozenset(), pruned: Optional[list] =
         if current == top and "src" in dirs:
             dirs.remove("src")
             dirs.insert(0, "src")
+            if os.path.islink(os.path.join(top, "src")):
+                # src/ leads to another directory here: that one is searched
+                # first, under its own path.
+                real = os.path.realpath(os.path.join(top, "src"))
+                same = [name for name in dirs[1:] if os.path.realpath(os.path.join(top, name)) == real
+                        and not os.path.islink(os.path.join(top, name))]
+                if same:
+                    dirs.remove(same[0])
+                    dirs.insert(0, same[0])
         yield current, dirs, names
-        children = []
-        for name in dirs:
+        children = {}
+
+        def linked(name: str) -> bool:
+            try:
+                return kinds[name].is_symlink()
+            except OSError:
+                return False
+
+        # Real directories first: a link that leads to one of them is the
+        # second way there, and the directory keeps its own path.
+        for name in sorted(dirs, key=linked):  # a stable sort: the order of the rest is kept
             path = os.path.join(current, name)
             relative = os.path.relpath(path, top).replace(os.sep, "/")
             if relative in exclude:
@@ -391,8 +426,8 @@ def _walk(root: Path, exclude: frozenset = frozenset(), pruned: Optional[list] =
             if key in seen:
                 continue  # reached already through a link, or a loop
             seen.add(key)
-            children.append(path)
-        stack.extend(reversed(children))
+            children[name] = path
+        stack.extend(reversed([children[name] for name in dirs if name in children]))
 
 
 def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bool = False,
@@ -402,16 +437,69 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
     Without *full* the search stops at MAX_PACKAGES. *rest*, when given, then
     receives what is needed to count, later and only while time is left, the
     package.xml files the search did not reach (see count_unsearched).
+
+    With a *deadline* the search runs in a thread of its own and is left at the
+    deadline, even while one listing of a slow disk keeps it waiting: the
+    packages found by then are returned, and the one being listed is named as
+    listed in part.
     """
-    packages: list = []
-    notes = []
     root = Path(root)
     exclude = _normalized(exclude)
+    if deadline is None:
+        packages: list = []
+        notes: list = []
+        _search(root, None, exclude, full, pruned, rest, packages, notes, {})
+        return packages, _with_duplicates(packages, notes)
+    own = Scope()
+    found: list = []
+    said: list = []
+    left: list = []
+    progress: dict = {"stop": False, "loading": None, "error": None}
+
+    def run() -> None:
+        _LOCAL.scope = own
+        try:
+            _search(root, deadline, exclude, full, own.pruned, left, found, said, progress)
+        except BaseException as exc:  # raised where it would have been raised without the thread
+            progress["error"] = exc
+
+    worker = threading.Thread(target=run, name="package search", daemon=True)
+    worker.start()
+    worker.join(max(deadline - time.monotonic(), 0.0))
+    progress["stop"] = worker.is_alive()
+    if progress["error"] is not None:
+        raise progress["error"]
+    packages, notes, loading = list(found), list(said), progress["loading"]
+    scope = _scope()
+    if scope is not None:
+        for line in list(own.pruned):
+            scope.pruned.append(line)
+        for path, reason in dict(own.unread).items():
+            scope.unread.setdefault(path, reason)
+    if progress["stop"]:
+        if loading is not None:
+            shown = os.path.relpath(loading, root).replace(os.sep, "/")
+            notes.append(f"time limit reached: the files of {root.name if shown == '.' else shown} were "
+                         "only partly listed, and the package was not checked")
+        cut = ("time limit reached while looking for packages: the directory tree was only partly searched")
+        if cut not in notes:
+            notes.append(cut)
+    elif rest is not None and left:
+        # The count resumes the search later: what it leaves out goes to the
+        # thread's list, and from there to the run's.
+        rest[:] = left + [own.pruned, len(own.pruned)]
+    return packages, _with_duplicates(packages, notes)
+
+
+def _search(root: Path, deadline: Optional[float], exclude: frozenset, full: bool, pruned: Optional[list],
+            rest: Optional[list], packages: list, notes: list, progress: dict) -> None:
+    """The search of _discover(), into *packages* and *notes*; it stops when progress["stop"] is set."""
     walker = _walk(root, exclude, pruned)
     for current, dirs, names in walker:
-        if _expired(deadline):
-            notes.append("time limit reached while looking for packages: the directory tree was "
-                         "only partly searched")
+        if _expired(deadline) or progress.get("stop"):
+            if not progress.get("stop"):
+                notes.append("time limit reached while looking for packages: the directory tree was "
+                             "only partly searched")
             break
         if "package.xml" not in names:
             continue
@@ -421,13 +509,30 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
             if rest is not None:
                 rest[:] = [walker, current, dirs]
             break
-        package = _load_package(Path(current), full=full, exclude=exclude, base=root)
-        if package is not None:
-            packages.append(package)
-            dirs[:] = []  # a package does not contain packages
-            if package.truncated:
-                notes.append(f"{package.name}: more than {MAX_FILES_PER_PACKAGE} files, not all "
-                             "were read")
+        progress["loading"] = current
+        package = _load_package(Path(current), full=full, exclude=exclude, base=root, deadline=deadline)
+        if progress.get("stop"):
+            return  # left at the deadline: the caller has named this package
+        progress["loading"] = None
+        if package is None:
+            continue
+        dirs[:] = []  # a package does not contain packages
+        if package.cut_short:
+            # Checked against part of its files, a package would be held to
+            # files it has: it is named as left out instead.
+            notes.append(f"time limit reached: the files of {_shown(package, package.root)} were only "
+                         "partly listed, and the package was not checked")
+            notes.append("time limit reached while looking for packages: the directory tree was "
+                         "only partly searched")
+            break
+        packages.append(package)
+        if package.truncated:
+            notes.append(f"{package.name}: more than {MAX_FILES_PER_PACKAGE} files, not all "
+                         "were read")
+
+
+def _with_duplicates(packages: list, notes: list) -> list:
+    """*notes*, with a line for each package name that more than one directory uses."""
     places_of: dict = {}
     for package in packages:
         places_of.setdefault(package.name, []).append(_shown(package, package.root))
@@ -438,7 +543,7 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
             notes.append(f"package name '{name}' is used by {len(places)} directories ({listed}): "
                          "colcon refuses a workspace with two packages of one name, and checks that find "
                          "a package or module by name were not decided for it")
-    return packages, notes
+    return notes
 
 
 def count_unsearched(root, scope: Scope, notes: list, deadline: Optional[float]) -> None:
@@ -449,7 +554,10 @@ def count_unsearched(root, scope: Scope, notes: list, deadline: Optional[float])
     call this after everything else the run has to do. It counts once.
     """
     rest, scope.rest = scope.rest, []
-    _count_rest(Path(root).resolve(), rest, notes, deadline)
+    _count_rest(Path(root).resolve(), rest[:3], notes, deadline)
+    if len(rest) == 5:  # searched in a thread: its record of what was left out
+        sink, copied = rest[3], rest[4]
+        scope.pruned.extend(sink[copied:])
 
 
 def _count_rest(root: Path, rest: list, notes: list, deadline: Optional[float]) -> None:
@@ -481,7 +589,8 @@ def _count_rest(root: Path, rest: list, notes: list, deadline: Optional[float]) 
 
 
 def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset(),
-                  base: Optional[Path] = None) -> Optional[Package]:
+                  base: Optional[Path] = None, deadline: Optional[float] = None) -> Optional[Package]:
+    """The package in *root*, or None. Past *deadline* its files are listed no further (cut_short)."""
     manifest = _read(root / "package.xml")
     if manifest is None:
         return None
@@ -492,6 +601,7 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
         return None
     name = (tree.findtext("name") or "").strip()
     if not name:
+        _unread(root / "package.xml", "package.xml without a name")
         return None
     package = Package(root=root, name=name, base=base)
     for tag in DEPEND_TAGS:
@@ -501,25 +611,91 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
     if package.setup_text is not None:
         package.console_scripts, package.entry_points_line = _console_scripts(package.setup_text)
 
-    def unlisted(exc: OSError) -> None:
+    def unlisted(path: str, exc: OSError) -> None:
         package.unlisted = True
-        _unread(Path(exc.filename or root), f"directory that cannot be listed: {exc.strerror or exc}")
+        _unread(Path(exc.filename or path), f"directory that cannot be listed: {exc.strerror or exc}")
 
-    for current, dirs, names in os.walk(root, onerror=unlisted):
-        kept = []
-        for directory in sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")):
-            relative = os.path.relpath(os.path.join(current, directory), base or root).replace(os.sep, "/")
-            if relative not in exclude:
-                kept.append(directory)
-            elif _SCOPE is not None:
-                _SCOPE.pruned.append(f"{relative}/ (excluded)")
-        dirs[:] = kept
-        for name in sorted(names):
+    # A link to a directory is followed when it stays inside the workspace, as
+    # the search follows it and colcon installs what it holds; each directory
+    # is listed once, however many links lead to it. The links are followed
+    # after the directories of the package itself, so a directory keeps its own
+    # path, and a link to the package, to a directory that holds it or to
+    # another package is not followed: their files are not this package's.
+    top = os.path.realpath(base or root)
+    own = os.path.realpath(root)
+    scope = _scope()
+    try:
+        status = os.stat(root)
+        seen = {(status.st_dev, status.st_ino)}
+    except OSError:
+        seen = set()
+    stack: list = [str(root)]
+    links: list = []
+    while stack or links:
+        if not stack:
+            path, key = links.pop(0)
+            if key not in seen:
+                seen.add(key)
+                stack.append(path)
+            continue
+        current = stack.pop()
+        # A package of many directories on a slow disk must not use up the
+        # time of the search, and with it the checks of the packages found first.
+        if _expired(deadline):
+            package.cut_short = True
+            return package
+        try:
+            with os.scandir(current) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except OSError as exc:
+            unlisted(current, exc)
+            continue
+        names, children = [], []
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                is_dir = False
+            if not is_dir:
+                names.append(entry.name)
+                continue
+            if entry.name in SKIP_DIRS or entry.name.startswith("."):
+                continue
+            path = os.path.join(current, entry.name)
+            relative = os.path.relpath(path, base or root).replace(os.sep, "/")
+            if relative in exclude:
+                if scope is not None:
+                    scope.pruned.append(f"{relative}/ (excluded)")
+                continue
+            try:
+                if entry.is_symlink():
+                    real = os.path.realpath(path)
+                    if real != top and not real.startswith(top.rstrip(os.sep) + os.sep):
+                        reason = "outside the workspace"
+                    elif real == own or own.startswith(real.rstrip(os.sep) + os.sep):
+                        reason = "which holds this package"
+                    elif os.path.isfile(os.path.join(real, "package.xml")):
+                        reason = "another package"
+                    else:
+                        target = os.stat(path)
+                        links.append((path, (target.st_dev, target.st_ino)))
+                        continue
+                    if scope is not None:
+                        scope.pruned.append(f"{relative}/ (a link to {real}, {reason}: not followed)")
+                    continue
+                key = (entry.stat(follow_symlinks=False).st_dev, entry.inode())
+            except OSError:
+                continue
+            if key not in seen:
+                seen.add(key)
+                children.append(path)
+        for name in names:
             # Counted per file: one directory may hold more than the whole limit.
             if not full and len(package.files) >= MAX_FILES_PER_PACKAGE:
                 package.truncated = True
                 return package
             package.files.append(Path(current) / name)
+        stack.extend(reversed(children))
     return package
 
 
@@ -2145,12 +2321,23 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
     finally:
         sys.path.pop(0)
     paths = None if packages is None else [path for package in packages for path in package.files]
-    report = qos_audit.scan(root, paths, deadline)  # scan() pairs the endpoints it finds
+    # The QoS audit's own limit is larger; the limit of this check holds for
+    # every file it reads, and only the files it reads are measured.
+    report = qos_audit.scan(root, paths, deadline, max_bytes=MAX_FILE_BYTES)  # pairs what it finds
     for item in report.skipped:
-        _unread(Path(root) / item["file"], item["reason"])
+        reason = item["reason"]
+        if reason.startswith("larger than ") and MAX_FILE_BYTES >= 1024:
+            reason = f"larger than {MAX_FILE_BYTES // 1024} KiB"
+        _unread(Path(root) / item["file"], reason)
     if report.cut_short:
         return [], ["time limit reached: QoS declarations were only partly compared, and none is reported"]
     issues = []
+
+    def place(location: str) -> str:
+        """A file:line of the audit, shown as the findings show their files."""
+        file, _, line = location.rpartition(":")
+        return f"{_relative(file, Path(root).resolve(), packages)}:{line}" if packages and file else location
+
     for pair in report.pairs:
         if pair["compatibility"] != qos_audit.INCOMPATIBLE:
             continue
@@ -2164,9 +2351,16 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
             "file": file, "line": int(line) if line.isdigit() else 0, "severity": "warning",
             "check": "qos-incompatible",
             "message": f"topic '{pair['topic']}': {'; '.join(pair['issues'])}. The publisher at "
-                       f"{pair['publisher']} and this subscription do not connect{scope}, and "
+                       f"{place(pair['publisher'])} and this subscription do not connect{scope}, and "
                        "no data arrives. This is the rule of the DDS middlewares (Fast DDS, "
                        "Cyclone DDS, Connext); rmw_zenoh_cpp connects them."})
+    # The first publisher, in report order, that keeps its last sample, per
+    # topic and type: looked up once per subscription, not searched for each.
+    retained: dict = {}
+    for pub in report.endpoints:
+        if (pub.kind == "publisher" and not pub.reasons and pub.qos is not None
+                and pub.qos.durability == qos_audit.TRANSIENT_LOCAL):
+            retained.setdefault((pub.topic_kind, pub.topic, pub.msg_type), pub)
     for sub in report.endpoints:
         if sub.kind != "subscription" or sub.reasons or sub.qos is None or sub.msg_type is None:
             continue
@@ -2181,18 +2375,14 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
                    "samples only to a RELIABLE subscription")
         else:
             continue
-        for pub in report.endpoints:
-            if (pub.kind == "publisher" and not pub.reasons and pub.qos is not None
-                    and (pub.topic_kind, pub.topic, pub.msg_type) == (
-                        sub.topic_kind, sub.topic, sub.msg_type)
-                    and pub.qos.durability == qos_audit.TRANSIENT_LOCAL):
-                issues.append({
-                    "file": sub.file, "line": sub.line, "severity": "info", "check": "qos-late-joiner",
-                    "message": f"topic '{sub.topic}': the publisher at {pub.location} keeps its "
-                               f"last sample for late joiners (TRANSIENT_LOCAL), but this "
-                               f"subscription {why}. If it can start after the publish, it "
-                               "never receives that sample."})
-                break
+        pub = retained.get((sub.topic_kind, sub.topic, sub.msg_type))
+        if pub is not None:
+            issues.append({
+                "file": sub.file, "line": sub.line, "severity": "info", "check": "qos-late-joiner",
+                "message": f"topic '{sub.topic}': the publisher at {place(pub.location)} keeps its "
+                           f"last sample for late joiners (TRANSIENT_LOCAL), but this "
+                           f"subscription {why}. If it can start after the publish, it "
+                           "never receives that sample."})
     return issues, []
 
 
@@ -2224,18 +2414,28 @@ def _distance(first: str, second: str, limit: int = 2) -> int:
     return row[-1]
 
 
-def check_names(packages: list) -> list:
+def check_names(packages: list, deadline: Optional[float] = None, skipped: Optional[list] = None) -> list:
     """An endpoint with no counterpart whose name is one or two characters from one that has none.
 
     A client of 'add_two_int' next to a server of 'add_two_ints' is two halves
     of one connection with a typing error between them. Both sides must be
     without a counterpart anywhere in the workspace, have the same interface
     type, and the lone name must not be written in any other file: a C++ node,
-    a parameter file or a remapping may be the real counterpart.
+    a parameter file or a remapping may be the real counterpart. Past
+    *deadline* nothing is reported, and *skipped* says so: a pair not yet
+    compared could be the one counterpart that rules a finding out.
     """
     endpoints = []
     texts: dict = {}
+
+    def cut() -> list:
+        if skipped is not None:
+            skipped.append("time limit reached: endpoint names were only partly compared, and none is reported")
+        return []
+
     for package in packages:
+        if _expired(deadline):
+            return cut()
         for path in package.files:
             if path.suffix in TEXT_SUFFIXES:
                 texts[path] = None
@@ -2261,6 +2461,8 @@ def check_names(packages: list) -> list:
         lone_uses = [e for e in endpoints if e[0] == kind and e[1] == "use" and e[2] not in offered]
         offers = [e for e in endpoints if e[0] == kind and e[1] == "offer"]
         for use in lone_uses:
+            if _expired(deadline):
+                return cut()
             near = [offer for offer in offers
                     if offer[4] == use[4] and 1 <= _distance(use[2], offer[2]) <= 2
                     and min(len(use[2]), len(offer[2])) >= 5
@@ -2431,13 +2633,14 @@ def check_workspace(root, deadline: Optional[float] = None, exclude=(), full: bo
     given, receives the directories left out on purpose and every file that
     could not be read.
     """
-    global _SCOPE
+    global _SCOPE, _DEADLINE
     scope = scope if scope is not None else Scope()
     previous, _SCOPE = _SCOPE, scope
+    previous_deadline, _DEADLINE = _DEADLINE, deadline
     try:
         return _check_workspace(Path(root).resolve(), deadline, exclude, full, scope)
     finally:
-        _SCOPE = previous
+        _SCOPE, _DEADLINE = previous, previous_deadline
 
 
 def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool, scope: Scope) -> tuple:
@@ -2454,7 +2657,6 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     for package in packages:
         if _expired(deadline):
             break
-        checked += 1
         nodes = launch_nodes(package)
         issues.extend(check_install_rules(package))
         issues.extend(check_executables(package, nodes))
@@ -2466,6 +2668,8 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
         launch = set(launch_files(package))
         seen: dict = {}
         for path in package.files:
+            if _expired(deadline):
+                break
             if path.suffix == ".py" and path not in launch and path.name != "setup.py":
                 issues.extend(check_node_source(package, path))
                 issues.extend(check_interface_fields(packages, package, path))
@@ -2473,10 +2677,13 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
                     path.relative_to(package.root)):
                 issues.extend(check_python(roots, package, path, seen))
         _note_repeats(seen)
+        if _expired(deadline):
+            break  # cut short inside this package: it is not counted as checked
+        checked += 1
     if checked < len(packages):
         skipped.append(f"time limit reached: {checked} of {len(packages)} packages were checked")
     elif packages and not _expired(deadline):
-        issues.extend(check_names(packages))
+        issues.extend(check_names(packages, deadline, skipped))
     if packages and _expired(deadline):
         skipped.append("time limit reached: QoS declarations were not compared")
     elif packages:

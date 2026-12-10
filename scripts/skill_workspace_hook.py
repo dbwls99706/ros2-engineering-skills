@@ -114,7 +114,12 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None):
         for path in workspace_checks.launch_files(package):
             if deadline is not None and time.monotonic() >= deadline:
                 return issues, False
-            if not _is_launch_description(path):
+            try:
+                too_large = path.stat().st_size > workspace_checks.MAX_FILE_BYTES
+            except OSError:
+                continue
+            # The per-file limit holds here too; the report already names the file as not read.
+            if too_large or not _is_launch_description(path):
                 continue
             for issue in launch_validator.validate_file(str(path)):
                 if issue.severity not in LAUNCH_SEVERITIES:
@@ -128,13 +133,15 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None):
 def _states(packages, workspace, deadline=None):
     """(states, packages left out for time) for packages whose files were all listed.
 
-    A package with more files than the limit, or a directory that could not
-    be listed, has no state: its fingerprint would not cover it, and a change
-    in what was not listed would go unseen.
+    A package with more files than the limit, a directory that could not be
+    listed, or files the time limit left unlisted, has no state: its
+    fingerprint would not cover it, and a change in what was not listed would
+    go unseen.
     """
     states, left = [], 0
     for package in packages:
-        if package.truncated or package.unlisted or len(states) >= MAX_PACKAGE_STATES:
+        if (package.truncated or package.unlisted or getattr(package, 'cut_short', False)
+                or len(states) >= MAX_PACKAGE_STATES):
             continue
         if deadline is not None and time.monotonic() >= deadline:
             left += 1

@@ -72,6 +72,27 @@ class TestSourcesFirst:
         assert "not checked: at least 1 in artifacts/" in notes[0]
         assert "the count stopped at the time limit" in notes[0]
 
+    def test_what_the_count_leaves_out_on_purpose_is_said(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
+        archive(tmp_path, 2)
+        source(tmp_path)
+        (tmp_path / "vendor").mkdir()
+        (tmp_path / "vendor" / "COLCON_IGNORE").write_text("")
+        for deadline in (None, time.monotonic() + 30):
+            scope = checks.Scope()
+            checks.check_workspace(tmp_path, deadline=deadline, scope=scope)
+            assert "vendor/ (COLCON_IGNORE)" in scope.pruned
+
+    def test_a_src_link_keeps_the_sources_first(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
+        archive(tmp_path, 2)
+        source(tmp_path / "repos")
+        (tmp_path / "src").symlink_to("repos/src")
+        (tmp_path / "aaa").mkdir()
+        make_package(tmp_path / "aaa", name="other")
+        packages = checks.check_workspace(tmp_path, deadline=time.monotonic() + 30)[2]
+        assert [package.name for package in packages] == ["demo"]
+
     def test_the_checks_run_before_the_count(self, tmp_path, monkeypatch):
         # Counting what was left out must not cost the findings of what was searched.
         monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
@@ -404,3 +425,252 @@ class TestQosPairingWithinOneTopic:
         qos_audit.pair_endpoints(report, deadline=start + 0.01)
         assert report.cut_short and len(report.pairs) < 450 * 450
         assert time.monotonic() - start < 0.5
+
+
+class TestListingAPackageUnderTheDeadline:
+    def test_a_package_listed_past_the_deadline_is_cut_short_and_said(self, tmp_path):
+        source(tmp_path)
+        make_package(tmp_path / "artifacts", files={f"d{number}/x.yaml": "" for number in range(5)})
+        loaded = checks._load_package(tmp_path / "artifacts" / "demo", base=tmp_path,
+                                      deadline=time.monotonic() - 1)
+        assert loaded.cut_short and loaded.files == []
+        complete = checks._load_package(tmp_path / "artifacts" / "demo", base=tmp_path,
+                                        deadline=time.monotonic() + 60)
+        assert not complete.cut_short and len(complete.files) > 5
+
+    def test_a_slow_package_after_the_sources_does_not_cost_their_checks(self, tmp_path, monkeypatch):
+        source(tmp_path)
+        slow_root = make_package(tmp_path / "artifacts", files={f"d{number:02d}/x.yaml": "" for number in range(15)})
+        scandir = os.scandir
+
+        def slow(path="."):
+            if str(path).startswith(str(slow_root)) and str(path) != str(slow_root):
+                time.sleep(0.1)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", slow)
+        start = time.monotonic()
+        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=start + 1.0)
+        assert time.monotonic() - start < 1.4
+        assert ("src/demo/launch/demo.launch.py", "launch-executable") in errors(issues)
+        assert ("time limit reached: the files of artifacts/demo were only partly listed, and the package was not "
+                "checked") in skipped
+        assert [package.name for package in packages] == ["demo"] and not packages[0].cut_short
+
+    @pytest.mark.parametrize("blocked", ["search", "package"])
+    def test_one_listing_that_blocks_past_the_deadline_is_left(self, tmp_path, monkeypatch, blocked):
+        # One call that keeps a slow disk waiting cannot be cut short from
+        # inside: the search is left at its deadline instead.
+        source(tmp_path)
+        slow_root = make_package(tmp_path / "artifacts")
+        scandir, calls = os.scandir, []
+
+        def slow(path="."):
+            if str(path) == str(slow_root):
+                calls.append(path)
+                if len(calls) == (1 if blocked == "search" else 2):
+                    time.sleep(0.6)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", slow)
+        scope = checks.Scope()
+        start = time.monotonic()
+        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=start + 0.3, scope=scope)
+        assert time.monotonic() - start < 0.5
+        assert ("src/demo/launch/demo.launch.py", "launch-executable") in errors(issues)
+        assert [checks._shown(package, package.root) for package in packages] == ["src/demo"]
+        assert "time limit reached while looking for packages: the directory tree was only partly searched" in skipped
+        partly = ("time limit reached: the files of artifacts/demo were only partly listed, and the package was not "
+                  "checked")
+        assert (partly in skipped) == (blocked == "package")
+        assert scope.rest == []
+        time.sleep(0.5)  # the search, once let go, records nothing into the run
+        assert scope.unread == {} and scope.pruned == []
+
+    def test_an_error_in_the_search_is_raised_to_the_caller(self, tmp_path, monkeypatch):
+        source(tmp_path)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("broken search")
+
+        monkeypatch.setattr(checks, "_load_package", broken)
+        with pytest.raises(RuntimeError, match="broken search"):
+            checks.check_workspace(tmp_path, deadline=time.monotonic() + 60)
+
+    def test_a_search_that_ends_in_time_is_not_left(self, tmp_path):
+        source(tmp_path)
+        (tmp_path / "skip").mkdir()
+        (tmp_path / "skip" / "COLCON_IGNORE").write_text("")
+        scope = checks.Scope()
+        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=time.monotonic() + 60, scope=scope)
+        assert [package.name for package in packages] == ["demo"] and scope.pruned == ["skip/ (COLCON_IGNORE)"]
+        assert not [note for note in skipped if note.startswith("time limit reached")]
+
+
+class TestLinksInsideAPackage:
+    @pytest.mark.parametrize("alias", ["bringup", "zlaunch"])
+    def test_a_link_to_a_directory_of_the_package_does_not_take_its_place(self, tmp_path, alias):
+        package = make_package(tmp_path / "src", installed=(), files={"launch/x.launch.py": LAUNCH})
+        (package / alias).symlink_to("launch")
+        issues, skipped, (loaded,) = checks.check_workspace(tmp_path)
+        assert package / "launch" / "x.launch.py" in loaded.files
+        assert not [path for path in loaded.files if alias in path.parts]
+        assert any(issue["check"] == "install-rules" and "launch/" in issue["message"] for issue in issues)
+
+    @pytest.mark.parametrize("target", ["../..", "../other", "..", "."])
+    def test_a_link_to_this_or_another_package_is_not_followed(self, tmp_path, target):
+        package = make_package(tmp_path / "src", installed=())
+        make_package(tmp_path / "src", name="other")
+        (package / "lnk").symlink_to(target)
+        scope = checks.Scope()
+        issues, skipped, packages = checks.check_workspace(tmp_path, scope=scope)
+        demo, = [item for item in packages if item.name == "demo"]
+        assert not [path for path in demo.files if "lnk" in path.parts]
+        assert any(line.startswith("src/demo/lnk/ (a link to ") for line in scope.pruned)
+
+    def test_a_link_to_a_nested_directory_does_not_take_its_place(self, tmp_path):
+        package = make_package(tmp_path / "src", installed=(), files={"zz/inner/n.py": "x = 1\n"})
+        (package / "alias").symlink_to("zz/inner")
+        (loaded,) = checks.check_workspace(tmp_path)[2]
+        assert package / "zz" / "inner" / "n.py" in loaded.files
+        assert not [path for path in loaded.files if "alias" in path.parts]
+
+    def test_a_link_to_a_package_does_not_take_its_place(self, tmp_path):
+        make_package(tmp_path / "src")
+        (tmp_path / "src" / "alias").symlink_to("demo")
+        assert [checks._shown(package, package.root) for package in checks.find_packages(tmp_path)] == ["src/demo"]
+
+    def test_a_linked_directory_inside_the_workspace_is_listed(self, tmp_path):
+        shared = tmp_path / "shared" / "launch"
+        shared.mkdir(parents=True)
+        (shared / "a.launch.py").write_text(BROKEN_LAUNCH)
+        package = make_package(tmp_path / "src", installed=("launch",))
+        (package / "launch").symlink_to(Path("..") / ".." / "shared" / "launch")
+        issues, skipped, (loaded,) = checks.check_workspace(tmp_path)
+        assert package / "launch" / "a.launch.py" in loaded.files
+        assert ("src/demo/launch/a.launch.py", "launch-executable") in errors(issues)
+
+    def test_a_linked_directory_outside_the_workspace_is_named_not_listed(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "a.launch.py").write_text(BROKEN_LAUNCH)
+        package = make_package(tmp_path / "ws" / "src", installed=("launch",))
+        (package / "launch").symlink_to(outside)
+        scope = checks.Scope()
+        issues, _skipped, (loaded,) = checks.check_workspace(tmp_path / "ws", scope=scope)
+        assert not any(path.name == "a.launch.py" for path in loaded.files) and errors(issues) == []
+        assert scope.pruned == [f"src/demo/launch/ (a link to {os.path.realpath(outside)}, outside the "
+                                "workspace: not followed)"]
+
+    def test_a_loop_of_links_inside_a_package_ends(self, tmp_path):
+        package = make_package(tmp_path / "src")
+        (package / "demo" / "again").symlink_to(package)
+        (package / "self").symlink_to(".")
+        loaded, = checks.find_packages(tmp_path)
+        names = [path.relative_to(package).as_posix() for path in loaded.files]
+        assert len(names) == len(set(names)) and "demo/driver.py" in names
+
+
+class TestDeadlineInsideAPackage:
+    def test_the_files_of_one_package_are_checked_until_the_deadline(self, tmp_path, monkeypatch):
+        make_package(tmp_path / "src", files={f"demo/m_{number:02d}.py": "import go2_msgs\n" for number in range(20)})
+        calls = []
+        original = checks.check_python
+
+        def python(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 3:
+                monkeypatch.setattr(checks, "_expired", lambda deadline: deadline is not None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(checks, "check_python", python)
+        _issues, skipped, _packages = checks.check_workspace(tmp_path, deadline=time.monotonic() + 60)
+        assert len(calls) == 3
+        assert "time limit reached: 0 of 1 packages were checked" in skipped
+
+    def test_no_file_is_parsed_past_the_deadline(self, tmp_path):
+        path = tmp_path / "m.py"
+        path.write_text("x = 1\n")
+        assert checks._source_tree(path)[1] is not None
+        previous, checks._DEADLINE = checks._DEADLINE, time.monotonic() - 1
+        try:
+            assert checks._source_tree(path) == (None, None)
+        finally:
+            checks._DEADLINE = previous
+
+    def test_name_comparison_cut_short_reports_nothing_and_says_so(self, tmp_path):
+        make_package(tmp_path, files={"demo/driver.py": NODE.replace("'command'", "'statuss'")})
+        packages = checks.find_packages(tmp_path)
+        assert [issue["check"] for issue in checks.check_names(packages)] == ["name-mismatch"]
+        skipped = []
+        assert checks.check_names(packages, time.monotonic() - 1, skipped) == []
+        assert skipped == ["time limit reached: endpoint names were only partly compared, and none is reported"]
+
+    def test_late_joiners_on_many_topics_are_found_in_linear_time(self, tmp_path):
+        lines = ["from rclpy.qos import QoSProfile, DurabilityPolicy", "from std_msgs.msg import String",
+                 "LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)", "def setup(node):"]
+        for number in range(3000):
+            lines.append(f"    node.create_publisher(String, '/t{number}', LATCHED)")
+            lines.append(f"    node.create_subscription(String, '/t{number}', cb, 10)")
+        make_package(tmp_path, files={"demo/crowd.py": "\n".join(lines) + "\n"})
+        packages = checks.find_packages(tmp_path)
+        start = time.monotonic()
+        issues, skipped = checks.check_qos(tmp_path, packages, deadline=time.monotonic() + 60)
+        assert time.monotonic() - start < 5 and skipped == []
+        assert sum(issue["check"] == "qos-late-joiner" for issue in issues) == 3000
+
+
+class TestSizeLimitInEveryCheck:
+    def test_the_qos_comparison_does_not_read_a_file_over_the_limit(self, tmp_path, monkeypatch):
+        talker = NODE.replace("self.sub = self.create_subscription(String, 'command', self.on_command, 10)",
+                              "self.sub = None")
+        make_package(tmp_path, files={"demo/driver.py": talker + "# " + "x" * 3000 + "\n"})
+        packages = checks.find_packages(tmp_path)
+        monkeypatch.setattr(checks, "MAX_FILE_BYTES", 2048)
+        scope = checks.Scope()
+        previous, checks._SCOPE = checks._SCOPE, scope
+        try:
+            import qos_audit
+            read = []
+            original = qos_audit.PythonExtractor
+            monkeypatch.setattr(qos_audit, "PythonExtractor", lambda name, text: read.append(name) or
+                                original(name, text))
+            checks.check_qos(tmp_path, packages)
+        finally:
+            checks._SCOPE = previous
+        assert "demo/demo/driver.py" not in read
+        assert scope.unread == {str(tmp_path / "demo" / "demo" / "driver.py"): "larger than 2 KiB"}
+
+    def test_a_large_file_no_check_reads_leaves_the_result_whole(self, tmp_path):
+        # Description packages ship meshes and images over the limit: they are
+        # not read, so they do not make the result partial.
+        package = make_package(tmp_path / "src")
+        (package / "meshes").mkdir()
+        (package / "meshes" / "base.stl").write_bytes(b"\0" * (checks.MAX_FILE_BYTES + 1))
+        (package / "meshes" / "base.png").write_bytes(b"\0" * (checks.MAX_FILE_BYTES + 1))
+        scope = checks.Scope()
+        issues, skipped, packages = checks.check_workspace(tmp_path, scope=scope)
+        assert scope.unread == {} and not [note for note in skipped if "could not be read" in note]
+
+    def test_a_manifest_without_a_name_is_said(self, tmp_path):
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "package.xml").write_text("<package><name></name></package>")
+        assert checks.check_workspace(tmp_path)[1] == [
+            "1 file could not be read or parsed, so what it declares was not checked: "
+            "pkg/package.xml (package.xml without a name)"]
+
+
+class TestQosPlacesWhenTheWorkspaceIsAPackage:
+    def test_the_publisher_is_named_as_the_finding_names_its_file(self, tmp_path):
+        files = {
+            "demo/pub.py": "from rclpy.qos import QoSProfile, ReliabilityPolicy\nfrom std_msgs.msg import String\n"
+                           "def a(node):\n    node.create_publisher(String, '/t', "
+                           "QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))\n",
+            "demo/sub.py": "from rclpy.qos import QoSProfile, ReliabilityPolicy\nfrom std_msgs.msg import String\n"
+                           "def b(node):\n    node.create_subscription(String, '/t', cb, "
+                           "QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))\n"}
+        package = make_package(tmp_path, files=files)
+        for root, prefix in ((tmp_path, "demo/"), (package, "demo/")):
+            issue, = [issue for issue in checks.check_workspace(root)[0] if issue["check"] == "qos-incompatible"]
+            assert issue["file"] == prefix + "demo/sub.py"
+            assert f"The publisher at {prefix}demo/pub.py:4 " in issue["message"]

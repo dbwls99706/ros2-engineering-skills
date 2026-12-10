@@ -477,3 +477,64 @@ class TestOrderUnderTheTimeLimit:
         assert 'src/demo' in [state['path'] for state in report['package_state']]
         note, = [note for note in report['checks_skipped'] if note.startswith('more than 2 packages')]
         assert 'at least' in note and 'the count stopped at the time limit' in note
+
+    def test_a_slow_package_listing_keeps_the_findings_and_state_of_the_sources(
+            self, workspace, monkeypatch, capsys):
+        slow_root = make_package(workspace / 'artifacts', files={f'd{number:02d}/x.yaml': '' for number in range(15)})
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 1.0)
+        scandir = os.scandir
+
+        def slow(path='.'):
+            if str(path).startswith(str(slow_root)) and str(path) != str(slow_root):
+                time.sleep(0.1)
+            return scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', slow)
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        start = time.monotonic()
+        hook.main()
+        assert time.monotonic() - start < 1.4
+        report = json.loads(capsys.readouterr().out)
+        assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
+            'src/demo/launch/demo.launch.py']
+        assert [state['path'] for state in report['package_state']] == ['src/demo']
+        assert ('time limit reached: the files of artifacts/demo were only partly listed, and the package was not '
+                'checked') in report['checks_skipped']
+
+    def test_a_package_listing_that_blocks_keeps_the_findings_and_state_of_the_sources(
+            self, workspace, monkeypatch, capsys):
+        # The archive's own listing waits longer than the whole time limit.
+        slow_root = make_package(workspace / 'artifacts')
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 0.4)
+        scandir, calls = os.scandir, []
+
+        def slow(path='.'):
+            if str(path) == str(slow_root):
+                calls.append(path)
+                if len(calls) == 2:
+                    time.sleep(0.8)
+            return scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', slow)
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        start = time.monotonic()
+        hook.main()
+        assert time.monotonic() - start < 0.7
+        report = json.loads(capsys.readouterr().out)
+        assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
+            'src/demo/launch/demo.launch.py']
+        assert [state['path'] for state in report['package_state']] == ['src/demo']
+        assert ('time limit reached: the files of artifacts/demo were only partly listed, and the package was not '
+                'checked') in report['checks_skipped']
+
+    def test_a_launch_file_over_the_size_limit_is_not_validated(self, tmp_path, monkeypatch):
+        package = make_package(tmp_path / 'src', installed=('launch',),
+                               files={'launch/big.launch.py': 'def generate_launch_description(:\n' + '#' * 4096})
+        workspace_checks = hook._modules()[0]
+        packages = workspace_checks.find_packages(tmp_path)
+        launch_validator = hook._modules()[1]
+        found, complete = hook._launch_issues(packages, workspace_checks, launch_validator)
+        assert complete and [issue['file'] for issue in found] == ['src/demo/launch/big.launch.py']
+        monkeypatch.setattr(workspace_checks, 'MAX_FILE_BYTES', 2048)
+        assert hook._launch_issues(packages, workspace_checks, launch_validator) == ([], True)
+        assert package.exists()

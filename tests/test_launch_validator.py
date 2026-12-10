@@ -1086,3 +1086,17 @@ class TestCandidateSelectionUsesTheSyntaxTree:
         result = validate_directory(str(tmp_path))
         assert result.files_checked == 1
         assert any("Syntax error" in i.message for i in result.issues)
+
+
+def test_many_nodes_of_one_name_are_compared_in_linear_time(tmp_path):
+    import time
+    from launch_validator import validate_file
+    nodes = "".join("        Node(package='p', executable='e', name='worker'),\n" for _ in range(5000))
+    path = tmp_path / "crowd.launch.py"
+    path.write_text("from launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n"
+                    "def generate_launch_description():\n    return LaunchDescription([\n" + nodes + "    ])\n")
+    start = time.monotonic()
+    issues = validate_file(str(path))
+    assert time.monotonic() - start < 3
+    duplicates = [issue for issue in issues if "Duplicate node name 'worker'" in issue.message]
+    assert len(duplicates) == 4999 and all("first defined at line 6" in issue.message for issue in duplicates)

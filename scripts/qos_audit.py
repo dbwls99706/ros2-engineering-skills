@@ -1468,13 +1468,17 @@ def _expired(deadline: Optional[float]) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
-def scan(root: Path, paths=None, deadline: Optional[float] = None) -> AuditReport:
+def scan(root: Path, paths=None, deadline: Optional[float] = None,
+         max_bytes: Optional[int] = None) -> AuditReport:
     """Endpoints declared under *root*, paired.
 
     *paths*, when given, are the files to read instead of walking *root*;
     they are still shown relative to it. *deadline* is a time.monotonic()
     value: past it, reading and pairing stop and the report is cut_short.
+    A file larger than *max_bytes* (MAX_FILE_BYTES when None) is not read,
+    and the report says so.
     """
+    limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
     report = AuditReport(str(root))
     base = root if root.is_dir() else root.parent
     for path in iter_files(root, report) if paths is None else paths:
@@ -1489,8 +1493,8 @@ def scan(root: Path, paths=None, deadline: Optional[float] = None) -> AuditRepor
         except ValueError:
             display = path.as_posix()
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                report.skipped.append({"file": display, "reason": f"larger than {MAX_FILE_BYTES} bytes"})
+            if path.stat().st_size > limit:
+                report.skipped.append({"file": display, "reason": f"larger than {limit} bytes"})
                 continue
             text = path.read_bytes().decode("utf-8")
         except OSError as exc:

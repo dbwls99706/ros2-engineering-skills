@@ -139,10 +139,10 @@ class TestCleanWorkspace:
         (package / "package.xml").write_text(manifest)
         issues, skipped, packages = checks.check_workspace(tmp_path)
         assert (issues, packages) == ([], [])
-        # A manifest that is there but does not parse is said, so the result is not taken as whole.
-        assert skipped == ([] if manifest != "<package" else [
-            "1 file could not be read or parsed, so what it declares was not checked: "
-            "demo/package.xml (XML that does not parse)"])
+        # A manifest that is there but cannot be used is said, so the result is not taken as whole.
+        reason = "XML that does not parse" if manifest == "<package" else "package.xml without a name"
+        assert skipped == ["1 file could not be read or parsed, so what it declares was not checked: "
+                           f"demo/package.xml ({reason})"]
 
     def test_build_output_and_hidden_directories_are_not_searched(self, tmp_path):
         for skipped in ("build", "install", "log", ".cache"):
@@ -980,16 +980,18 @@ class TestLimits:
     def test_deadline_reached_between_packages_is_reported(self, tmp_path, monkeypatch):
         for name in ("alpha", "beta"):
             make_package(tmp_path, name=name, installed=(), files={"launch/x.launch.py": LAUNCH})
-        calls = []
+        late = []
+        original = checks.check_dependencies
 
-        def expired(deadline):
-            calls.append(deadline)
-            return len(calls) > 4  # the search and the first package run, the rest does not
+        def dependencies(package):
+            late.append(package.name == "beta")  # the time runs out while beta is checked
+            return original(package)
 
-        monkeypatch.setattr(checks, "_expired", expired)
-        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=1.0)
+        monkeypatch.setattr(checks, "check_dependencies", dependencies)
+        monkeypatch.setattr(checks, "_expired", lambda deadline: deadline is not None and any(late))
+        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=time.monotonic() + 60)
         assert len(packages) == 2
-        assert {issue["file"].split("/")[0] for issue in issues} == {"alpha"}
+        assert {issue["file"].split("/")[0] for issue in issues} == {"alpha", "beta"}
         assert skipped == ["time limit reached: 1 of 2 packages were checked",
                            "time limit reached: QoS declarations were not compared"]
 
