@@ -64,6 +64,8 @@ HANDOVER_TESTS = (
     'so in your reply instead), and fix what they show. Each command starts in the workspace '
     'root and leaves the shell in the package directory:\n')
 HANDOVER_TEST_PACKAGES = 5
+# The room the `Skipped:` lines of one Stop may take, a part of one user message.
+NOTES_ROOM = 1600
 # Words that may stand in front of a command without being it, and pytest or
 # unittest options whose next word is a value, not a path to test.
 COMMAND_PREFIXES = ('sudo', 'time', 'nice', 'env', 'exec', 'command', 'timeout', 'stdbuf')
@@ -694,14 +696,36 @@ def workspace_handover(payload):
     if report is None:
         return None, 'skipped: workspace check could not run (' + why + ').'
     view = _state_view(state)
-    fresh = [str(item) for item in report['checks_skipped']
-             if _note_key(str(item)) not in view['skipped_shown']][:12]
+    unshown = [str(item) for item in report['checks_skipped'] if _note_key(str(item)) not in view['skipped_shown']]
+
+    def pick(room):
+        """(notes as shown, the notes they stand for) that fit in *room*.
+
+        Only the notes given are recorded: the rest come back at a later Stop,
+        as findings left out by a limit do. A first note too long for the room
+        alone is shortened, so that a partial check is still said.
+        """
+        texts, kept, used = [], [], 0
+        for note in unshown:
+            size = len('Skipped: ') + len(note) + 1
+            if len(texts) >= 12 or used + size > room:
+                cut = room - len('Skipped: ') - len(' ...') - 1
+                if not texts and cut >= 40:
+                    texts.append(note[:cut].rstrip() + ' ...')
+                    kept.append(note)
+                break
+            texts.append(note)
+            kept.append(note)
+            used += size
+        return texts, kept
+
+    fresh, fresh_kept = pick(NOTES_ROOM)
     partial = report_is_partial(report)
     if not report.get('packages'):
         if not (partial and fresh):
             return None, ''
         if path is not None:
-            _remember(path, state, view, (), (), (), fresh)
+            _remember(path, state, view, (), (), (), fresh_kept)
         return None, 'workspace check was partial and found no package. Skipped: ' + '; '.join(fresh)
     now = _package_states(report)
     changed = changed_packages(view, now)
@@ -719,20 +743,54 @@ def workspace_handover(payload):
     untested = untested_packages(payload, state, report, to_model)
     if not (to_model or to_user or untested or (partial and fresh)):
         return None, ''
-    notes = ['Skipped: ' + item for item in fresh]
-    notes_size = sum(len(note) + 1 for note in notes)
     tests = _tests_text(untested, now)
+    named = untested[:HANDOVER_TEST_PACKAGES]  # the packages the text names; the rest wait
+
+    def one_message(model_lines, user_lines, notes):
+        """The text of the one user message that holds everything."""
+        user_part = [USER_PREFACE + '\n'.join(user_lines)] if user_lines else []
+        return NOTICE_HEAD + '\n'.join(model_lines + ([tests] if tests else []) + user_part + notes)
+
+    def sized(to_user_only):
+        """(model lines, given, user lines, advised, notes, the notes they stand for).
+
+        In one user message, after the tests, or in a handover.
+        """
+        if to_user_only:
+            # Room is kept for the lines that say what was left out.
+            reserve = len(USER_PREFACE) + 2 * (len(OMITTED) + 1) + 40 if (to_model or to_user) else 0
+            texts, kept = pick(min(NOTES_ROOM, MAX_FEEDBACK - len(NOTICE_HEAD) - len(tests) - 2 - reserve))
+        else:
+            texts, kept = list(fresh), list(fresh_kept)
+        notes = ['Skipped: ' + item for item in texts]
+        notes_size = sum(len(note) + 1 for note in notes)
+        if to_user_only:
+            room = (MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(tests) - notes_size
+                    - 2 * len(OMITTED) - 40)
+        else:
+            room = HANDOVER_FEEDBACK - notes_size - len(OMITTED) - 2
+        model_lines, given = _finding_lines(_grouped(to_model), view['baseline'], HANDOVER_FINDINGS, max(room, 0))
+        if to_user_only:
+            room -= sum(len(line) + 1 for line in model_lines)
+        else:
+            room = MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(OMITTED) - 40 - (
+                0 if model_lines else notes_size)
+        user_lines, advised = _finding_lines(_grouped(to_user), None, HANDOVER_FINDINGS, max(room, 0))
+        while to_user_only and notes and len(one_message(model_lines, user_lines, notes)) > MAX_FEEDBACK:
+            notes.pop()  # given whole or not at all: it comes back at a later Stop
+            kept.pop()
+        return model_lines, given, user_lines, advised, notes, kept
+
     advise = workspace_mode() == 'advise' or path is None
-    room = (MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(tests) - notes_size - 2 * len(OMITTED) - 40
-            if advise else HANDOVER_FEEDBACK - notes_size - len(OMITTED) - 2)
-    model_lines, given = _finding_lines(_grouped(to_model), view['baseline'], HANDOVER_FINDINGS, room)
-    if advise:
-        room -= sum(len(line) + 1 for line in model_lines)
-    else:
-        room = MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(OMITTED) - 40 - (
-            0 if model_lines else notes_size)
-    user_lines, advised = _finding_lines(_grouped(to_user), None, HANDOVER_FINDINGS, max(room, 0))
-    remembered = path is not None and _remember(path, state, view, given, advised, untested, fresh)
+    model_lines, given, user_lines, advised, notes, kept = sized(advise)
+    if not advise and not (given or tests):
+        # Nothing continues the turn: everything goes to the user, in one message.
+        model_lines, given, user_lines, advised, notes, kept = sized(True)
+    remembered = path is not None and _remember(path, state, view, given, advised, named, kept)
+    if not advise and not remembered:
+        # Nothing could be stored, so the turn is not continued: everything
+        # goes to the user, sized for one message.
+        model_lines, given, user_lines, advised, notes, kept = sized(True)
     user_part = [USER_PREFACE + '\n'.join(user_lines)] if user_lines else []
     if not advise and remembered and (given or tests):
         reason = [HANDOVER_PREFACE + '\n'.join(model_lines + notes)] if model_lines else []
@@ -743,8 +801,7 @@ def workspace_handover(payload):
         return output, ''
     # "advise" was chosen, or nothing can be remembered (the turn would come
     # back with the same findings): everything goes to the user, the turn ends.
-    body = model_lines + ([tests] if tests else []) + user_part + notes
-    return notice(NOTICE_HEAD + '\n'.join(body)), ''
+    return notice(one_message(model_lines, user_lines, notes)), ''
 
 
 def _remember(path, state, view, given, advised, untested, notes):

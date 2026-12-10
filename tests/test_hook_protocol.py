@@ -1031,6 +1031,10 @@ def test_only_a_few_packages_are_named(state):
     (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(packages=8, package_state=many('b')))
     assert output['reason'].count('python3 -m pytest') == 5
     assert 'and 3 more packages with tests' in output['reason']
+    # The three that were not named are named at the next Stop, not taken as named.
+    assert stored()['tests_shown'] == ['src/p%d' % n for n in range(5)]
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(packages=8, package_state=many('c')))
+    assert [n for n in range(8) if 'p%d: `cd src/p%d' % (n, n) in output['reason']] == [5, 6, 7]
 
 
 @pytest.mark.parametrize('path,tests,expected', [
@@ -1248,3 +1252,96 @@ def test_a_finding_belongs_to_the_package_with_the_longest_path(file, paths, exp
 ])
 def test_what_makes_a_report_partial(report, partial):
     assert hook.report_is_partial(report) is partial
+
+
+def test_notes_that_do_not_fit_wait_for_a_later_stop(state):
+    notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
+             + 'z' * 300 + '.py (not valid UTF-8)' for n in range(14)]
+    state('SessionStart', start_payload(), workspace([SECOND]))  # already there: shown to the user
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([SECOND], checks_skipped=notes),
+                                              completed())
+    first = output['systemMessage']
+    given = [note for note in notes if note in first]
+    assert 0 < len(given) < len(notes) and len(first) <= len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    assert all(('Skipped: ' + note) in first for note in given)  # whole lines only
+    assert len(stored()['skipped_shown']) == len(given)
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([SECOND], checks_skipped=notes),
+                                              completed())
+    assert notes[len(given)] in output['systemMessage'] and notes[0] not in output['systemMessage']
+
+
+def test_a_note_too_long_for_the_room_is_shortened_and_the_next_comes_later(state):
+    long = ('5 files could not be read or parsed, so what they declare was not checked: '
+            + ', '.join('src/demo/demo/' + 'v' * 300 + '%d.py (not valid UTF-8)' % n for n in range(5)))
+    short = 'time limit reached: 1 of 2 packages were checked'
+    assert len(long) > hook.NOTES_ROOM
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([], checks_skipped=[long, short]),
+                                              completed())
+    first = output['systemMessage']
+    assert 'Skipped: ' + long[:100] in first and long not in first and first.endswith(' ...')
+    assert len(stored()['skipped_shown']) == 1
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([], checks_skipped=[long, short]),
+                                              completed())
+    assert output['systemMessage'].endswith('Skipped: ' + short) and long[:100] not in output['systemMessage']
+
+
+def test_advice_holds_the_notes_after_long_tests_whole(state, monkeypatch):
+    monkeypatch.setenv('ROS2_SKILL_WORKSPACE', 'advise')
+    monkeypatch.setattr(hook, '_tests_text', lambda untested, now: hook.HANDOVER_TESTS + 'x' * 2500)
+    monkeypatch.setattr(hook, 'untested_packages', lambda *args: [('src/demo', 'demo', 'test')])
+    notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
+             + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([], checks_skipped=notes),
+                                              completed())
+    message = output['systemMessage']
+    assert len(message) < len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    given = [note for note in notes if note in message]
+    assert 0 < len(given) < len(notes) and len(stored()['skipped_shown']) == len(given)
+    assert all(('Skipped: ' + note) in message for note in given)
+
+
+@pytest.mark.parametrize('tests', [0, 2000, 2600, 3000])
+def test_one_message_holds_its_notes_whole_beside_findings_and_tests(state, monkeypatch, tests):
+    monkeypatch.setenv('ROS2_SKILL_WORKSPACE', 'advise')
+    if tests:
+        monkeypatch.setattr(hook, '_tests_text', lambda untested, now: hook.HANDOVER_TESTS + 'x' * tests)
+        monkeypatch.setattr(hook, 'untested_packages', lambda *args: [('src/demo', 'demo', 'test')])
+    notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
+             + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
+    many = [dict(ISSUE, message='finding %03d ' % number + 'x' * 250) for number in range(24)]
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many, checks_skipped=notes),
+                                              completed())
+    message = output['systemMessage']
+    assert len(message) < len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    given = [note for note in notes if ('Skipped: ' + note) in message]
+    shortened = [note for note in notes if ('Skipped: ' + note[:85]) in message and note not in given]
+    assert len(shortened) <= 1 and not (given and shortened)  # only a lone first note is shortened
+    assert len(stored()['skipped_shown']) == len(given + shortened) > 0
+
+
+def test_a_finding_too_long_for_the_handover_leaves_the_notes_whole(state, monkeypatch):
+    monkeypatch.setattr(hook, 'HANDOVER_FEEDBACK', 400)
+    notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
+             + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
+    state('SessionStart', start_payload(), workspace([]))
+    long = dict(ISSUE, message='x' * 3000)
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([long], checks_skipped=notes),
+                                              completed())
+    message = output['systemMessage']
+    assert 'decision' not in output and len(message) < len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    given = [note for note in notes if ('Skipped: ' + note) in message]
+    assert given and len(stored()['skipped_shown']) == len(given)
+
+
+def test_an_unwritable_cache_sizes_the_list_for_one_message(state, monkeypatch):
+    monkeypatch.setattr(hook, '_write_workspace_state', lambda path, record: False)
+    many = [dict(ISSUE, message='finding %03d ' % number + 'x' * 250) for number in range(24)]
+    note = 'time limit reached: 1 of 2 packages were checked'
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many, checks_skipped=[note]),
+                                              completed())
+    message = output['systemMessage']
+    assert 'decision' not in output and len(message) <= len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    assert hook.OMITTED in message and message.endswith('Skipped: ' + note)
