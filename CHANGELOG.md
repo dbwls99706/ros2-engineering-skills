@@ -2,6 +2,174 @@
 
 All notable changes are documented here.
 
+## 1.11.0 - 2026-12-10
+
+Source bundle version 1.11.0. A field report on 1.10.0 from a workspace that
+kept hundreds of archived copies of its packages beside `src/` showed the
+workspace check reporting nothing about the sources, flagging optional imports
+as missing dependencies, and holding a session to findings it had not caused.
+The search now follows colcon, findings are told apart by their place in the
+workspace, and only what a session can be held to continues its turn. The
+hook-report contract moves to 1.8.0 because the three reports add
+`bundle_version` and the workspace report names files from the workspace root;
+`workspace_checks.py` is 0.2.0 (`--exclude`, `--full`). Not run for this
+release: the Docker ROS jobs locally (CI runs them), the preregistered model
+benchmark, and the hooks in a real client session; the adapter was run end to
+end as the client runs it.
+
+What the workspace check searches (`scripts/workspace_checks.py`,
+`scripts/skill_workspace_hook.py`):
+
+- The search stopped at 200 packages in name order and did not read colcon's
+  ignore markers, so a directory such as `artifacts/` that sorts before `src/`
+  could fill the limit: the sources were never checked, and the report said
+  only that the limit was reached. A directory with `COLCON_IGNORE`,
+  `AMENT_IGNORE` or `CATKIN_IGNORE` is now skipped, at the top as well, and
+  `src/` is searched first.
+- When the package limit is reached, the packages found are checked first,
+  their launch files validated and their fingerprints taken. Only the time
+  left after all of that is spent counting, per top-level directory, the
+  `package.xml` files the search did not reach; the note names them as files
+  counted, not read, and says "at least" when the count was cut short. The
+  search may use half of the 8-second budget, so on a slow disk the packages
+  found are still checked.
+- The limit of 300 files per package was checked when a directory was
+  entered, so one directory with more files than the whole limit was read in
+  full and the package was not marked as cut short. The limit now counts
+  files: the 301st is not read, and the note says so.
+- The time limit was checked between packages only. The listing of one
+  package's directories, its files, the comparison of endpoint names across
+  the workspace, the search for late joiners among QoS endpoints and the
+  pairing within one crowded topic could each run past it, and past the 12
+  seconds the adapter allows, so that nothing was recorded. The search now
+  ends at its share of the time, even while one listing of a slow disk keeps
+  it waiting; a package whose files were only partly listed is not checked
+  (part of its files would hold it to files it has) and a `Skipped:` line
+  names it; no file is parsed after the deadline; a package cut short inside
+  is not counted as checked; the name comparison and the QoS comparison
+  report nothing when cut short and say so; late joiners are looked up, not
+  searched for.
+- The report was written only when every step had ended, the count of what
+  the package limit left out last of all, and that count looked at the time
+  only after each directory it read. One read that a slow disk kept waiting
+  past the adapter's 12 seconds cost the session the findings and the
+  fingerprints of `src/` that were already made. The count now ends at the
+  time limit with what it has counted ("at least"); and if any other step
+  (the checks, launch validation, fingerprints) is still waiting 2 seconds
+  after the limit, the report is written from what was finished, with a line
+  that says where the run was stopped.
+- The 512 KiB limit did not hold for every reader: the hook validated launch
+  files of any size (a file of 12 MB passed the adapter's 12 seconds), and the
+  QoS comparison read files up to 1 MiB, so a finding could come from a file
+  the report named as not read. Both now skip such a file; only files a
+  check reads are measured, so a large mesh or image leaves the result whole.
+  A `package.xml` without a name is named as not read instead of dropped in
+  silence.
+- `ROS2_SKILL_WORKSPACE_EXCLUDE` lists directories, relative to the workspace
+  and separated like `PATH`, that the hook does not search. Paths are matched
+  whole, not by name or pattern. Markers and the variable narrow this check
+  only: the check of the files a session changed is unchanged.
+  `SKILL_WORKSPACE`, the earlier workaround, also narrows that check and
+  turns off its ROS context filter, which the contract now says.
+- A symbolic link to a directory inside the workspace is followed once, as
+  colcon follows it, also inside a package (a linked `launch/` was not read,
+  and its edits did not change the package's fingerprint); a link that leads
+  outside the workspace is not followed. Inside a package, links are followed
+  after the package's own directories, so a directory keeps its own path, and
+  a link to the package, to a directory that holds it or to another package is
+  not followed. Where `src` is a link, the directory it leads to is still
+  searched first.
+- The QoS comparison read the whole directory tree again, hidden and ignored
+  directories included, and had no deadline, and the package fingerprints
+  searched the tree a second time without one: together they could pass the
+  12 seconds the adapter allows, and then nothing was recorded. Both now use
+  the packages the search found, and the QoS deadline covers reading and
+  pairing, within one topic as well: a topic with hundreds of publishers and
+  subscriptions was paired in full past the deadline. A comparison cut short
+  reports nothing and says so.
+- Two packages of one name are both checked, and a note names their
+  directories: colcon refuses such a workspace, and checks that find a package
+  or module by name are not decided for it.
+- A file that could not be read or parsed (larger than 512 KiB, unreadable,
+  not UTF-8, Python, XML or YAML that does not parse) or a directory that
+  could not be listed was dropped in silence; a note now names it, so what it
+  declares is not taken as checked.
+- By hand, `--exclude DIR` leaves a directory out and `--full` lifts the
+  limits on packages and on files per package; the 512 KiB limit, markers and
+  exclusions still apply. The text output lists every file not read
+  (`[UNREAD]`) and every directory left out (`[NOT SEARCHED]`); `--json` adds
+  `unread` and `not_searched`.
+- The `dependencies` check left out every file of a workspace that sat under a
+  directory named `test`; it now judges a path inside its package.
+
+Optional imports (`dependencies`):
+
+- An import inside `try` whose `except ImportError` gives a replacement, sets
+  a flag or leaves the function or loop is optional, and `package.xml` cannot
+  say "optional": it is no longer reported. An import under
+  `if TYPE_CHECKING:` is not one at run time.
+- Catching the error alone is not handling it. When the `except` only passes
+  or logs, later code may still use the module, and the finding is `info`
+  with its own wording: declare it, or give the branch a fallback.
+- A broad `except`, a branch that raises something else or exits, an import
+  in the handler, `else` or `finally`, and a `try` around a function, which
+  does not guard what the function imports when it runs, leave the import
+  required; a bare `raise` hands it to the `try` around.
+
+What reaches the model at Stop (`scripts/claude_hook.py`):
+
+- Findings named their file from the directory above the package, so a
+  finding in an archived copy had the same key as the one in `src/`: once one
+  was recorded, the other was hidden, the same line came twice, and tests were
+  asked for by directory name across copies. Findings now name their file
+  from the workspace root, a finding belongs to the package with the longest
+  matching path, a finding at several lines of one file is one line, and a
+  package whose name is not unique gets no `colcon test --packages-select`
+  hint.
+- A finding that was already there, in a package the session did not change
+  or whose change cannot be told, no longer continues the turn: the user sees
+  it once in `systemMessage`. If the session changes that package later, the
+  finding goes to the model then. Findings in a package the session changed,
+  and findings not reported at the start, continue the turn as before, and the
+  changed-file check is combined as before.
+- A start that stopped at a limit, ran out of time or could not read a file
+  was recorded as if it were whole: every existing finding beyond what it
+  listed was marked "not reported when this conversation started", and an
+  empty package state asked for the tests of every package. Such a start now
+  calls no finding new and no package made in the session. A package whose
+  files were all listed at the start and at Stop still counts as changed when
+  its fingerprint differs, so a session that edits its sources is held to
+  them even when an archive makes the start partial. A package with more files
+  than the limit has no fingerprint, and the fingerprints already taken are
+  kept when the time runs out.
+- A partial check with nothing to hand over, including one that ran out of
+  time before it found a package, said nothing. Its `Skipped:` lines are now
+  shown to the user, each once per session.
+- What a limit of the handover (24 findings, 7000 characters) cut off was
+  recorded as given and never came back. Only what was given is recorded now,
+  and the rest comes at the next Stop. The same holds for `Skipped:` lines
+  past the room of one message and for packages past the five whose tests are
+  named in one handover (since 1.9.0 the rest were never named). A note too
+  long for the room alone is shortened rather than held back with every note
+  after it. When the record cannot be written, or the findings are only
+  advised, the list and the notes are sized for the one user message they go
+  to, with the line that says what was left out.
+- In a workspace that is itself a package, a QoS finding named the publisher
+  without the package directory that its own file carries.
+- The record of a session that started on 1.10.0 or earlier is read once in
+  the new form. Its keys do not say which copy a finding came from, so none is
+  carried over: such a finding is shown to the user once more rather than
+  hidden.
+
+Versions:
+
+- The three hook reports add `bundle_version`, the release of the installed
+  copy that wrote them, read from `SKILL.md` without PyYAML (then
+  `.claude-plugin/plugin.json`, else `null`). `version` stays the contract
+  version, now 1.8.0, kept in the new `scripts/hook_contract.py`.
+- `docs/RELEASING.md` named two of the three hooks that report the contract
+  version.
+
 ## 1.10.0 - 2026-12-08
 
 Source bundle version 1.10.0. The rosbag2 QoS checker counted a topic as

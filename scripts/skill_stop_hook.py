@@ -809,6 +809,18 @@ def _validation_files(workspace):
     return launch_files, package_xmls, yaml_files
 
 
+def _report_versions():
+    """(contract version, bundle version) for the report; the bundle version is None when unread."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import hook_contract
+        return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
+    except ImportError:  # pragma: no cover - ships next to this file
+        return '1.8.0', None
+    finally:
+        sys.path.pop(0)
+
+
 def main():
     workspace = _resolve_workspace()
     all_issues = []
@@ -839,9 +851,11 @@ def main():
     if yaml_files and not _HAVE_YAML:
         checks_skipped.append('nav2_yaml: PyYAML is not installed')
 
+    contract, bundle = _report_versions()
     result = {
         'hook': 'ros2-engineering-skills:stop',
-        'version': '1.7.0',
+        'version': contract,
+        'bundle_version': bundle,
         'issues_count': len(all_issues),
         'issues': all_issues,
         'checks_skipped': checks_skipped,

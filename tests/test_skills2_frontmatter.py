@@ -149,7 +149,8 @@ class TestVersionConsistency:
             timeout=10,
         )
         assert result.stdout, result.stderr
-        return str(json.loads(result.stdout)['version'])
+        report = json.loads(result.stdout)
+        return str(report['version']), report['bundle_version']
 
     def test_all_bundle_release_surfaces_match(self):
         skill_version = str(_parse_frontmatter()['metadata']['version'])
@@ -184,8 +185,16 @@ class TestVersionConsistency:
                 extra_args=('--command', 'ros2 topic list')),
         }
         assert len(hook_versions) == 1
-        hook_version = next(iter(hook_versions))
+        hook_version, bundle_version = next(iter(hook_versions))
         assert re.fullmatch(r'\d+\.\d+\.\d+', hook_version)
+        # The contract version is the module's; the bundle version is the release in SKILL.md.
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            import hook_contract
+        finally:
+            sys.path.pop(0)
+        assert hook_version == hook_contract.CONTRACT_VERSION
+        assert bundle_version == str(_parse_frontmatter()['metadata']['version'])
 
 
 class TestSkillSizeBudget:

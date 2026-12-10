@@ -3,8 +3,11 @@
 
 This adapter never executes the command being inspected, never grants a tool
 permission. At SessionStart it records what the workspace check reports and
-says nothing. At Stop it hands the findings of that check to the model once
-per session, which continues the turn once; a repeated Stop never does. With
+says nothing. At Stop it hands the model, once per session, the findings the
+session can be held to (in a package it changed, or not there at the start),
+which continues the turn once; a repeated Stop never does. A finding that was
+already there, in a package the session did not change, is shown to the user
+once instead. With
 ROS2_SKILL_ACTUATION=ask it may request the user's confirmation for a command
 that can move hardware; it never answers "allow". The legacy CLIs keep their
 JSON contracts.
@@ -45,6 +48,14 @@ HANDOVER_PREFACE = (
     'verify: fix those. A request for one specific change does not: leave the other files '
     'alone and list the findings in your reply. Then finish.\n')
 HANDOVER_NEW = ' (not reported when this conversation started)'
+# Findings that were already there, in packages the session did not change, go
+# to the user instead of the model.
+USER_PREFACE = ('Findings that were already reported in packages this session did not change, or whose '
+                'change could not be told. They are shown once, not handed to the model:\n')
+# The keys of a stored record name files relative to the workspace (since 1.11.0).
+KEY_VERSION = 2
+NOTICE_HEAD = 'workspace check, static and not a review.\n'
+OMITTED = 'Additional findings omitted; run scripts/workspace_checks.py for all of them.'
 # Tests are named, never run by the hook: running them is the model's step, under the client's
 # permission rules and the actuation check, and a test bench may be wired to hardware.
 HANDOVER_TESTS = (
@@ -53,6 +64,8 @@ HANDOVER_TESTS = (
     'so in your reply instead), and fix what they show. Each command starts in the workspace '
     'root and leaves the shell in the package directory:\n')
 HANDOVER_TEST_PACKAGES = 5
+# The room the `Skipped:` lines of one Stop may take, a part of one user message.
+NOTES_ROOM = 1600
 # Words that may stand in front of a command without being it, and pytest or
 # unittest options whose next word is a value, not a path to test.
 COMMAND_PREFIXES = ('sudo', 'time', 'nice', 'env', 'exec', 'command', 'timeout', 'stdbuf')
@@ -399,6 +412,37 @@ def _colcon_selects(args, name):
     return any(name in groups[option] for option in selectors) if selectors else True
 
 
+def package_of(file, paths):
+    """The package path in *paths* that holds *file*: the longest that is a prefix of it, else None.
+
+    A path of '.' is a workspace that is itself one package: it holds every file.
+    """
+    if not isinstance(file, str):
+        return None
+    found = None
+    for path in paths:
+        if (path == '.' or file == path or file.startswith(path + '/')) and (
+                found is None or found == '.' or len(path) > len(found)):
+            found = path
+    return found
+
+
+def changed_packages(view, now):
+    """Paths of the packages this session changed, as far as that can be told.
+
+    A package counts when its files were all listed at the start and now and
+    the fingerprints differ. A package that was not there at the start counts
+    only when the start was recorded whole: otherwise it may merely not have
+    been reached then.
+    """
+    before = view['packages']
+    if before is None:
+        return set()
+    return {path for path, (_name, fingerprint, _tests) in now.items()
+            if (path in before and before[path] != fingerprint)
+            or (path not in before and view['complete'])}
+
+
 def untested_packages(payload, state, report, pending=()):
     """[(path, name, tests)] for packages with tests that this session changed and has not tested.
 
@@ -410,20 +454,22 @@ def untested_packages(payload, state, report, pending=()):
     Without the record made when the conversation started there is nothing to
     compare with, and nothing is claimed.
     """
-    before = state.get('packages')
-    if not isinstance(before, dict):
+    view = _state_view(state)
+    if view['packages'] is None:
         return []
     runs = _log_lines(_session_log(payload, '.tests'))
     root = state.get('root')
-    told = state.get('tests_shown') if isinstance(state.get('tests_shown'), list) else []
-    touched = {str(issue.get('file', '')).split('/')[0] for issue in pending}
+    told = view['tests_shown']
+    now = _package_states(report)
+    changed_now = changed_packages(view, now)
+    touched = {package_of(issue.get('file'), now) for issue in pending}
     changed, fixing = [], []
-    for path, (name, fingerprint, tests) in sorted(_package_states(report).items()):
+    for path, (name, _fingerprint, tests) in sorted(now.items()):
         if not tests or path in told or any(_covers(run, root, path, name, tests) for run in runs):
             continue
-        if before.get(path) != fingerprint:
+        if path in changed_now:
             changed.append((path, name, tests))
-        elif path.split('/')[-1] in touched:
+        elif path in touched:
             fixing.append((path, name, tests))
     return changed + fixing
 
@@ -494,68 +540,279 @@ def workspace_report(payload, root=None):
     return report, ''
 
 
+def _contract():
+    """hook_contract from this directory, or None when it cannot be loaded."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import hook_contract
+    except ImportError:  # pragma: no cover - ships next to this file
+        return None
+    finally:
+        sys.path.pop(0)
+    return hook_contract
+
+
+def report_is_partial(report):
+    """True when the workspace report says it does not cover the whole workspace.
+
+    A note in checks_skipped says so (a time limit, a package or file limit,
+    a file that could not be read, findings left out), and so does a report
+    with packages and no package state.
+    """
+    contract = _contract()
+    notes = report.get('checks_skipped', [])
+    partial = contract.is_partial(notes) if contract else bool(notes)
+    return partial or (bool(report.get('packages')) and not _package_states(report))
+
+
+def _keys(state, name):
+    value = state.get(name)
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _note_key(note):
+    return hashlib.sha256(note.encode('utf-8')).hexdigest()[:24]
+
+
+def _state_view(state):
+    """What a stored record can be trusted for.
+
+    Only SessionStart writes `packages`, so a record without it was made at a
+    Stop with no start recorded: nothing can be told apart then. A record
+    without key_version comes from 1.10.0 or earlier, where a finding named its
+    file from the package directory, so a key did not say which copy of a
+    package it came from: its keys are not carried over (a finding is shown
+    once more rather than hidden) and its start is not taken as whole. Its
+    package fingerprints still compare.
+    """
+    current = state.get('key_version') == KEY_VERSION
+    packages = state.get('packages')
+    packages = ({path: value for path, value in packages.items() if isinstance(value, str)}
+                if isinstance(packages, dict) else None)
+    complete = (current and packages is not None and state.get('baseline_complete') is True
+                and isinstance(state.get('baseline'), list))
+    return {
+        'current': current,
+        'recorded': packages is not None,
+        'complete': complete,
+        'baseline': set(_keys(state, 'baseline')) if complete else None,
+        'packages': packages,
+        'shown': set(_keys(state, 'shown')) if current else set(),
+        'advised': set(_keys(state, 'advised')) if current else set(),
+        'skipped_shown': set(_keys(state, 'skipped_shown')),
+        'tests_shown': _keys(state, 'tests_shown'),
+    }
+
+
 def remember_workspace(payload):
-    """SessionStart: note what is already reported. Nothing is said to the model."""
+    """SessionStart: note what is already reported. Nothing is said to the model.
+
+    The record says whether the start was seen whole. If it was not (a limit,
+    a file that could not be read), the findings that were not listed then
+    cannot later be told from findings the session made, so none is called
+    new; the packages whose files were all listed are still recorded, so that
+    a change to them can be told.
+    """
     root = workspace_root(payload, {})
     report, why = workspace_report(payload, root)
     if report is None:
         return notice('skipped: workspace check could not run (' + why + ').')
     path, _state = _read_workspace_state(payload)
-    if path is not None and report.get('packages'):
+    partial = report_is_partial(report)
+    if path is not None and (report.get('packages') or partial):
         _write_workspace_state(path, {
-            'baseline': [_finding_key(issue) for issue in report['issues']],
+            'key_version': KEY_VERSION,
+            'baseline': sorted({_finding_key(issue) for issue in report['issues']}),
+            'baseline_complete': not partial,
             'packages': {key: value[1] for key, value in _package_states(report).items()},
-            'root': root, 'shown': []})
+            'root': root, 'shown': [], 'advised': []})
     return {}
 
 
+def _grouped(issues):
+    """[(key, [issue, ...])] in report order; one entry per finding key."""
+    groups = {}
+    for issue in issues:
+        groups.setdefault(_finding_key(issue), []).append(issue)
+    return list(groups.items())
+
+
+def _finding_lines(groups, baseline, limit, size):
+    """(lines, keys given, number left out) within *limit* findings and *size* characters.
+
+    Only what fits counts as given: a finding cut off by a limit is not
+    recorded as shown, so it comes back at a later Stop. A finding reported in
+    several places of one file is one line.
+    """
+    lines, given, used = [], [], 0
+    for key, issues in groups:
+        first = issues[0]
+        line = '[{severity}] {file}:{line}: {message}'.format(
+            severity=first.get('severity', 'warning'), file=first.get('file', '<input>'),
+            line=first.get('line', 0), message=first.get('message', 'Unspecified finding'))
+        if len(issues) > 1:
+            places = sorted({str(issue.get('line', 0)) for issue in issues}, key=lambda text: (len(text), text))
+            line += ' ({count} places: lines {lines})'.format(count=len(issues), lines=', '.join(places))
+        if baseline is not None and key not in baseline:
+            line += HANDOVER_NEW
+        if len(given) >= limit or used + len(line) + 1 > size:
+            break
+        lines.append(line)
+        given.append(key)
+        used += len(line) + 1
+    if len(given) < len(groups):
+        lines.append(OMITTED)
+    return lines, given
+
+
+def _tests_text(untested, now):
+    if not untested:
+        return ''
+    names = [name for name, _fingerprint, _tests in now.values()]
+    named = []
+    for package_path, name, tests_dir in untested[:HANDOVER_TEST_PACKAGES]:
+        item = '{name}: `{command}`'.format(name=name, command=pytest_command(package_path, tests_dir))
+        if names.count(name) == 1:  # colcon selects by name: not for one of two copies
+            item += ' (in a built workspace: `colcon test --packages-select {name}`)'.format(name=name)
+        named.append(item)
+    if len(untested) > HANDOVER_TEST_PACKAGES:
+        named.append('and %d more packages with tests' % (len(untested) - HANDOVER_TEST_PACKAGES))
+    return HANDOVER_TESTS + '\n'.join(named)
+
+
 def workspace_handover(payload):
-    """Stop: (output, note). Output is the hook result when this Stop is used up by the check."""
+    """Stop: (output, note). Output is the hook result when this Stop is used up by the check.
+
+    Only what this session can be held to continues the turn: findings in a
+    package it changed, findings that were not there when it started (when the
+    start was seen whole) and the tests of the packages it changed. A finding
+    that was already there, in a package it did not change or whose change
+    cannot be told, is shown to the user once instead. Without a record of the
+    start nothing can be told apart, and every finding is handed over once. A
+    partial check is always said, once.
+    """
     path, state = _read_workspace_state(payload)
     report, why = workspace_report(payload, workspace_root(payload, state))
     if report is None:
         return None, 'skipped: workspace check could not run (' + why + ').'
+    view = _state_view(state)
+    unshown = [str(item) for item in report['checks_skipped'] if _note_key(str(item)) not in view['skipped_shown']]
+
+    def pick(room):
+        """(notes as shown, the notes they stand for) that fit in *room*.
+
+        Only the notes given are recorded: the rest come back at a later Stop,
+        as findings left out by a limit do. A first note too long for the room
+        alone is shortened, so that a partial check is still said.
+        """
+        texts, kept, used = [], [], 0
+        for note in unshown:
+            size = len('Skipped: ') + len(note) + 1
+            if len(texts) >= 12 or used + size > room:
+                cut = room - len('Skipped: ') - len(' ...') - 1
+                if not texts and cut >= 40:
+                    texts.append(note[:cut].rstrip() + ' ...')
+                    kept.append(note)
+                break
+            texts.append(note)
+            kept.append(note)
+            used += size
+        return texts, kept
+
+    fresh, fresh_kept = pick(NOTES_ROOM)
+    partial = report_is_partial(report)
     if not report.get('packages'):
+        if not (partial and fresh):
+            return None, ''
+        if path is not None:
+            _remember(path, state, view, (), (), (), fresh_kept)
+        return None, 'workspace check was partial and found no package. Skipped: ' + '; '.join(fresh)
+    now = _package_states(report)
+    changed = changed_packages(view, now)
+
+    def held(issue):
+        if not view['recorded']:
+            return True
+        if view['baseline'] is not None and _finding_key(issue) not in view['baseline']:
+            return True
+        return package_of(issue.get('file'), now) in changed
+
+    pending = [issue for issue in report['issues'] if _finding_key(issue) not in view['shown']]
+    to_model = [issue for issue in pending if held(issue)]
+    to_user = [issue for issue in pending if not held(issue) and _finding_key(issue) not in view['advised']]
+    untested = untested_packages(payload, state, report, to_model)
+    if not (to_model or to_user or untested or (partial and fresh)):
         return None, ''
-    shown = state.get('shown') if isinstance(state.get('shown'), list) else []
-    baseline = state.get('baseline') if isinstance(state.get('baseline'), list) else None
-    pending = [issue for issue in report['issues'] if _finding_key(issue) not in shown]
-    skipped = [str(item) for item in report['checks_skipped']]
-    untested = untested_packages(payload, state, report, pending)
-    if not pending and not untested:
-        return None, ''
-    lines = []
-    for issue in pending[:HANDOVER_FINDINGS]:
-        line = '[{severity}] {file}:{line}: {message}'.format(
-            severity=issue.get('severity', 'warning'), file=issue.get('file', '<input>'),
-            line=issue.get('line', 0), message=issue.get('message', 'Unspecified finding'))
-        if baseline is not None and _finding_key(issue) not in baseline:
-            line += HANDOVER_NEW
-        lines.append(line)
-    lines.extend('Skipped: ' + item for item in skipped[:12])
-    if len(pending) > HANDOVER_FINDINGS:
-        lines.append('Additional findings omitted; run scripts/workspace_checks.py for all of them.')
-    text = '\n'.join(lines)[:HANDOVER_FEEDBACK]
-    tests = ''
-    if untested:
-        named = ['{name}: `{command}` (in a built workspace: `colcon test --packages-select {name}`)'.format(
-                     name=name, command=pytest_command(package_path, tests_dir))
-                 for package_path, name, tests_dir in untested[:HANDOVER_TEST_PACKAGES]]
-        if len(untested) > HANDOVER_TEST_PACKAGES:
-            named.append('and %d more packages with tests' % (len(untested) - HANDOVER_TEST_PACKAGES))
-        tests = HANDOVER_TESTS + '\n'.join(named)
-    # Without a stored record the same list would come back at every turn end.
-    told = state.get('tests_shown') if isinstance(state.get('tests_shown'), list) else []
-    remembered = path is not None and _write_workspace_state(path, dict(
-        state, shown=shown + [_finding_key(issue) for issue in pending],
-        tests_shown=told + [item[0] for item in untested]))
-    parts = ([HANDOVER_PREFACE + text] if pending else []) + ([tests] if tests else [])
-    if workspace_mode() == 'handover' and remembered:
-        return {'decision': 'block', 'reason': '\n'.join(parts)}, ''
-    # The user chose "advise", or the record cannot be kept: the findings go
-    # to the user and the turn ends.
-    return notice('workspace check, static and not a review.\n'
-                  + '\n'.join(([text] if pending else []) + ([tests] if tests else []))), ''
+    tests = _tests_text(untested, now)
+    named = untested[:HANDOVER_TEST_PACKAGES]  # the packages the text names; the rest wait
+
+    def one_message(model_lines, user_lines, notes):
+        """The text of the one user message that holds everything."""
+        user_part = [USER_PREFACE + '\n'.join(user_lines)] if user_lines else []
+        return NOTICE_HEAD + '\n'.join(model_lines + ([tests] if tests else []) + user_part + notes)
+
+    def sized(to_user_only):
+        """(model lines, given, user lines, advised, notes, the notes they stand for).
+
+        In one user message, after the tests, or in a handover.
+        """
+        if to_user_only:
+            # Room is kept for the lines that say what was left out.
+            reserve = len(USER_PREFACE) + 2 * (len(OMITTED) + 1) + 40 if (to_model or to_user) else 0
+            texts, kept = pick(min(NOTES_ROOM, MAX_FEEDBACK - len(NOTICE_HEAD) - len(tests) - 2 - reserve))
+        else:
+            texts, kept = list(fresh), list(fresh_kept)
+        notes = ['Skipped: ' + item for item in texts]
+        notes_size = sum(len(note) + 1 for note in notes)
+        if to_user_only:
+            room = (MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(tests) - notes_size
+                    - 2 * len(OMITTED) - 40)
+        else:
+            room = HANDOVER_FEEDBACK - notes_size - len(OMITTED) - 2
+        model_lines, given = _finding_lines(_grouped(to_model), view['baseline'], HANDOVER_FINDINGS, max(room, 0))
+        if to_user_only:
+            room -= sum(len(line) + 1 for line in model_lines)
+        else:
+            room = MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(OMITTED) - 40 - (
+                0 if model_lines else notes_size)
+        user_lines, advised = _finding_lines(_grouped(to_user), None, HANDOVER_FINDINGS, max(room, 0))
+        while to_user_only and notes and len(one_message(model_lines, user_lines, notes)) > MAX_FEEDBACK:
+            notes.pop()  # given whole or not at all: it comes back at a later Stop
+            kept.pop()
+        return model_lines, given, user_lines, advised, notes, kept
+
+    advise = workspace_mode() == 'advise' or path is None
+    model_lines, given, user_lines, advised, notes, kept = sized(advise)
+    if not advise and not (given or tests):
+        # Nothing continues the turn: everything goes to the user, in one message.
+        model_lines, given, user_lines, advised, notes, kept = sized(True)
+    remembered = path is not None and _remember(path, state, view, given, advised, named, kept)
+    if not advise and not remembered:
+        # Nothing could be stored, so the turn is not continued: everything
+        # goes to the user, sized for one message.
+        model_lines, given, user_lines, advised, notes, kept = sized(True)
+    user_part = [USER_PREFACE + '\n'.join(user_lines)] if user_lines else []
+    if not advise and remembered and (given or tests):
+        reason = [HANDOVER_PREFACE + '\n'.join(model_lines + notes)] if model_lines else []
+        output = {'decision': 'block', 'reason': '\n'.join(reason + ([tests] if tests else []))}
+        shown = user_part + ([] if model_lines else notes)
+        if shown:
+            output.update(notice(NOTICE_HEAD + '\n'.join(shown)))
+        return output, ''
+    # "advise" was chosen, or nothing can be remembered (the turn would come
+    # back with the same findings): everything goes to the user, the turn ends.
+    return notice(one_message(model_lines, user_lines, notes)), ''
+
+
+def _remember(path, state, view, given, advised, untested, notes):
+    """Store what this Stop gave; True when stored. A record of 1.10.0 is rewritten in the new form."""
+    record = dict(state, key_version=KEY_VERSION, shown=sorted(view['shown'] | set(given)),
+                  advised=sorted(view['advised'] | set(advised)),
+                  tests_shown=view['tests_shown'] + [item[0] for item in untested],
+                  skipped_shown=sorted(view['skipped_shown'] | {_note_key(note) for note in notes}))
+    if not view['current']:
+        record.update(baseline=[], baseline_complete=False)
+    return _write_workspace_state(path, record)
 
 
 def actuation_mode():

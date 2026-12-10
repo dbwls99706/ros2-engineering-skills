@@ -320,3 +320,14 @@ def test_committed_manifest_scopes_a_newly_added_launch_file(tmp_path, monkeypat
     # ...and the new launch file beside it is still recognized and reported.
     issues = _stop_main(tmp_path, monkeypatch, capsys)
     assert [Path(issue['file']).name for issue in issues] == ['new.launch.py']
+
+
+def test_the_changed_file_check_is_not_narrowed_by_ignore_markers_or_exclusions(tmp_path, monkeypatch, capsys):
+    # Markers and ROS2_SKILL_WORKSPACE_EXCLUDE narrow the workspace report only:
+    # a launch file the session broke under an ignored directory is still checked.
+    _write(tmp_path, 'artifacts/COLCON_IGNORE', '')
+    _write(tmp_path, 'artifacts/robot/package.xml', AMENT_CMAKE)
+    _write(tmp_path, 'artifacts/robot/launch/bringup.launch.py', MISSING_ENTRY)
+    monkeypatch.setenv('ROS2_SKILL_WORKSPACE_EXCLUDE', 'artifacts')
+    issues = _stop_main(tmp_path, monkeypatch, capsys)
+    assert [Path(issue['file']).name for issue in issues] == ['bringup.launch.py']

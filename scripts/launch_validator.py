@@ -23,6 +23,7 @@ Checks performed:
 
 import argparse
 import ast
+import functools
 import importlib.util
 import os
 import re
@@ -59,9 +60,15 @@ class ValidationResult:
         return sum(1 for i in self.issues if i.severity == "warning")
 
 
+@functools.lru_cache(maxsize=4)
+def _source_lines(source: str) -> tuple:
+    """The lines of *source*, split once however many lines are asked about."""
+    return tuple(source.splitlines())
+
+
 def _line_has_suppression(source: str, lineno: int) -> bool:
     """Check if a source line contains a suppression comment."""
-    lines = source.splitlines()
+    lines = _source_lines(source)
     if lineno < 1 or lineno > len(lines):
         return False
     line = lines[lineno - 1]
@@ -576,16 +583,23 @@ class LaunchFileVisitor(ast.NodeVisitor):
         inside one return list collides even when an earlier definition
         sits in another branch.
         """
-        seen: dict[str, list[tuple[int, tuple]]] = {}
+        # Per name, the first line of each distinct condition fingerprint, in
+        # order. Definitions under the same conditions decide the same way, so
+        # comparing with the first of them is comparing with every one, and a
+        # file with thousands of nodes of one name stays linear.
+        seen: dict[str, dict[tuple, int]] = {}
         for name, ns, line, conds in self.node_names:
             key = f"{ns}/{name}"
-            earlier = seen.setdefault(key, [])
-            earlier.append((line, conds))
-            if len(earlier) == 1 or _line_has_suppression(self.source, line):
+            if key not in seen:
+                seen[key] = {conds: line}
                 continue
+            earlier = seen[key]
             candidates = [(first_line, first_conds)
-                          for first_line, first_conds in earlier[:-1]
+                          for first_conds, first_line in earlier.items()
                           if not self._conditions_mutually_exclusive(first_conds, conds)]
+            earlier.setdefault(conds, line)
+            if _line_has_suppression(self.source, line):
+                continue
             if not candidates:
                 continue
             same = [first_line for first_line, first_conds in candidates

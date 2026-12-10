@@ -2271,6 +2271,18 @@ def _event_mode_issues():
     return issues, tool_name, tool_input, debug, actuation
 
 
+def _report_versions():
+    """(contract version, bundle version) for the report; the bundle version is None when unread."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import hook_contract
+        return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
+    except ImportError:  # pragma: no cover - ships next to this file
+        return '1.8.0', None
+    finally:
+        sys.path.pop(0)
+
+
 def main(argv=None):
     """Entry point. *argv* defaults to sys.argv[1:]; tests that call main()
     in-process pass an explicit list so the host runner's argv is ignored."""
@@ -2320,9 +2332,11 @@ def main(argv=None):
     checks_skipped = list(checks_skipped) + [
         'actuation: ' + reason for reason in actuation['reasons']]
 
+    contract, bundle = _report_versions()
     result = {
         'hook': 'ros2-engineering-skills:pre-tool-use',
-        'version': '1.7.0',
+        'version': contract,
+        'bundle_version': bundle,
         'mode': 'manual' if manual_mode else 'event',
         'issues_count': len(issues),
         'issues': issues,

@@ -35,7 +35,7 @@ Read `references/test.md` and [a reference](references/test.md#example).
     (root / 'LICENSE').write_text('Synthetic license fixture', encoding='utf-8')
     (root / 'references/test.md').write_text('# Example\n', encoding='utf-8')
     for name in ('claude_hook.py', 'skill_workspace_hook.py', 'workspace_checks.py',
-                 'skill_validate_hook.py', 'skill_stop_hook.py'):
+                 'skill_validate_hook.py', 'skill_stop_hook.py', 'hook_contract.py'):
         (root / 'scripts' / name).write_text('pass\n', encoding='utf-8')
     save(root / '.claude-plugin/plugin.json', {'name': 'ros2-engineering', 'version': '1.3.0'})
     save(root / '.claude-plugin/marketplace.json', {'plugins': [{
