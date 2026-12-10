@@ -30,6 +30,11 @@ def run_hook(payload=None, **environment):
     return json.loads(done.stdout), done
 
 
+def discovered(root):
+    from scripts import workspace_checks
+    return workspace_checks.find_packages(root)
+
+
 @pytest.fixture
 def workspace(tmp_path):
     """One package whose launch file starts an executable that does not exist."""
@@ -42,8 +47,10 @@ class TestReport:
     def test_findings_are_reported_in_the_hook_schema(self, workspace):
         report, done = run_hook({'cwd': str(workspace)})
         assert done.returncode == 0 and done.stderr == ''
-        assert set(report) == {'hook', 'version', 'packages', 'issues_count', 'issues',
+        assert set(report) == {'hook', 'version', 'bundle_version', 'packages', 'issues_count', 'issues',
                                'checks_skipped', 'package_state', 'status'}
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        assert f'version: "{report["bundle_version"]}"' in skill
         assert report['package_state'] == [{
             'package': 'demo', 'path': 'src/demo', 'tests': None,
             'fingerprint': report['package_state'][0]['fingerprint']}]
@@ -77,13 +84,13 @@ class TestReport:
 
 
 class TestPackageNames:
-    def test_the_directory_name_is_what_a_finding_carries(self, tmp_path):
+    def test_the_path_in_the_workspace_is_what_a_finding_carries(self, tmp_path):
         package = make_package(tmp_path / 'src', installed=(), files={'launch/demo.launch.py': BROKEN_LAUNCH})
         package.rename(package.with_name('demo_checkout'))
         make_package(tmp_path / 'src', name='arm')
         issues, _skipped, names = hook.survey(str(tmp_path))
         assert names == ['arm', 'demo_checkout']
-        assert {issue['file'].split('/')[0] for issue in issues} == {'demo_checkout'}
+        assert {'/'.join(issue['file'].split('/')[:2]) for issue in issues} == {'src/demo_checkout'}
 
     def test_directory_without_packages(self, tmp_path):
         assert hook.survey(str(tmp_path)) == ([], [], [])
@@ -206,7 +213,9 @@ class TestLaunchFindings:
     def test_unreadable_file_in_a_launch_directory_is_left_alone(self, tmp_path):
         package = make_package(tmp_path, installed=('launch',), files={'launch/demo.launch.py': LAUNCH})
         (package / 'launch' / 'blob.py').write_bytes(b'\xff\xfe\x00')
-        assert hook.collect(str(tmp_path)) == ([], [], 1)
+        assert hook.collect(str(tmp_path)) == ([], [
+            '1 file could not be read or parsed, so what it declares was not checked: '
+            'demo/launch/blob.py (not valid UTF-8)'], 1)
 
     def test_errors_come_first(self, workspace):
         issues, _skipped, _count = hook.collect(str(workspace))
@@ -245,9 +254,10 @@ class TestLimits:
 
         def survey(path, deadline=None):
             seen.append(deadline - time.monotonic())
-            return [], ['time limit reached: 1 of 2 packages were checked'], ['arm', 'base']
+            listed = SimpleNamespace(truncated=True, unlisted=False)
+            return [], ['time limit reached: 1 of 2 packages were checked'], [listed, listed]
 
-        monkeypatch.setattr(hook, 'survey', survey)
+        monkeypatch.setattr(hook, '_survey', survey)
         monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
         hook.main()
         report = json.loads(capsys.readouterr().out)
@@ -314,3 +324,115 @@ class TestPackageStates:
         monkeypatch.setattr(hook, 'TIME_LIMIT', -1.0)
         hook.main()
         assert json.loads(capsys.readouterr().out)['package_state'] == []
+
+
+class TestScope:
+    def archive(self, root, copies):
+        for number in range(copies):
+            make_package(root / 'artifacts' / f'run_{number:03d}', name='demo')
+
+    def test_the_exclusion_variable_keeps_a_directory_out(self, workspace):
+        self.archive(workspace, 2)
+        report, _done = run_hook({'cwd': str(workspace)})
+        assert report['packages'] == 3 and any('is used by 3 directories' in note
+                                               for note in report['checks_skipped'])
+        both = os.pathsep.join(['artifacts', 'nothing/here'])
+        report, _done = run_hook({'cwd': str(workspace)}, ROS2_SKILL_WORKSPACE_EXCLUDE=both)
+        assert report['packages'] == 1 and report['checks_skipped'] == []
+        assert [state['path'] for state in report['package_state']] == ['src/demo']
+
+    def test_an_archive_past_the_package_limit_does_not_hide_the_sources(self, workspace, monkeypatch, capsys):
+        workspace_checks = hook._modules()[0]  # the module the hook imports
+        self.archive(workspace, 4)
+        monkeypatch.setattr(workspace_checks, 'MAX_PACKAGES', 2)
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        monkeypatch.delenv('ROS2_SKILL_WORKSPACE_EXCLUDE', raising=False)
+        hook.main()
+        report = json.loads(capsys.readouterr().out)
+        assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
+            'src/demo/launch/demo.launch.py']
+        assert any(note.startswith('more than 2 packages') and 'in artifacts/' in note
+                   for note in report['checks_skipped'])
+        assert 'src/demo' in [state['path'] for state in report['package_state']]
+
+    def test_the_states_come_from_the_packages_the_survey_found(self, workspace, monkeypatch, capsys):
+        workspace_checks = hook._modules()[0]
+        calls = []
+        original = workspace_checks._discover
+        monkeypatch.setattr(workspace_checks, '_discover',
+                            lambda *args, **kwargs: calls.append(1) or original(*args, **kwargs))
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        hook.main()
+        assert len(calls) == 1 and json.loads(capsys.readouterr().out)['package_state']
+
+    def test_a_package_not_listed_whole_has_no_state(self, workspace):
+        listed, = discovered(workspace)
+        cut = SimpleNamespace(**{**vars(listed), 'truncated': True})
+        unlisted = SimpleNamespace(**{**vars(listed), 'unlisted': True})
+        assert hook._states([cut, unlisted], str(workspace))[0] == []
+        assert len(hook._states([listed], str(workspace))[0]) == 1
+
+    def test_states_that_the_time_left_out_are_counted(self, workspace, monkeypatch):
+        listed, = discovered(workspace)
+        assert hook._states([listed, listed], str(workspace), deadline=time.monotonic() - 1) == ([], 2)
+
+    def test_a_package_at_the_workspace_root_has_the_path_dot(self, tmp_path):
+        make_package(tmp_path, name='solo', files={'test/test_solo.py': 'def test_it():\n    pass\n'})
+        state, = hook.package_states(str(tmp_path / 'solo'))
+        assert state['path'] == '.' and state['tests'] == 'test'
+
+
+class TestVersions:
+    def test_bundle_version_comes_from_the_skill_file(self):
+        from scripts import hook_contract
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        assert f'  version: "{hook_contract.bundle_version()}"' in skill
+
+    @pytest.mark.parametrize('skill,plugin,expected', [
+        ('---\nname: x\nmetadata:\n  author: a\n  version: "2.3.4"\n---\nbody\n', None, '2.3.4'),
+        ("---\nmetadata:\n  version: 2.3.4  # released\n---\n", None, '2.3.4'),
+        ('---\nversion: "9.9.9"\n---\n', {'version': '1.2.3'}, '1.2.3'),
+        ('no front matter\n', {'version': '1.2.3'}, '1.2.3'),
+        ('---\nmetadata:\n  version: "latest"\n---\n', {'version': 'v1'}, None),
+        (None, {'name': 'x'}, None),
+        (None, None, None),
+        (b'\xff\xfe', '[1, 2]', None),
+    ])
+    def test_bundle_version_never_fails(self, tmp_path, skill, plugin, expected):
+        from scripts import hook_contract
+        if isinstance(skill, bytes):
+            (tmp_path / 'SKILL.md').write_bytes(skill)
+        elif skill is not None:
+            (tmp_path / 'SKILL.md').write_text(skill, encoding='utf-8')
+        if plugin is not None:
+            (tmp_path / '.claude-plugin').mkdir()
+            text = plugin if isinstance(plugin, str) else json.dumps(plugin)
+            (tmp_path / '.claude-plugin' / 'plugin.json').write_text(text, encoding='utf-8')
+        assert hook_contract.bundle_version(tmp_path) == expected
+
+    def test_every_hook_reports_both_versions(self, workspace, tmp_path):
+        from scripts import hook_contract
+        report, _done = run_hook({'cwd': str(workspace)})
+        assert (report['version'], report['bundle_version']) == (
+            hook_contract.CONTRACT_VERSION, hook_contract.bundle_version())
+        for script, payload in (
+                ('skill_validate_hook.py', {'hook_event_name': 'PreToolUse', 'tool_name': 'Write',
+                                            'tool_input': {'file_path': str(tmp_path / 'a.py'), 'content': ''}}),
+                ('skill_stop_hook.py', {'hook_event_name': 'Stop', 'cwd': str(tmp_path)})):
+            done = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts' / script)],
+                                  input=json.dumps(payload), capture_output=True, text=True, timeout=30,
+                                  env={**os.environ, 'SKILL_WORKSPACE': str(tmp_path)})
+            report = json.loads(done.stdout)
+            assert (report['version'], report['bundle_version']) == (
+                hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()), script
+
+    @pytest.mark.parametrize('notes,partial', [
+        ([], False),
+        (['time limit reached: 1 of 2 packages were checked'], True),
+        (['demo: more than 300 files, not all were read'], True),
+        (["package name 'demo' is used by 2 directories (a/demo, b/demo)"], False),
+        ([7, None], False),
+    ])
+    def test_partial_notes(self, notes, partial):
+        from scripts import hook_contract
+        assert hook_contract.is_partial(notes) is partial

@@ -8,6 +8,11 @@ twice: when a conversation starts, to remember what was already there, and
 when the model is about to finish, to hand over what is still reported.
 
 Input: the hook payload on stdin (`cwd`), or SKILL_WORKSPACE.
+ROS2_SKILL_WORKSPACE_EXCLUDE lists directories, relative to the workspace and
+separated like PATH, that this check does not search; a directory with a
+COLCON_IGNORE, AMENT_IGNORE or CATKIN_IGNORE file is not searched either. Both
+apply to this check only: the check of the files a session changed is not
+narrowed by them.
 Output: one JSON report on stdout, in the schema of the other hooks. The exit
 status is always 0: this is a report, never a gate.
 
@@ -20,15 +25,19 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 HOOK = 'ros2-engineering-skills:workspace'
-VERSION = '1.7.0'
+VERSION = '1.8.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
+EXCLUDE_ENV = 'ROS2_SKILL_WORKSPACE_EXCLUDE'
 MAX_ISSUES = 40
 # The launch validator's warnings are mostly style advice (a missing argument
 # description, a missing output= setting). Only what fails is reported here.
 LAUNCH_SEVERITIES = ('error',)
-# The client gives this hook 15 seconds and the adapter 12. Past this limit the
-# checks that have not started are skipped and the report says so.
+# The adapter runs this hook as a subprocess with 12 seconds, inside the 15 the
+# client gives SessionStart and the 30 it gives Stop (where the changed-file
+# check takes another 12). Past this limit the checks that have not started are
+# skipped and the report says so.
 TIME_LIMIT = 8.0
 # Test files that every generated package carries and that say nothing about its code.
 LINT_TESTS = {'test_copyright.py', 'test_flake8.py', 'test_pep257.py', 'test_xmllint.py',
@@ -78,6 +87,26 @@ def _is_launch_description(path):
         return False
 
 
+def _modules():
+    """(workspace_checks, launch_validator, hook_contract or None), imported from this directory."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import launch_validator
+        import workspace_checks
+        try:
+            import hook_contract
+        except ImportError:  # pragma: no cover - ships next to this file
+            hook_contract = None
+    finally:
+        sys.path.pop(0)
+    return workspace_checks, launch_validator, hook_contract
+
+
+def exclusions():
+    """The directories ROS2_SKILL_WORKSPACE_EXCLUDE names, relative to the workspace."""
+    return [part for part in os.environ.get(EXCLUDE_ENV, '').split(os.pathsep) if part.strip()]
+
+
 def _launch_issues(packages, workspace_checks, launch_validator, deadline=None):
     """(issues, complete). *complete* is False when the time limit cut the loop short."""
     issues = []
@@ -91,28 +120,25 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None):
                 if issue.severity not in LAUNCH_SEVERITIES:
                     continue
                 issues.append({
-                    'file': str(path.relative_to(package.root.parent)), 'line': issue.line,
+                    'file': workspace_checks._shown(package, path), 'line': issue.line,
                     'severity': issue.severity, 'check': 'launch', 'message': issue.message})
     return issues, True
 
 
-def package_states(workspace):
-    """What the adapter needs to tell which packages a session changed and how to test them.
+def _states(packages, workspace, deadline=None):
+    """(states, packages left out for time) for packages whose files were all listed.
 
-    A fingerprint of the files (path, size, modification time; nothing is
-    read) and the directory of the package's own tests, relative to the
-    workspace, or None when it has none besides the lint tests.
+    A package with more files than the limit, or a directory that could not
+    be listed, has no state: its fingerprint would not cover it, and a change
+    in what was not listed would go unseen.
     """
-    if _too_broad(workspace):
-        return []
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    try:
-        import workspace_checks
-    finally:
-        sys.path.pop(0)
-    workspace = os.path.realpath(workspace)
-    states = []
-    for package in workspace_checks.find_packages(workspace)[:MAX_PACKAGE_STATES]:
+    states, left = [], 0
+    for package in packages:
+        if package.truncated or package.unlisted or len(states) >= MAX_PACKAGE_STATES:
+            continue
+        if deadline is not None and time.monotonic() >= deadline:
+            left += 1
+            continue
         digest = hashlib.sha256()
         tests = None
         for path in package.files:
@@ -121,15 +147,32 @@ def package_states(workspace):
             except OSError:
                 continue
             relative = path.relative_to(package.root)
-            digest.update(repr((str(relative), stat.st_size, stat.st_mtime_ns)).encode('utf-8'))
+            digest.update(repr((relative.as_posix(), stat.st_size, stat.st_mtime_ns)).encode('utf-8'))
             if (tests is None and len(relative.parts) == 2 and relative.parts[0] in ('test', 'tests')
                     and path.suffix == '.py' and path.name not in LINT_TESTS
                     and (path.name.startswith('test_') or path.name.endswith('_test.py'))):
-                tests = os.path.relpath(path.parent, workspace)
+                tests = Path(os.path.relpath(path.parent, workspace)).as_posix()
         states.append({'package': package.name,
-                       'path': os.path.relpath(package.root, workspace),
+                       'path': Path(os.path.relpath(package.root, workspace)).as_posix(),
                        'fingerprint': digest.hexdigest()[:24], 'tests': tests})
-    return states
+    return states, left
+
+
+def package_states(workspace, packages=None, deadline=None):
+    """What the adapter needs to tell which packages a session changed and how to test them.
+
+    A fingerprint of the files (path, size, modification time; nothing is
+    read) and the directory of the package's own tests, relative to the
+    workspace, or None when it has none besides the lint tests. *packages*
+    are the ones a survey found; without them the workspace is searched.
+    """
+    if _too_broad(workspace):
+        return []
+    workspace = os.path.realpath(workspace)
+    if packages is None:
+        workspace_checks = _modules()[0]
+        packages = workspace_checks._discover(Path(workspace), exclude=exclusions())[0]
+    return _states(packages, workspace, deadline)[0]
 
 
 def collect(workspace, deadline=None):
@@ -143,15 +186,16 @@ def collect(workspace, deadline=None):
 
 def survey(workspace, deadline=None):
     """(issues, checks_skipped, package directory names) for *workspace*."""
+    issues, skipped, packages = _survey(workspace, deadline)
+    return issues, skipped, [package.root.name for package in packages]
+
+
+def _survey(workspace, deadline=None):
+    """(issues, checks_skipped, packages) for *workspace*."""
     if _too_broad(workspace):
         return [], [], []
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    try:
-        import launch_validator
-        import workspace_checks
-    finally:
-        sys.path.pop(0)
-    issues, skipped, packages = workspace_checks.check_workspace(workspace, deadline)
+    workspace_checks, launch_validator, _contract = _modules()
+    issues, skipped, packages = workspace_checks.check_workspace(workspace, deadline, exclusions())
     if not packages:
         # Nothing is claimed about a directory with no package in it, but a
         # search that was cut short is still recorded as cut short.
@@ -162,23 +206,28 @@ def survey(workspace, deadline=None):
         skipped = skipped + ['time limit reached: not every launch file was validated']
     order = {'error': 0, 'warning': 1, 'info': 2}
     issues.sort(key=lambda issue: (order.get(issue['severity'], 3), issue['file'], issue['line']))
-    return issues, skipped, [package.root.name for package in packages]
+    return issues, skipped, packages
 
 
 def main():
     workspace = _resolve_workspace()
     deadline = time.monotonic() + TIME_LIMIT
-    issues, skipped, names = survey(workspace, deadline)
-    # Past the time limit the adapter is told nothing about the packages, and
-    # asks for no test: an incomplete list would read as "these did not change".
-    states = package_states(workspace) if names and time.monotonic() < deadline else []
+    issues, skipped, packages = _survey(workspace, deadline)
+    # The state of a package is its fingerprint at this moment; a package left
+    # out (too many files, a directory not listed, no time left) is neither
+    # changed nor unchanged for the adapter, and no test is asked for it.
+    states, left = (_states(packages, os.path.realpath(workspace), deadline) if packages else ([], 0))
+    if left:
+        skipped = skipped + [f'time limit reached: the file state of {left} packages was not recorded']
     if len(issues) > MAX_ISSUES:
         skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed']
         issues = issues[:MAX_ISSUES]
+    contract = _modules()[2]
     print(json.dumps({
         'hook': HOOK,
-        'version': VERSION,
-        'packages': len(names),
+        'version': contract.CONTRACT_VERSION if contract else VERSION,
+        'bundle_version': contract.bundle_version() if contract else None,
+        'packages': len(packages),
         'issues_count': len(issues),
         'issues': issues,
         'checks_skipped': skipped,

@@ -42,6 +42,7 @@ import ast
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -1402,6 +1403,8 @@ class AuditReport:
     multi_type_topics: list = field(default_factory=list)
     unpaired: list = field(default_factory=list)
     unresolved: list = field(default_factory=list)
+    # True when a deadline stopped the scan or the pairing before the end.
+    cut_short: bool = False
 
     def counts(self) -> dict:
         def pair_count(relation: str, status: Optional[str]) -> int:
@@ -1461,14 +1464,30 @@ def iter_files(root: Path, report: "AuditReport"):
             yield Path(dirpath) / name
 
 
-def scan(root: Path) -> AuditReport:
+def _expired(deadline: Optional[float]) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def scan(root: Path, paths=None, deadline: Optional[float] = None) -> AuditReport:
+    """Endpoints declared under *root*, paired.
+
+    *paths*, when given, are the files to read instead of walking *root*;
+    they are still shown relative to it. *deadline* is a time.monotonic()
+    value: past it, reading and pairing stop and the report is cut_short.
+    """
     report = AuditReport(str(root))
     base = root if root.is_dir() else root.parent
-    for path in iter_files(root, report):
+    for path in iter_files(root, report) if paths is None else paths:
+        if _expired(deadline):
+            report.cut_short = True
+            return report
         suffix = path.suffix.lower()
         if suffix not in PY_SUFFIXES | CPP_SUFFIXES | YAML_SUFFIXES:
             continue
-        display = path.relative_to(base).as_posix() if path != base else path.name
+        try:
+            display = path.relative_to(base).as_posix() if path != base else path.name
+        except ValueError:
+            display = path.as_posix()
         try:
             if path.stat().st_size > MAX_FILE_BYTES:
                 report.skipped.append({"file": display, "reason": f"larger than {MAX_FILE_BYTES} bytes"})
@@ -1503,11 +1522,11 @@ def scan(root: Path) -> AuditReport:
                 mark = getattr(exc, "problem_mark", None)
                 line = mark.line + 1 if mark is not None else None
                 report.skipped.append({"file": display, "reason": f"YAML parse error (line {line})"})
-    pair_endpoints(report)
+    pair_endpoints(report, deadline)
     return report
 
 
-def pair_endpoints(report: AuditReport) -> None:
+def pair_endpoints(report: AuditReport, deadline: Optional[float] = None) -> None:
     # Unresolved is a state, not a bucket: an endpoint with any unresolved
     # field is listed there and still takes part in grouping and pairing.
     report.unresolved = [e for e in report.endpoints if e.reasons]
@@ -1518,6 +1537,9 @@ def pair_endpoints(report: AuditReport) -> None:
             groups.setdefault((endpoint.topic_kind, endpoint.topic), []).append(endpoint)
 
     for (topic_kind, topic), group in sorted(groups.items()):
+        if _expired(deadline):
+            report.cut_short = True
+            return
         relation = "confirmed" if topic_kind == "absolute" else "potential"
         members = [e for e in group if e.msg_type is not None]
         unknown_type = [e for e in group if e.msg_type is None]

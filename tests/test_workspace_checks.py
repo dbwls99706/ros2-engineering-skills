@@ -4,6 +4,7 @@ Each check is exercised three ways: the defect is reported, the corrected input
 is silent, and input the check cannot decide is silent as well.
 """
 
+import ast
 import json
 import sys
 import textwrap
@@ -136,7 +137,12 @@ class TestCleanWorkspace:
     def test_an_unreadable_manifest_is_not_a_package(self, tmp_path, manifest):
         package = make_package(tmp_path, installed=(), files={"launch/demo.launch.py": LAUNCH})
         (package / "package.xml").write_text(manifest)
-        assert checks.check_workspace(tmp_path) == ([], [], [])
+        issues, skipped, packages = checks.check_workspace(tmp_path)
+        assert (issues, packages) == ([], [])
+        # A manifest that is there but does not parse is said, so the result is not taken as whole.
+        assert skipped == ([] if manifest != "<package" else [
+            "1 file could not be read or parsed, so what it declares was not checked: "
+            "demo/package.xml (XML that does not parse)"])
 
     def test_build_output_and_hidden_directories_are_not_searched(self, tmp_path):
         for skipped in ("build", "install", "log", ".cache"):
@@ -954,7 +960,10 @@ class TestLimits:
     def test_file_over_the_size_limit_is_not_read(self, tmp_path, monkeypatch):
         make_package(tmp_path, installed=(), files={"launch/demo.launch.py": LAUNCH})
         monkeypatch.setattr(checks, "MAX_FILE_BYTES", 64)
-        assert checks.check_workspace(tmp_path) == ([], [], [])  # even package.xml is too large
+        issues, skipped, packages = checks.check_workspace(tmp_path)  # even package.xml is too large
+        assert (issues, packages) == ([], [])
+        assert skipped == ["1 file could not be read or parsed, so what it declares was not checked: "
+                           "demo/package.xml (larger than 64 bytes)"]
 
     def test_file_that_is_not_utf8_is_not_read(self, tmp_path):
         package = make_package(tmp_path, installed=("launch",), files={"launch/demo.launch.py": LAUNCH})
@@ -2345,3 +2354,94 @@ class TestLocalKeywords:
         source = ("def spawners(controller_names):\n    return controller_names\n\n\n"
                   "def load(name, spawners):\n    return {call}\n")
         assert self.findings(tmp_path, "spawners([name], controller_params_file=1)", source) == []
+
+
+def guarded(body):
+    """A node module (depends on rclpy and std_msgs only) with *body* after the node."""
+    return NODE + "\n" + textwrap.dedent(body)
+
+
+class TestOptionalImports:
+    """An import whose failure the code handles is not a missing dependency; catching alone is not handling."""
+
+    @pytest.mark.parametrize("body", [
+        # a replacement for the name
+        "try:\n    from go2_msgs.msg import State\nexcept ImportError:\n    State = None\n",
+        # a flag that turns the feature off
+        "try:\n    import go2_msgs\n    HAVE_GO2 = True\nexcept ImportError:\n    HAVE_GO2 = False\n",
+        # the same name from somewhere else
+        "try:\n    from go2_msgs.msg import State\nexcept ModuleNotFoundError:\n    from .fallback import State\n",
+        # a tuple that names ImportError
+        "try:\n    import go2_msgs\nexcept (ImportError, AttributeError):\n    go2_msgs = None\n",
+        # the function returns: the feature is off
+        "def extras():\n    try:\n        import go2_msgs\n    except ImportError:\n        return None\n"
+        "    return go2_msgs\n",
+        # a loop skips the module
+        "for name in ('a',):\n    try:\n        import go2_msgs\n    except ImportError:\n        continue\n",
+        # under TYPE_CHECKING it is not imported at run time
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from go2_msgs.msg import State\n",
+        # a bare raise passes the failure on to the try around it, which handles it
+        "try:\n    try:\n        import go2_msgs\n    except ImportError:\n        raise\nexcept ImportError:\n"
+        "    go2_msgs = None\n",
+    ])
+    def test_a_handled_import_is_not_reported(self, tmp_path, body):
+        make_package(tmp_path, files={"demo/driver.py": guarded(body)})
+        assert found(tmp_path) == []
+
+    @pytest.mark.parametrize("body", [
+        # caught, then used anyway
+        "try:\n    import go2_msgs\nexcept ImportError:\n    pass\n\ngo2_msgs.msg.State()\n",
+        # caught and logged
+        "try:\n    import go2_msgs\nexcept ImportError:\n    print('go2_msgs is missing')\n",
+    ])
+    def test_a_caught_import_without_a_fallback_is_a_question(self, tmp_path, body):
+        make_package(tmp_path, files={"demo/driver.py": guarded(body)})
+        issue, = found(tmp_path, "dependencies")
+        assert issue["severity"] == "info" and issue["file"] == "demo/package.xml"
+        assert issue["message"] == (
+            "the code imports go2_msgs inside `try/except ImportError`, and the except branch neither "
+            "replaces the name nor turns the feature off, so later code may still need it; package.xml "
+            "declares no dependency on it. If the package needs it, declare it; if it is optional, give "
+            "the except branch a fallback.")
+
+    @pytest.mark.parametrize("body", [
+        "import go2_msgs\n",
+        # a broad handler hides every error, not a missing module
+        "try:\n    import go2_msgs\nexcept Exception:\n    go2_msgs = None\n",
+        "try:\n    import go2_msgs\nexcept:\n    go2_msgs = None\n",
+        # the branch ends the program or raises something else
+        "import sys\ntry:\n    import go2_msgs\nexcept ImportError:\n    sys.exit('go2_msgs is required')\n",
+        "try:\n    import go2_msgs\nexcept ImportError as exc:\n    raise RuntimeError('install go2_msgs') from exc\n",
+        # a bare raise with nothing around it
+        "try:\n    import go2_msgs\nexcept ImportError:\n    raise\n",
+        # the import is in the handler, the else or the finally, not in the guarded body
+        "try:\n    import json\nexcept ImportError:\n    import go2_msgs\n",
+        "try:\n    import json\nexcept ImportError:\n    json = None\nelse:\n    import go2_msgs\n",
+        # a try around a function does not guard what the function imports when it runs
+        "try:\n    def load():\n        import go2_msgs\n        return go2_msgs\nexcept ImportError:\n"
+        "    load = None\n",
+        # one unguarded import is enough
+        "try:\n    import go2_msgs\nexcept ImportError:\n    go2_msgs = None\n\ndef run():\n    import go2_msgs\n",
+    ])
+    def test_an_import_that_is_not_handled_is_required(self, tmp_path, body):
+        make_package(tmp_path, files={"demo/driver.py": guarded(body)})
+        issue, = found(tmp_path, "dependencies")
+        assert issue["severity"] == "warning"
+        assert "imports go2_msgs, but package.xml declares no dependency on it." in issue["message"]
+
+    def test_a_required_import_outweighs_a_question(self, tmp_path):
+        make_package(tmp_path, files={
+            "demo/driver.py": guarded("try:\n    import go2_msgs\nexcept ImportError:\n    pass\n"),
+            "demo/other.py": "import go2_msgs\n"})
+        assert [issue["severity"] for issue in found(tmp_path, "dependencies")] == ["warning"]
+
+    def test_a_declared_optional_import_is_silent(self, tmp_path):
+        make_package(tmp_path, depends=("rclpy", "std_msgs", "go2_msgs"), files={
+            "demo/driver.py": guarded("try:\n    import go2_msgs\nexcept ImportError:\n    pass\n")})
+        assert found(tmp_path) == []
+
+    @pytest.mark.skipif(not hasattr(ast, "TryStar"), reason="except* is Python 3.11+")
+    def test_except_star_is_read_like_except(self, tmp_path):
+        make_package(tmp_path, files={"demo/driver.py": guarded(
+            "try:\n    import go2_msgs\nexcept* ImportError:\n    go2_msgs = None\n")})
+        assert found(tmp_path) == []
