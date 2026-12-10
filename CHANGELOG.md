@@ -49,6 +49,15 @@ What the workspace check searches (`scripts/workspace_checks.py`,
   is not counted as checked; the name comparison and the QoS comparison
   report nothing when cut short and say so; late joiners are looked up, not
   searched for.
+- The report was written only when every step had ended, the count of what
+  the package limit left out last of all, and that count looked at the time
+  only after each directory it read. One read that a slow disk kept waiting
+  past the adapter's 12 seconds cost the session the findings and the
+  fingerprints of `src/` that were already made. The count now ends at the
+  time limit with what it has counted ("at least"); and if any other step
+  (the checks, launch validation, fingerprints) is still waiting 2 seconds
+  after the limit, the report is written from what was finished, with a line
+  that says where the run was stopped.
 - The 512 KiB limit did not hold for every reader: the hook validated launch
   files of any size (a file of 12 MB passed the adapter's 12 seconds), and the
   QoS comparison read files up to 1 MiB, so a finding could come from a file

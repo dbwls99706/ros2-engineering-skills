@@ -287,10 +287,11 @@ read, within 8 seconds, of which the search may use half; the search ends
 then even while a slow disk keeps one listing waiting, and a package whose
 files were only partly listed is named and not checked. Every reader of the
 check holds the 512 KiB limit, launch validation included, and no file is
-parsed after the deadline. The report holds at most 40 findings, of which 24
-and 7000 characters reach the model. A run that
-stops at a limit says so in a `Skipped:` line; a partial result is labelled as
-partial. A home directory and the filesystem root are not searched. In a
+parsed after the deadline. If a step is still waiting on the disk 2 seconds
+after the 8, the report is written from what was finished and says where the
+run was stopped. The report holds at most 40 findings, of which 24 and 7000
+characters reach the model. A run that stops at a limit says so in a
+`Skipped:` line; a partial result is labelled as partial. A home directory and the filesystem root are not searched. In a
 directory with no `package.xml` under it the check does nothing, so other
 projects are left alone.
 
