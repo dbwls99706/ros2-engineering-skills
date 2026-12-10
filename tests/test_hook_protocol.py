@@ -367,14 +367,18 @@ def stop_payload(**extra):
     return {'hook_event_name': 'Stop', 'cwd': '/workspace', 'session_id': 'session-1', **extra}
 
 
-ISSUE = {'file': 'demo/launch/demo.launch.py', 'line': 7, 'severity': 'error',
+ISSUE = {'file': 'src/demo/launch/demo.launch.py', 'line': 7, 'severity': 'error',
          'check': 'launch-executable', 'message': "executable 'other' is not a console script"}
-SECOND = {'file': 'demo/setup.py', 'line': 1, 'severity': 'warning', 'check': 'install-rules',
+SECOND = {'file': 'src/demo/setup.py', 'line': 1, 'severity': 'warning', 'check': 'install-rules',
           'message': 'launch/ is not installed'}
+DEMO = {'package': 'demo', 'path': 'src/demo', 'fingerprint': 'aaaa', 'tests': None}
+CHANGED = [dict(DEMO, fingerprint='bbbb')]  # the session has edited src/demo
 
 
 def workspace(issues=(), packages=1, **changes):
-    """What the workspace hook prints."""
+    """What the workspace hook prints. One package, src/demo, unchanged unless the test says otherwise."""
+    if packages == 1:
+        changes.setdefault('package_state', [DEMO])
     return completed(status='fail' if any(i['severity'] == 'error' for i in issues) else 'pass',
                      packages=packages, issues=list(issues), **changes)
 
@@ -423,7 +427,7 @@ def changed_files(*issues):
 def test_handover_and_changed_file_check_are_returned_at_the_same_stop(state):
     # A repeated Stop is skipped, so the first one has to carry both checks.
     state('SessionStart', start_payload(), workspace([ISSUE]))
-    (output, error, status), calls = state('Stop', stop_payload(), workspace([ISSUE]),
+    (output, error, status), calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED),
                                            changed_files(BROKEN_MANIFEST))
     assert status == 0 and not error and set(output) == {'decision', 'reason', 'systemMessage'}
     assert output['decision'] == 'block'
@@ -440,7 +444,8 @@ def test_handover_and_changed_file_check_are_returned_at_the_same_stop(state):
 
 def test_handover_alone_is_unchanged_when_the_changed_files_are_clean(state):
     state('SessionStart', start_payload(), workspace([ISSUE]))
-    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE]), changed_files())
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED),
+                                              changed_files())
     assert set(output) == {'decision', 'reason'}
     assert 'files this session changed' not in output['reason']
 
@@ -464,7 +469,8 @@ def test_advise_mode_shows_both_checks_to_the_user(state, monkeypatch):
 
 def test_a_changed_file_check_that_cannot_run_does_not_drop_the_handover(state):
     state('SessionStart', start_payload(), workspace([ISSUE]))
-    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE]), OSError('gone'))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED),
+                                              OSError('gone'))
     assert output['decision'] == 'block' and "executable 'other'" in output['reason']
     assert 'validator could not run' in output['systemMessage']
 
@@ -485,7 +491,7 @@ def test_session_start_failure_is_reported_as_skipped(state):
 
 def test_findings_are_handed_over_once(state):
     state('SessionStart', start_payload(), workspace([ISSUE]))
-    (output, error, status), calls = state('Stop', stop_payload(), workspace([ISSUE, SECOND]))
+    (output, error, status), calls = state('Stop', stop_payload(), workspace([ISSUE, SECOND], package_state=CHANGED))
     assert status == 0 and not error and set(output) == {'decision', 'reason'}
     assert output['decision'] == 'block'
     reason = output['reason']
@@ -493,16 +499,16 @@ def test_findings_are_handed_over_once(state):
     assert 'an addition to your own work, not a summary of it' in reason
     assert 'A request to fix or debug the code that names no file covers every finding you verify' in reason
     assert 'A request for one specific change does not: leave the other files alone' in reason
-    assert "[error] demo/launch/demo.launch.py:7: executable 'other' is not a console script\n" in reason
+    assert "[error] src/demo/launch/demo.launch.py:7: executable 'other' is not a console script\n" in reason
     # The second finding appeared during the session and is marked as such.
-    assert ('[warning] demo/setup.py:1: launch/ is not installed'
+    assert ('[warning] src/demo/setup.py:1: launch/ is not installed'
             ' (not reported when this conversation started)') in reason
     assert calls.call_count == 2  # the workspace check, then the changed-file check
     assert calls.call_args_list[1][0][0][-1].endswith('/scripts/skill_stop_hook.py')
 
     # The same findings are not handed over again; the ordinary Stop check runs instead.
-    (output, _error, _status), calls = state('Stop', stop_payload(), workspace([ISSUE, SECOND]),
-                                             completed())
+    (output, _error, _status), calls = state('Stop', stop_payload(),
+                                             workspace([ISSUE, SECOND], package_state=CHANGED), completed())
     assert output == {} and calls.call_count == 2
     assert calls.call_args[0][0][-1].endswith('/scripts/skill_stop_hook.py')
 
@@ -530,12 +536,43 @@ def test_repeated_stop_never_continues_the_turn(state):
     calls.assert_not_called()
 
 
-def test_a_session_that_changed_nothing_is_handed_the_findings_too(state):
-    # "I could not tell which code you mean" is where a beginner needs them most.
+def test_a_session_that_changed_nothing_shows_the_findings_to_the_user_once(state):
+    # What was there before, in a package the session did not touch, is not the
+    # session's to fix: the user sees it once, and the turn is not continued for it.
     state('SessionStart', start_payload(), workspace([ISSUE]))
-    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE]), completed())
+    assert set(output) == {'systemMessage'}
+    message = output['systemMessage']
+    assert 'shown once, not handed to the model' in message and 'not a console script' in message
+    assert 'not reported when this conversation started' not in message
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE]), completed())
+    assert output == {}
+
+
+def test_a_finding_shown_to_the_user_is_handed_over_once_its_package_changes(state):
+    state('SessionStart', start_payload(), workspace([ISSUE]))
+    state('Stop', stop_payload(), workspace([ISSUE]), completed())
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED))
     assert output['decision'] == 'block' and 'not a console script' in output['reason']
     assert 'not reported when this conversation started' not in output['reason']
+
+
+def test_existing_new_and_changed_file_findings_at_one_stop(state):
+    # Already there in an untouched package: to the user. New since the start:
+    # to the model. The changed-file check: as without a handover.
+    other = {'package': 'other', 'path': 'src/other', 'fingerprint': 'x', 'tests': None}
+    old = dict(ISSUE, file='src/other/launch/demo.launch.py')
+    state('SessionStart', start_payload(), workspace([old], packages=2, package_state=[DEMO, other]))
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([old, SECOND], packages=2, package_state=[DEMO, other]),
+        changed_files(BROKEN_MANIFEST))
+    assert output['decision'] == 'block'
+    assert 'src/demo/setup.py:1: launch/ is not installed (not reported' in output['reason']
+    assert 'src/other/launch' not in output['reason']
+    assert 'Failed to parse package.xml' in output['reason']
+    message = output['systemMessage']
+    assert "src/other/launch/demo.launch.py:7: executable 'other'" in message
+    assert 'Failed to parse package.xml' in message and 'src/demo/setup.py' not in message
 
 
 def test_the_check_reads_where_the_session_started_not_where_cd_left_it(state, tmp_path, monkeypatch):
@@ -672,9 +709,19 @@ def test_knowledge_only_installation_has_no_workspace_check(monkeypatch, tmp_pat
 
 
 def test_directory_without_packages_is_left_to_the_ordinary_stop_check(state):
-    (output, _error, _status), calls = state(
-        'Stop', stop_payload(), workspace([], packages=0, checks_skipped=['time limit reached']), completed())
+    (output, _error, _status), calls = state('Stop', stop_payload(), workspace([], packages=0), completed())
     assert output == {} and calls.call_count == 2
+
+
+def test_a_search_cut_short_before_any_package_is_said_once(state):
+    # An archive that sorts before src/ can use up the time: that is not "no package here".
+    cut = workspace([], packages=0, checks_skipped=['time limit reached while looking for packages'])
+    (output, _error, _status), calls = state('Stop', stop_payload(), cut, completed())
+    assert set(output) == {'systemMessage'} and calls.call_count == 2
+    assert 'partial and found no package' in output['systemMessage']
+    assert 'time limit reached while looking for packages' in output['systemMessage']
+    (output, _error, _status), _calls = state('Stop', stop_payload(), cut, completed())
+    assert output == {}
 
 
 def test_clean_workspace_is_left_to_the_ordinary_stop_check(state):
@@ -748,9 +795,9 @@ def test_handover_end_to_end(tmp_path, monkeypatch):
         return json.loads(done.stdout)
 
     assert run('SessionStart', cwd=tmp_path, source='startup') == {}
-    first = run('Stop')
-    assert first['decision'] == 'block' and "executable 'other'" in first['reason']
-    assert 'not reported when this conversation started' not in first['reason']
+    first = run('Stop')  # nothing changed: what was there is shown to the user only
+    assert 'decision' not in first and "executable 'other'" in first['systemMessage']
+    assert 'decision' not in run('Stop') and run('Stop') == {}
     # The session breaks something new, as a session that makes a package can.
     (package / 'demo' / 'driver.py').write_text(
         (package / 'demo' / 'driver.py').read_text().replace("'status', 10)", "'status')"))
@@ -758,8 +805,10 @@ def test_handover_end_to_end(tmp_path, monkeypatch):
     assert output['decision'] == 'block'
     assert 'create_publisher() is called without a QoS profile' in output['reason']
     assert 'not reported when this conversation started' in output['reason']
-    assert "executable 'other'" not in output['reason']  # handed over at the first Stop
+    # The package is the session's now, so what was shown to the user goes to the model too.
+    assert "executable 'other'" in output['reason']
     assert 'decision' not in run('Stop', stop_hook_active=True)
+    assert run('Stop') == {}
 
 
 def test_tests_of_a_changed_package_end_to_end(tmp_path):
@@ -1007,7 +1056,7 @@ def test_advise_mode_names_the_tests_to_the_user(state, monkeypatch):
 
 def test_package_of_a_finding_handed_over_now_is_named_before_it_is_changed(state):
     # The turn continues once: the tests of what is about to be fixed go into the same handover.
-    state('SessionStart', start_payload(), workspace([ISSUE], package_state=states()))
+    state('SessionStart', start_payload(), workspace([], package_state=states()))
     (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=states()))
     assert "executable 'other'" in output['reason']
     assert 'demo: `cd src/demo && python3 -m pytest test -q`' in output['reason']
@@ -1015,8 +1064,187 @@ def test_package_of_a_finding_handed_over_now_is_named_before_it_is_changed(stat
 
 def test_changed_packages_are_named_before_those_only_about_to_change(state):
     both = states() + [{'package': 'other', 'path': 'src/other', 'fingerprint': 'x', 'tests': 'src/other/test'}]
-    state('SessionStart', start_payload(), workspace([ISSUE], packages=2, package_state=both))
+    state('SessionStart', start_payload(), workspace([], packages=2, package_state=both))
     now = [dict(both[0]), dict(both[1], fingerprint='y')]
     (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], packages=2, package_state=now))
     reason = output['reason']
     assert reason.index('other: `cd src/other && python3 -m pytest') < reason.index('demo: `cd src/demo')
+
+
+# ---------------------------------------------------------------- partial starts and earlier records
+
+OTHER = {'package': 'other', 'path': 'src/other', 'fingerprint': 'x', 'tests': 'src/other/test'}
+
+
+def stored(payload=None):
+    return json.loads(hook._workspace_state_path((payload or stop_payload())['session_id']).read_text())
+
+
+@pytest.mark.parametrize('note', [
+    'time limit reached: 1 of 2 packages were checked',
+    'more than 200 packages: only the first 200 were checked; not checked: 309 in artifacts/',
+    'big: more than 300 files, not all were read',
+    '3 further findings are not listed',
+    '1 file could not be read or parsed, so what it declares was not checked: src/x/package.xml (not valid UTF-8)',
+])
+def test_a_partial_start_calls_nothing_new(state, note):
+    # What the start did not list may have been there all along: no finding is
+    # called new, no package counts as made in the session, and nothing is held
+    # against a package the session did not change.
+    state('SessionStart', start_payload(), workspace([ISSUE], checks_skipped=[note]))
+    assert stored()['baseline_complete'] is False
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([ISSUE, SECOND], packages=2, package_state=[DEMO, OTHER]), completed())
+    assert set(output) == {'systemMessage'}
+    message = output['systemMessage']
+    assert 'not reported when this conversation started' not in message
+    assert 'src/demo/setup.py:1' in message and 'other:' not in message
+
+
+def test_a_partial_start_still_tells_a_changed_package(state):
+    # An archive that fills the package limit leaves the start partial; the
+    # sources the session edits were still listed whole at both ends.
+    note = 'more than 200 packages: only the first 200 were checked'
+    state('SessionStart', start_payload(), workspace([ISSUE], packages=2, package_state=[DEMO, OTHER],
+                                                     checks_skipped=[note]))
+    changed = [dict(DEMO, fingerprint='bbbb', tests='src/demo/test'), OTHER]
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([ISSUE, SECOND], packages=2, package_state=changed, checks_skipped=[note]))
+    reason = output['reason']
+    assert output['decision'] == 'block'
+    assert "src/demo/launch/demo.launch.py:7: executable 'other'" in reason and 'src/demo/setup.py:1' in reason
+    assert 'not reported when this conversation started' not in reason
+    assert 'demo: `cd src/demo && python3 -m pytest test -q`' in reason and 'other:' not in reason
+    assert 'Skipped: more than 200 packages' in reason
+
+
+def test_a_package_listed_at_one_end_only_is_neither_changed_nor_unchanged(state):
+    # src/demo had too many files at the start: no fingerprint, so no comparison.
+    state('SessionStart', start_payload(), workspace([ISSUE], package_state=[],
+                                                     checks_skipped=['demo: more than 300 files, not all were read']))
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([ISSUE], package_state=[dict(DEMO, tests='src/demo/test')]), completed())
+    assert set(output) == {'systemMessage'} and 'pytest' not in output['systemMessage']
+
+
+def test_a_partial_stop_with_nothing_to_hand_over_is_said_once(state):
+    note = 'time limit reached: QoS declarations were only partly compared, and none is reported'
+    state('SessionStart', start_payload(), workspace())
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(checks_skipped=[note]), completed())
+    assert set(output) == {'systemMessage'} and 'Skipped: ' + note in output['systemMessage']
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(checks_skipped=[note]), completed())
+    assert output == {}
+
+
+def test_a_note_on_packages_of_one_name_is_not_a_partial_check(state):
+    note = "package name 'demo' is used by 2 directories (src/demo, archive/demo): colcon refuses ..."
+    state('SessionStart', start_payload(), workspace(checks_skipped=[note]))
+    assert stored()['baseline_complete'] is True
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([SECOND], checks_skipped=[note]))
+    assert 'src/demo/setup.py:1: launch/ is not installed (not reported' in output['reason']
+
+
+def legacy_record(**changes):
+    """A record as 1.10.0 wrote it: keys from paths below the package's parent, no key_version."""
+    old_issue = dict(ISSUE, file='demo/launch/demo.launch.py')
+    record = {'baseline': [hook._finding_key(old_issue), hook._finding_key(ISSUE)],
+              'packages': {'src/demo': 'aaaa'}, 'root': '/workspace',
+              'shown': [hook._finding_key(old_issue), hook._finding_key(ISSUE)], 'advised': []}
+    record.update(changes)
+    path = hook._workspace_state_path('session-1')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record))
+    return path
+
+
+def test_a_record_of_1_10_0_carries_no_finding_over(state):
+    # The old keys do not say which copy of a package a finding came from, so a
+    # finding they list is shown to the user once more instead of being hidden.
+    legacy_record()
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE, SECOND]), completed())
+    assert set(output) == {'systemMessage'}
+    message = output['systemMessage']
+    assert "src/demo/launch/demo.launch.py:7: executable 'other'" in message and 'src/demo/setup.py:1' in message
+    assert 'not reported when this conversation started' not in message
+    record = stored()
+    assert record['key_version'] == hook.KEY_VERSION and record['baseline_complete'] is False
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE, SECOND]), completed())
+    assert output == {}
+
+
+def test_a_record_of_1_10_0_still_tells_a_changed_package(state):
+    legacy_record()
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED))
+    assert output['decision'] == 'block' and "executable 'other'" in output['reason']
+    assert 'not reported when this conversation started' not in output['reason']
+
+
+def test_what_a_limit_cut_off_is_given_at_the_next_stop(state):
+    many = [dict(ISSUE, message='finding %03d' % number) for number in range(30)]
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many))
+    first = output['reason']
+    assert first.count('[error]') == hook.HANDOVER_FINDINGS and hook.OMITTED in first
+    assert len(stored()['shown']) == hook.HANDOVER_FINDINGS
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many))
+    second = output['reason']
+    assert second.count('[error]') == 30 - hook.HANDOVER_FINDINGS and hook.OMITTED not in second
+    assert 'finding 029' in second and 'finding 000' not in second
+
+
+def test_what_the_user_was_not_shown_is_not_recorded_as_shown(state):
+    many = [dict(ISSUE, message='finding %03d ' % number + 'y' * 300) for number in range(30)]
+    state('SessionStart', start_payload(), workspace(many))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many), completed())
+    message = output['systemMessage']
+    given = message.count('[error]')
+    assert 0 < given < 30 and hook.OMITTED in message
+    assert len(stored()['advised']) == given
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many), completed())
+    assert 'finding %03d' % given in output['systemMessage'] and 'finding 000' not in output['systemMessage']
+
+
+def test_one_finding_in_several_places_is_one_line(state):
+    issues = [ISSUE, dict(ISSUE, line=12), dict(ISSUE, line=3)]
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(issues))
+    assert output['reason'].count("executable 'other'") == 1
+    assert "is not a console script (3 places: lines 3, 7, 12)" in output['reason']
+
+
+def test_copies_of_a_package_are_told_apart(state):
+    # The same text in an archived copy is another finding: its record does not hide the source's.
+    archived = [{'package': 'demo', 'path': 'archive/demo', 'fingerprint': 'z', 'tests': 'archive/demo/test'}]
+    copy = dict(ISSUE, file='archive/demo/launch/demo.launch.py')
+    both = [dict(DEMO, tests='src/demo/test')] + archived
+    state('SessionStart', start_payload(), workspace([copy], packages=2, package_state=both))
+    changed = [dict(both[0], fingerprint='bbbb')] + archived
+    now = workspace([copy, ISSUE], packages=2, package_state=changed)
+    (output, _error, _status), _calls = state('Stop', stop_payload(), now)
+    reason = output['reason']
+    assert 'src/demo/launch/demo.launch.py:7' in reason and 'archive/demo' not in reason
+    # two packages named demo: colcon cannot select one of them by name
+    assert 'demo: `cd src/demo && python3 -m pytest test -q`' in reason and 'colcon test' not in reason
+    assert "archive/demo/launch/demo.launch.py:7" in output['systemMessage']
+
+
+@pytest.mark.parametrize('file,paths,expected', [
+    ('src/a/b/x.py', ['src/a', 'src/a/b'], 'src/a/b'),
+    ('src/ab/x.py', ['src/a'], None),
+    ('src/a', ['src/a'], 'src/a'),
+    ('pkg/x.py', ['.'], '.'),
+    ('src/a/x.py', ['.', 'src/a'], 'src/a'),
+    (None, ['src/a'], None),
+])
+def test_a_finding_belongs_to_the_package_with_the_longest_path(file, paths, expected):
+    assert hook.package_of(file, paths) == expected
+
+
+@pytest.mark.parametrize('report,partial', [
+    ({'packages': 1, 'checks_skipped': [], 'package_state': [DEMO]}, False),
+    ({'packages': 1, 'checks_skipped': [], 'package_state': []}, True),
+    ({'packages': 0, 'checks_skipped': [], 'package_state': []}, False),
+    ({'packages': 1, 'checks_skipped': ["package name 'demo' is used by 2 directories"], 'package_state': [DEMO]},
+     False),
+    ({'packages': 1, 'checks_skipped': ['qos: PyYAML is not installed'], 'package_state': [DEMO]}, False),
+])
+def test_what_makes_a_report_partial(report, partial):
+    assert hook.report_is_partial(report) is partial
