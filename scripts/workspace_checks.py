@@ -37,7 +37,7 @@ import tokenize
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 try:
     import yaml  # type: ignore[import-untyped]
@@ -190,12 +190,16 @@ class Scope:
     # to its caller, which has work of its own to finish first.
     rest: list = field(default_factory=list)
     defer_count: bool = False
+    # Called as progress(issues, skipped, packages) once the search is done and
+    # after each package is checked, so that a caller can keep what was
+    # finished if a later step stalls. It must copy what it keeps.
+    progress: Optional[Callable] = None
 
 
-# The Scope of the run in progress, or None outside check_workspace().
+# The Scope and the deadline a thread uses outside check_workspace(), which
+# keeps its own per thread (see _LOCAL). Past the deadline no further file is
+# parsed, so a check that reads many files ends near it, whichever check it is.
 _SCOPE: Optional[Scope] = None
-# The deadline of the run in progress. Past it no further file is parsed, so a
-# check that reads many files ends near the deadline, whichever check it is.
 _DEADLINE: Optional[float] = None
 
 
@@ -217,11 +221,17 @@ class LaunchNode:
 # records into a Scope of its own: once the deadline has passed, what it still
 # does cannot change what the run reports.
 _LOCAL = threading.local()
+_MISSING = object()
 
 
 def _scope() -> Optional[Scope]:
     """The Scope this thread records into."""
     return getattr(_LOCAL, "scope", _SCOPE)
+
+
+def _deadline() -> Optional[float]:
+    """The deadline of the run this thread is in."""
+    return getattr(_LOCAL, "deadline", _DEADLINE)
 
 
 def _unread(path: Path, reason: str) -> None:
@@ -251,7 +261,7 @@ def _read(path: Path) -> Optional[str]:
 
 def _source_tree(path: Optional[Path]) -> tuple:
     """(source, tree) of a Python file; a file that does not parse is recorded as unread."""
-    if path is None or _expired(_DEADLINE):
+    if path is None or _expired(_deadline()):
         return None, None
     source = _read(path)
     tree = _parse(source)
@@ -454,21 +464,13 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
     found: list = []
     said: list = []
     left: list = []
-    progress: dict = {"stop": False, "loading": None, "error": None}
+    progress: dict = {"stop": False, "loading": None}
 
     def run() -> None:
         _LOCAL.scope = own
-        try:
-            _search(root, deadline, exclude, full, own.pruned, left, found, said, progress)
-        except BaseException as exc:  # raised where it would have been raised without the thread
-            progress["error"] = exc
+        _search(root, deadline, exclude, full, own.pruned, left, found, said, progress)
 
-    worker = threading.Thread(target=run, name="package search", daemon=True)
-    worker.start()
-    worker.join(max(deadline - time.monotonic(), 0.0))
-    progress["stop"] = worker.is_alive()
-    if progress["error"] is not None:
-        raise progress["error"]
+    progress["stop"] = not leave_at(deadline, run, "package search")
     packages, notes, loading = list(found), list(said), progress["loading"]
     scope = _scope()
     if scope is not None:
@@ -489,6 +491,30 @@ def _discover(root: Path, deadline: Optional[float] = None, exclude=(), full: bo
         # thread's list, and from there to the run's.
         rest[:] = left + [own.pruned, len(own.pruned)]
     return packages, _with_duplicates(packages, notes)
+
+
+def leave_at(deadline: float, work: Callable[[], None], name: str) -> bool:
+    """Run *work* in a thread of its own until *deadline*; True when it finished.
+
+    One call that keeps a slow disk waiting cannot be cut short from inside,
+    so past the deadline the thread is left to itself (it holds nothing the
+    caller reads afterwards without copying). An error *work* raises in time
+    is raised here, as it would have been without the thread.
+    """
+    errors: list = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, name=name, daemon=True)
+    worker.start()
+    worker.join(max(deadline - time.monotonic(), 0.0))
+    if errors:
+        raise errors[0]
+    return not worker.is_alive()
 
 
 def _search(root: Path, deadline: Optional[float], exclude: frozenset, full: bool, pruned: Optional[list],
@@ -574,17 +600,29 @@ def _count_rest(root: Path, rest: list, notes: list, deadline: Optional[float]) 
 
     counts[top_of(first)] = 1
     first_dirs[:] = []
-    for current, dirs, names in walker:
-        if _expired(deadline):
-            complete = False
-            break
-        if "package.xml" in names:
-            counts[top_of(current)] = counts.get(top_of(current), 0) + 1
-            dirs[:] = []
-    listed = ", ".join(f"{'' if complete else 'at least '}{count} in {name}/"
-                       for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+    state = {"stop": False}
+
+    def count() -> None:
+        nonlocal complete
+        # The time is looked at after each directory is read; one read that
+        # keeps a slow disk waiting is left at the deadline by leave_at().
+        for current, dirs, names in walker:
+            if state["stop"] or _expired(deadline):
+                complete = False
+                return
+            if "package.xml" in names:
+                counts[top_of(current)] = counts.get(top_of(current), 0) + 1
+                dirs[:] = []
+
+    if not leave_at(deadline, count, "package count"):
+        state["stop"] = True
+        complete = False
+    finished = complete  # a thread left behind may still change complete; the note uses this
+    tally = dict(counts)  # what was counted by the deadline; a thread left behind still adds to counts
+    listed = ", ".join(f"{'' if finished else 'at least '}{count} in {name}/"
+                       for name, count in sorted(tally.items(), key=lambda item: (-item[1], item[0])))
     notes[index] += (f"; not checked: {listed} (package.xml files counted, not read"
-                     f"{'' if complete else '; the count stopped at the time limit'}). colcon skips a "
+                     f"{'' if finished else '; the count stopped at the time limit'}). colcon skips a "
                      "directory that holds a COLCON_IGNORE file")
 
 
@@ -2633,14 +2671,19 @@ def check_workspace(root, deadline: Optional[float] = None, exclude=(), full: bo
     given, receives the directories left out on purpose and every file that
     could not be read.
     """
-    global _SCOPE, _DEADLINE
     scope = scope if scope is not None else Scope()
-    previous, _SCOPE = _SCOPE, scope
-    previous_deadline, _DEADLINE = _DEADLINE, deadline
+    # Kept per thread: a run that a stalled disk left behind (see leave_at)
+    # must not read, or reset, what a later run in the same process uses.
+    previous = {name: _LOCAL.__dict__.get(name, _MISSING) for name in ("scope", "deadline")}
+    _LOCAL.scope, _LOCAL.deadline = scope, deadline
     try:
         return _check_workspace(Path(root).resolve(), deadline, exclude, full, scope)
     finally:
-        _SCOPE, _DEADLINE = previous, previous_deadline
+        for name, value in previous.items():
+            if value is _MISSING:
+                _LOCAL.__dict__.pop(name, None)
+            else:
+                setattr(_LOCAL, name, value)
 
 
 def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool, scope: Scope) -> tuple:
@@ -2650,6 +2693,8 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     search_deadline = None if deadline is None else (
         time.monotonic() + max(deadline - time.monotonic(), 0.0) * SEARCH_SHARE)
     packages, skipped = _discover(root, search_deadline, exclude, full, scope.pruned, scope.rest)
+    if scope.progress is not None:
+        scope.progress(issues, skipped, packages)
     checked = 0
     roots = _python_roots(packages)
     _resolve_module.cache_clear()  # files may have changed since the last run in this process
@@ -2680,6 +2725,8 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
         if _expired(deadline):
             break  # cut short inside this package: it is not counted as checked
         checked += 1
+        if scope.progress is not None:
+            scope.progress(issues, skipped, packages)
     if checked < len(packages):
         skipped.append(f"time limit reached: {checked} of {len(packages)} packages were checked")
     elif packages and not _expired(deadline):

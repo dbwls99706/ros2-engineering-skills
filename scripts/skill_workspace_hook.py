@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,6 +40,10 @@ LAUNCH_SEVERITIES = ('error',)
 # check takes another 12). Past this limit the checks that have not started are
 # skipped and the report says so.
 TIME_LIMIT = 8.0
+# Every step keeps to TIME_LIMIT, but one call that a slow disk keeps waiting
+# cannot be cut short from inside. GRACE seconds after it, the report is made
+# from what was finished, so that it is written well within the adapter's 12.
+GRACE = 2.0
 # Test files that every generated package carries and that say nothing about its code.
 LINT_TESTS = {'test_copyright.py', 'test_flake8.py', 'test_pep257.py', 'test_xmllint.py',
               'test_mypy.py'}
@@ -107,8 +112,12 @@ def exclusions():
     return [part for part in os.environ.get(EXCLUDE_ENV, '').split(os.pathsep) if part.strip()]
 
 
-def _launch_issues(packages, workspace_checks, launch_validator, deadline=None):
-    """(issues, complete). *complete* is False when the time limit cut the loop short."""
+def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, progress=None):
+    """(issues, complete). *complete* is False when the time limit cut the loop short.
+
+    *progress*, when given, is called with the issues found so far after each
+    launch file.
+    """
     issues = []
     for package in packages:
         for path in workspace_checks.launch_files(package):
@@ -127,16 +136,26 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None):
                 issues.append({
                     'file': workspace_checks._shown(package, path), 'line': issue.line,
                     'severity': issue.severity, 'check': 'launch', 'message': issue.message})
+            if progress is not None:
+                progress(issues)
     return issues, True
 
 
-def _states(packages, workspace, deadline=None):
+def _recordable(packages):
+    """The packages that can have a state: all their files were listed."""
+    return [package for package in packages
+            if not (package.truncated or package.unlisted or getattr(package, 'cut_short', False))
+            ][:MAX_PACKAGE_STATES]
+
+
+def _states(packages, workspace, deadline=None, progress=None):
     """(states, packages left out for time) for packages whose files were all listed.
 
     A package with more files than the limit, a directory that could not be
     listed, or files the time limit left unlisted, has no state: its
     fingerprint would not cover it, and a change in what was not listed would
-    go unseen.
+    go unseen. *progress*, when given, is called with the states so far after
+    each package.
     """
     states, left = [], 0
     for package in packages:
@@ -162,6 +181,8 @@ def _states(packages, workspace, deadline=None):
         states.append({'package': package.name,
                        'path': Path(os.path.relpath(package.root, workspace)).as_posix(),
                        'fingerprint': digest.hexdigest()[:24], 'tests': tests})
+        if progress is not None:
+            progress(states)
     return states, left
 
 
@@ -197,11 +218,12 @@ def survey(workspace, deadline=None):
     return issues, skipped, [package.root.name for package in packages]
 
 
-def _survey(workspace, deadline=None, scope=None):
+def _survey(workspace, deadline=None, scope=None, record=None):
     """(issues, checks_skipped, packages) for *workspace*.
 
     *scope*, a workspace_checks.Scope, defers the count of what the package
-    limit kept out of the search to the caller (see main).
+    limit kept out of the search to the caller (see main). *record*, a
+    _Record, receives what is finished as it is finished.
     """
     if _too_broad(workspace):
         return [], [], []
@@ -211,7 +233,13 @@ def _survey(workspace, deadline=None, scope=None):
         # Nothing is claimed about a directory with no package in it, but a
         # search that was cut short is still recorded as cut short.
         return [], skipped, []
-    found, complete = _launch_issues(packages, workspace_checks, launch_validator, deadline)
+    if record is not None:
+        record.publish(issues=list(issues), skipped=list(skipped), stage='validating launch files',
+                       waiting=len(_recordable(packages)))
+    checked = issues
+    found, complete = _launch_issues(
+        packages, workspace_checks, launch_validator, deadline,
+        None if record is None else (lambda found: record.publish(issues=checked + found)))
     issues = issues + found
     if not complete:
         skipped = skipped + ['time limit reached: not every launch file was validated']
@@ -220,23 +248,84 @@ def _survey(workspace, deadline=None, scope=None):
     return issues, skipped, packages
 
 
-def main():
-    workspace = _resolve_workspace()
-    deadline = time.monotonic() + TIME_LIMIT
+class _Record:
+    """What the run has finished, as snapshots: what the report holds if a later step stalls.
+
+    Each value is replaced whole, never changed in place, and only under the
+    lock; nothing is read, parsed or sorted while the lock is held.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._values = {'issues': [], 'skipped': [], 'packages': 0, 'states': [], 'waiting': 0,
+                        'stage': 'looking for packages'}
+
+    def publish(self, **values):
+        with self._lock:
+            self._values.update(values)
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._values)
+
+
+def _collect(workspace, deadline, record):
+    """The work of main(), published into *record* step by step."""
     workspace_checks = _modules()[0]
     scope = workspace_checks.Scope(defer_count=True)
-    issues, skipped, packages = _survey(workspace, deadline, scope)
+    root = Path(workspace).resolve()
+
+    def checked(issues, skipped, packages):
+        # Runs on this thread, the one that changes scope.unread: copying is safe.
+        note = workspace_checks._unread_note(dict(scope.unread), root)
+        record.publish(issues=list(issues), skipped=list(skipped) + ([note] if note else []),
+                       packages=len(packages), waiting=len(_recordable(packages)), stage='checking packages')
+
+    scope.progress = checked
+    issues, skipped, packages = _survey(workspace, deadline, scope, record)
+    record.publish(issues=list(issues), skipped=list(skipped), packages=len(packages),
+                   stage='recording package states', waiting=len(_recordable(packages)))
     # The state of a package is its fingerprint at this moment; a package left
     # out (too many files, a directory not listed, no time left) is neither
     # changed nor unchanged for the adapter, and no test is asked for it.
-    states, left = (_states(packages, os.path.realpath(workspace), deadline) if packages else ([], 0))
+    waiting = len(_recordable(packages))
+    states, left = (_states(packages, os.path.realpath(workspace), deadline,
+                            lambda states: record.publish(states=list(states), waiting=waiting - len(states)))
+                    if packages else ([], 0))
     if left:
         skipped = skipped + [f'time limit reached: the file state of {left} packages was not recorded']
+    record.publish(skipped=list(skipped), states=list(states), waiting=0,
+                   stage='counting what the package limit left out')
     # Last, and only with the time that is left: the package.xml files the
     # package limit kept out of the search are counted, so that counting an
-    # archive never costs the findings or the states of the sources.
+    # archive never costs the findings or the states of the sources. The count
+    # itself ends at the deadline.
     skipped = list(skipped)
     workspace_checks.count_unsearched(workspace, scope, skipped, deadline)
+    record.publish(skipped=skipped, stage=None)
+
+
+def main():
+    """Print the report. True when a step had stalled and was left running (see run)."""
+    workspace = _resolve_workspace()
+    deadline = time.monotonic() + TIME_LIMIT
+    workspace_checks = _modules()[0]
+    record = _Record()
+    finished = workspace_checks.leave_at(deadline + GRACE, lambda: _collect(workspace, deadline, record),
+                                         'workspace check')
+    report = record.snapshot()
+    issues, skipped = report['issues'], report['skipped']
+    if not finished:
+        skipped = list(dict.fromkeys(skipped))  # a note each package repeats is said once, as at the end
+        # A step kept a slow disk waiting past every limit: what was finished
+        # is reported, and the report says it is partial.
+        if report['waiting']:
+            skipped = skipped + [f"time limit reached: the file state of {report['waiting']} packages was "
+                                 "not recorded"]
+        skipped = skipped + [f"time limit reached: the run was stopped while {report['stage']}; what it had "
+                             "found is reported"]
+        order = {'error': 0, 'warning': 1, 'info': 2}
+        issues = sorted(issues, key=lambda issue: (order.get(issue['severity'], 3), issue['file'], issue['line']))
     if len(issues) > MAX_ISSUES:
         skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed']
         issues = issues[:MAX_ISSUES]
@@ -245,14 +334,24 @@ def main():
         'hook': HOOK,
         'version': contract.CONTRACT_VERSION if contract else VERSION,
         'bundle_version': contract.bundle_version() if contract else None,
-        'packages': len(packages),
+        'packages': report['packages'],
         'issues_count': len(issues),
         'issues': issues,
         'checks_skipped': skipped,
-        'package_state': states,
+        'package_state': report['states'],
         'status': 'fail' if any(issue['severity'] == 'error' for issue in issues) else 'pass',
     }, indent=2))
+    return not finished
+
+
+def run():
+    """The command: the report, then out, even past a step that is still waiting on the disk."""
+    stalled = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if stalled:
+        os._exit(0)  # a thread left waiting must not hold the process open
 
 
 if __name__ == '__main__':
-    main()
+    run()

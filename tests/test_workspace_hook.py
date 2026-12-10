@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -252,7 +253,7 @@ class TestLimits:
     def test_main_runs_under_the_time_limit(self, workspace, monkeypatch, capsys):
         seen = []
 
-        def survey(path, deadline=None, scope=None):
+        def survey(path, deadline=None, scope=None, record=None):
             seen.append(deadline - time.monotonic())
             listed = SimpleNamespace(truncated=True, unlisted=False)
             return [], ['time limit reached: 1 of 2 packages were checked'], [listed, listed]
@@ -272,6 +273,8 @@ class TestLimits:
         stop = config['hooks']['Stop'][0]['hooks'][0]['timeout']
         # Stop runs the workspace report and then the changed-file check, 12 seconds each.
         assert hook.TIME_LIMIT < 12 < start and 2 * 12 < stop
+        # The report made at the emergency deadline still has time to be written.
+        assert hook.TIME_LIMIT + hook.GRACE <= 12 - 2
         assert 'timeout=8 if event == \'PreToolUse\' else 12' in Path(claude_hook.__file__).read_text()
 
 
@@ -538,3 +541,202 @@ class TestOrderUnderTheTimeLimit:
         monkeypatch.setattr(workspace_checks, 'MAX_FILE_BYTES', 2048)
         assert hook._launch_issues(packages, workspace_checks, launch_validator) == ([], True)
         assert package.exists()
+
+
+class TestAStepThatStalls:
+    """One call that a slow disk keeps waiting must not cost the report what was finished.
+
+    The adapter gives the hook 12 seconds. Every step keeps to TIME_LIMIT; the
+    count of what the package limit left out ends there too, and if another
+    step is still waiting GRACE seconds later, the report is made from what was
+    finished. The tests let go of what they hold, so no thread is left waiting.
+    """
+
+    @pytest.fixture
+    def held(self):
+        release = threading.Event()
+        yield release
+        release.set()
+
+    def report(self, workspace, monkeypatch, capsys, limit=0.4, grace=0.4):
+        monkeypatch.setattr(hook, 'TIME_LIMIT', limit)
+        monkeypatch.setattr(hook, 'GRACE', grace)
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        start = time.monotonic()
+        stalled = hook.main()
+        took = time.monotonic() - start
+        return json.loads(capsys.readouterr().out), stalled, took
+
+    def test_a_count_that_stalls_ends_at_the_time_limit_with_the_sources_reported(
+            self, workspace, monkeypatch, capsys, held):
+        workspace_checks = hook._modules()[0]
+        for number in range(3):
+            make_package(workspace / 'artifacts' / f'run_{number:03d}', name='demo')
+        monkeypatch.setattr(workspace_checks, 'MAX_PACKAGES', 1)
+        scandir = os.scandir
+
+        def slow(path='.'):
+            if 'run_001' in str(path):  # reached by the count only: the search stops at run_000
+                held.wait(30)
+            return scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', slow)
+        report, stalled, took = self.report(workspace, monkeypatch, capsys, limit=0.6, grace=5.0)
+        assert not stalled and took < 2.0  # the count left at the time limit, not at the grace
+        assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
+            'src/demo/launch/demo.launch.py']
+        assert [state['path'] for state in report['package_state']] == ['src/demo']
+        note, = [note for note in report['checks_skipped'] if note.startswith('more than 1 packages')]
+        assert 'not checked: at least 1 in artifacts/' in note and 'the count stopped at the time limit' in note
+        assert not [note for note in report['checks_skipped'] if 'the run was stopped' in note]
+
+    def test_a_launch_check_that_stalls_reports_the_findings_before_it(self, workspace, monkeypatch, capsys, held):
+        launch_validator = hook._modules()[1]
+        monkeypatch.setattr(launch_validator, 'validate_file', lambda path: held.wait(30) and [])
+        report, stalled, took = self.report(workspace, monkeypatch, capsys)
+        assert stalled and took < 1.5
+        assert report['packages'] == 1 and report['status'] == 'fail'
+        assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
+            'src/demo/launch/demo.launch.py']
+        assert report['package_state'] == []  # the states come after the launch files: not started
+        assert report['checks_skipped'][-1] == ('time limit reached: the run was stopped while validating '
+                                                'launch files; what it had found is reported')
+        assert 'time limit reached: the file state of 1 packages was not recorded' in report['checks_skipped']
+        from scripts import hook_contract
+        assert hook_contract.is_partial(report['checks_skipped'])
+
+    def test_a_state_that_stalls_on_the_second_package_keeps_the_first(self, workspace, monkeypatch, capsys, held):
+        make_package(workspace / 'src', name='other')
+        armed = []
+        states, stat = hook._states, Path.stat
+
+        def recording(*args, **kwargs):
+            armed.append(True)
+            return states(*args, **kwargs)
+
+        def slow(path, *args, **kwargs):
+            if armed and 'other' in path.parts:
+                held.wait(30)
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(hook, '_states', recording)
+        monkeypatch.setattr(Path, 'stat', slow)
+        report, stalled, took = self.report(workspace, monkeypatch, capsys)
+        assert stalled and took < 1.5 and report['packages'] == 2
+        assert [state['path'] for state in report['package_state']] == ['src/demo']
+        assert 'src/demo/launch/demo.launch.py' in [issue['file'] for issue in report['issues']]
+        assert report['checks_skipped'][-2:] == [
+            'time limit reached: the file state of 1 packages was not recorded',
+            'time limit reached: the run was stopped while recording package states; what it had found is reported']
+
+    def test_a_check_that_stalls_on_the_second_package_keeps_the_first(self, workspace, monkeypatch, capsys, held):
+        make_package(workspace / 'src', name='other')
+        workspace_checks = hook._modules()[0]
+        dependencies = workspace_checks.check_dependencies
+
+        def slow(package):
+            if package.name == 'other':
+                held.wait(30)
+            return dependencies(package)
+
+        monkeypatch.setattr(workspace_checks, 'check_dependencies', slow)
+        report, stalled, took = self.report(workspace, monkeypatch, capsys)
+        assert stalled and took < 1.5 and report['packages'] == 2
+        assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
+            'src/demo/launch/demo.launch.py']
+        assert report['package_state'] == []
+        assert report['checks_skipped'][-1].startswith('time limit reached: the run was stopped while checking '
+                                                       'packages')
+
+    def test_an_error_in_a_step_is_raised(self, workspace, monkeypatch):
+        def broken(*args, **kwargs):
+            raise RuntimeError('broken step')
+
+        monkeypatch.setattr(hook, '_states', broken)
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        with pytest.raises(RuntimeError, match='broken step'):
+            hook.main()
+
+    @pytest.mark.parametrize('stall', ['count', 'launch'])
+    def test_the_process_answers_within_the_adapter_timeout(self, workspace, tmp_path, stall):
+        # As the adapter runs it: a process with 12 seconds, here with a shorter
+        # time limit and a stall far longer than the adapter would wait.
+        for number in range(3):
+            make_package(workspace / 'artifacts' / f'run_{number:03d}', name='demo')
+        wrapper = tmp_path / 'stalled.py'
+        wrapper.write_text(f'''import os, sys, time
+sys.path.insert(0, {str(ROOT / 'scripts')!r})
+import skill_workspace_hook as hook
+workspace_checks, launch_validator, _contract = hook._modules()
+hook.TIME_LIMIT, hook.GRACE = 1.0, 1.0
+workspace_checks.MAX_PACKAGES = 1
+if {stall!r} == 'count':
+    scandir = os.scandir
+    os.scandir = lambda path='.': (time.sleep(60) if 'run_001' in str(path) else None) or scandir(path)
+else:
+    launch_validator.validate_file = lambda path: time.sleep(60) or []
+hook.run()
+''')
+        env = dict(os.environ, SKILL_WORKSPACE=str(workspace))
+        start = time.monotonic()
+        done = subprocess.run([sys.executable, '-B', str(wrapper)], input='', capture_output=True, text=True,
+                              env=env, timeout=12)
+        assert time.monotonic() - start < 6 and done.returncode == 0, done.stderr
+        report = json.loads(done.stdout)
+        assert 'src/demo/launch/demo.launch.py' in [issue['file'] for issue in report['issues']]
+        if stall == 'count':
+            assert [state['path'] for state in report['package_state']] == ['src/demo']
+
+    def test_a_stall_in_the_checks_keeps_what_finished_packages_said(self, workspace, monkeypatch, capsys, held):
+        (workspace / 'src' / 'demo' / 'demo' / 'bad.py').write_bytes(b'x = "\xff"\n')
+        make_package(workspace / 'src', name='other')
+        make_package(workspace / 'src', name='third')
+        workspace_checks = hook._modules()[0]
+        dependencies = workspace_checks.check_dependencies
+
+        def slow(package):
+            if package.name == 'third':
+                held.wait(30)
+            return dependencies(package)
+
+        monkeypatch.setattr(workspace_checks, 'check_dependencies', slow)
+        monkeypatch.setattr(workspace_checks, 'check_parameter_files',
+                            lambda package, nodes: ([], ['parameter files: PyYAML is not installed']))
+        report, stalled, took = self.report(workspace, monkeypatch, capsys)
+        assert stalled
+        skipped = report['checks_skipped']
+        assert skipped.count('parameter files: PyYAML is not installed') == 1
+        assert any('src/demo/demo/bad.py (not valid UTF-8)' in note for note in skipped)
+        assert 'time limit reached: the file state of 3 packages was not recorded' in skipped
+        assert skipped[-1].startswith('time limit reached: the run was stopped while checking packages')
+
+    def test_a_run_left_behind_does_not_change_a_later_run(self, workspace, monkeypatch, capsys):
+        workspace_checks = hook._modules()[0]
+        (workspace / 'src' / 'demo' / 'demo' / 'bad.py').write_bytes(b'x = "\xff"\n')
+        make_package(workspace / 'src', name='other')
+        release, left = threading.Event(), []
+        dependencies = workspace_checks.check_dependencies
+
+        def slow(package):
+            if package.name == 'other' and not left:
+                left.append(threading.current_thread())
+                release.wait(30)
+            return dependencies(package)
+
+        monkeypatch.setattr(workspace_checks, 'check_dependencies', slow)
+        try:
+            first, stalled, _took = self.report(workspace, monkeypatch, capsys)
+            assert stalled
+
+            def release_during(package):
+                release.set()  # the run left behind ends while the later run is checking
+                left[0].join(5)
+                return dependencies(package)
+
+            monkeypatch.setattr(workspace_checks, 'check_dependencies', release_during)
+            second, stalled, _took = self.report(workspace, monkeypatch, capsys, limit=8.0, grace=2.0)
+        finally:
+            release.set()
+        assert not stalled and not left[0].is_alive()
+        assert any('src/demo/demo/bad.py (not valid UTF-8)' in note for note in second['checks_skipped'])
+        assert workspace_checks._scope() is None and workspace_checks._deadline() is None

@@ -72,6 +72,25 @@ class TestSourcesFirst:
         assert "not checked: at least 1 in artifacts/" in notes[0]
         assert "the count stopped at the time limit" in notes[0]
 
+    def test_an_error_in_the_count_is_raised(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
+
+        def walker():
+            raise RuntimeError("broken count")
+            yield
+
+        notes = ["more than 1 packages: only the first 1 were checked"]
+        with pytest.raises(RuntimeError, match="broken count"):
+            checks._count_rest(tmp_path, [walker(), str(tmp_path / "artifacts"), []], notes, time.monotonic() + 30)
+
+    def test_a_count_that_ends_in_time_is_whole(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
+        archive(tmp_path, 3)
+        source(tmp_path)
+        skipped = checks.check_workspace(tmp_path, deadline=time.monotonic() + 30)[1]
+        note, = [note for note in skipped if note.startswith("more than 1 packages")]
+        assert "not checked: 3 in artifacts/" in note and "at least" not in note
+
     def test_what_the_count_leaves_out_on_purpose_is_said(self, tmp_path, monkeypatch):
         monkeypatch.setattr(checks, "MAX_PACKAGES", 1)
         archive(tmp_path, 2)
