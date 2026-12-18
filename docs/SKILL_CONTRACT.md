@@ -152,10 +152,26 @@ in `echo` or `grep`, and not with an option that only collects or lists
 when it is started in the package, given a path in or above it, or selects it
 by name, and not when it leaves the package out (`--packages-skip`,
 `--ignore`) or chooses packages in a way that is not worked out here, such as
-a pattern. The record is made when
+a pattern, two different selections, which colcon combines, or a selection
+option written shortened, which colcon accepts. The directory a command starts
+in follows the `cd` before it on the same line; a `cd` inside parentheses ends
+at the closing one, and a change the hook cannot follow (`cd -`, `cd ~`,
+`popd`) leaves it unknown. A `colcon test`
+reaches a package only when it was started in a directory inside the checked
+root that holds the package, and no other directory under it uses the
+package's name (`same_name` in the package state, which counts every package
+found, also those with more files than the limit) and no directory under it was
+left out of the search by an exclusion or a link (`not_searched`). When the
+search stopped short of the whole tree, or the report does not say this
+(contract 1.8.0), a `colcon test` reaches nothing and the tests are still
+asked for. The record is made when
 the command is issued: whether it was allowed to run, and what it showed, is
 not known to the hook. The command named is
-`cd <package> && python3 -m pytest test -q`. From there the package is on the
+`cd <package> && python3 -m pytest test -q`, with every path quoted, and,
+when the name is unique in the package's workspace, `colcon test
+--packages-select <name>` started in that workspace. Paths are relative to the
+checked root; when that is not the directory the session works in, they are
+absolute. From there the package is on the
 import path with every pytest release, and the ament lint tests, which check
 the directory they are started in, check the package and not the whole
 workspace. The handover says that the command starts in the workspace root
@@ -195,15 +211,50 @@ not affected. Setting `SKILL_WORKSPACE` instead also narrows that check and
 turns off its ROS context filter for launch-named files, so it is not the way
 to leave an archive out.
 
-Findings name their file from the workspace root (`src/driver/package.xml`),
-so two copies of a package are two places, not one finding. Two packages of
-one name are both checked, and a `Skipped:` line names their directories:
-colcon refuses such a workspace, and checks that find a package or module by
-name are not decided for that name. That line does not make the result
-partial. A file that could not be read or parsed (too large, unreadable, not
-UTF-8, Python, XML or YAML that does not parse, a directory that cannot be
-listed) is named in a `Skipped:` line with the first five, so what it declares
-is not taken as checked.
+A folder that holds several workspaces side by side (worktrees, each with its
+own `src/`) is checked in one run as several workspaces. A package belongs to
+the first directory, from the checked root down to the package, that has a
+`src/` directory in it; without one on the way, to the checked root. A `src/`
+further down, such as a repository with a `src/` of its own imported into a
+workspace, does not start another one, and a package's own `src/` does not
+count. This is an inference from the layout, not something colcon records.
+Package names, Python imports, interface definitions, endpoint names and QoS
+pairs are compared within each workspace only, and an install space found in
+`AMENT_PREFIX_PATH` or `PYTHONPATH` that lies inside another workspace of the
+tree is not read for this one (the deepest workspace that holds a path owns
+it; an underlay outside the tree, such as `/opt/ros`, serves every
+workspace). A package of another workspace of the tree is not looked up in an
+underlay either: which release this one is built against is not known. With
+more than one workspace, a `Note:` line names them; it does not make the
+result partial.
+
+Findings name their file from the checked root (`src/driver/package.xml`), so
+two copies of a package are two places, not one finding. Two packages of one
+name in one workspace are both checked, and a `Skipped:` line names their
+directories: colcon cannot build or test them together, and the Python
+imports and interface definitions that could come from any of the copies are not
+checked; the other checks run. That line does not make the result partial.
+
+Findings in a directory named `third_party`, `thirdparty`, `third-party`,
+`3rdparty`, `3rd_party`, `vendor`, `vendored`, `external`, `externals`,
+`extern` or `deps` are checked and reported like the others, but shown to the
+user after the workspace's own findings, under a line that says they are in
+external code; whether one continues the turn is decided as for any other
+finding. When the report holds more than 40 findings, those in external code
+are the ones left out first, the line that says how many were left out says
+how many of them are external, and `status` is decided on every finding, also
+those left out. An archived copy without such a name is excluded with
+`ROS2_SKILL_WORKSPACE_EXCLUDE`; one with its own `src/` is a workspace of its
+own and no longer counts as a second package of the same name.
+
+Python sources are decoded as Python decodes them: a UTF-8 byte order mark and
+a PEP 263 coding line are honoured. Other text files (`package.xml`, YAML,
+CMake) are read as UTF-8 with a byte order mark allowed. A file whose bytes or
+coding line cannot be used is named in a `Skipped:` line with the reason, and
+the checks of the other files go on. A file that could not be read or parsed
+(too large, unreadable, not valid in its encoding, Python, XML or YAML that
+does not parse, a directory that cannot be listed) is named in a `Skipped:`
+line with the first five, so what it declares is not taken as checked.
 
 The check compares declarations between files of `ament_python` packages and
 their Python launch files:
@@ -283,7 +334,9 @@ Without a usable session id or a writable cache the turn is never continued,
 because the same list would otherwise come back at every turn end.
 
 Limits. At most 200 packages, 300 files per package and 512 KiB per file are
-read, within 8 seconds, of which the search may use half; the search ends
+read, within 8 seconds, of which the search may use half; the note of a
+package or file limit comes with the `--full` command, with the paths and
+exclusions of this run, that checks without those limits; the search ends
 then even while a slow disk keeps one listing waiting, and a package whose
 files were only partly listed is named and not checked. Every reader of the
 check holds the 512 KiB limit, launch validation included, and no file is
@@ -306,13 +359,21 @@ python3 scripts/workspace_checks.py path/to/workspace --exclude artifacts --full
 `--exclude DIR` (repeatable) leaves a directory out, as the variable does for
 the hook. `--full` lifts the limits on packages and on files per package; a
 file over 512 KiB is still not read, and ignore markers and exclusions still
-apply. The text output lists every file that could not be read (`[UNREAD]`) and
-every directory left out on purpose (`[NOT SEARCHED]`); `--json` adds `unread`
-and `not_searched`. The exit status is 1 when a finding has severity `error`, 2
-when the path is not a directory, and 0 otherwise. The start report uses the
-hook-report contract (version 1.8.0): it adds `packages`, `package_state` and
-`bundle_version`, and each finding carries the `check` identifier from the
-table above.
+apply. The text output lists every file that could not be read (`[UNREAD]`),
+every directory left out on purpose (`[NOT SEARCHED]`) and what the run tells
+besides (`[NOTE]`: the workspaces of the tree, the `--full` command); `--json`
+adds `unread`, `not_searched` and `notes`. The exit status is 1 when a finding
+has severity `error`, 2 when the path is not a directory, and 0 otherwise. The
+start report uses the hook-report contract (version 1.9.0): it adds `packages`,
+`package_state` and `bundle_version`, and each finding carries the `check`
+identifier from the table above. Since 1.9.0 it also carries `root` (the
+directory checked, which the paths are relative to), `workspaces` (each
+workspace of the tree, relative to `root`), `notes` (what the run tells besides
+findings and gaps; never a partial result), `not_searched` (directories left
+out by an exclusion or a link, which colcon would still search), and for each
+package state `workspace` and `same_name` (the other directories that use its
+name, or `null` when the search stopped short or more than 20 other
+directories use the name).
 
 ### Message conventions
 

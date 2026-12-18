@@ -260,15 +260,17 @@ class TestCopiesOfOnePackage:
         assert len(packages) == 2
         assert sorted(errors(issues)) == [("backup/demo/launch/demo.launch.py", "launch-executable"),
                                           ("src/demo/launch/demo.launch.py", "launch-executable")]
-        assert skipped == ["package name 'demo' is used by 2 directories (src/demo, backup/demo): colcon "
-                           "refuses a workspace with two packages of one name, and checks that find a package "
-                           "or module by name were not decided for it"]
+        assert skipped == ["package name 'demo' is used by 2 directories of one workspace (src/demo, "
+                           "backup/demo): colcon cannot build or test them together; Python imports and "
+                           "interface definitions that could come from any of the copies were not checked, the other "
+                           "checks ran"]
 
     def test_a_long_list_of_copies_is_shortened(self, tmp_path):
         archive(tmp_path, 7)
         note, = checks.check_workspace(tmp_path)[1]
-        assert note.startswith("package name 'demo' is used by 7 directories (artifacts/run_000/demo, ")
-        assert "artifacts/run_004/demo and 2 more)" in note
+        assert note.startswith("package name 'demo' is used by 7 directories of one workspace "
+                               "(artifacts/run_000/demo, ")
+        assert "artifacts/run_004/demo and 2 others)" in note
 
 
 class TestPathsAndPlaces:
@@ -331,7 +333,8 @@ class TestFull:
         monkeypatch.setattr(checks, "MAX_FILES_PER_PACKAGE", 10)
         self.big(tmp_path)
         issues, skipped, _packages = checks.check_workspace(tmp_path)
-        assert issues == [] and skipped == ["demo: more than 10 files, not all were read"]
+        assert issues == [] and skipped == [
+            "src/demo: more than 10 files; file discovery stopped at 10, and the rest were not read"]
         issues, skipped, _packages = checks.check_workspace(tmp_path, full=True)
         assert [issue["check"] for issue in issues] == ["dependencies"] and skipped == []
 
@@ -410,7 +413,8 @@ class TestFileLimitWithinOneDirectory:
         assert len(list((package / "demo").iterdir())) == 301
         issues, skipped, (loaded,) = checks.check_workspace(tmp_path)
         assert loaded.truncated and len(loaded.files) == checks.MAX_FILES_PER_PACKAGE
-        assert issues == [] and skipped == ["demo: more than 300 files, not all were read"]
+        assert issues == [] and skipped == [
+            "src/demo: more than 300 files; file discovery stopped at 300, and the rest were not read"]
 
     def test_full_reads_it(self, tmp_path):
         self.package(tmp_path)

@@ -56,13 +56,19 @@ USER_PREFACE = ('Findings that were already reported in packages this session di
 KEY_VERSION = 2
 NOTICE_HEAD = 'workspace check, static and not a review.\n'
 OMITTED = 'Additional findings omitted; run scripts/workspace_checks.py for all of them.'
+# Findings in code the workspace takes from elsewhere (hook_contract.EXTERNAL_DIRS),
+# shown to the user after its own, under this line.
+EXTERNAL_HEAD = 'In external code (third_party, vendor and similar directories), for reference:'
+# The room the `Note:` lines of one Stop may take: what the check tells besides
+# findings and gaps (several workspaces in one tree, how to check without limits).
+INFO_ROOM = 900
 # Tests are named, never run by the hook: running them is the model's step, under the client's
 # permission rules and the actuation check, and a test bench may be wired to hardware.
 HANDOVER_TESTS = (
     'No test of these packages was run in this conversation. For each package below that you '
     'changed, or change now, run its tests before you finish, unless they would move connected hardware (then say '
     'so in your reply instead), and fix what they show. Each command starts in the workspace '
-    'root and leaves the shell in the package directory:\n')
+    'root, unless it names a full path, and leaves the shell in the package directory:\n')
 HANDOVER_TEST_PACKAGES = 5
 # The room the `Skipped:` lines of one Stop may take, a part of one user message.
 NOTES_ROOM = 1600
@@ -72,6 +78,15 @@ COMMAND_PREFIXES = ('sudo', 'time', 'nice', 'env', 'exec', 'command', 'timeout',
 TEST_OPTION_VALUES = ('-k', '-m', '-o', '-c', '-p', '-n', '-W', '-t', '--rootdir', '--deselect', '--ignore',
                       '--timeout', '--maxfail', '--junitxml', '--cov', '--cov-report', '--durations')
 PACKAGE_SELECTORS = ('--packages-select', '--packages-up-to', '--packages-above')
+# The options with which colcon chooses packages, spelled out: argparse also
+# takes a shortened one (--base for --base-paths), which must not pass for none.
+CHOOSING_OPTIONS = ('--base-paths', '--paths', '--packages-above', '--packages-above-and-dependencies',
+                    '--packages-above-depth', '--packages-end', '--packages-ignore', '--packages-ignore-regex',
+                    '--packages-select', '--packages-select-build-failed', '--packages-select-by-dep',
+                    '--packages-select-regex', '--packages-select-test-failures',
+                    '--packages-skip', '--packages-skip-build-finished', '--packages-skip-by-dep',
+                    '--packages-skip-regex', '--packages-skip-test-passed', '--packages-skip-up-to',
+                    '--packages-start', '--packages-up-to', '--packages-up-to-regex')
 # Options with which pytest, unittest or colcon run no test at all.
 NOT_A_TEST_RUN = ('--collect-only', '--co', '--help', '-h', '--version', '-V', '--fixtures',
                   '--fixtures-per-test', '--markers', '--setup-plan', '--setup-only')
@@ -262,6 +277,20 @@ def fresh_conventions(payload, report):
     report['issues'] = kept
 
 
+def _relative_path(text):
+    """True for a workspace-relative path a report may name, and that a command may be built from.
+
+    A directory name may hold spaces and a few more characters (+ @ , = % ~ :)
+    besides letters, digits, _ . and -; every command built from one quotes
+    it. Nothing that leads out of the workspace (an absolute path, a drive,
+    ..), and nothing that changes how the text around it reads: no
+    backquote, $, ;, quote or control character.
+    """
+    return (isinstance(text, str) and re.fullmatch(r'[\w./ +@,=%~:-]{1,200}', text) is not None
+            and not text.startswith(('/', '-', ' ')) and not text.endswith(' ')
+            and not re.match(r'[A-Za-z]:', text) and '..' not in text.split('/'))
+
+
 def _package_states(report):
     """{path: (name, fingerprint, tests)} from a workspace report; malformed entries are dropped."""
     states = {}
@@ -271,12 +300,46 @@ def _package_states(report):
             continue
         name, path, fingerprint, tests = (item.get(key) for key in ('package', 'path', 'fingerprint', 'tests'))
         if (isinstance(name, str) and re.fullmatch(r'[A-Za-z][\w]{0,80}', name)
-                and isinstance(path, str) and isinstance(fingerprint, str)
-                and re.fullmatch(r'[\w./-]{1,200}', path) and '..' not in path.split('/')
-                and (tests is None or (isinstance(tests, str) and re.fullmatch(r'[\w./-]{1,200}', tests)
-                                       and '..' not in tests.split('/')))):
+                and _relative_path(path) and isinstance(fingerprint, str)
+                and (tests is None or _relative_path(tests))):
             states[path] = (name, fingerprint, tests)
     return states
+
+
+def _package_places(report):
+    """{path: (workspace, same_name)} from the package states of a report (contract 1.9.0).
+
+    *workspace* is the directory of the package's workspace, relative to the
+    checked root; *same_name* lists the other directories that use its name,
+    or is None when that is not known. A report without them (contract 1.8.0)
+    gives (None, None): a colcon run is then not taken as reaching the package.
+    """
+    places = {}
+    listed = report.get('package_state')
+    for item in listed if isinstance(listed, list) else []:
+        if not isinstance(item, dict) or not _relative_path(item.get('path')):
+            continue
+        workspace, same = item.get('workspace'), item.get('same_name')
+        workspace = workspace if _relative_path(workspace) else None
+        same = same if isinstance(same, list) and all(_relative_path(other) for other in same) else None
+        places[item['path']] = (workspace, same)
+    return places
+
+
+def report_root(report, fallback=None):
+    """The directory the report's paths are relative to: the one the workspace hook checked."""
+    root = report.get('root')
+    if isinstance(root, str) and os.path.isabs(root) and os.path.isdir(root):
+        return root
+    return fallback
+
+
+def _not_searched(report):
+    """The directories the search left out that a colcon run would still search (contract 1.9.0)."""
+    listed = report.get('not_searched')
+    if not isinstance(listed, list) or not all(_relative_path(item) for item in listed):
+        return None  # not said, or not readable: what colcon would find there is not known
+    return list(listed)
 
 
 def test_runs(command, cwd):
@@ -292,15 +355,26 @@ def test_runs(command, cwd):
         tokens = list(lexer)
     except ValueError:
         return []
-    runs, words = [], []
+    runs, words, outer = [], [], []
     for token in tokens + [';']:
         if token and not token.strip(';&|()'):
             found, cwd = _test_run(words, cwd)
             runs.extend(found)
             words = []
+            for mark in token:
+                if mark == '(':
+                    outer.append(cwd)  # a subshell: its cd ends at the closing parenthesis
+                elif mark == ')':
+                    cwd = outer.pop() if outer else _LOST
         else:
             words.append(token)
     return runs
+
+
+# The directory after a change this hook cannot follow (cd ~, cd -, popd): a
+# run started there reaches no package, unlike one whose directory the client
+# did not give, which is placed in the checked root.
+_LOST = False
 
 
 def _test_run(words, cwd):
@@ -312,8 +386,14 @@ def _test_run(words, cwd):
     if not words:
         return [], cwd
     name = os.path.basename(words[0])
-    if name == 'cd' and len(words) > 1 and isinstance(cwd, str):
-        return [], os.path.normpath(os.path.join(cwd, words[1]))
+    if name in ('cd', 'pushd', 'popd'):
+        target = words[1] if len(words) > 1 and name != 'popd' else None
+        if target is None or target == '-' or target.startswith(('~', '$')):
+            return [], _LOST  # a directory this hook cannot follow: a later run reaches nothing
+        if os.path.isabs(target):
+            return [], os.path.normpath(target)
+        return [], os.path.normpath(os.path.join(cwd, target)) if isinstance(cwd, str) else (
+            _LOST if cwd is _LOST else None)
     kind, args = None, words[1:]
     if name in ('pytest', 'py.test', 'launch_test'):
         kind = 'pytest'
@@ -325,8 +405,10 @@ def _test_run(words, cwd):
             kind, args = 'pytest', args[args.index('-m') + 2:]
     if kind is None or any(word in NOT_A_TEST_RUN for word in args):
         return [], cwd  # collecting or listing is not running
-    return [{'cwd': cwd if isinstance(cwd, str) else None, 'kind': kind,
-             'args': [word[:300] for word in args[:60]]}], cwd
+    run = {'cwd': cwd if isinstance(cwd, str) else None, 'kind': kind, 'args': [word[:300] for word in args[:60]]}
+    if cwd is _LOST:
+        run['lost'] = True
+    return [run], cwd
 
 
 def note_test_run(payload):
@@ -344,8 +426,36 @@ def note_test_run(payload):
         _log_append(log, [json.dumps(run, sort_keys=True) for run in runs])
 
 
-def _covers(run, root, package_path, name, tests=None):
-    """Whether a recorded test command reaches the package: by its directory, a path, or its name."""
+def _inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _colcon_reaches(cwd, root, package_path, place, unsearched):
+    """Whether `colcon test` started in *cwd* finds the package at *package_path* under its name.
+
+    colcon searches the directory it is started in, recursively. The package
+    must lie there, the directory must lie inside the checked root (above it,
+    colcon finds packages this check never saw), and no other directory under
+    it may use the package's name: colcon then refuses to select by that
+    name. Nothing known for certain is taken as not reached, so that the
+    tests are still asked for: a report without same_name, a search that did
+    not reach every package, a directory the search left out under *cwd*.
+    """
+    _workspace, same = place if place is not None else (None, None)
+    if not isinstance(cwd, str) or not isinstance(root, str) or same is None or unsearched is None:
+        return False
+    top, base = os.path.realpath(root), os.path.realpath(cwd)
+    if not _inside(base, top) or not _inside(os.path.normpath(os.path.join(top, package_path)), base):
+        return False
+    return not any(_inside(os.path.normpath(os.path.join(top, other)), base) for other in same + unsearched)
+
+
+def _covers(run, root, package_path, name, tests=None, place=None, unsearched=None):
+    """Whether a recorded test command reaches the package: by its directory, a path, or its name.
+
+    *place* and *unsearched* (from _package_places and _not_searched) say
+    where a colcon run finds the package by its name.
+    """
     if run == 'run':
         return True  # the record of an earlier release: some test command was issued
     try:
@@ -354,11 +464,16 @@ def _covers(run, root, package_path, name, tests=None):
     except (ValueError, TypeError, KeyError):
         return False
     if kind == 'colcon':
-        return _colcon_selects(args, name)
+        return _colcon_selects(args, name) and _colcon_reaches(cwd, root, package_path, place, unsearched)
+    if run.get('lost'):
+        return False  # started after a cd this hook could not follow
     base = cwd if isinstance(cwd, str) else root
     if not isinstance(base, str) or not isinstance(root, str):
         return True  # nothing to place the command with: do not ask again
-    package = os.path.normpath(os.path.join(root, package_path))
+    # The report's root has its links resolved, a session's directory may not:
+    # every path is compared with its links resolved.
+    base, root = os.path.realpath(base), os.path.realpath(root)
+    package = os.path.realpath(os.path.join(root, package_path))
     targets, ignored, option = [], [], None
     for word in args:
         if option == '--ignore':
@@ -375,9 +490,9 @@ def _covers(run, root, package_path, name, tests=None):
         return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
     def place(word):
-        return os.path.normpath(os.path.join(base, word))
+        return os.path.realpath(os.path.join(base, word))
 
-    own_tests = os.path.normpath(os.path.join(root, tests)) if isinstance(tests, str) else package
+    own_tests = os.path.realpath(os.path.join(root, tests)) if isinstance(tests, str) else package
     if any(inside(own_tests, place(word)) for word in ignored):
         return False
     return any(inside(target, package) or inside(package, target)
@@ -391,7 +506,10 @@ def _colcon_selects(args, name):
     --packages-select, --packages-up-to or --packages-above is, one named after
     --packages-skip is not, and any other way of choosing packages (a pattern,
     a dependency, a path, earlier results) is not worked out: the package is
-    then taken as not tested, so that its tests are still asked for.
+    then taken as not tested, so that its tests are still asked for. colcon
+    takes only the packages every selection given chooses; two different
+    selections (--packages-select a --packages-up-to b) would need the
+    dependency graph, and are not worked out either.
     """
     groups, option = {}, None
     for word in args:
@@ -404,12 +522,17 @@ def _colcon_selects(args, name):
             groups[option].append(word)
     choosing = [option for option in groups
                 if option.startswith(('--packages-', '--paths', '--base-paths'))]
+    if any(option.startswith('--') and len(option) > 2 and option not in CHOOSING_OPTIONS
+           and any(full.startswith(option) for full in CHOOSING_OPTIONS) for option in groups):
+        return False  # a shortened selection option: not worked out
     if name in groups.get('--packages-skip', []):
         return False
     if any(option not in PACKAGE_SELECTORS + ('--packages-skip',) for option in choosing):
         return False
     selectors = [option for option in choosing if option in PACKAGE_SELECTORS]
-    return any(name in groups[option] for option in selectors) if selectors else True
+    if len(selectors) > 1:
+        return False
+    return name in groups[selectors[0]] if selectors else True
 
 
 def package_of(file, paths):
@@ -458,14 +581,16 @@ def untested_packages(payload, state, report, pending=()):
     if view['packages'] is None:
         return []
     runs = _log_lines(_session_log(payload, '.tests'))
-    root = state.get('root')
+    root = report_root(report, state.get('root'))
     told = view['tests_shown']
     now = _package_states(report)
+    places, unsearched = _package_places(report), _not_searched(report)
     changed_now = changed_packages(view, now)
     touched = {package_of(issue.get('file'), now) for issue in pending}
     changed, fixing = [], []
     for path, (name, _fingerprint, tests) in sorted(now.items()):
-        if not tests or path in told or any(_covers(run, root, path, name, tests) for run in runs):
+        if not tests or path in told or any(_covers(run, root, path, name, tests, places.get(path), unsearched)
+                                            for run in runs):
             continue
         if path in changed_now:
             changed.append((path, name, tests))
@@ -474,19 +599,22 @@ def untested_packages(payload, state, report, pending=()):
     return changed + fixing
 
 
-def pytest_command(package_path, tests):
+def pytest_command(package_path, tests, root=None):
     """The package's tests as colcon runs them: pytest started in the package directory.
 
     From there the package is on the import path with every pytest release,
     and the ament lint tests, which check the directory they are started in,
     check the package and not the whole workspace. `cd` and one pytest call
     joined by `&&` still match a permission rule for pytest; the shell is left
-    in the package directory, which the handover says.
+    in the package directory, which the handover says. Paths are relative to
+    the workspace root, or start at *root* when it is given; each is quoted.
     """
     inside = tests[len(package_path) + 1:] if tests.startswith(package_path + '/') else ''
+    place = (lambda path: os.path.join(root, path)) if root else (lambda path: path)
     if not inside:
-        return 'python3 -m pytest {tests} -q'.format(tests=tests)
-    return 'cd {path} && python3 -m pytest {tests} -q'.format(path=package_path, tests=inside)
+        return 'python3 -m pytest {tests} -q'.format(tests=shlex.quote(place(tests)))
+    return 'cd {path} && python3 -m pytest {tests} -q'.format(path=shlex.quote(place(package_path)),
+                                                              tests=shlex.quote(inside))
 
 
 def _finding_key(issue):
@@ -637,14 +765,25 @@ def _grouped(issues):
     return list(groups.items())
 
 
-def _finding_lines(groups, baseline, limit, size):
+def _external():
+    """hook_contract.is_external, or a test that finds nothing external when it cannot be loaded."""
+    contract = _contract()
+    return contract.is_external if contract else (lambda _file: False)
+
+
+def _finding_lines(groups, baseline, limit, size, external=None):
     """(lines, keys given, number left out) within *limit* findings and *size* characters.
 
     Only what fits counts as given: a finding cut off by a limit is not
     recorded as shown, so it comes back at a later Stop. A finding reported in
-    several places of one file is one line.
+    several places of one file is one line. With *external*, a test of a
+    file, the findings in external code follow the others, under EXTERNAL_HEAD.
     """
+    if external is not None:
+        groups = ([group for group in groups if not external(group[1][0].get('file'))]
+                  + [group for group in groups if external(group[1][0].get('file'))])
     lines, given, used = [], [], 0
+    headed = False
     for key, issues in groups:
         first = issues[0]
         line = '[{severity}] {file}:{line}: {message}'.format(
@@ -655,8 +794,14 @@ def _finding_lines(groups, baseline, limit, size):
             line += ' ({count} places: lines {lines})'.format(count=len(issues), lines=', '.join(places))
         if baseline is not None and key not in baseline:
             line += HANDOVER_NEW
-        if len(given) >= limit or used + len(line) + 1 > size:
+        head = external is not None and not headed and external(first.get('file'))
+        extra = len(EXTERNAL_HEAD) + 1 if head else 0
+        if len(given) >= limit or used + extra + len(line) + 1 > size:
             break
+        if head:  # said once, with the first finding under it
+            lines.append(EXTERNAL_HEAD)
+            used += extra
+            headed = True
         lines.append(line)
         given.append(key)
         used += len(line) + 1
@@ -665,15 +810,37 @@ def _finding_lines(groups, baseline, limit, size):
     return lines, given
 
 
-def _tests_text(untested, now):
+def _colcon_hint(name, place, unsearched, root):
+    """`cd <workspace> && colcon test --packages-select <name>` when that selects this package; else None.
+
+    Started in the package's workspace, colcon must find no other directory
+    of that name there (see _colcon_reaches). *root* is where the workspace
+    path starts, None for the workspace root itself.
+    """
+    workspace, same = place if place is not None else (None, None)
+    if workspace is None or same is None or unsearched is None:
+        return None
+    if any(workspace == '.' or other == workspace or other.startswith(workspace + '/')
+           for other in same + unsearched):
+        return None
+    command = 'colcon test --packages-select ' + name
+    if workspace == '.' and not root:
+        return command
+    folder = os.path.join(root, workspace) if root else workspace
+    return 'cd {folder} && {command}'.format(folder=shlex.quote(os.path.normpath(folder)), command=command)
+
+
+def _tests_text(untested, report, root=None):
+    """The test request for *untested*; *root* makes every path absolute (the checked root is not the session's)."""
     if not untested:
         return ''
-    names = [name for name, _fingerprint, _tests in now.values()]
+    places, unsearched = _package_places(report), _not_searched(report)
     named = []
     for package_path, name, tests_dir in untested[:HANDOVER_TEST_PACKAGES]:
-        item = '{name}: `{command}`'.format(name=name, command=pytest_command(package_path, tests_dir))
-        if names.count(name) == 1:  # colcon selects by name: not for one of two copies
-            item += ' (in a built workspace: `colcon test --packages-select {name}`)'.format(name=name)
+        item = '{name}: `{command}`'.format(name=name, command=pytest_command(package_path, tests_dir, root))
+        hint = _colcon_hint(name, places.get(package_path), unsearched, root)
+        if hint:  # colcon selects by name: not for one of two copies
+            item += ' (in a built workspace: `{hint}`)'.format(hint=hint)
         named.append(item)
     if len(untested) > HANDOVER_TEST_PACKAGES:
         named.append('and %d more packages with tests' % (len(untested) - HANDOVER_TEST_PACKAGES))
@@ -697,6 +864,20 @@ def workspace_handover(payload):
         return None, 'skipped: workspace check could not run (' + why + ').'
     view = _state_view(state)
     unshown = [str(item) for item in report['checks_skipped'] if _note_key(str(item)) not in view['skipped_shown']]
+    # What the check tells besides findings and gaps, to the user, once.
+    told = report.get('notes')
+    info, info_kept, used = [], [], 0
+    for item in told if isinstance(told, list) else []:
+        if not isinstance(item, str) or _note_key(item) in view['skipped_shown']:
+            continue
+        shown = item
+        if len('Note: ') + len(item) + 1 > INFO_ROOM and not info:
+            shown = item[:INFO_ROOM - len('Note: ') - len(' ...') - 1].rstrip() + ' ...'  # never fits whole
+        elif used + len('Note: ') + len(item) + 1 > INFO_ROOM:
+            continue  # given whole or not at all: it comes back at a later Stop
+        info.append('Note: ' + shown)
+        info_kept.append(item)
+        used += len('Note: ') + len(shown) + 1
 
     def pick(room):
         """(notes as shown, the notes they stand for) that fit in *room*.
@@ -719,7 +900,7 @@ def workspace_handover(payload):
             used += size
         return texts, kept
 
-    fresh, fresh_kept = pick(NOTES_ROOM)
+    fresh, fresh_kept = pick(NOTES_ROOM - used)
     partial = report_is_partial(report)
     if not report.get('packages'):
         if not (partial and fresh):
@@ -741,15 +922,20 @@ def workspace_handover(payload):
     to_model = [issue for issue in pending if held(issue)]
     to_user = [issue for issue in pending if not held(issue) and _finding_key(issue) not in view['advised']]
     untested = untested_packages(payload, state, report, to_model)
-    if not (to_model or to_user or untested or (partial and fresh)):
+    if not (to_model or to_user or untested or (partial and fresh) or info):
         return None, ''
-    tests = _tests_text(untested, now)
+    external = _external()
+    checked = report_root(report)
+    session = state.get('root') if isinstance(state.get('root'), str) else workspace_root(payload, state)
+    same_root = (checked is None or (isinstance(session, str)
+                                     and os.path.realpath(session) == os.path.realpath(checked)))
+    tests = _tests_text(untested, report, None if same_root else checked)
     named = untested[:HANDOVER_TEST_PACKAGES]  # the packages the text names; the rest wait
 
     def one_message(model_lines, user_lines, notes):
         """The text of the one user message that holds everything."""
         user_part = [USER_PREFACE + '\n'.join(user_lines)] if user_lines else []
-        return NOTICE_HEAD + '\n'.join(model_lines + ([tests] if tests else []) + user_part + notes)
+        return NOTICE_HEAD + '\n'.join(model_lines + ([tests] if tests else []) + user_part + notes + info)
 
     def sized(to_user_only):
         """(model lines, given, user lines, advised, notes, the notes they stand for).
@@ -759,13 +945,14 @@ def workspace_handover(payload):
         if to_user_only:
             # Room is kept for the lines that say what was left out.
             reserve = len(USER_PREFACE) + 2 * (len(OMITTED) + 1) + 40 if (to_model or to_user) else 0
-            texts, kept = pick(min(NOTES_ROOM, MAX_FEEDBACK - len(NOTICE_HEAD) - len(tests) - 2 - reserve))
+            texts, kept = pick(min(NOTES_ROOM - used, MAX_FEEDBACK - len(NOTICE_HEAD) - len(tests) - 2 - reserve
+                                   - used))
         else:
             texts, kept = list(fresh), list(fresh_kept)
         notes = ['Skipped: ' + item for item in texts]
         notes_size = sum(len(note) + 1 for note in notes)
         if to_user_only:
-            room = (MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(tests) - notes_size
+            room = (MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(tests) - notes_size - used
                     - 2 * len(OMITTED) - 40)
         else:
             room = HANDOVER_FEEDBACK - notes_size - len(OMITTED) - 2
@@ -773,9 +960,9 @@ def workspace_handover(payload):
         if to_user_only:
             room -= sum(len(line) + 1 for line in model_lines)
         else:
-            room = MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(OMITTED) - 40 - (
+            room = MAX_FEEDBACK - len(NOTICE_HEAD) - len(USER_PREFACE) - len(OMITTED) - 40 - used - (
                 0 if model_lines else notes_size)
-        user_lines, advised = _finding_lines(_grouped(to_user), None, HANDOVER_FINDINGS, max(room, 0))
+        user_lines, advised = _finding_lines(_grouped(to_user), None, HANDOVER_FINDINGS, max(room, 0), external)
         while to_user_only and notes and len(one_message(model_lines, user_lines, notes)) > MAX_FEEDBACK:
             notes.pop()  # given whole or not at all: it comes back at a later Stop
             kept.pop()
@@ -786,7 +973,7 @@ def workspace_handover(payload):
     if not advise and not (given or tests):
         # Nothing continues the turn: everything goes to the user, in one message.
         model_lines, given, user_lines, advised, notes, kept = sized(True)
-    remembered = path is not None and _remember(path, state, view, given, advised, named, kept)
+    remembered = path is not None and _remember(path, state, view, given, advised, named, kept + info_kept)
     if not advise and not remembered:
         # Nothing could be stored, so the turn is not continued: everything
         # goes to the user, sized for one message.
@@ -795,7 +982,7 @@ def workspace_handover(payload):
     if not advise and remembered and (given or tests):
         reason = [HANDOVER_PREFACE + '\n'.join(model_lines + notes)] if model_lines else []
         output = {'decision': 'block', 'reason': '\n'.join(reason + ([tests] if tests else []))}
-        shown = user_part + ([] if model_lines else notes)
+        shown = user_part + ([] if model_lines else notes) + info
         if shown:
             output.update(notice(NOTICE_HEAD + '\n'.join(shown)))
         return output, ''

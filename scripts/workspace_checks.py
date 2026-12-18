@@ -30,6 +30,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import threading
 import time
@@ -39,13 +40,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import source_encoding
+finally:
+    sys.path.pop(0)
+
 try:
     import yaml  # type: ignore[import-untyped]
     HAS_YAML = True
 except ImportError:  # pragma: no cover - PyYAML is a declared runtime dependency
     HAS_YAML = False
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 SKIP_DIRS = {"build", "install", "log", ".git", "__pycache__", "node_modules", ".venv", "venv",
              ".tox", ".pytest_cache", ".mypy_cache"}
@@ -173,6 +180,7 @@ class Package:
     unlisted: bool = False  # a directory of the package could not be listed
     cut_short: bool = False  # the time ran out while its files were listed
     base: Optional[Path] = None  # the directory that was searched; paths are shown relative to it
+    unit: Optional[Path] = None  # the workspace of the tree it belongs to (see unit_of)
 
 
 @dataclass
@@ -194,6 +202,10 @@ class Scope:
     # after each package is checked, so that a caller can keep what was
     # finished if a later step stalls. It must copy what it keeps.
     progress: Optional[Callable] = None
+    # What the run tells besides its findings and gaps: that the tree holds
+    # several workspaces, how to check without the limits. Nothing in it
+    # makes the result partial.
+    info: list = field(default_factory=list)
 
 
 # The Scope and the deadline a thread uses outside check_workspace(), which
@@ -248,14 +260,18 @@ def _read(path: Path) -> Optional[str]:
             _unread(path, f"larger than {MAX_FILE_BYTES // 1024} KiB" if MAX_FILE_BYTES >= 1024
                     else f"larger than {MAX_FILE_BYTES} bytes")
             return None
-        return path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return None
     except OSError as exc:
         _unread(path, f"unreadable: {exc.strerror or type(exc).__name__}")
         return None
-    except UnicodeDecodeError:
-        _unread(path, "not valid UTF-8")
+    try:
+        # As Python reads a module (byte order mark, PEP 263 coding line) and
+        # as ROS 2 reads the other files (UTF-8, a byte order mark is not text).
+        return source_encoding.decode_path(path, raw)
+    except source_encoding.DECODE_ERRORS as exc:
+        _unread(path, source_encoding.reason(exc))
         return None
 
 
@@ -277,7 +293,7 @@ def _parse(source: Optional[str]) -> Optional[ast.AST]:
         return None
     try:
         return ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):  # MemoryError: too deeply nested
         return None
 
 
@@ -532,6 +548,7 @@ def _search(root: Path, deadline: Optional[float], exclude: frozenset, full: boo
         if not full and len(packages) >= MAX_PACKAGES:
             notes.append(f"more than {MAX_PACKAGES} packages: only the first {MAX_PACKAGES} "
                          "were checked")
+            _note_full_run(root, exclude, notes)
             if rest is not None:
                 rest[:] = [walker, current, dirs]
             break
@@ -551,24 +568,130 @@ def _search(root: Path, deadline: Optional[float], exclude: frozenset, full: boo
             notes.append("time limit reached while looking for packages: the directory tree was "
                          "only partly searched")
             break
+        unit_of(package)
         packages.append(package)
         if package.truncated:
-            notes.append(f"{package.name}: more than {MAX_FILES_PER_PACKAGE} files, not all "
-                         "were read")
+            notes.append(f"{_shown(package, package.root)}: more than {MAX_FILES_PER_PACKAGE} files; "
+                         f"file discovery stopped at {MAX_FILES_PER_PACKAGE}, and the rest were not read")
+            _note_full_run(root, exclude, notes)
+
+
+def workspace_unit(base: Path, package_root: Path) -> Path:
+    """The workspace a package belongs to, as far as a static check can tell.
+
+    colcon builds what it finds below the directory it is started in, and a
+    ROS 2 workspace keeps its packages in src/. A folder that holds several
+    workspaces (worktrees side by side, each with its own src/) is not one
+    workspace: the packages of each are compared only with each other. The
+    unit is the first directory, from *base* down to the package, that has a
+    src/ directory in it: *base* itself when it has one. A src/ further down
+    (a repository with a src/ of its own, imported into a workspace) does not
+    start another workspace. Without a src/ on the way the unit is *base*.
+    This is an inference from the layout, not something colcon records.
+    """
+    try:
+        parts = package_root.relative_to(base).parts
+    except ValueError:
+        return base
+    for depth in range(len(parts)):  # the package directory itself is not looked at: its src/ holds sources
+        candidate = base.joinpath(*parts[:depth])
+        if os.path.isdir(candidate / "src"):
+            return candidate
+    return base
+
+
+def unit_of(package: Package) -> Path:
+    """workspace_unit() of a package found by a search; a package read alone is its own unit.
+
+    Worked out once, when the package is found, so that every check of a run
+    sees the same workspaces.
+    """
+    if package.unit is None:
+        package.unit = workspace_unit(package.base if package.base is not None else package.root, package.root)
+    return package.unit
+
+
+def units(packages: list) -> dict:
+    """{unit: [package, ...]}, in the order the packages were found."""
+    grouped: dict = {}
+    for package in packages:
+        grouped.setdefault(unit_of(package), []).append(package)
+    return grouped
+
+
+UNITS_SHOWN = 6
+
+
+def units_note(root: Path, packages: list) -> Optional[str]:
+    """What to tell when the packages under *root* form more than one workspace; None for one.
+
+    Information, not a gap: every package was still checked.
+    """
+    found = [Path(os.path.relpath(unit, root)).as_posix() for unit in units(packages)]
+    if len(found) < 2:
+        return None
+    # The checked folder is a workspace of its own only with a src/; without one
+    # it holds the packages that have no src/ on their path.
+    loose = "." in found and not os.path.isdir(root / "src")
+    named = [unit + "/" for unit in found if unit != "."] if loose else [
+        "./" if unit == "." else unit + "/" for unit in found]
+    listed = ", ".join(named[:UNITS_SHOWN]) + (
+        f" and {len(named) - UNITS_SHOWN} others" if len(named) > UNITS_SHOWN else "")
+    rest = ", and one for the packages outside them (./)" if loose else ""
+    return (f"checked as {len(found)} separate workspaces, one for each folder with its own src/ ({listed}){rest}: "
+            "package names, imports, interfaces and QoS are compared within each")
+
+
+# The notes of a search that did not reach every package: a name that looks
+# unique may have a second copy in what was not reached.
+_SEARCH_CUT = re.compile(r"while looking for packages|^more than \d+ packages|were only partly listed")
+
+
+def search_cut(notes: list) -> bool:
+    """True when *notes* say the package search did not cover the whole tree."""
+    return any(isinstance(note, str) and _SEARCH_CUT.search(note) is not None for note in notes)
+
+
+def full_run_command(root: Path, exclude=()) -> str:
+    """The command that checks *root* without the package and file-count limits, ready to paste."""
+    words = ["python3", str(Path(__file__).resolve()), str(root)]
+    for name in sorted(exclude):
+        words += ["--exclude", name]
+    return " ".join(shlex.quote(word) for word in words + ["--full"])
+
+
+_FULL_RUN = "to check without the package and file-count limits"
+
+
+# Past this, a command would not be shown whole: the exclusions are then named by their number.
+FULL_RUN_ROOM = 600
+
+
+def _note_full_run(root: Path, exclude, notes: list) -> None:
+    """Once per run: how to check what a package or file-count limit left out (moved to Scope.info)."""
+    command = full_run_command(root, exclude)
+    if len(command) > FULL_RUN_ROOM and exclude and len(full_run_command(root)) <= FULL_RUN_ROOM:
+        command = (f"{full_run_command(root)}, with --exclude DIR added for each of the {len(set(exclude))} "
+                   "directories excluded now")
+    note = (f"{_FULL_RUN} (the per-file size limit, ignore markers and exclusions still hold), run: "
+            f"{command}")
+    if note not in notes:
+        notes.append(note)
 
 
 def _with_duplicates(packages: list, notes: list) -> list:
-    """*notes*, with a line for each package name that more than one directory uses."""
+    """*notes*, with a line for each package name that more than one directory of one workspace uses."""
     places_of: dict = {}
     for package in packages:
-        places_of.setdefault(package.name, []).append(_shown(package, package.root))
-    for name, places in sorted(places_of.items()):
+        places_of.setdefault((str(unit_of(package)), package.name), []).append(_shown(package, package.root))
+    for (_unit, name), places in sorted(places_of.items(), key=lambda item: (item[0][1], item[0][0])):
         if len(places) > 1:
             listed = ", ".join(places[:DUPLICATES_SHOWN]) + (
-                f" and {len(places) - DUPLICATES_SHOWN} more" if len(places) > DUPLICATES_SHOWN else "")
-            notes.append(f"package name '{name}' is used by {len(places)} directories ({listed}): "
-                         "colcon refuses a workspace with two packages of one name, and checks that find "
-                         "a package or module by name were not decided for it")
+                f" and {len(places) - DUPLICATES_SHOWN} others" if len(places) > DUPLICATES_SHOWN else "")
+            notes.append(f"package name '{name}' is used by {len(places)} directories of one workspace "
+                         f"({listed}): colcon cannot build or test them together; Python imports and "
+                         "interface definitions that could come from any of the copies were not checked, the "
+                         "other checks ran")
     return notes
 
 
@@ -1696,18 +1819,84 @@ def _module_names(path: Path) -> Optional[frozenset]:
     return frozenset(names)
 
 
-def _python_roots(packages: list) -> tuple:
-    """(package roots, installed roots, package names): where a top-level import can resolve."""
+def _forms(path) -> tuple:
+    """*path* as written (made absolute) and with its links resolved.
+
+    colcon records an install space as it was sourced, through a link where
+    there is one: a link to another disk leaves the written form inside its
+    workspace and the resolved one outside.
+    """
+    written = Path(os.path.abspath(path))
+    try:
+        real = Path(os.path.realpath(path))
+    except (OSError, ValueError):
+        return (written,)
+    return (written,) if real == written else (written, real)
+
+
+@functools.lru_cache(maxsize=4096)
+def _owner(path: Path, found: tuple) -> Optional[Path]:
+    """The deepest of the workspace units *found* that holds *path*; None when none does.
+
+    A unit above another holds the other's directory too: an install/ of
+    ws_a/ belongs to ws_a, not to the folder that holds ws_a and ws_b. A path
+    is held when it lies in the unit as written or with links resolved,
+    either side. Worked out once per path in a run (see _check_workspace).
+    """
+    try:
+        forms = _forms(path)
+    except (OSError, ValueError):
+        return None
+    owner, depth = None, -1
+    for unit in found:
+        for base in _forms(unit):
+            if any(form == base or base in form.parents for form in forms) and len(Path(unit).parts) > depth:
+                owner, depth = unit, len(Path(unit).parts)
+    return owner
+
+
+def _usable(path: Path, unit: Optional[Path], found: tuple) -> bool:
+    """Whether an installed *path* may be read for the packages of *unit*.
+
+    An install space inside another workspace of the tree is that
+    workspace's: sourcing it says nothing about this one. An underlay outside
+    the tree (/opt/ros) serves every workspace.
+    """
+    if unit is None or len(found) < 2:
+        return True
+    owner = _owner(path, found)
+    return owner is None or owner == unit
+
+
+@functools.lru_cache(maxsize=256)
+def _prefixes(value: str, unit: Optional[Path], found: tuple) -> tuple:
+    return tuple(Path(prefix) for prefix in value.split(os.pathsep)
+                 if prefix and _usable(Path(prefix), unit, found))
+
+
+def _installed_prefixes(unit: Optional[Path] = None, found: tuple = ()) -> list:
+    """The AMENT_PREFIX_PATH entries the packages of *unit* may be read against."""
+    return list(_prefixes(os.environ.get("AMENT_PREFIX_PATH", ""), unit, found))
+
+
+def _python_roots(packages: list, every: Optional[list] = None, unit: Optional[Path] = None,
+                  found: tuple = ()) -> tuple:
+    """(package roots, installed roots, package names): where a top-level import can resolve.
+
+    *packages* are those of one workspace; *every* are those of the whole
+    tree, whose names an installed copy is not taken for (see
+    _resolve_module). *unit* and *found* (every unit of the tree) leave out
+    an install space of another workspace.
+    """
     installed = []
     for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
-        if entry and os.path.isdir(entry):
+        if entry and os.path.isdir(entry) and _usable(Path(entry), unit, found):
             installed.append(Path(entry))
-    for prefix in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep):
-        if prefix:
-            installed.extend(sorted(Path(prefix).glob("lib/python3*/site-packages")))
-            installed.extend(sorted(Path(prefix).glob("local/lib/python3*/dist-packages")))
+    for prefix in _installed_prefixes(unit, found):
+        installed.extend(sorted(prefix.glob("lib/python3*/site-packages")))
+        installed.extend(sorted(prefix.glob("local/lib/python3*/dist-packages")))
     return (tuple(package.root for package in packages), tuple(installed),
-            frozenset(package.name for package in packages))
+            frozenset(package.name for package in (packages if every is None else every)))
 
 
 # Directories of a package that are installed as data or run as tests. A
@@ -2551,17 +2740,23 @@ def _interface_fields(definition: str) -> list:
     return sections
 
 
-def _find_interface(packages: list, package_name: str, kind: str, name: str) -> tuple:
+def _find_interface(packages: list, package_name: str, kind: str, name: str, names: frozenset = frozenset(),
+                    unit: Optional[Path] = None, workspaces: tuple = ()) -> tuple:
     """(sections of the interface definition, the installed file it was read from or None).
 
-    A package of the workspace is read from the workspace only: an installed
-    copy of it may be of another release.
+    *packages* are those of one workspace. A package of the workspace is read
+    from the workspace only: an installed copy of it may be of another
+    release. Two packages of that name in the workspace leave it undecided,
+    and so does a package of that name in another workspace of the tree
+    (*names*): which copy the code is built against is not known here. An
+    install space of another workspace (*unit*, *workspaces*) is not read.
     """
     candidates = [(package.root / kind / f"{name}.{kind}", False) for package in packages
                   if package.name == package_name]
-    for prefix in () if candidates else os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep):
-        if prefix:
-            candidates.append((Path(prefix) / "share" / package_name / kind / f"{name}.{kind}", True))
+    if len(candidates) > 1 or (not candidates and package_name in names):
+        return None, None
+    for prefix in () if candidates else _installed_prefixes(unit, workspaces):
+        candidates.append((prefix / "share" / package_name / kind / f"{name}.{kind}", True))
     for candidate, installed in candidates:
         if candidate.is_file():
             text = _read(candidate)
@@ -2583,8 +2778,13 @@ def _field_uses(function: ast.AST, parameter: str) -> Optional[list]:
     return uses
 
 
-def check_interface_fields(packages: list, package: Package, path: Path) -> list:
-    """A field a callback reads or writes that the interface definition does not have."""
+def check_interface_fields(packages: list, package: Package, path: Path, names: frozenset = frozenset(),
+                           unit: Optional[Path] = None, workspaces: tuple = ()) -> list:
+    """A field a callback reads or writes that the interface definition does not have.
+
+    *packages* are those of the package's workspace; *names*, *unit* and
+    *workspaces* are passed on to _find_interface.
+    """
     source, tree = _source_tree(path)
     if tree is None or source is None or "rclpy" not in source:
         return []
@@ -2620,7 +2820,7 @@ def check_interface_fields(packages: list, package: Package, path: Path) -> list
             found = methods.get(_self_attribute(_argument(call, 2, "callback")) or "", [])
             if len(found) != 1 or found[0].decorator_list or found[0].args.vararg:
                 continue
-            sections, origin = _find_interface(packages, known[0][0], kind, known[0][2])
+            sections, origin = _find_interface(packages, known[0][0], kind, known[0][2], names, unit, workspaces)
             parameters = [arg.arg for arg in found[0].args.posonlyargs + found[0].args.args][1:]
             if sections is None or len(sections) != (1 if kind == "msg" else 2) or len(
                     parameters) < len(sections):
@@ -2692,16 +2892,29 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     # packages found first (src/ first) are then still checked.
     search_deadline = None if deadline is None else (
         time.monotonic() + max(deadline - time.monotonic(), 0.0) * SEARCH_SHARE)
-    packages, skipped = _discover(root, search_deadline, exclude, full, scope.pruned, scope.rest)
+    packages, notes = _discover(root, search_deadline, exclude, full, scope.pruned, scope.rest)
+    skipped = [note for note in notes if not note.startswith(_FULL_RUN)]
+    for note in [note for note in notes if note.startswith(_FULL_RUN)] + [units_note(root, packages)]:
+        if note and note not in scope.info:
+            scope.info.append(note)
     if scope.progress is not None:
         scope.progress(issues, skipped, packages)
     checked = 0
-    roots = _python_roots(packages)
+    # Each workspace of the tree is read on its own: its imports, interface
+    # definitions and install space, not those of a worktree beside it.
+    grouped = units(packages)
+    workspaces = tuple(grouped)
+    every = frozenset(package.name for package in packages)
     _resolve_module.cache_clear()  # files may have changed since the last run in this process
     _module_names.cache_clear()
+    _owner.cache_clear()
+    _prefixes.cache_clear()
+    roots_of = {unit: _python_roots(members, packages, unit, workspaces) for unit, members in grouped.items()}
     for package in packages:
         if _expired(deadline):
             break
+        unit = unit_of(package)
+        roots, members = roots_of[unit], grouped[unit]
         nodes = launch_nodes(package)
         issues.extend(check_install_rules(package))
         issues.extend(check_executables(package, nodes))
@@ -2717,7 +2930,7 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
                 break
             if path.suffix == ".py" and path not in launch and path.name != "setup.py":
                 issues.extend(check_node_source(package, path))
-                issues.extend(check_interface_fields(packages, package, path))
+                issues.extend(check_interface_fields(members, package, path, every, unit, workspaces))
             if path.suffix == ".py" and path.name != "setup.py" and not _is_test(
                     path.relative_to(package.root)):
                 issues.extend(check_python(roots, package, path, seen))
@@ -2730,15 +2943,29 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     if checked < len(packages):
         skipped.append(f"time limit reached: {checked} of {len(packages)} packages were checked")
     elif packages and not _expired(deadline):
-        issues.extend(check_names(packages, deadline, skipped))
+        named: list = []
+        for members in grouped.values():  # endpoints of two workspaces are not counterparts
+            before = len(skipped)
+            named.extend(check_names(members, deadline, skipped))
+            if len(skipped) > before:  # cut short: the note says none is reported, for the whole tree
+                named = []
+                break
+        issues.extend(named)
     if packages and _expired(deadline):
         skipped.append("time limit reached: QoS declarations were not compared")
     elif packages:
-        found, missed = check_qos(root, packages, deadline)
-        for issue in found:
-            issue["file"] = _relative(issue["file"], root, packages)
-        issues.extend(found)
-        skipped.extend(missed)
+        qos: list = []
+        for members in grouped.values():
+            compared, missed = check_qos(root, members, deadline)
+            for issue in compared:
+                issue["file"] = _relative(issue["file"], root, members)
+            qos.extend(compared)
+            if missed:
+                # Cut short (the note says none is reported) or not available: one answer for the tree.
+                skipped.extend(missed)
+                qos = []
+                break
+        issues.extend(qos)
     # Only now, with the checks done, is time left over spent on what the
     # package limit kept out of the search; a caller with more to do counts later.
     if not scope.defer_count:
@@ -2785,7 +3012,8 @@ def main(argv: Optional[list] = None) -> int:
                           "packages": [package.name for package in packages],
                           "issues": issues, "checks_skipped": skipped,
                           "not_searched": scope.pruned,
-                          "unread": [{"file": name, "reason": reason} for name, reason in unread]},
+                          "unread": [{"file": name, "reason": reason} for name, reason in unread],
+                          "notes": scope.info},
                          indent=2))
     else:
         print(f"Checked {len(packages)} package(s)")
@@ -2798,6 +3026,8 @@ def main(argv: Optional[list] = None) -> int:
             print(f"  [UNREAD] {name}: {reason}")
         for item in scope.pruned:
             print(f"  [NOT SEARCHED] {item}")
+        for item in scope.info:
+            print(f"  [NOTE] {item}")
         if not issues:
             print("No cross-file findings. This is not a pass: only literal declarations are read.")
     return 1 if any(issue["severity"] == "error" for issue in issues) else 0

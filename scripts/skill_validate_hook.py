@@ -82,6 +82,12 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import source_encoding
+finally:
+    sys.path.pop(0)
+
 
 # Patterns that indicate potential ROS 2 anti-patterns in code being written.
 #
@@ -279,6 +285,7 @@ def _has_ros_marker(text, filename=''):
     """True when *text* carries an unambiguous ROS 2 import or include."""
     if not text:
         return False
+    text = source_encoding.strip_bom(text)  # a byte order mark is not part of the first line
     ext = os.path.splitext(filename)[1] if filename else ''
     if ext == '.py':
         return bool(_ROS_PY_MARKER.search(text)
@@ -336,7 +343,7 @@ def _read_head(path):
         if not os.path.isfile(path):
             return ''
         with open(path, 'rb') as handle:
-            return handle.read(_CONTEXT_HEAD_BYTES).decode('utf-8', errors='replace')
+            return handle.read(_CONTEXT_HEAD_BYTES).decode('utf-8-sig', errors='replace')
     except OSError:
         return ''
 
@@ -431,6 +438,7 @@ def check_content(content, filename='<input>'):
     is not falsely flagged.
     """
     issues = []
+    content = source_encoding.strip_bom(content)
     markers = _comment_markers(filename)
     distro = _ros_distro()
     for check in ANTIPATTERN_CHECKS:
@@ -462,11 +470,11 @@ def check_file(filepath):
     if ext not in CHECKABLE_EXTENSIONS:
         return []
     try:
-        with open(filepath, 'r', encoding='utf-8') as fh:
-            content = fh.read()
-        return check_content(content, filepath)
-    except OSError:
-        return []
+        with open(filepath, 'rb') as fh:
+            content = source_encoding.decode_path(filepath, fh.read())
+    except (OSError,) + source_encoding.DECODE_ERRORS:
+        return []  # a file that cannot be read as its kind of source has no patterns to report
+    return check_content(content, filepath)
 
 
 # Best-effort regex guards against common destructive commands.
@@ -2189,14 +2197,25 @@ def _manual_check_files(paths):
                 f'{", ".join(sorted(CHECKABLE_EXTENSIONS))}')
             continue
         try:
-            with open(path, 'r', encoding='utf-8') as fh:
-                content = fh.read()
-        except (OSError, UnicodeError) as exc:
+            with open(path, 'rb') as fh:
+                raw = fh.read()
+        except OSError as exc:
             issues.append({
                 'file': path,
                 'line': 0,
                 'severity': 'error',
                 'message': f'Cannot read file: {exc}',
+            })
+            continue
+        try:
+            # As Python reads a module (byte order mark, PEP 263 coding line).
+            content = source_encoding.decode_path(path, raw)
+        except source_encoding.DECODE_ERRORS as exc:
+            issues.append({
+                'file': path,
+                'line': 0,
+                'severity': 'error',
+                'message': 'Cannot read file: ' + source_encoding.reason(exc),
             })
             continue
         issues.extend(check_content(content, path))
@@ -2278,7 +2297,7 @@ def _report_versions():
         import hook_contract
         return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.8.0', None
+        return '1.9.0', None
     finally:
         sys.path.pop(0)
 

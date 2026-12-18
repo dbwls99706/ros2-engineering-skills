@@ -814,7 +814,7 @@ def validate_file(filepath: str) -> list[Issue]:
         # not with the locale encoding: a cp949/cp1252 host misreads the
         # UTF-8 that every ROS 2 package ships.
         source = importlib.util.decode_source(Path(filepath).read_bytes())
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, UnicodeError, LookupError) as e:
         return [Issue(filepath, 0, "error", f"Cannot read file: {e}")]
     except SyntaxError as e:
         return [Issue(filepath, e.lineno or 0, "error", f"Syntax error: {e.msg}")]
@@ -824,11 +824,20 @@ def validate_file(filepath: str) -> list[Issue]:
         tree = ast.parse(source, filename=filepath)
     except SyntaxError as e:
         return [Issue(filepath, e.lineno or 0, "error", f"Syntax error: {e.msg}")]
+    except ValueError as e:  # a NUL byte, on Python before 3.12
+        return [Issue(filepath, 0, "error", f"Syntax error: {e}")]
+    except (RecursionError, MemoryError):
+        return [Issue(filepath, 0, "error", "Syntax error: too deeply nested for Python to parse")]
 
     # AST-based checks
     visitor = LaunchFileVisitor(filepath, source)
-    visitor.visit(tree)
-    visitor.check_duplicates()
+    try:
+        visitor.visit(tree)
+        visitor.check_duplicates()
+    except RecursionError:
+        # Python reads it; this check's walk of the tree is not that deep.
+        return [Issue(filepath, 0, "info",
+                      "Not checked: an expression is nested too deeply for this check")]
 
     symbols = _module_symbols(tree.body)
     entry = symbols.get("generate_launch_description", _MISSING)
@@ -909,8 +918,8 @@ def _is_launch_candidate(filepath: str, name: str) -> bool:
         return True  # let validate_file report the read error
     try:
         tree = ast.parse(importlib.util.decode_source(raw), filename=filepath)
-    except (SyntaxError, UnicodeDecodeError, ValueError):
-        return bool(_LAUNCH_SOURCE_HINT.search(raw.decode("utf-8", "replace")))
+    except (SyntaxError, UnicodeError, LookupError, ValueError, RecursionError, MemoryError):
+        return bool(_LAUNCH_SOURCE_HINT.search(raw.decode("utf-8-sig", "replace")))
     if _module_symbols(tree.body).get("generate_launch_description", _MISSING) != _MISSING:
         return True
     return not _is_test_module(filepath) and _imports_launch(tree)

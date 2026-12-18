@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 HOOK = 'ros2-engineering-skills:workspace'
-VERSION = '1.8.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
+VERSION = '1.9.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
 EXCLUDE_ENV = 'ROS2_SKILL_WORKSPACE_EXCLUDE'
 MAX_ISSUES = 40
 # The launch validator's warnings are mostly style advice (a missing argument
@@ -48,6 +48,9 @@ GRACE = 2.0
 LINT_TESTS = {'test_copyright.py', 'test_flake8.py', 'test_pep257.py', 'test_xmllint.py',
               'test_mypy.py'}
 MAX_PACKAGE_STATES = 200
+# Other directories of one package name that a state lists; with more, which
+# of them a colcon run reaches is not told (same_name is None).
+SAME_NAME_LIMIT = 20
 
 
 def _resolve_workspace():
@@ -87,9 +90,25 @@ def _is_launch_description(path):
     if path.name.endswith('.launch.py'):
         return True
     try:
-        return 'generate_launch_description' in path.read_text(encoding='utf-8')
-    except (OSError, UnicodeDecodeError):
+        raw = path.read_bytes()
+    except OSError:
         return False
+    try:
+        return 'generate_launch_description' in _encoding().decode(raw, True)
+    except _encoding().DECODE_ERRORS:
+        # A coding line Python rejects: the launch check says so, as it did
+        # before files were decoded the way Python decodes them.
+        return 'generate_launch_description' in raw.decode('utf-8-sig', 'replace')
+
+
+def _encoding():
+    """The source_encoding module that ships next to this file."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import source_encoding
+        return source_encoding
+    finally:
+        sys.path.pop(0)
 
 
 def _modules():
@@ -148,7 +167,7 @@ def _recordable(packages):
             ][:MAX_PACKAGE_STATES]
 
 
-def _states(packages, workspace, deadline=None, progress=None):
+def _states(packages, workspace, deadline=None, progress=None, complete=True):
     """(states, packages left out for time) for packages whose files were all listed.
 
     A package with more files than the limit, a directory that could not be
@@ -156,7 +175,23 @@ def _states(packages, workspace, deadline=None, progress=None):
     fingerprint would not cover it, and a change in what was not listed would
     go unseen. *progress*, when given, is called with the states so far after
     each package.
+
+    A state also says which workspace of the tree the package belongs to
+    (`workspace`, see workspace_checks.workspace_unit) and which other
+    directories use its name (`same_name`), counting every package found,
+    also those without a state. That is what tells whether a colcon run
+    started in some directory reaches this package by its name. When the
+    search did not reach every package (*complete* False), same_name is None:
+    an unreached copy cannot be ruled out.
     """
+    workspace_checks = _modules()[0]
+
+    def shown(directory):
+        return Path(os.path.relpath(directory, workspace)).as_posix()
+
+    places = {}
+    for package in packages:
+        places.setdefault(package.name, []).append(shown(package.root))
     states, left = [], 0
     for package in packages:
         if (package.truncated or package.unlisted or getattr(package, 'cut_short', False)
@@ -178,9 +213,12 @@ def _states(packages, workspace, deadline=None, progress=None):
                     and path.suffix == '.py' and path.name not in LINT_TESTS
                     and (path.name.startswith('test_') or path.name.endswith('_test.py'))):
                 tests = Path(os.path.relpath(path.parent, workspace)).as_posix()
-        states.append({'package': package.name,
-                       'path': Path(os.path.relpath(package.root, workspace)).as_posix(),
-                       'fingerprint': digest.hexdigest()[:24], 'tests': tests})
+        place = shown(package.root)
+        others = [other for other in places[package.name] if other != place]
+        states.append({'package': package.name, 'path': place,
+                       'fingerprint': digest.hexdigest()[:24], 'tests': tests,
+                       'workspace': shown(workspace_checks.unit_of(package)),
+                       'same_name': others if complete and len(others) <= SAME_NAME_LIMIT else None})
         if progress is not None:
             progress(states)
     return states, left
@@ -197,10 +235,27 @@ def package_states(workspace, packages=None, deadline=None):
     if _too_broad(workspace):
         return []
     workspace = os.path.realpath(workspace)
+    complete = True
     if packages is None:
         workspace_checks = _modules()[0]
-        packages = workspace_checks._discover(Path(workspace), exclude=exclusions())[0]
-    return _states(packages, workspace, deadline)[0]
+        packages, notes = workspace_checks._discover(Path(workspace), exclude=exclusions())
+        complete = not workspace_checks.search_cut(notes)
+    return _states(packages, workspace, deadline, complete=complete)[0]
+
+
+def not_searched(pruned):
+    """The directories, relative to the workspace, that the search left out and colcon would not.
+
+    colcon skips a directory with an ignore marker too, so those are not
+    listed: an exclusion (ROS2_SKILL_WORKSPACE_EXCLUDE) and a link that leads
+    outside the workspace are. A same-name package may sit in one of them.
+    """
+    found = []
+    for entry in pruned:
+        directory, _, reason = str(entry).partition('/ (')
+        if reason == 'excluded)' or reason.startswith('a link to '):
+            found.append(directory)
+    return found
 
 
 def collect(workspace, deadline=None):
@@ -258,7 +313,8 @@ class _Record:
     def __init__(self):
         self._lock = threading.Lock()
         self._values = {'issues': [], 'skipped': [], 'packages': 0, 'states': [], 'waiting': 0,
-                        'stage': 'looking for packages'}
+                        'stage': 'looking for packages', 'notes': [], 'workspaces': [], 'not_searched': [],
+                        'root': None}
 
     def publish(self, **values):
         with self._lock:
@@ -274,23 +330,33 @@ def _collect(workspace, deadline, record):
     workspace_checks = _modules()[0]
     scope = workspace_checks.Scope(defer_count=True)
     root = Path(workspace).resolve()
+    real = str(root)
+    record.publish(root=real)
+
+    def found(packages):
+        # What the finished search established: the same in every later snapshot.
+        return {'notes': list(scope.info), 'not_searched': not_searched(list(scope.pruned)),
+                'workspaces': sorted({Path(os.path.relpath(unit, real)).as_posix()
+                                      for unit in workspace_checks.units(packages)})}
 
     def checked(issues, skipped, packages):
         # Runs on this thread, the one that changes scope.unread: copying is safe.
         note = workspace_checks._unread_note(dict(scope.unread), root)
         record.publish(issues=list(issues), skipped=list(skipped) + ([note] if note else []),
-                       packages=len(packages), waiting=len(_recordable(packages)), stage='checking packages')
+                       packages=len(packages), waiting=len(_recordable(packages)), stage='checking packages',
+                       **found(packages))
 
     scope.progress = checked
     issues, skipped, packages = _survey(workspace, deadline, scope, record)
     record.publish(issues=list(issues), skipped=list(skipped), packages=len(packages),
-                   stage='recording package states', waiting=len(_recordable(packages)))
+                   stage='recording package states', waiting=len(_recordable(packages)), **found(packages))
     # The state of a package is its fingerprint at this moment; a package left
     # out (too many files, a directory not listed, no time left) is neither
     # changed nor unchanged for the adapter, and no test is asked for it.
     waiting = len(_recordable(packages))
-    states, left = (_states(packages, os.path.realpath(workspace), deadline,
-                            lambda states: record.publish(states=list(states), waiting=waiting - len(states)))
+    states, left = (_states(packages, real, deadline,
+                            lambda states: record.publish(states=list(states), waiting=waiting - len(states)),
+                            complete=not workspace_checks.search_cut(skipped))
                     if packages else ([], 0))
     if left:
         skipped = skipped + [f'time limit reached: the file state of {left} packages was not recorded']
@@ -326,20 +392,35 @@ def main():
                              "found is reported"]
         order = {'error': 0, 'warning': 1, 'info': 2}
         issues = sorted(issues, key=lambda issue: (order.get(issue['severity'], 3), issue['file'], issue['line']))
-    if len(issues) > MAX_ISSUES:
-        skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed']
-        issues = issues[:MAX_ISSUES]
     contract = _modules()[2]
+    # Decided on every finding, also those the limit below leaves out.
+    status = 'fail' if any(issue['severity'] == 'error' for issue in issues) else 'pass'
+    if len(issues) > MAX_ISSUES:
+        # The workspace's own code first: code taken from elsewhere (third_party,
+        # vendor, ...) must not crowd out what the session can act on.
+        external = contract.is_external if contract else (lambda _file: False)
+        issues = ([issue for issue in issues if not external(issue.get('file'))]
+                  + [issue for issue in issues if external(issue.get('file'))])
+        left = issues[MAX_ISSUES:]
+        outside = sum(1 for issue in left if external(issue.get('file')))
+        skipped = skipped + [f'{len(left)} further findings are not listed'
+                             + (f' ({outside} of them in external code)' if outside else '')]
+        issues = issues[:MAX_ISSUES]
     print(json.dumps({
         'hook': HOOK,
         'version': contract.CONTRACT_VERSION if contract else VERSION,
         'bundle_version': contract.bundle_version() if contract else None,
+        # Resolved by the run itself: past a stalled step the disk is not touched again.
+        'root': report['root'] or os.path.abspath(workspace),
         'packages': report['packages'],
         'issues_count': len(issues),
         'issues': issues,
         'checks_skipped': skipped,
+        'notes': report['notes'],
+        'workspaces': report['workspaces'],
+        'not_searched': report['not_searched'],
         'package_state': report['states'],
-        'status': 'fail' if any(issue['severity'] == 'error' for issue in issues) else 'pass',
+        'status': status,
     }, indent=2))
     return not finished
 
