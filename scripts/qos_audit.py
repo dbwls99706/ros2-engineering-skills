@@ -59,6 +59,7 @@ from qos_checker import (  # noqa: E402
     Durability, History, Liveliness, QoSProfile, Reliability,
     check_compatibility,
 )
+import source_encoding  # noqa: E402
 
 __version__ = "0.1.1"
 
@@ -1496,12 +1497,13 @@ def scan(root: Path, paths=None, deadline: Optional[float] = None,
             if path.stat().st_size > limit:
                 report.skipped.append({"file": display, "reason": f"larger than {limit} bytes"})
                 continue
-            text = path.read_bytes().decode("utf-8")
+            # A byte order mark or a PEP 263 coding line is read as Python reads it.
+            text = source_encoding.decode_path(path, path.read_bytes())
         except OSError as exc:
             report.skipped.append({"file": display, "reason": f"unreadable: {exc.strerror}"})
             continue
-        except UnicodeDecodeError:
-            report.skipped.append({"file": display, "reason": "not valid UTF-8"})
+        except source_encoding.DECODE_ERRORS as exc:
+            report.skipped.append({"file": display, "reason": source_encoding.reason(exc)})
             continue
         report.scanned_files += 1
         if suffix in PY_SUFFIXES:
@@ -1509,7 +1511,7 @@ def scan(root: Path, paths=None, deadline: Optional[float] = None,
                 continue
             try:
                 report.endpoints.extend(PythonExtractor(display, text).run())
-            except (SyntaxError, ValueError) as exc:
+            except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:  # the last two: too deeply nested
                 line = getattr(exc, "lineno", None)
                 report.skipped.append({"file": display, "reason": f"Python parse error (line {line})"})
         elif suffix in CPP_SUFFIXES:

@@ -955,7 +955,7 @@ class TestLimits:
         make_package(tmp_path, files={"launch/demo.launch.py": LAUNCH, "config/a.yaml": "", "config/b.yaml": ""})
         monkeypatch.setattr(checks, "MAX_FILES_PER_PACKAGE", 2)
         _issues, skipped, _packages = checks.check_workspace(tmp_path)
-        assert skipped == ["demo: more than 2 files, not all were read"]
+        assert skipped == ["demo: more than 2 files; file discovery stopped at 2, and the rest were not read"]
 
     def test_file_over_the_size_limit_is_not_read(self, tmp_path, monkeypatch):
         make_package(tmp_path, installed=(), files={"launch/demo.launch.py": LAUNCH})

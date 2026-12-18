@@ -48,12 +48,14 @@ class TestReport:
     def test_findings_are_reported_in_the_hook_schema(self, workspace):
         report, done = run_hook({'cwd': str(workspace)})
         assert done.returncode == 0 and done.stderr == ''
-        assert set(report) == {'hook', 'version', 'bundle_version', 'packages', 'issues_count', 'issues',
-                               'checks_skipped', 'package_state', 'status'}
+        assert set(report) == {'hook', 'version', 'bundle_version', 'root', 'packages', 'issues_count', 'issues',
+                               'checks_skipped', 'notes', 'workspaces', 'not_searched', 'package_state', 'status'}
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         assert f'version: "{report["bundle_version"]}"' in skill
+        assert report['root'] == os.path.realpath(workspace)
+        assert report['notes'] == [] and report['workspaces'] == ['.'] and report['not_searched'] == []
         assert report['package_state'] == [{
-            'package': 'demo', 'path': 'src/demo', 'tests': None,
+            'package': 'demo', 'path': 'src/demo', 'tests': None, 'workspace': '.', 'same_name': [],
             'fingerprint': report['package_state'][0]['fingerprint']}]
         assert report['hook'] == 'ros2-engineering-skills:workspace'
         assert report['packages'] == 1 and report['status'] == 'fail'
@@ -255,7 +257,8 @@ class TestLimits:
 
         def survey(path, deadline=None, scope=None, record=None):
             seen.append(deadline - time.monotonic())
-            listed = SimpleNamespace(truncated=True, unlisted=False)
+            listed = SimpleNamespace(truncated=True, unlisted=False, name='demo', root=workspace / 'src' / 'demo',
+                                     base=workspace, unit=workspace)
             return [], ['time limit reached: 1 of 2 packages were checked'], [listed, listed]
 
         monkeypatch.setattr(hook, '_survey', survey)

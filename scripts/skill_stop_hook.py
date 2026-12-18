@@ -309,7 +309,7 @@ def _is_test_module(filepath):
 
 def _looks_like_launch_source(raw):
     """Raw-text fallback for files the parser rejects."""
-    return bool(_LAUNCH_SOURCE_HINT.search(raw.decode('utf-8', errors='replace')))
+    return bool(_LAUNCH_SOURCE_HINT.search(raw.decode('utf-8-sig', errors='replace')))
 
 
 def _not_a_launch_description(filepath, tree, symbols):
@@ -419,7 +419,7 @@ def validate_launch_file_syntax(filepath):
         # a syntax error is reported rather than skipped.
         source = importlib.util.decode_source(raw)
         tree = ast.parse(source, filename=filepath)
-    except UnicodeDecodeError as e:
+    except (UnicodeError, LookupError) as e:  # LookupError: a coding line names no text codec
         if strict or _looks_like_launch_source(raw):
             issues.append({
                 'file': filepath,
@@ -427,7 +427,8 @@ def validate_launch_file_syntax(filepath):
                 'message': f'Source cannot be decoded for import (encoding): {e}',
             })
         return issues
-    except SyntaxError as e:
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
+        # ValueError: a NUL byte, on Python before 3.12; the other two: too deeply nested
         if strict or _looks_like_launch_source(raw):
             issues.append({
                 'file': filepath,
@@ -816,7 +817,7 @@ def _report_versions():
         import hook_contract
         return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.8.0', None
+        return '1.9.0', None
     finally:
         sys.path.pop(0)
 

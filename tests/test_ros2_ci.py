@@ -114,6 +114,22 @@ def test_docker_build_does_not_execute_runtime_tests():
     assert 'ci-overlay.repos' in text
 
 
+def test_rolling_builds_ros2_control_from_source_and_the_other_distros_install_it():
+    """Rolling's ros2_control binaries left ros2-testing for Resolute; the other distros keep them."""
+    text = (ROOT / 'tests/Dockerfile.ros2-test').read_text()
+    install = text.split('RUN if [ "${ROS_DISTRO}" = "rolling" ]; then', 1)[1].split('&& apt-get update', 1)[0]
+    rolling, others = install.split('else', 1)
+    assert 'hardware-interface' not in rolling and 'ros2-control ' not in rolling + ' '
+    for package in ('ros-rolling-backward-ros', 'ros-rolling-pal-statistics', 'ros-rolling-realtime-tools',
+                    'libfmt-dev', 'ros-rolling-ament-cmake-gen-version-h', 'ros-rolling-ros2-control-cmake'):
+        assert package in rolling
+    assert 'ros-${ROS_DISTRO}-hardware-interface ros-${ROS_DISTRO}-ros2-control' in others
+    assert '${ros2_control_pkgs}' in text
+    # the source overlay still builds hardware_interface and proves find_package resolves
+    assert '--packages-up-to hardware_interface' in text
+    assert 'find_package(hardware_interface REQUIRED)' in text
+
+
 def test_runtime_runner_retains_every_gate_and_explicit_rolling_exclusions():
     text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
     for command in ('python3 -m pytest tests/', 'colcon build', 'colcon test ',

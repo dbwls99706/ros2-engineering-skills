@@ -371,7 +371,8 @@ ISSUE = {'file': 'src/demo/launch/demo.launch.py', 'line': 7, 'severity': 'error
          'check': 'launch-executable', 'message': "executable 'other' is not a console script"}
 SECOND = {'file': 'src/demo/setup.py', 'line': 1, 'severity': 'warning', 'check': 'install-rules',
           'message': 'launch/ is not installed'}
-DEMO = {'package': 'demo', 'path': 'src/demo', 'fingerprint': 'aaaa', 'tests': None}
+DEMO = {'package': 'demo', 'path': 'src/demo', 'fingerprint': 'aaaa', 'tests': None, 'workspace': '.',
+        'same_name': []}
 CHANGED = [dict(DEMO, fingerprint='bbbb')]  # the session has edited src/demo
 
 
@@ -379,6 +380,7 @@ def workspace(issues=(), packages=1, **changes):
     """What the workspace hook prints. One package, src/demo, unchanged unless the test says otherwise."""
     if packages == 1:
         changes.setdefault('package_state', [DEMO])
+    changes.setdefault('not_searched', [])
     return completed(status='fail' if any(i['severity'] == 'error' for i in issues) else 'pass',
                      packages=packages, issues=list(issues), **changes)
 
@@ -875,7 +877,8 @@ def test_convention_without_a_session_id_is_shown_each_time(state):
 # ---------------------------------------------------------------- tests of changed packages
 
 def states(fingerprint='aaaa', tests='src/demo/test', **extra):
-    return [{'package': 'demo', 'path': 'src/demo', 'fingerprint': fingerprint, 'tests': tests, **extra}]
+    return [{'package': 'demo', 'path': 'src/demo', 'fingerprint': fingerprint, 'tests': tests, 'workspace': '.',
+             'same_name': [], **extra}]
 
 
 def test_changed_package_with_tests_that_were_not_run_is_handed_over_once(state):
@@ -1216,9 +1219,10 @@ def test_one_finding_in_several_places_is_one_line(state):
 
 def test_copies_of_a_package_are_told_apart(state):
     # The same text in an archived copy is another finding: its record does not hide the source's.
-    archived = [{'package': 'demo', 'path': 'archive/demo', 'fingerprint': 'z', 'tests': 'archive/demo/test'}]
+    archived = [{'package': 'demo', 'path': 'archive/demo', 'fingerprint': 'z', 'tests': 'archive/demo/test',
+                 'workspace': '.', 'same_name': ['src/demo']}]
     copy = dict(ISSUE, file='archive/demo/launch/demo.launch.py')
-    both = [dict(DEMO, tests='src/demo/test')] + archived
+    both = [dict(DEMO, tests='src/demo/test', same_name=['archive/demo'])] + archived
     state('SessionStart', start_payload(), workspace([copy], packages=2, package_state=both))
     changed = [dict(both[0], fingerprint='bbbb')] + archived
     now = workspace([copy, ISSUE], packages=2, package_state=changed)
@@ -1288,7 +1292,7 @@ def test_a_note_too_long_for_the_room_is_shortened_and_the_next_comes_later(stat
 
 def test_advice_holds_the_notes_after_long_tests_whole(state, monkeypatch):
     monkeypatch.setenv('ROS2_SKILL_WORKSPACE', 'advise')
-    monkeypatch.setattr(hook, '_tests_text', lambda untested, now: hook.HANDOVER_TESTS + 'x' * 2500)
+    monkeypatch.setattr(hook, '_tests_text', lambda untested, report, root=None: hook.HANDOVER_TESTS + 'x' * 2500)
     monkeypatch.setattr(hook, 'untested_packages', lambda *args: [('src/demo', 'demo', 'test')])
     notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
              + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
@@ -1306,7 +1310,7 @@ def test_advice_holds_the_notes_after_long_tests_whole(state, monkeypatch):
 def test_one_message_holds_its_notes_whole_beside_findings_and_tests(state, monkeypatch, tests):
     monkeypatch.setenv('ROS2_SKILL_WORKSPACE', 'advise')
     if tests:
-        monkeypatch.setattr(hook, '_tests_text', lambda untested, now: hook.HANDOVER_TESTS + 'x' * tests)
+        monkeypatch.setattr(hook, '_tests_text', lambda untested, report, root=None: hook.HANDOVER_TESTS + 'x' * tests)
         monkeypatch.setattr(hook, 'untested_packages', lambda *args: [('src/demo', 'demo', 'test')])
     notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
              + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
@@ -1345,3 +1349,317 @@ def test_an_unwritable_cache_sizes_the_list_for_one_message(state, monkeypatch):
     message = output['systemMessage']
     assert 'decision' not in output and len(message) <= len('ROS 2 validation: ') + hook.MAX_FEEDBACK
     assert hook.OMITTED in message and message.endswith('Skipped: ' + note)
+
+
+# --- several workspaces in one tree (contract 1.9.0) --------------------------------------------------------------
+
+def unit_state(path, workspace, same=(), fingerprint='aaaa'):
+    return {'package': 'demo', 'path': path, 'fingerprint': fingerprint, 'tests': path + '/test',
+            'workspace': workspace, 'same_name': list(same) if same is not None else None}
+
+
+def two_worktrees(fingerprint='aaaa'):
+    return [unit_state('ws_a/src/demo', 'ws_a', ['ws_b/src/demo'], fingerprint),
+            unit_state('ws_b/src/demo', 'ws_b', ['ws_a/src/demo'], fingerprint)]
+
+
+@pytest.mark.parametrize('command,asked', [
+    # started in ws_a, colcon finds ws_a/src/demo only
+    ('cd ws_a && colcon test --packages-select demo', ['ws_b']),
+    ('cd ws_a && colcon test', ['ws_b']),
+    ('cd ws_b/src/demo && python3 -m pytest test -q', ['ws_a']),
+    # started above both, the name is used twice: colcon selects neither
+    ('colcon test --packages-select demo', ['ws_a', 'ws_b']),
+    ('colcon test', ['ws_a', 'ws_b']),
+    # two kinds of selection: which packages colcon takes needs the dependency graph
+    ('cd ws_a && colcon test --packages-select demo --packages-up-to other', ['ws_a', 'ws_b']),
+    # started outside the checked tree
+    ('cd .. && colcon test', ['ws_a', 'ws_b']),
+])
+def test_a_colcon_run_reaches_only_the_workspace_it_was_started_in(state, tmp_path, command, asked):
+    root = tmp_path / 'tree'
+    root.mkdir()
+    start, stop = start_payload(cwd=str(root)), stop_payload(cwd=str(root))
+    report = {'root': str(root), 'package_state': two_worktrees(), 'packages': 2}
+    state('SessionStart', start, workspace(**report))
+    tool = dict(tool_payload('Bash', command=command), cwd=str(root))
+    state('PreToolUse', tool, completed())
+    changed = workspace(**dict(report, package_state=two_worktrees('bbbb')))
+    (output, _error, _status), _calls = state('Stop', stop, changed, completed())
+    lines = [line for line in output.get('reason', '').splitlines() if line.startswith('demo: ')]
+    assert sorted(line.split('`')[1].split('/')[0].split()[-1] for line in lines) == asked
+    # each copy is unique in its own workspace: colcon is named started there
+    for line in lines:
+        unit = line.split('`')[1].split('/')[0].split()[-1]
+        assert f'(in a built workspace: `cd {unit} && colcon test --packages-select demo`)' in line
+
+
+def test_a_copy_without_a_state_still_stops_colcon_from_selecting_by_name(state, tmp_path):
+    # ws_b/src/demo has too many files and no state, but the hook lists it as a copy
+    root = tmp_path / 'tree'
+    root.mkdir()
+    only = [unit_state('ws_a/src/demo', 'ws_a', ['ws_b/src/demo'])]
+    report = {'root': str(root), 'packages': 2}
+    state('SessionStart', start_payload(cwd=str(root)), workspace(package_state=only, **report))
+    state('PreToolUse', dict(tool_payload('Bash', command='colcon test'), cwd=str(root)), completed())
+    changed = [dict(only[0], fingerprint='bbbb')]
+    (output, _error, _status), _calls = state('Stop', stop_payload(cwd=str(root)),
+                                              workspace(package_state=changed, **report), completed())
+    assert 'demo: `cd ws_a/src/demo && python3 -m pytest test -q`' in output['reason']
+
+
+@pytest.mark.parametrize('same,unsearched', [(None, []), ([], None), ([], ['ws_a/src/old'])])
+def test_what_is_not_known_keeps_the_tests_asked_for(state, tmp_path, same, unsearched):
+    root = tmp_path / 'tree'
+    root.mkdir()
+    one = [unit_state('ws_a/src/demo', 'ws_a', same)]
+    extra = {'root': str(root)} if unsearched is None else {'root': str(root), 'not_searched': unsearched}
+    start = workspace(package_state=one, **extra)
+    if unsearched is None:
+        json_report = json.loads(start.stdout)
+        json_report.pop('not_searched')
+        start = subprocess.CompletedProcess([], 0, json.dumps(json_report), '')
+    state('SessionStart', start_payload(cwd=str(root)), start)
+    state('PreToolUse', dict(tool_payload('Bash', command='cd ws_a && colcon test'), cwd=str(root)), completed())
+    changed = json.loads(start.stdout)
+    changed['package_state'] = [dict(one[0], fingerprint='bbbb')]
+    (output, _error, _status), _calls = state('Stop', stop_payload(cwd=str(root)),
+                                              subprocess.CompletedProcess([], 0, json.dumps(changed), ''),
+                                              completed())
+    assert 'demo: `cd ws_a/src/demo && python3 -m pytest test -q`' in output['reason']
+    assert 'colcon test --packages-select' not in output['reason']
+
+
+def test_a_report_of_contract_1_8_0_is_read_without_the_new_fields(state):
+    old = [{'package': 'demo', 'path': 'src/demo', 'fingerprint': 'aaaa', 'tests': 'src/demo/test'}]
+    state('SessionStart', start_payload(), completed(packages=1, package_state=old))
+    state('PreToolUse', tool_payload('Bash', command='colcon test --packages-select demo'), completed())
+    changed = [dict(old[0], fingerprint='bbbb')]
+    (output, error, status), _calls = state('Stop', stop_payload(), completed(packages=1, package_state=changed),
+                                            completed())
+    assert status == 0 and not error
+    # nothing says colcon reached it: its tests are asked for, without a colcon command
+    assert 'demo: `cd src/demo && python3 -m pytest test -q`' in output['reason']
+    assert 'colcon test' not in output['reason']
+
+
+def test_a_cwd_that_is_not_known_does_not_count_as_a_colcon_run():
+    place = ('.', [])
+    run = json.dumps({'kind': 'colcon', 'args': [], 'cwd': None})
+    assert not hook._covers(run, '/ws', 'src/demo', 'demo', 'src/demo/test', place, [])
+    run = json.dumps({'kind': 'colcon', 'args': [], 'cwd': '/ws'})
+    assert hook._covers(run, '/ws', 'src/demo', 'demo', 'src/demo/test', place, [])
+    assert not hook._covers(run, '/ws', 'src/demo', 'demo', 'src/demo/test', None, [])
+
+
+@pytest.mark.parametrize('args,selected', [
+    (['--packages-select', 'demo'], True), (['--packages-select', 'demo', 'other'], True),
+    (['--packages-select', 'demo', '--packages-up-to', 'other'], False),
+    (['--packages-up-to', 'demo', '--packages-above', 'demo'], False),
+    (['--packages-select', 'demo', '--packages-skip', 'other'], True),
+    (['--packages-select', 'demo', '--packages-skip', 'demo'], False),
+])
+def test_colcon_selections_are_combined_as_colcon_combines_them(args, selected):
+    assert hook._colcon_selects(args, 'demo') is selected
+
+
+def test_a_path_with_spaces_is_kept_and_quoted(state, tmp_path):
+    root = tmp_path / 'my tree'
+    root.mkdir()
+    spaced = [unit_state('ws a/src/demo', 'ws a')]
+    report = {'root': str(root)}
+    state('SessionStart', start_payload(cwd=str(root)), workspace(package_state=spaced, **report))
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(cwd=str(root)),
+        workspace(package_state=[dict(spaced[0], fingerprint='bbbb')], **report), completed())
+    assert ("demo: `cd 'ws a/src/demo' && python3 -m pytest test -q` (in a built workspace: "
+            "`cd 'ws a' && colcon test --packages-select demo`)") in output['reason']
+
+
+@pytest.mark.parametrize('path', ['src/demo`x`', 'src/$(x)', 'src/a;b', "src/'a", '-rf', ' src', '/abs', 'a/../b',
+                                  'src/a\nb', 'C:/x'])
+def test_a_path_that_would_change_the_command_is_dropped(path):
+    assert not hook._relative_path(path)
+
+
+def test_commands_name_the_checked_root_when_it_is_not_the_sessions(state, tmp_path, monkeypatch):
+    session, checked = tmp_path / 'session', tmp_path / 'elsewhere ws'
+    session.mkdir()
+    checked.mkdir()
+    one = [unit_state('src/demo', '.')]
+    state('SessionStart', start_payload(cwd=str(session)), workspace(package_state=one, root=str(checked)))
+    state('PreToolUse', dict(tool_payload('Bash', command='cd src/demo && python3 -m pytest test -q'),
+                             cwd=str(session)), completed())  # the session's own src/demo, not the checked one
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(cwd=str(session)),
+        workspace(package_state=[dict(one[0], fingerprint='bbbb')], root=str(checked)), completed())
+    folder = shlex_quote(str(checked / 'src' / 'demo'))
+    assert f'demo: `cd {folder} && python3 -m pytest test -q`' in output['reason']
+    assert f'`cd {shlex_quote(str(checked))} && colcon test --packages-select demo`' in output['reason']
+
+
+def shlex_quote(text):
+    import shlex
+    return shlex.quote(text)
+
+
+EXTERNAL = dict(ISSUE, file='src/third_party/lib/launch/x.launch.py', message='external finding')
+
+
+def test_external_findings_follow_the_workspaces_own_under_a_heading(state):
+    own = dict(SECOND, message='own finding')
+    state('SessionStart', start_payload(), workspace([EXTERNAL, own]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([EXTERNAL, own]), completed())
+    message = output['systemMessage']
+    assert message.index('own finding') < message.index(hook.EXTERNAL_HEAD) < message.index('external finding')
+
+
+def test_no_heading_without_external_findings(state):
+    state('SessionStart', start_payload(), workspace([SECOND]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([SECOND]), completed())
+    assert hook.EXTERNAL_HEAD not in output['systemMessage']
+
+
+def test_the_heading_is_not_left_alone_when_its_finding_does_not_fit():
+    groups = hook._grouped([dict(SECOND, message='own'), dict(EXTERNAL, message='x' * 500)])
+    lines, given = hook._finding_lines(groups, None, 10, 200, hook._external())
+    assert hook.EXTERNAL_HEAD not in lines and len(given) == 1 and lines[-1] == hook.OMITTED
+
+
+def test_an_external_finding_the_session_changed_still_goes_to_the_model(state):
+    third = {'package': 'lib', 'path': 'src/third_party/lib', 'fingerprint': 'aaaa', 'tests': None,
+             'workspace': '.', 'same_name': []}
+    state('SessionStart', start_payload(), workspace([EXTERNAL], packages=2, package_state=[DEMO, third]))
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([EXTERNAL], packages=2, package_state=[DEMO, dict(third, fingerprint='b')]),
+        completed())
+    assert 'external finding' in output['reason']
+
+
+UNITS_NOTE = ('checked as 2 separate workspaces, one for each folder with its own src/ (ws_a/, ws_b/): '
+              'package names, imports, interfaces and QoS are compared within each')
+
+
+def test_a_note_alone_is_shown_once_and_is_not_a_partial_check(state):
+    state('SessionStart', start_payload(), workspace(notes=[UNITS_NOTE]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(notes=[UNITS_NOTE]), completed())
+    assert output == {'systemMessage': 'ROS 2 validation: ' + hook.NOTICE_HEAD + 'Note: ' + UNITS_NOTE}
+    assert 'Skipped' not in output['systemMessage']
+    assert not hook.report_is_partial(json.loads(workspace(notes=[UNITS_NOTE]).stdout))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(notes=[UNITS_NOTE]), completed())
+    assert output == {}
+
+
+def test_a_note_goes_to_the_user_beside_a_handover(state):
+    state('SessionStart', start_payload(), workspace(notes=[UNITS_NOTE]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], notes=[UNITS_NOTE]),
+                                              completed())
+    assert output['decision'] == 'block' and UNITS_NOTE not in output['reason']
+    assert output['systemMessage'].endswith('Note: ' + UNITS_NOTE)
+
+
+def test_notes_past_their_room_come_back_later(state, monkeypatch):
+    monkeypatch.setattr(hook, 'INFO_ROOM', len(UNITS_NOTE) + 10)
+    second = 'to check without the package and file-count limits, run: python3 x --full'
+    state('SessionStart', start_payload(), workspace())
+    first, _calls = state('Stop', stop_payload(), workspace(notes=[UNITS_NOTE, second]), completed())
+    assert second not in first[0]['systemMessage']
+    again, _calls = state('Stop', stop_payload(), workspace(notes=[UNITS_NOTE, second]), completed())
+    assert again[0]['systemMessage'].endswith('Note: ' + second)
+
+
+def test_a_pytest_run_through_a_linked_root_counts(state, tmp_path):
+    real = tmp_path / 'real_ws'
+    (real / 'src' / 'demo' / 'test').mkdir(parents=True)
+    linked = tmp_path / 'link_ws'
+    linked.symlink_to(real)
+    one = [unit_state('src/demo', '.')]
+    report = {'root': os.path.realpath(linked)}  # the hook resolves the root, the session may not
+    state('SessionStart', start_payload(cwd=str(linked)), workspace(package_state=one, **report))
+    state('PreToolUse', dict(tool_payload('Bash', command='cd src/demo && python3 -m pytest test -q'),
+                             cwd=str(linked)), completed())
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(cwd=str(linked)),
+        workspace(package_state=[dict(one[0], fingerprint='bbbb')], **report), completed())
+    assert 'No test of these packages' not in output.get('reason', '')
+
+
+@pytest.mark.parametrize('args', [['--base', 'b', '--packages-select', 'demo'], ['--path', 'b/other'],
+                                  ['--packages-sel', 'demo'], ['--packages-select', 'demo', '--packages-ign', 'x']])
+def test_a_shortened_selection_option_is_not_taken_for_none(args):
+    assert hook._colcon_selects(args, 'demo') is False
+
+
+@pytest.mark.parametrize('args', [['--event-handlers', 'console_direct+'], ['--pytest-args', '-k', 'fast'],
+                                  ['--return-code-on-test-failure', '--packages-select', 'demo']])
+def test_other_colcon_options_still_select_every_package(args):
+    assert hook._colcon_selects(args, 'demo') is True
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('(cd ws_b && colcon build --packages-select demo) && colcon test --packages-select demo', '/tree'),
+    ('(cd ws_b; (cd src); ls) ; colcon test', '/tree'),
+    ('cd ws_a && (cd ../ws_b) && colcon test', '/tree/ws_a'),
+    ('cd - && colcon test', None),
+    ('cd && colcon test', None),
+    ('cd ~/ws && colcon test', None),
+    ('pushd ws_a && colcon test', '/tree/ws_a'),
+    ('cd ws_a && popd && colcon test', None),
+    ('cd /abs/ws && colcon test', '/abs/ws'),
+])
+def test_the_directory_a_colcon_run_starts_in(command, cwd):
+    run, = [run for run in hook.test_runs(command, '/tree') if run['kind'] == 'colcon']
+    assert run['cwd'] == cwd
+
+
+def test_an_absolute_cd_places_a_run_whose_directory_was_not_known():
+    assert hook.test_runs('cd /ws && pytest', None) == [{'cwd': '/ws', 'kind': 'pytest', 'args': []}]
+
+
+def test_a_note_too_long_for_its_room_is_shortened_and_does_not_hold_back_the_rest(state):
+    excludes = ' '.join(f'--exclude mujoco_outputs/ink-speed-2026120{n:02d}/benchsource' for n in range(20))
+    long_note = f'to check without the package and file-count limits, run: python3 x . {excludes} --full'
+    assert len(long_note) > hook.INFO_ROOM
+    notes = [long_note, UNITS_NOTE]
+    state('SessionStart', start_payload(), workspace())
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(notes=notes), completed())
+    message = output['systemMessage']
+    assert 'Note: to check without' in message and ' ...' in message
+    again, _calls = state('Stop', stop_payload(), workspace(notes=notes), completed())
+    assert again[0]['systemMessage'].endswith('Note: ' + UNITS_NOTE)
+    last, _calls = state('Stop', stop_payload(), workspace(notes=notes), completed())
+    assert last[0] == {}
+
+
+def test_a_short_note_after_one_that_does_not_fit_is_still_shown(state, monkeypatch):
+    monkeypatch.setattr(hook, 'INFO_ROOM', len(UNITS_NOTE) + 40)
+    middle = 'x' * (len(UNITS_NOTE) - 10)
+    state('SessionStart', start_payload(), workspace())
+    first, _calls = state('Stop', stop_payload(), workspace(notes=[UNITS_NOTE, middle, 'short']), completed())
+    assert first[0]['systemMessage'].endswith('Note: ' + UNITS_NOTE + '\nNote: short')
+
+
+@pytest.mark.parametrize('command', [
+    'cd ~/ws/src/demo && pytest', 'cd $HOME/ws/src/demo && pytest', 'cd src/demo && cd - && pytest',
+    'cd src/demo; pushd test; popd; pytest', 'case $x in a) cd src/demo;; esac; pytest',
+])
+def test_a_pytest_run_after_a_cd_that_cannot_be_followed_reaches_nothing(command):
+    runs = [run for run in hook.test_runs(command, '/ws') if run['kind'] == 'pytest']
+    assert runs and all(run.get('lost') for run in runs)
+    assert not any(hook._covers(json.dumps(run), '/ws', 'src/demo', 'demo', 'src/demo/test') for run in runs)
+
+
+def test_a_run_whose_directory_the_client_did_not_give_is_still_placed_in_the_root():
+    run, = hook.test_runs('pytest', None)
+    assert 'lost' not in run and hook._covers(json.dumps(run), '/ws', 'src/demo', 'demo', 'src/demo/test')
+
+
+def test_a_package_reached_through_a_link_is_covered_from_inside_it(tmp_path):
+    (tmp_path / 'repos' / 'demo' / 'test').mkdir(parents=True)
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'demo').symlink_to(tmp_path / 'repos' / 'demo')
+    for command in ('cd src/demo && python3 -m pytest test -q', 'cd src/demo && pytest', 'pytest src/demo/test'):
+        run, = hook.test_runs(command, str(tmp_path))
+        assert hook._covers(json.dumps(run), str(tmp_path), 'src/demo', 'demo', 'src/demo/test'), command
+    run, = hook.test_runs('cd src/demo && pytest --ignore test', str(tmp_path))
+    assert not hook._covers(json.dumps(run), str(tmp_path), 'src/demo', 'demo', 'src/demo/test')

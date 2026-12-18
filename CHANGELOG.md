@@ -2,6 +2,101 @@
 
 All notable changes are documented here.
 
+## 1.12.0 - 2026-12-18
+
+Source bundle version 1.12.0. A field report on 1.11.0 from a folder that
+holds several git worktrees side by side, each a workspace with its own
+`src/`, showed a Python file with a UTF-8 byte order mark reported as Python
+that does not parse, a package name used once in each worktree reported as a
+duplicate, vendored code reported like the workspace's own, and two notes that
+did not say what was skipped or how to check the rest. The hook-report
+contract moves to 1.9.0 because the workspace report adds fields;
+`workspace_checks.py` is 0.3.0 (`notes`). Not run for this release: the Docker
+ROS jobs locally (CI runs them), the preregistered model benchmark, and the
+hooks in a real client session; the workspace hook and the adapter were run
+end to end on a tree laid out like the one in the report.
+
+Encodings (new `scripts/source_encoding.py`, standard library only):
+
+- A Python file that starts with a UTF-8 byte order mark was named as Python
+  that does not parse, its QoS endpoints were not read, and a `setup.py` with
+  one lost its console scripts without a note. Python sources are now decoded
+  as Python decodes them (byte order mark, PEP 263 coding line) by the
+  workspace check, the QoS audit, the launch check of the workspace hook and
+  the changed-file check; `package.xml`, YAML and the other text files are read
+  as UTF-8 with a byte order mark allowed. The changed-file check also sees a
+  ROS import on a first line that starts with a byte order mark.
+- A coding line Python rejects (one that contradicts the byte order mark,
+  names no codec, or names one that is not a text encoding such as `base64`)
+  now stops only that file, with the reason in the `Skipped:` line; a
+  `LookupError` from such a line could end the Stop hook's launch check and the
+  launch validator. The changed-file check of a single file no longer stops on
+  a file that is not valid UTF-8.
+- A launch file with a NUL byte (on Python 3.10 and 3.11), or one nested too
+  deeply for Python to parse, ended the workspace hook, the Stop hook and the
+  launch validator; it is now a syntax error of that file. One that Python
+  reads but that is nested too deeply for the launch check's walk is noted as
+  not checked.
+
+Several workspaces in one tree (`scripts/workspace_checks.py`,
+`scripts/skill_workspace_hook.py`, `scripts/claude_hook.py`):
+
+- A package belongs to the first directory, from the checked root down to it,
+  that has a `src/` directory in it, or to the root when there is none on the
+  way; a `src/` further down, such as an imported repository's, does not start
+  another workspace. Package names, Python imports, interface definitions,
+  endpoint names and QoS pairs (late joiners included) are compared within
+  each workspace. A `Note:` line, shown once and not a partial result, names
+  the workspaces when there is more than one.
+- An install space in `AMENT_PREFIX_PATH` or `PYTHONPATH` that lies inside
+  another workspace of the tree is not read for this one, and a package of
+  another workspace is not looked up in an underlay; an underlay outside the
+  tree serves every workspace.
+- Two interface packages of one name in one workspace left the definition to
+  whichever was found first; the field check is now not decided for them.
+- A `colcon test` counted as testing every package of the selected name,
+  wherever it was started. It now reaches a package only when started in a
+  directory inside the checked root that holds it, with no other directory of
+  that name under it (counting packages with more files than the limit) and no
+  directory left out of the search there. Two different selections
+  (`--packages-select a --packages-up-to b`), which colcon combines, and a
+  selection option written shortened (`--base` for `--base-paths`) are not
+  worked out. A `cd` inside parentheses ends at the closing one, and a
+  directory change the hook cannot follow (`cd -`, `cd ~`, `popd`) leaves the
+  directory of a later run unknown. When any of this is not known, the tests
+  are still asked for.
+  The `colcon test --packages-select` hint names the workspace to start in.
+- Package paths with spaces and similar characters were dropped from the
+  package state, so their tests were never asked for; they are kept now, and
+  every command built from one quotes it. Commands name absolute paths when
+  the checked root is not the directory the session works in.
+
+External code and notes:
+
+- Findings under `third_party`, `vendor` and similar directories are shown to
+  the user after the workspace's own, under their own line. Whether one
+  continues the turn is decided as before. When the report holds more than 40
+  findings, those in external code are left out first, the note says how many,
+  and `status` is decided on every finding, also those left out.
+- The note on a package name used twice said that "checks that find a package
+  or module by name were not decided"; it now says that the two copies are in
+  one workspace, that colcon cannot build or test them together, that the
+  imports and interface definitions that could come from any of the copies were not
+  checked, and that the other checks ran.
+- The note on a package with more than 300 files named the package only; it
+  now names its directory, says that file discovery stopped at 300, and a
+  `Note:` line gives the `workspace_checks.py --full` command for this
+  workspace, with its exclusions, that checks without the package and file
+  limits. With many exclusions the command is given without them and the
+  note says how many to add.
+
+Versions:
+
+- The workspace report adds `root`, `workspaces`, `notes`, `not_searched`,
+  and `workspace` and `same_name` in each package state; the contract version
+  is 1.9.0 in the three hooks. `same_name` is `null` when the search stopped
+  short or more than 20 other directories use the name.
+
 ## 1.11.0 - 2026-12-10
 
 Source bundle version 1.11.0. A field report on 1.10.0 from a workspace that

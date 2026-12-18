@@ -16,7 +16,7 @@ import json
 import re
 from pathlib import Path
 
-CONTRACT_VERSION = '1.8.0'
+CONTRACT_VERSION = '1.9.0'
 # A note in checks_skipped that contains one of these says the result is partial.
 PARTIAL_NOTES = ('time limit reached', 'more than ', 'could not be read or parsed',
                  'further findings are not listed')
@@ -49,6 +49,21 @@ def bundle_version(root=None):
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
         pass
     return None
+
+
+# A directory of one of these names holds code a workspace takes from
+# elsewhere (vendored libraries, imported dependencies). Its findings are
+# still reported, apart from the workspace's own, and a limit on how many
+# findings are listed leaves them out first.
+EXTERNAL_DIRS = frozenset(('third_party', 'thirdparty', 'third-party', '3rdparty', '3rd_party', 'vendor',
+                           'vendored', 'external', 'externals', 'extern', 'deps'))
+
+
+def is_external(file):
+    """True when the workspace-relative *file* lies in a directory EXTERNAL_DIRS names."""
+    if not isinstance(file, str):
+        return False
+    return any(part.lower() in EXTERNAL_DIRS for part in file.replace('\\', '/').split('/')[:-1])
 
 
 def is_partial(notes):

@@ -2,7 +2,7 @@
 
 ![ros2-engineering-skills cover](docs/assets/cover.svg)
 
-Source version: **1.11.0**. See [release notes](CHANGELOG.md#1110---2026-12-10) and
+Source version: **1.12.0**. See [release notes](CHANGELOG.md#1120---2026-12-18) and
 [release procedure](docs/RELEASING.md).
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
@@ -159,7 +159,11 @@ findings come at the end are described in the
 `off` to turn the check off. The check skips a directory that holds a
 `COLCON_IGNORE` file, as colcon does; to leave out an archive or a copy of the
 sources without one, list it, relative to the workspace, in
-`ROS2_SKILL_WORKSPACE_EXCLUDE`.
+`ROS2_SKILL_WORKSPACE_EXCLUDE`. A folder that holds several workspaces, such
+as git worktrees each with its own `src/`, is checked as several workspaces:
+a package name used once in each is not a duplicate. Findings in
+`third_party`, `vendor` and similar directories are shown after your own
+code's.
 
 The PreToolUse hook also reports `ros2` commands that can move hardware, such as
 `ros2 topic pub /cmd_vel ...`, a navigation goal, a controller switch, or an

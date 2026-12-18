@@ -134,7 +134,9 @@ simply ends the turn, and the check can be run by hand with
 the session did not change, is shown to the user once with `systemMessage`.
 `ROS2_SKILL_WORKSPACE_EXCLUDE` (directories relative to the workspace,
 separated like `PATH`) and colcon's ignore marker files leave directories out
-of this check only. The changed-file check runs at the same Stop and
+of this check only. A folder of several workspaces, each with its own `src/`,
+is checked as that many workspaces, and findings in `third_party`, `vendor`
+and similar directories are shown after the workspace's own. The changed-file check runs at the same Stop and
 stays advisory to the user; its findings are added to a handover.
 For PreToolUse, `Bash` is the primary
 shell tool; extra matcher names are compatibility aliases, not a claim that every
