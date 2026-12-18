@@ -32,12 +32,29 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # the new binaries reference symbols the old rclcpp doesn't export. The
 # upgrade brings every pre-baked ROS apt package up to its current published
 # version so the whole installed set is mutually consistent.
-RUN apt-get update \
+#
+# Rolling installs no ros2_control binaries: `ros-rolling-hardware-interface`
+# and `ros-rolling-ros2-control` 6.14.0 were installed from ros2-testing for
+# Ubuntu Resolute on 2026-12-10 and are not found there since, while the
+# source overlay below builds hardware_interface anyway. What those two
+# binaries used to pull in, and hardware_interface needs to build from source
+# and load at runtime, is installed by name instead: backward_ros,
+# pal_statistics, realtime_tools (with libfmt-dev), ament_cmake_gen_version_h,
+# ros2_control_cmake, the ros2_control test assets, and pybind11-dev for the
+# overlay's rosidl_buffer_py. The other distros keep
+# their released binaries.
+RUN if [ "${ROS_DISTRO}" = "rolling" ]; then \
+      ros2_control_pkgs="ros-rolling-backward-ros ros-rolling-pal-statistics \
+        ros-rolling-realtime-tools libfmt-dev ros-rolling-ament-cmake-gen-version-h \
+        ros-rolling-ros2-control-cmake ros-rolling-ros2-control-test-assets pybind11-dev"; \
+    else \
+      ros2_control_pkgs="ros-${ROS_DISTRO}-hardware-interface ros-${ROS_DISTRO}-ros2-control"; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends python3-pytest python3-pip \
        git ca-certificates build-essential cmake curl libxml2-utils \
        python3-vcstool python3-yaml \
-       ros-${ROS_DISTRO}-hardware-interface \
-       ros-${ROS_DISTRO}-ros2-control \
+       ${ros2_control_pkgs} \
        ros-${ROS_DISTRO}-rmw-fastrtps-cpp \
        ros-${ROS_DISTRO}-rmw-cyclonedds-cpp \
     && if [ "${ROS_DISTRO}" = "rolling" ]; then \
