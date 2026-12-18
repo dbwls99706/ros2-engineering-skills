@@ -237,11 +237,16 @@ checked; the other checks run. That line does not make the result partial.
 
 Findings in a directory named `third_party`, `thirdparty`, `third-party`,
 `3rdparty`, `3rd_party`, `vendor`, `vendored`, `external`, `externals`,
-`extern` or `deps` are checked and reported like the others, but shown to the
-user after the workspace's own findings, under a line that says they are in
-external code; whether one continues the turn is decided as for any other
-finding. When the report holds more than 40 findings, those in external code
-are the ones left out first, the line that says how many were left out says
+`extern` or `deps` are checked and reported like the others, but listed after
+the workspace's own findings in the workspace report and by
+`workspace_checks.py`; the notice to the user and the text output of
+`workspace_checks.py` put them under a line that says they are in external
+code. Whether one continues the turn is decided as for any other finding; the
+handover gives those that do errors first, the workspace's own before external
+ones of the same severity. A package checked by itself (its `package_state`
+path is `.`) is not external because of its own directory's name.
+When the report holds more than 40 findings, those in external code are the
+ones left out first, the line that says how many were left out says
 how many of them are external, and `status` is decided on every finding, also
 those left out. An archived copy without such a name is excluded with
 `ROS2_SKILL_WORKSPACE_EXCLUDE`; one with its own `src/` is a workspace of its

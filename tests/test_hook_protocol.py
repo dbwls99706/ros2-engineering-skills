@@ -1536,6 +1536,31 @@ def test_an_external_finding_the_session_changed_still_goes_to_the_model(state):
     assert 'external finding' in output['reason']
 
 
+def test_a_held_external_error_is_handed_over_before_the_workspaces_own_warnings(state):
+    # More held findings than a handover takes: the error goes first, though
+    # the report lists findings in external code last.
+    own = [dict(SECOND, message=f'own warning {number}') for number in range(hook.HANDOVER_FINDINGS + 2)]
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(own + [EXTERNAL]), completed())
+    reason = output['reason']
+    assert 'external finding' in reason
+    assert reason.index('external finding') < reason.index('own warning 0')
+    assert 'own warning %d' % (hook.HANDOVER_FINDINGS + 1) not in reason
+
+
+def test_a_package_checked_by_itself_is_not_external_by_its_own_name(state):
+    root = {'package': 'deps', 'path': '.', 'fingerprint': 'aaaa', 'tests': None, 'workspace': '.',
+            'same_name': []}
+    own = dict(ISSUE, file='deps/launch/x.launch.py', message='own finding')
+    inner = dict(ISSUE, file='deps/third_party/lib/x.py', message='external finding')
+    state('SessionStart', start_payload(), workspace([own, inner], package_state=[root]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([own, inner], package_state=[root]),
+                                              completed())
+    message = output['systemMessage']
+    assert message.index('own finding') < message.index(hook.EXTERNAL_HEAD) < message.index('external finding')
+    assert not hook._external({'package_state': [root]})(7)
+
+
 UNITS_NOTE = ('checked as 2 separate workspaces, one for each folder with its own src/ (ws_a/, ws_b/): '
               'package names, imports, interfaces and QoS are compared within each')
 

@@ -36,6 +36,7 @@ MAX_FEEDBACK = 4000
 # given more room than a per-call advisory.
 HANDOVER_FINDINGS = 24
 HANDOVER_FEEDBACK = 7000
+SEVERITY_RANK = {'error': 0, 'warning': 1, 'info': 2}
 # When the findings are given at the start, a model fixes what is listed and
 # stops reading the rest of the workspace, whatever the text around the list
 # says. Handed over when it is about to finish, they follow its own work
@@ -765,10 +766,24 @@ def _grouped(issues):
     return list(groups.items())
 
 
-def _external():
-    """hook_contract.is_external, or a test that finds nothing external when it cannot be loaded."""
+def _external(report=None):
+    """hook_contract.is_external, or a test that finds nothing external when it cannot be loaded.
+
+    When the checked root is itself a package (its package_state path is '.'),
+    every finding names that package's directory first; that name is the
+    package that was checked, not a directory its code was taken from, so it
+    does not count (as workspace_checks.external_test decides for the report).
+    """
     contract = _contract()
-    return contract.is_external if contract else (lambda _file: False)
+    if not contract:
+        return lambda _file: False
+    states = report.get('package_state') if isinstance(report, dict) else None
+    if isinstance(states, list) and any(isinstance(item, dict) and item.get('path') == '.' for item in states):
+        def inside(file):
+            parts = file.replace('\\', '/').split('/', 1) if isinstance(file, str) else []
+            return len(parts) == 2 and contract.is_external(parts[1])
+        return inside
+    return contract.is_external
 
 
 def _finding_lines(groups, baseline, limit, size, external=None):
@@ -924,7 +939,11 @@ def workspace_handover(payload):
     untested = untested_packages(payload, state, report, to_model)
     if not (to_model or to_user or untested or (partial and fresh) or info):
         return None, ''
-    external = _external()
+    external = _external(report)
+    # What continues the turn is limited (HANDOVER_FINDINGS): errors go first,
+    # also those in external code, which the report lists after the others.
+    to_model = sorted(to_model, key=lambda issue: (SEVERITY_RANK.get(issue.get('severity'), 3),
+                                                   external(issue.get('file'))))
     checked = report_root(report)
     session = state.get('root') if isinstance(state.get('root'), str) else workspace_root(payload, state)
     same_root = (checked is None or (isinstance(session, str)

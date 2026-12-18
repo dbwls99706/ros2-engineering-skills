@@ -2,6 +2,30 @@
 
 All notable changes are documented here.
 
+## 1.12.1 - 2026-12-18
+
+Source bundle version 1.12.1. On the tree of the 1.12.0 field report, the
+command-line check listed findings in `third_party` among the workspace's own,
+sorted by severity and file. `workspace_checks.py` is 0.3.1; the hook-report
+contract stays 1.9.0. Not run for this release: the Docker ROS jobs locally
+(CI runs them), the preregistered model benchmark, and the hooks in a real
+client session.
+
+- Findings in `third_party`, `vendor` and similar directories are now listed
+  after the workspace's own, errors first in each group, by
+  `workspace_checks.py` and in the workspace hook's report. The text output of
+  `workspace_checks.py` puts them, indented, under a line that says they are
+  in external code, as the notice to the user already did; the notes about the
+  check follow outside that group.
+- The handover gives the findings that continue the turn errors first, the
+  workspace's own before those in external code of the same severity. When
+  more are held than one handover takes, an error in external code that the
+  session changed is still given before the workspace's own warnings. Exit
+  code, `status` and whether a finding continues the turn are unchanged.
+- A package checked by itself, in a directory named `vendor`, `deps` or a
+  similar name, is no longer treated as external code because of that name,
+  by `workspace_checks.py`, the workspace report or the notice.
+
 ## 1.12.0 - 2026-12-18
 
 Source bundle version 1.12.0. A field report on 1.11.0 from a folder that

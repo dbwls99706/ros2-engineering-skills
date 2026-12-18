@@ -298,8 +298,8 @@ def _survey(workspace, deadline=None, scope=None, record=None):
     issues = issues + found
     if not complete:
         skipped = skipped + ['time limit reached: not every launch file was validated']
-    order = {'error': 0, 'warning': 1, 'info': 2}
-    issues.sort(key=lambda issue: (order.get(issue['severity'], 3), issue['file'], issue['line']))
+    external = workspace_checks.external_test(workspace, packages)
+    issues.sort(key=lambda issue: workspace_checks.finding_order(issue, external))  # the workspace's own first
     return issues, skipped, packages
 
 
@@ -314,7 +314,7 @@ class _Record:
         self._lock = threading.Lock()
         self._values = {'issues': [], 'skipped': [], 'packages': 0, 'states': [], 'waiting': 0,
                         'stage': 'looking for packages', 'notes': [], 'workspaces': [], 'not_searched': [],
-                        'root': None}
+                        'root': None, 'external': None}
 
     def publish(self, **values):
         with self._lock:
@@ -337,7 +337,8 @@ def _collect(workspace, deadline, record):
         # What the finished search established: the same in every later snapshot.
         return {'notes': list(scope.info), 'not_searched': not_searched(list(scope.pruned)),
                 'workspaces': sorted({Path(os.path.relpath(unit, real)).as_posix()
-                                      for unit in workspace_checks.units(packages)})}
+                                      for unit in workspace_checks.units(packages)}),
+                'external': workspace_checks.external_test(root, packages)}
 
     def checked(issues, skipped, packages):
         # Runs on this thread, the one that changes scope.unread: copying is safe.
@@ -390,15 +391,18 @@ def main():
                                  "not recorded"]
         skipped = skipped + [f"time limit reached: the run was stopped while {report['stage']}; what it had "
                              "found is reported"]
-        order = {'error': 0, 'warning': 1, 'info': 2}
-        issues = sorted(issues, key=lambda issue: (order.get(issue['severity'], 3), issue['file'], issue['line']))
     contract = _modules()[2]
+    # Which findings are in external code, as the run decided it (a package
+    # checked by itself is not external by its own name); before the search
+    # finished, by the path alone.
+    external = report['external'] or (contract.is_external if contract else (lambda _file: False))
+    if not finished:
+        issues = sorted(issues, key=lambda issue: workspace_checks.finding_order(issue, external))
     # Decided on every finding, also those the limit below leaves out.
     status = 'fail' if any(issue['severity'] == 'error' for issue in issues) else 'pass'
     if len(issues) > MAX_ISSUES:
         # The workspace's own code first: code taken from elsewhere (third_party,
         # vendor, ...) must not crowd out what the session can act on.
-        external = contract.is_external if contract else (lambda _file: False)
         issues = ([issue for issue in issues if not external(issue.get('file'))]
                   + [issue for issue in issues if external(issue.get('file'))])
         left = issues[MAX_ISSUES:]

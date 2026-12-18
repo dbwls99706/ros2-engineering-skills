@@ -43,6 +43,12 @@ from typing import Callable, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import source_encoding
+    try:
+        import hook_contract
+        _is_external = hook_contract.is_external
+    except ImportError:  # pragma: no cover - ships next to this file
+        def _is_external(_file) -> bool:
+            return False
 finally:
     sys.path.pop(0)
 
@@ -52,7 +58,7 @@ try:
 except ImportError:  # pragma: no cover - PyYAML is a declared runtime dependency
     HAS_YAML = False
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 SKIP_DIRS = {"build", "install", "log", ".git", "__pycache__", "node_modules", ".venv", "venv",
              ".tox", ".pytest_cache", ".mypy_cache"}
@@ -2973,9 +2979,42 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     note = _unread_note(scope.unread, root)
     if note:
         skipped.append(note)
-    order = {"error": 0, "warning": 1, "info": 2}
-    issues.sort(key=lambda issue: (order.get(issue["severity"], 3), issue["file"], issue["line"]))
+    external = external_test(root, packages)
+    issues.sort(key=lambda issue: finding_order(issue, external))
     return issues, sorted(set(skipped)), packages
+
+
+_SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
+EXTERNAL_HEAD = "In external code (third_party, vendor and similar directories):"
+
+
+def finding_order(issue: dict, external: Optional[Callable[[object], bool]] = None) -> tuple:
+    """The place of a finding in a report: the workspace's own code first, then
+    code taken from elsewhere (third_party, vendor, ...); errors first in each.
+
+    *external* is the test of a file, external_test() of the check; by default
+    hook_contract.is_external.
+    """
+    external = _is_external if external is None else external
+    return (external(issue.get("file")), _SEVERITY_ORDER.get(str(issue.get("severity")), 3),
+            str(issue.get("file")), issue.get("line") or 0)
+
+
+def external_test(root, packages) -> Callable[[object], bool]:
+    """hook_contract.is_external for the findings of one check of *root*.
+
+    When *root* is itself a package, every finding names that package's
+    directory first (see _shown). That name is the package that was asked
+    for, not a directory its code was taken from, so it does not count.
+    """
+    root = Path(root).resolve()
+    if not any(package.root == root for package in packages):
+        return _is_external
+
+    def test(file) -> bool:
+        parts = file.replace("\\", "/").split("/", 1) if isinstance(file, str) else []
+        return len(parts) == 2 and _is_external(parts[1])
+    return test
 
 
 def _relative(file: str, root: Path, packages: list) -> str:
@@ -3017,9 +3056,15 @@ def main(argv: Optional[list] = None) -> int:
                          indent=2))
     else:
         print(f"Checked {len(packages)} package(s)")
+        external = external_test(root, packages)
+        headed = False
         for issue in issues:
-            print(f"  [{issue['severity'].upper():7s}] {issue['file']}:{issue['line']}: "
-                  f"{issue['message']}")
+            if not headed and external(issue["file"]):
+                print(f"  {EXTERNAL_HEAD}")
+                headed = True
+            # Under the heading, indented, so that the notes below are not read as part of it.
+            print(f"{'    ' if headed else '  '}[{issue['severity'].upper():7s}] {issue['file']}:"
+                  f"{issue['line']}: {issue['message']}")
         for item in skipped:
             print(f"  [SKIPPED] {item}")
         for name, reason in unread:
