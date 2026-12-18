@@ -796,3 +796,30 @@ class TestFullRunNoteWithALongRoot:
         notes = []
         checks._note_full_run(root, ["a", "b"], notes)
         assert notes[0].endswith(checks.full_run_command(root, ["a", "b"]))
+
+
+class TestNulBytesOnEveryRelease:
+    @staticmethod
+    def answer(raw):
+        try:
+            return source_encoding.decode(raw, True)
+        except source_encoding.DECODE_ERRORS as exc:
+            return source_encoding.reason(exc)
+
+    @pytest.mark.parametrize("raw,result", [(b"\xff\xfe\x00", "not valid UTF-8"), (b"x = 1\x00\n", "x = 1\x00\n")])
+    def test_a_release_that_refuses_them_before_decoding_gives_the_same_answer(self, monkeypatch, raw, result):
+        expected = self.answer(raw)
+
+        def refuse(data):  # Python 3.14
+            raise SyntaxError("source code cannot contain null bytes")
+
+        monkeypatch.setattr(source_encoding.importlib.util, "decode_source", refuse)
+        assert self.answer(raw) == expected == result
+
+    def test_another_syntax_error_is_still_raised(self, monkeypatch):
+        def refuse(data):
+            raise SyntaxError("unknown encoding: foo")
+
+        monkeypatch.setattr(source_encoding.importlib.util, "decode_source", refuse)
+        with pytest.raises(SyntaxError):
+            source_encoding.decode(b"x = 1\n", True)

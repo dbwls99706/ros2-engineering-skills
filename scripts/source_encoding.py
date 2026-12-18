@@ -27,7 +27,13 @@ def is_python(path) -> bool:
 def decode(raw: bytes, python: bool) -> str:
     """The text of *raw*; raises one of DECODE_ERRORS when it cannot be read as its kind of file."""
     if python:
-        return importlib.util.decode_source(raw)  # also turns \r\n and \r into \n
+        try:
+            return importlib.util.decode_source(raw)  # also turns \r\n and \r into \n
+        except SyntaxError as exc:
+            # Python 3.14 refuses a NUL byte before it decodes, earlier releases
+            # when they parse: decided as they do, every release gives the same answer.
+            if 'null bytes' not in str(getattr(exc, 'msg', '') or exc):
+                raise
     # Universal newlines, as a file opened in text mode reads them.
     return raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
 
