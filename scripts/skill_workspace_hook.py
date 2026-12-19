@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 HOOK = 'ros2-engineering-skills:workspace'
-VERSION = '1.9.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
+VERSION = '1.10.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
 EXCLUDE_ENV = 'ROS2_SKILL_WORKSPACE_EXCLUDE'
 MAX_ISSUES = 40
 # The launch validator's warnings are mostly style advice (a missing argument
@@ -298,7 +298,7 @@ def _survey(workspace, deadline=None, scope=None, record=None):
     issues = issues + found
     if not complete:
         skipped = skipped + ['time limit reached: not every launch file was validated']
-    external = workspace_checks.external_test(workspace, packages)
+    external = workspace_checks.external_test(packages)
     issues.sort(key=lambda issue: workspace_checks.finding_order(issue, external))  # the workspace's own first
     return issues, skipped, packages
 
@@ -338,7 +338,7 @@ def _collect(workspace, deadline, record):
         return {'notes': list(scope.info), 'not_searched': not_searched(list(scope.pruned)),
                 'workspaces': sorted({Path(os.path.relpath(unit, real)).as_posix()
                                       for unit in workspace_checks.units(packages)}),
-                'external': workspace_checks.external_test(root, packages)}
+                'external': workspace_checks.external_test(packages)}
 
     def checked(issues, skipped, packages):
         # Runs on this thread, the one that changes scope.unread: copying is safe.
@@ -396,20 +396,24 @@ def main():
     # checked by itself is not external by its own name); before the search
     # finished, by the path alone.
     external = report['external'] or (contract.is_external if contract else (lambda _file: False))
-    if not finished:
-        issues = sorted(issues, key=lambda issue: workspace_checks.finding_order(issue, external))
+    # In the order of a finished run also when a step stalled: the workspace's own first.
+    issues = sorted(issues, key=lambda issue: workspace_checks.finding_order(issue, external))
     # Decided on every finding, also those the limit below leaves out.
     status = 'fail' if any(issue['severity'] == 'error' for issue in issues) else 'pass'
     if len(issues) > MAX_ISSUES:
-        # The workspace's own code first: code taken from elsewhere (third_party,
-        # vendor, ...) must not crowd out what the session can act on.
-        issues = ([issue for issue in issues if not external(issue.get('file'))]
-                  + [issue for issue in issues if external(issue.get('file'))])
-        left = issues[MAX_ISSUES:]
-        outside = sum(1 for issue in left if external(issue.get('file')))
-        skipped = skipped + [f'{len(left)} further findings are not listed'
+        # What is kept: errors before warnings, wherever their code comes from;
+        # of one severity, the workspace's own before code taken from elsewhere
+        # (third_party, vendor, ...). What is kept stays in the order above.
+        order = workspace_checks.SEVERITY_ORDER
+        ranked = sorted(range(len(issues)), key=lambda number: (
+            order.get(issues[number]['severity'], 3), bool(external(issues[number].get('file'))), number))
+        kept = set(ranked[:MAX_ISSUES])
+        outside = sum(1 for number in ranked[MAX_ISSUES:] if external(issues[number].get('file')))
+        skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed'
                              + (f' ({outside} of them in external code)' if outside else '')]
-        issues = issues[:MAX_ISSUES]
+        issues = [issue for number, issue in enumerate(issues) if number in kept]
+    # Said for each finding, so that a reader needs neither the rule nor the package states.
+    issues = [dict(issue, external=bool(external(issue.get('file')))) for issue in issues]
     print(json.dumps({
         'hook': HOOK,
         'version': contract.CONTRACT_VERSION if contract else VERSION,

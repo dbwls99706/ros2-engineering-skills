@@ -766,38 +766,44 @@ def _grouped(issues):
     return list(groups.items())
 
 
-def _external(report=None):
-    """hook_contract.is_external, or a test that finds nothing external when it cannot be loaded.
+def _rank(issue):
+    """Errors first, then warnings, then the rest; a severity of another type is last."""
+    severity = issue.get('severity') if isinstance(issue, dict) else None
+    return SEVERITY_RANK.get(severity, 3) if isinstance(severity, str) else 3
 
-    When the checked root is itself a package (its package_state path is '.'),
-    every finding names that package's directory first; that name is the
-    package that was checked, not a directory its code was taken from, so it
-    does not count (as workspace_checks.external_test decides for the report).
+
+def _external():
+    """A test of a finding: True when it is in external code.
+
+    The workspace report says it for each finding (`external`, contract 1.10.0),
+    also for a package whose state was not recorded; a finding without it is
+    judged by its path (hook_contract.is_external), and nothing is external when
+    that cannot be loaded.
     """
     contract = _contract()
-    if not contract:
-        return lambda _file: False
-    states = report.get('package_state') if isinstance(report, dict) else None
-    if isinstance(states, list) and any(isinstance(item, dict) and item.get('path') == '.' for item in states):
-        def inside(file):
-            parts = file.replace('\\', '/').split('/', 1) if isinstance(file, str) else []
-            return len(parts) == 2 and contract.is_external(parts[1])
-        return inside
-    return contract.is_external
+    by_path = contract.is_external if contract else (lambda _file: False)
+
+    def external(issue):
+        if not isinstance(issue, dict):
+            return False
+        flag = issue.get('external')
+        return flag if isinstance(flag, bool) else bool(by_path(issue.get('file')))
+    return external
 
 
 def _finding_lines(groups, baseline, limit, size, external=None):
-    """(lines, keys given, number left out) within *limit* findings and *size* characters.
+    """(lines, keys given) within *limit* findings and *size* characters.
 
     Only what fits counts as given: a finding cut off by a limit is not
     recorded as shown, so it comes back at a later Stop. A finding reported in
     several places of one file is one line. With *external*, a test of a
-    file, the findings in external code follow the others, under EXTERNAL_HEAD.
+    finding: what fits is chosen errors first, of one severity the workspace's
+    own before external code, and shown with the findings in external code
+    after the others, under EXTERNAL_HEAD.
     """
     if external is not None:
-        groups = ([group for group in groups if not external(group[1][0].get('file'))]
-                  + [group for group in groups if external(group[1][0].get('file'))])
-    lines, given, used = [], [], 0
+        groups = sorted(groups, key=lambda group: (_rank(group[1][0]), external(group[1][0])))
+    chosen, used = [], 0
     headed = False
     for key, issues in groups:
         first = issues[0]
@@ -809,17 +815,17 @@ def _finding_lines(groups, baseline, limit, size, external=None):
             line += ' ({count} places: lines {lines})'.format(count=len(issues), lines=', '.join(places))
         if baseline is not None and key not in baseline:
             line += HANDOVER_NEW
-        head = external is not None and not headed and external(first.get('file'))
-        extra = len(EXTERNAL_HEAD) + 1 if head else 0
-        if len(given) >= limit or used + extra + len(line) + 1 > size:
+        outside = external is not None and external(first)
+        extra = len(EXTERNAL_HEAD) + 1 if outside and not headed else 0  # said once, never alone
+        if len(chosen) >= limit or used + extra + len(line) + 1 > size:
             break
-        if head:  # said once, with the first finding under it
-            lines.append(EXTERNAL_HEAD)
-            used += extra
-            headed = True
-        lines.append(line)
-        given.append(key)
-        used += len(line) + 1
+        chosen.append((key, line, outside))
+        used += extra + len(line) + 1
+        headed = headed or outside
+    own = [item for item in chosen if not item[2]]
+    taken = [item for item in chosen if item[2]]
+    lines = [item[1] for item in own] + ([EXTERNAL_HEAD] if taken else []) + [item[1] for item in taken]
+    given = [item[0] for item in own + taken]
     if len(given) < len(groups):
         lines.append(OMITTED)
     return lines, given
@@ -939,11 +945,10 @@ def workspace_handover(payload):
     untested = untested_packages(payload, state, report, to_model)
     if not (to_model or to_user or untested or (partial and fresh) or info):
         return None, ''
-    external = _external(report)
+    external = _external()
     # What continues the turn is limited (HANDOVER_FINDINGS): errors go first,
     # also those in external code, which the report lists after the others.
-    to_model = sorted(to_model, key=lambda issue: (SEVERITY_RANK.get(issue.get('severity'), 3),
-                                                   external(issue.get('file'))))
+    to_model = sorted(to_model, key=lambda issue: (_rank(issue), external(issue)))
     checked = report_root(report)
     session = state.get('root') if isinstance(state.get('root'), str) else workspace_root(payload, state)
     same_root = (checked is None or (isinstance(session, str)
@@ -975,7 +980,9 @@ def workspace_handover(payload):
                     - 2 * len(OMITTED) - 40)
         else:
             room = HANDOVER_FEEDBACK - notes_size - len(OMITTED) - 2
-        model_lines, given = _finding_lines(_grouped(to_model), view['baseline'], HANDOVER_FINDINGS, max(room, 0))
+        # Shown to the user, they are set out as every notice is; to the model, errors first.
+        model_lines, given = _finding_lines(_grouped(to_model), view['baseline'], HANDOVER_FINDINGS, max(room, 0),
+                                            external if to_user_only else None)
         if to_user_only:
             room -= sum(len(line) + 1 for line in model_lines)
         else:

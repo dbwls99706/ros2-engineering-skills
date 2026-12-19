@@ -817,7 +817,7 @@ def _report_versions():
         import hook_contract
         return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.9.0', None
+        return '1.10.0', None
     finally:
         sys.path.pop(0)
 

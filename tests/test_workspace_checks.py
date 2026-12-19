@@ -1034,7 +1034,8 @@ class TestCommandLine:
         report = json.loads(capsys.readouterr().out)
         assert report["tool"] == "workspace_checks" and report["version"] == checks.__version__
         assert report["packages"] == ["demo"] and report["checks_skipped"] == []
-        assert set(report["issues"][0]) == {"file", "line", "severity", "check", "message"}
+        assert set(report["issues"][0]) == {"file", "line", "severity", "check", "message", "external"}
+        assert report["issues"][0]["external"] is False
 
     def test_path_that_is_not_a_directory(self, tmp_path, capsys):
         target = tmp_path / "file.txt"

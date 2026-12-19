@@ -241,14 +241,25 @@ Findings in a directory named `third_party`, `thirdparty`, `third-party`,
 the workspace's own findings in the workspace report and by
 `workspace_checks.py`; the notice to the user and the text output of
 `workspace_checks.py` put them under a line that says they are in external
-code. Whether one continues the turn is decided as for any other finding; the
-handover gives those that do errors first, the workspace's own before external
-ones of the same severity. A package checked by itself (its `package_state`
-path is `.`) is not external because of its own directory's name.
-When the report holds more than 40 findings, those in external code are the
-ones left out first, the line that says how many were left out says
+code. The directory of the package a finding is in, and the Python package of
+its name in it, do not count: a package named `vendor` or `deps` is the
+workspace's own, while a `third_party` directory above or inside a package
+still counts. Each finding of the workspace report says it (`external`), so
+a reader does not depend on the package states, which are not recorded for
+every package. Whether one continues the turn is decided as for any other
+finding.
+
+Where a limit applies, what is kept and how it is shown are decided apart.
+What is kept: errors before warnings wherever their code comes from, and of
+one severity the workspace's own before external code. How it is shown: as
+above. When the report holds more than 40 findings, an error is therefore
+never left out for a warning, the line that says how many were left out says
 how many of them are external, and `status` is decided on every finding, also
-those left out. An archived copy without such a name is excluded with
+those left out. The handover keeps and gives the findings that continue the
+turn errors first, the workspace's own before external ones of the same
+severity; when they are shown to the user instead (`advise`, or no record of
+the session that can be kept), they are chosen the same way and shown with
+external code under its line. An archived copy without such a name is excluded with
 `ROS2_SKILL_WORKSPACE_EXCLUDE`; one with its own `src/` is a workspace of its
 own and no longer counts as a second package of the same name.
 
@@ -367,18 +378,18 @@ file over 512 KiB is still not read, and ignore markers and exclusions still
 apply. The text output lists every file that could not be read (`[UNREAD]`),
 every directory left out on purpose (`[NOT SEARCHED]`) and what the run tells
 besides (`[NOTE]`: the workspaces of the tree, the `--full` command); `--json`
-adds `unread`, `not_searched` and `notes`. The exit status is 1 when a finding
+adds `unread`, `not_searched` and `notes`, and `external` to each finding. The exit status is 1 when a finding
 has severity `error`, 2 when the path is not a directory, and 0 otherwise. The
-start report uses the hook-report contract (version 1.9.0): it adds `packages`,
+start report uses the hook-report contract (version 1.10.0): it adds `packages`,
 `package_state` and `bundle_version`, and each finding carries the `check`
-identifier from the table above. Since 1.9.0 it also carries `root` (the
-directory checked, which the paths are relative to), `workspaces` (each
-workspace of the tree, relative to `root`), `notes` (what the run tells besides
-findings and gaps; never a partial result), `not_searched` (directories left
-out by an exclusion or a link, which colcon would still search), and for each
-package state `workspace` and `same_name` (the other directories that use its
-name, or `null` when the search stopped short or more than 20 other
-directories use the name).
+identifier from the table above and, since 1.10.0, `external`. Since 1.9.0 it
+also carries `root` (the directory checked, which the paths are relative to),
+`workspaces` (each workspace of the tree, relative to `root`), `notes` (what
+the run tells besides findings and gaps; never a partial result),
+`not_searched` (directories left out by an exclusion or a link, which colcon
+would still search), and for each package state `workspace` and `same_name`
+(the other directories that use its name, or `null` when the search stopped
+short or more than 20 other directories use the name).
 
 ### Message conventions
 
