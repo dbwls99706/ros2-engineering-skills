@@ -1521,7 +1521,7 @@ def test_no_heading_without_external_findings(state):
 
 
 def test_the_heading_is_not_left_alone_when_its_finding_does_not_fit():
-    groups = hook._grouped([dict(SECOND, message='own'), dict(EXTERNAL, message='x' * 500)])
+    groups = hook._grouped([dict(SECOND, message='own'), dict(EXTERNAL, severity='warning', message='x' * 500)])
     lines, given = hook._finding_lines(groups, None, 10, 200, hook._external())
     assert hook.EXTERNAL_HEAD not in lines and len(given) == 1 and lines[-1] == hook.OMITTED
 
@@ -1534,6 +1534,73 @@ def test_an_external_finding_the_session_changed_still_goes_to_the_model(state):
         'Stop', stop_payload(), workspace([EXTERNAL], packages=2, package_state=[DEMO, dict(third, fingerprint='b')]),
         completed())
     assert 'external finding' in output['reason']
+
+
+def test_a_held_external_error_is_handed_over_before_the_workspaces_own_warnings(state):
+    # More held findings than a handover takes: the error goes first, though
+    # the report lists findings in external code last.
+    own = [dict(SECOND, message=f'own warning {number}') for number in range(hook.HANDOVER_FINDINGS + 2)]
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(own + [EXTERNAL]), completed())
+    reason = output['reason']
+    assert 'external finding' in reason
+    assert reason.index('external finding') < reason.index('own warning 0')
+    assert 'own warning %d' % (hook.HANDOVER_FINDINGS + 1) not in reason
+
+
+@pytest.mark.parametrize('path', ['advise', 'no record can be kept', 'state cannot be stored'])
+def test_findings_shown_to_the_user_put_external_code_under_its_heading(state, monkeypatch, path):
+    # A held error in external code and a held warning of the workspace's own,
+    # where everything goes to the user: the heading as in every notice.
+    own = dict(SECOND, message='own warning')
+    stop = stop_payload()
+    if path == 'advise':
+        monkeypatch.setenv(hook.WORKSPACE_ENV, 'advise')
+        state('SessionStart', start_payload(), workspace([]))
+    elif path == 'no record can be kept':
+        stop = stop_payload(session_id='')  # no session id to keep a record under
+    else:
+        state('SessionStart', start_payload(), workspace([]))
+        monkeypatch.setattr(hook, '_write_workspace_state', lambda *args: False)
+    (output, _error, _status), _calls = state('Stop', stop, workspace([own, EXTERNAL]), completed())
+    assert 'decision' not in output
+    message = output['systemMessage']
+    assert message.index('own warning') < message.index(hook.EXTERNAL_HEAD) < message.index('external finding')
+    assert hook.USER_PREFACE not in message  # both are this session's: not the "already reported" part
+
+
+def test_the_handover_to_the_model_stays_errors_first(state):
+    own = dict(SECOND, message='own warning')
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([own, EXTERNAL]), completed())
+    assert output['reason'].index('external finding') < output['reason'].index('own warning')
+
+
+def test_the_reports_flag_says_what_is_external_without_a_package_state(state):
+    own = dict(ISSUE, file='deps/launch/x.launch.py', message='own finding', external=False)
+    marked = dict(SECOND, message='marked external', external=True)
+    state('SessionStart', start_payload(), workspace([own, marked], package_state=[]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([own, marked], package_state=[]),
+                                              completed())
+    message = output['systemMessage']
+    assert message.index('own finding') < message.index(hook.EXTERNAL_HEAD) < message.index('marked external')
+
+
+def test_a_report_without_the_flag_is_read_by_the_path():
+    external = hook._external()
+    assert external(dict(ISSUE, file='src/third_party/x.py')) and not external(ISSUE)
+    assert not external(dict(ISSUE, file='src/third_party/x.py', external=False))
+    assert not external({'file': 7})
+
+
+def test_what_fits_is_chosen_errors_first_and_shown_own_code_first():
+    own = [dict(SECOND, message='own warning %d' % number) for number in range(10)]
+    groups = hook._grouped(own + [dict(EXTERNAL, message='external error')])
+    lines, given = hook._finding_lines(groups, None, 5, 10000, hook._external())
+    assert len(given) == 5 and lines[-1] == hook.OMITTED
+    assert lines.index('[warning] src/demo/setup.py:1: own warning 3') < lines.index(hook.EXTERNAL_HEAD)
+    assert lines[lines.index(hook.EXTERNAL_HEAD) + 1].endswith('external error')
+    assert 'own warning 4' not in '\n'.join(lines)
 
 
 UNITS_NOTE = ('checked as 2 separate workspaces, one for each folder with its own src/ (ws_a/, ws_b/): '

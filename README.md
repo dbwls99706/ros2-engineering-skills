@@ -2,7 +2,7 @@
 
 ![ros2-engineering-skills cover](docs/assets/cover.svg)
 
-Source version: **1.12.0**. See [release notes](CHANGELOG.md#1120---2026-12-18) and
+Source version: **1.12.1**. See [release notes](CHANGELOG.md#1121---2026-12-19) and
 [release procedure](docs/RELEASING.md).
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
@@ -162,8 +162,8 @@ sources without one, list it, relative to the workspace, in
 `ROS2_SKILL_WORKSPACE_EXCLUDE`. A folder that holds several workspaces, such
 as git worktrees each with its own `src/`, is checked as several workspaces:
 a package name used once in each is not a duplicate. Findings in
-`third_party`, `vendor` and similar directories are shown after your own
-code's.
+`third_party`, `vendor` and similar directories are listed after your own
+code's, under their own heading, also by `workspace_checks.py`.
 
 The PreToolUse hook also reports `ros2` commands that can move hardware, such as
 `ros2 topic pub /cmd_vel ...`, a navigation goal, a controller switch, or an

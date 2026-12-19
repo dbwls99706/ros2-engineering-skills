@@ -61,8 +61,9 @@ class TestReport:
         assert report['packages'] == 1 and report['status'] == 'fail'
         assert report['issues_count'] == len(report['issues']) == 2
         assert [issue['check'] for issue in report['issues']] == ['launch-executable', 'install-rules']
-        assert all(set(issue) == {'file', 'line', 'severity', 'check', 'message'}
+        assert all(set(issue) == {'file', 'line', 'severity', 'check', 'message', 'external'}
                    for issue in report['issues'])
+        assert [issue['external'] for issue in report['issues']] == [False, False]
 
     def test_errors_never_change_the_exit_status(self, workspace):
         report, done = run_hook(SKILL_WORKSPACE=str(workspace))

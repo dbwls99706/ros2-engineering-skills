@@ -491,7 +491,7 @@ class TestHookReport:
     def test_each_state_says_its_workspace_and_the_other_copies(self, tmp_path, monkeypatch, capsys):
         worktrees(tmp_path, "ws_a", "ws_b")
         report = report_of(tmp_path, monkeypatch, capsys)
-        assert report["version"] == "1.9.0" and report["root"] == os.path.realpath(tmp_path)
+        assert report["version"] == "1.10.0" and report["root"] == os.path.realpath(tmp_path)
         assert report["workspaces"] == ["ws_a", "ws_b"] and report["not_searched"] == []
         assert report["notes"][0].startswith("checked as 2 separate workspaces")
         assert report["checks_skipped"] == []
@@ -522,9 +522,10 @@ class TestHookReport:
         assert report["not_searched"] == ["artifacts"]  # an ignore marker stops colcon as well
 
     def test_external_findings_do_not_crowd_out_the_workspaces_own(self, tmp_path, monkeypatch, capsys):
+        # Of one severity, the workspace's own are kept first.
         own = {"file": "src/demo/setup.py", "line": 1, "severity": "warning", "check": "install-rules",
                "message": "launch/ is not installed"}
-        outside = [{"file": f"src/third_party/lib{n:02d}/x.py", "line": n, "severity": "error",
+        outside = [{"file": f"src/third_party/lib{n:02d}/x.py", "line": n, "severity": "warning",
                     "check": "imports", "message": "x"} for n in range(hook.MAX_ISSUES)]
 
         def survey(path, deadline=None, scope=None, record=None):
@@ -533,19 +534,30 @@ class TestHookReport:
 
         monkeypatch.setattr(hook, "_survey", survey)
         report = report_of(tmp_path, monkeypatch, capsys)
-        assert report["issues"][0] == own and len(report["issues"]) == hook.MAX_ISSUES
-        assert report["status"] == "fail"
+        assert report["issues"][0] == dict(own, external=False) and len(report["issues"]) == hook.MAX_ISSUES
+        assert report["status"] == "pass"
         assert report["checks_skipped"] == ["1 further findings are not listed (1 of them in external code)"]
 
-    def test_an_external_error_past_the_limit_still_fails_the_report(self, tmp_path, monkeypatch, capsys):
+    def test_an_external_error_is_not_left_out_for_warnings(self, tmp_path, monkeypatch, capsys):
         own = [{"file": f"src/demo/x{n:02d}.py", "line": 1, "severity": "warning", "check": "c", "message": "m"}
                for n in range(hook.MAX_ISSUES)]
         outside = {"file": "vendor/lib/x.py", "line": 1, "severity": "error", "check": "c", "message": "m"}
         monkeypatch.setattr(hook, "_survey", lambda path, deadline=None, scope=None, record=None: (
             [outside] + own, [], []))
         report = report_of(tmp_path, monkeypatch, capsys)
-        assert outside not in report["issues"] and report["status"] == "fail"
-        assert report["checks_skipped"] == ["1 further findings are not listed (1 of them in external code)"]
+        # The error that fails the report is listed, after the workspace's own findings.
+        assert report["issues"][-1] == dict(outside, external=True) and report["status"] == "fail"
+        assert report["checks_skipped"] == ["1 further findings are not listed"]
+
+    def test_errors_fill_the_limit_before_any_warning(self, tmp_path, monkeypatch, capsys):
+        own = {"file": "src/demo/x.py", "line": 1, "severity": "warning", "check": "c", "message": "m"}
+        outside = [{"file": f"vendor/lib{n:02d}/x.py", "line": 1, "severity": "error", "check": "c", "message": "m"}
+                   for n in range(hook.MAX_ISSUES)]
+        monkeypatch.setattr(hook, "_survey", lambda path, deadline=None, scope=None, record=None: (
+            [own] + outside, [], []))
+        report = report_of(tmp_path, monkeypatch, capsys)
+        assert [issue["severity"] for issue in report["issues"]] == ["error"] * hook.MAX_ISSUES
+        assert report["checks_skipped"] == ["1 further findings are not listed"]
 
 
 @pytest.mark.parametrize("file,external", [
@@ -823,3 +835,169 @@ class TestNulBytesOnEveryRelease:
         monkeypatch.setattr(source_encoding.importlib.util, "decode_source", refuse)
         with pytest.raises(SyntaxError):
             source_encoding.decode(b"x = 1\n", True)
+
+
+# --- external code in the report and the command line ------------------------------------------------------------
+
+class TestExternalFindingsComeLast:
+    # deps/ sorts before src/: a sort by severity and file alone lists the
+    # external finding first.
+    EXTERNAL = "roboto-dev/deps/atom01_deploy/src/camera/launch/camera.launch.py"
+
+    def tree(self, root):
+        make_package(root / "roboto-dev" / "deps" / "atom01_deploy" / "src", name="camera",
+                     files={"launch/camera.launch.py": BROKEN_LAUNCH.replace("'demo'", "'camera'")})
+        for name in ("arm", "zeta"):
+            make_package(root / "roboto-dev" / "src", name=name,
+                         files={f"launch/{name}.launch.py": BROKEN_LAUNCH.replace("'demo'", f"'{name}'")})
+
+    def test_the_workspace_check_lists_its_own_findings_first(self, tmp_path):
+        self.tree(tmp_path)
+        files = [issue["file"] for issue in unread(tmp_path)[0] if issue["check"] == "launch-executable"]
+        assert files == ["roboto-dev/src/arm/launch/arm.launch.py", "roboto-dev/src/zeta/launch/zeta.launch.py",
+                         self.EXTERNAL]
+
+    def test_an_external_error_follows_a_warning_of_the_workspace(self):
+        own = {"file": "src/demo/setup.py", "line": 3, "severity": "warning"}
+        outside = {"file": "vendor/lib/x.py", "line": 1, "severity": "error"}
+        assert sorted([outside, own], key=checks.finding_order) == [own, outside]
+
+    def test_the_command_line_puts_them_under_a_heading(self, tmp_path, capsys):
+        self.tree(tmp_path)
+        (tmp_path / "roboto-dev" / "src" / "arm" / "arm" / "bad.py").write_text("def broken(:\n")
+        assert checks.main([str(tmp_path)]) == 1
+        lines = capsys.readouterr().out.splitlines()
+        head = lines.index("  " + checks.EXTERNAL_HEAD)
+        assert all("/deps/" not in line for line in lines[:head])
+        assert lines[head + 1].startswith("    [ERROR  ] " + self.EXTERNAL)
+        assert sum(line.strip() == checks.EXTERNAL_HEAD for line in lines) == 1
+        # The notes that follow are about the whole check, not under the heading.
+        notes = [line for line in lines[head + 1:] if "src/arm/arm/bad.py" in line]
+        assert notes and all(line.startswith("  [") for line in notes)
+
+    def test_no_heading_without_external_findings(self, tmp_path, capsys):
+        make_package(tmp_path / "src", files={"launch/demo.launch.py": BROKEN_LAUNCH})
+        checks.main([str(tmp_path)])
+        assert checks.EXTERNAL_HEAD not in capsys.readouterr().out
+
+    def test_a_package_checked_by_itself_is_not_external_by_its_own_name(self, tmp_path, capsys):
+        package = make_package(tmp_path, name="vendor",
+                               files={"launch/v.launch.py": BROKEN_LAUNCH.replace("'demo'", "'vendor'")})
+        assert checks.main([str(package)]) == 1
+        out = capsys.readouterr().out
+        assert "  [ERROR  ] vendor/launch/v.launch.py" in out and checks.EXTERNAL_HEAD not in out
+        _issues, _skipped, packages = checks.check_workspace(package)
+        test = checks.external_test(packages)
+        assert not test("vendor/launch/v.launch.py") and test("vendor/third_party/x/y.py")
+        assert not test("vendor/vendor/driver.py") and test("vendor/vendor/third_party/x.py")
+        assert not test(None) and checks.external_test([]) is checks._is_external
+
+    def test_the_hook_report_lists_its_own_findings_first(self, tmp_path, monkeypatch, capsys):
+        self.tree(tmp_path)
+        report = report_of(tmp_path, monkeypatch, capsys)
+        files = [issue["file"] for issue in report["issues"]]
+        assert files[-1] == self.EXTERNAL and all("/deps/" not in file for file in files[:-1])
+
+    def test_the_hook_does_not_count_a_package_checked_by_itself_as_external(self, tmp_path, monkeypatch, capsys):
+        broken = BROKEN_LAUNCH.replace("'demo'", "'vendor'")
+        files = {f"launch/v{number}.launch.py": broken for number in range(hook.MAX_ISSUES + 3)}
+        package = make_package(tmp_path, name="vendor", files=files)
+        report = report_of(package, monkeypatch, capsys)
+        left = [note for note in report["checks_skipped"] if "further findings are not listed" in note]
+        assert left and "external code" not in left[0]
+
+
+# --- review of 1.12.1: what is kept, and how it is shown -----------------------------------------------------------
+
+def adapter(root, cache, event, **payload):
+    """One event of the real Claude Code adapter, which runs the real workspace hook on *root*."""
+    import subprocess
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("SKILL_WORKSPACE", "AMENT_PREFIX_PATH", "PYTHONPATH", "ROS2_SKILL_WORKSPACE")}
+    env.update(CLAUDE_PROJECT_DIR=str(root), XDG_CACHE_HOME=str(cache))
+    body = {"hook_event_name": event, "cwd": str(root), "session_id": "review-1", **payload}
+    if event == "SessionStart":
+        body["source"] = "startup"
+    done = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "claude_hook.py"), event],
+                          input=json.dumps(body), capture_output=True, text=True, env=env, timeout=30)
+    return json.loads(done.stdout) if done.stdout.strip() else {}
+
+
+class TestWhatTheLimitKeeps:
+    """An error is never left out of the report for a warning, wherever its code comes from."""
+
+    def tree(self, root, own):
+        for number in range(own):  # one warning each: launch/ is not installed
+            name = f"p{number:02d}"
+            make_package(root / "src", name=name, installed=(),
+                         files={f"launch/{name}.launch.py": LAUNCH.replace("'demo'", f"'{name}'")})
+        make_package(root / "deps", name="cam",
+                     files={"launch/cam.launch.py": BROKEN_LAUNCH.replace("'demo'", "'cam'")})
+
+    def test_an_external_error_is_kept_beside_more_than_40_warnings(self, tmp_path, monkeypatch, capsys):
+        self.tree(tmp_path, hook.MAX_ISSUES)
+        report = report_of(tmp_path, monkeypatch, capsys)
+        assert report["status"] == "fail" and len(report["issues"]) == hook.MAX_ISSUES
+        assert [issue["severity"] for issue in report["issues"]].count("warning") == hook.MAX_ISSUES - 1
+        # Kept by severity, shown with the workspace's own first.
+        assert report["issues"][-1]["file"] == "deps/cam/launch/cam.launch.py"
+        left, = [note for note in report["checks_skipped"] if "further findings are not listed" in note]
+        assert left == "1 further findings are not listed"
+
+    def test_the_adapter_hands_that_error_over(self, tmp_path):
+        self.tree(tmp_path / "ws", hook.MAX_ISSUES)
+        output = adapter(tmp_path / "ws", tmp_path / "cache", "Stop")  # no record of the start: all handed over
+        assert output["decision"] == "block" and "deps/cam/launch/cam.launch.py:7" in output["reason"]
+
+    def test_a_package_checked_by_itself_keeps_its_error_in_external_code(self, tmp_path, monkeypatch, capsys):
+        package = make_package(tmp_path, name="vendor")
+        real = checks.check_workspace
+
+        def more(*args, **kwargs):
+            issues, skipped, packages = real(*args, **kwargs)
+            own = [{"file": f"vendor/vendor/m{number:02d}.py", "line": 1, "severity": "warning",
+                    "check": "blocking-call", "message": f"warning {number}"} for number in range(hook.MAX_ISSUES)]
+            outside = {"file": "vendor/third_party/lib/x.py", "line": 1, "severity": "error",
+                       "check": "launch-executable", "message": "error in external code"}
+            return issues + own + [outside], skipped, packages
+
+        monkeypatch.setattr(checks, "check_workspace", more)
+        report = report_of(package, monkeypatch, capsys)
+        assert report["issues"][-1]["message"] == "error in external code"
+        assert report["issues"][-1]["external"] is True and report["issues"][0]["external"] is False
+
+
+class TestAPackageCheckedByItself:
+    """Whether a finding is in external code does not depend on its package's state being recorded."""
+
+    def test_past_300_files_its_findings_are_still_its_own(self, tmp_path):
+        files = {f"zz_data/f{number:03d}.txt": "x" for number in range(301)}
+        files["launch/v.launch.py"] = BROKEN_LAUNCH.replace("'demo'", "'deps'")
+        package = make_package(tmp_path, name="deps", files=files)
+        cache = tmp_path / "cache"
+        adapter(package, cache, "SessionStart")
+        message = adapter(package, cache, "Stop")["systemMessage"]
+        assert "deps/launch/v.launch.py:7" in message and "In external code" not in message
+
+    def test_the_report_says_it_for_each_finding(self, tmp_path, monkeypatch, capsys):
+        files = {f"zz_data/f{number:03d}.txt": "x" for number in range(301)}
+        files["launch/v.launch.py"] = BROKEN_LAUNCH.replace("'demo'", "'deps'")
+        package = make_package(tmp_path, name="deps", files=files)
+        report = report_of(package, monkeypatch, capsys)
+        assert report["package_state"] == []  # more than 300 files: no state is recorded
+        assert "deps/launch/v.launch.py" in [issue["file"] for issue in report["issues"]]
+        assert [issue["external"] for issue in report["issues"]] == [False] * len(report["issues"])
+
+    def test_the_command_line_json_says_it_too(self, tmp_path, capsys):
+        TestExternalFindingsComeLast().tree(tmp_path)
+        checks.main([str(tmp_path), "--json"])
+        issues = json.loads(capsys.readouterr().out)["issues"]
+        assert [issue["external"] for issue in issues] == [False, False, True]
+
+    def test_only_the_python_package_of_its_name_is_the_package_itself(self, tmp_path):
+        package = make_package(tmp_path / "ws" / "src", name="camera")
+        package.rename(package.parent / "vendor")  # directory vendor, package camera
+        _issues, _skipped, packages = checks.check_workspace(tmp_path / "ws")
+        test = checks.external_test(packages)
+        assert not test("src/vendor/launch/a.launch.py") and not test("src/vendor/camera/x.py")
+        assert test("src/vendor/vendor/x.py") and test("src/vendor/third_party/x.py")

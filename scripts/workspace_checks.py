@@ -43,6 +43,14 @@ from typing import Callable, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import source_encoding
+    try:
+        import hook_contract
+        _is_external = hook_contract.is_external
+        _EXTERNAL_NAMES = hook_contract.EXTERNAL_DIRS
+    except ImportError:  # pragma: no cover - ships next to this file
+        def _is_external(_file) -> bool:
+            return False
+        _EXTERNAL_NAMES = frozenset()
 finally:
     sys.path.pop(0)
 
@@ -52,7 +60,7 @@ try:
 except ImportError:  # pragma: no cover - PyYAML is a declared runtime dependency
     HAS_YAML = False
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 SKIP_DIRS = {"build", "install", "log", ".git", "__pycache__", "node_modules", ".venv", "venv",
              ".tox", ".pytest_cache", ".mypy_cache"}
@@ -2973,9 +2981,56 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     note = _unread_note(scope.unread, root)
     if note:
         skipped.append(note)
-    order = {"error": 0, "warning": 1, "info": 2}
-    issues.sort(key=lambda issue: (order.get(issue["severity"], 3), issue["file"], issue["line"]))
+    external = external_test(packages)
+    issues.sort(key=lambda issue: finding_order(issue, external))
     return issues, sorted(set(skipped)), packages
+
+
+SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
+EXTERNAL_HEAD = "In external code (third_party, vendor and similar directories):"
+
+
+def finding_order(issue: dict, external: Optional[Callable[[object], bool]] = None) -> tuple:
+    """The place of a finding in a report: the workspace's own code first, then
+    code taken from elsewhere (third_party, vendor, ...); errors first in each.
+
+    *external* is the test of a file, external_test() of the check; by default
+    hook_contract.is_external.
+    """
+    external = _is_external if external is None else external
+    return (external(issue.get("file")), SEVERITY_ORDER.get(str(issue.get("severity")), 3),
+            str(issue.get("file")), issue.get("line") or 0)
+
+
+def external_test(packages) -> Callable[[object], bool]:
+    """hook_contract.is_external for the findings of one check that found *packages*.
+
+    The directory of the package a finding is in, and a directory of the
+    package's name directly in it (an ament_python package keeps its Python
+    package there), are that package: their names do not count, so that a
+    package named vendor or deps is not external code because of its name.
+    The directories above it (ws/third_party/camera) and inside it
+    (camera/third_party/lib) still count. Worked out from the paths alone: no
+    file is read, so it is safe after a step stalled on the disk.
+    """
+    # Packages do not hold packages: only those with such a name change a result.
+    places = {_shown(package, package.root): str(package.name) for package in packages
+              if {package.root.name.lower(), str(package.name).lower()} & _EXTERNAL_NAMES}
+    if not places:
+        return _is_external
+
+    def test(file) -> bool:
+        if not isinstance(file, str):
+            return False
+        folders = file.replace("\\", "/").split("/")[:-1]
+        for depth in range(len(folders), 0, -1):  # the deepest package that holds the file
+            name = places.get("/".join(folders[:depth]))
+            if name is not None:
+                inner = folders[depth:depth + 1] if folders[depth:depth + 1] == [name] else []
+                folders = folders[:depth - 1] + folders[depth + len(inner):]
+                break
+        return _is_external("/".join(folders + ["file"]))
+    return test
 
 
 def _relative(file: str, root: Path, packages: list) -> str:
@@ -3007,19 +3062,26 @@ def main(argv: Optional[list] = None) -> int:
                                                 scope=scope)
     root = Path(args.path).resolve()
     unread = sorted((_display(name, root), reason) for name, reason in scope.unread.items())
+    external = external_test(packages)
     if args.json:
         print(json.dumps({"tool": "workspace_checks", "version": __version__,
                           "packages": [package.name for package in packages],
-                          "issues": issues, "checks_skipped": skipped,
+                          "issues": [dict(issue, external=external(issue["file"])) for issue in issues],
+                          "checks_skipped": skipped,
                           "not_searched": scope.pruned,
                           "unread": [{"file": name, "reason": reason} for name, reason in unread],
                           "notes": scope.info},
                          indent=2))
     else:
         print(f"Checked {len(packages)} package(s)")
+        headed = False
         for issue in issues:
-            print(f"  [{issue['severity'].upper():7s}] {issue['file']}:{issue['line']}: "
-                  f"{issue['message']}")
+            if not headed and external(issue["file"]):
+                print(f"  {EXTERNAL_HEAD}")
+                headed = True
+            # Under the heading, indented, so that the notes below are not read as part of it.
+            print(f"{'    ' if headed else '  '}[{issue['severity'].upper():7s}] {issue['file']}:"
+                  f"{issue['line']}: {issue['message']}")
         for item in skipped:
             print(f"  [SKIPPED] {item}")
         for name, reason in unread:

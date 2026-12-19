@@ -2,6 +2,48 @@
 
 All notable changes are documented here.
 
+## 1.12.1 - 2026-12-19
+
+Source bundle version 1.12.1. On the tree of the 1.12.0 field report, the
+command-line check listed findings in `third_party` among the workspace's own,
+sorted by severity and file. Review of the change found that the 40-finding
+limit of the workspace report could leave out an error in external code for
+the workspace's own warnings, that a package checked by itself was judged by
+its package state, which is not recorded past 300 files or the time limit,
+and that findings shown only to the user were not grouped. The hook-report
+contract moves to 1.10.0 because each finding of the workspace report says
+whether it is in external code; `workspace_checks.py` is 0.4.0. Not run for
+this release: the Docker ROS jobs locally (CI runs them), the preregistered
+model benchmark, and the hooks in a real client session.
+
+- Findings in `third_party`, `vendor` and similar directories are listed
+  after the workspace's own, errors first in each group, by
+  `workspace_checks.py` and in the workspace hook's report. The text output of
+  `workspace_checks.py` puts them, indented, under a line that says they are
+  in external code, as the notice to the user already did; the notes about the
+  check follow outside that group.
+- Where a limit applies, what is kept and how it is shown are decided apart.
+  The workspace report keeps errors before warnings wherever their code comes
+  from, and of one severity the workspace's own before external code; what is
+  kept is then listed as above. An error is no longer left out for a warning,
+  so a failing `status` always comes with the error that fails it. The 1.12.0
+  rule that external findings are left out first still holds among findings
+  of one severity.
+- The handover gives the findings that continue the turn errors first, the
+  workspace's own before those in external code of the same severity. When
+  every finding goes to the user instead (`ROS2_SKILL_WORKSPACE=advise`, no
+  session id under which a record can be kept, or a record that cannot be
+  stored), the same
+  findings are chosen and shown with external code under its heading. Exit
+  code, `status` and whether a finding continues the turn are unchanged.
+- Each finding of the workspace report carries `external`; `--json` of
+  `workspace_checks.py` carries it too. The adapter reads it, and falls back
+  to the path for a report without it.
+- The directory of the package a finding is in, and the Python package of its
+  name in it, no longer make it external code: a package named `vendor` or
+  `deps`, checked by itself or in a workspace, is the workspace's own. A
+  `third_party` directory above or inside a package still counts.
+
 ## 1.12.0 - 2026-12-18
 
 Source bundle version 1.12.0. A field report on 1.11.0 from a folder that

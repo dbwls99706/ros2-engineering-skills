@@ -16,7 +16,7 @@ import json
 import re
 from pathlib import Path
 
-CONTRACT_VERSION = '1.9.0'
+CONTRACT_VERSION = '1.10.0'
 # A note in checks_skipped that contains one of these says the result is partial.
 PARTIAL_NOTES = ('time limit reached', 'more than ', 'could not be read or parsed',
                  'further findings are not listed')
