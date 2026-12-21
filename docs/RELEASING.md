@@ -17,13 +17,16 @@ intentionally independent of bundle semver. Bump it only when that report
 contract changes: it is `CONTRACT_VERSION` in `scripts/hook_contract.py`, with
 the same value as the fallback in each hook. `bundle_version` in the same
 reports is read from `SKILL.md` at run time and needs no edit. Standalone utility
-`--version` values likewise describe their own interfaces; generated user packages
-start at 0.1.0. Third-party versions must never be changed as part of a bundle bump.
+`--version` values likewise describe their own interfaces, and each is bumped in the
+change that alters that interface: minor for a new refusal, error or JSON field,
+patch otherwise. Generated user packages start at 0.1.0. Third-party versions must never be changed as part of a bundle bump.
 
 ## Finalize one release change
 
-1. Finalize the changelog date and pending status in the release change, then
-   verify the exact release-branch head. Require successful Test and Client
+1. Finalize the changelog date and pending status in the release change, and
+   check that `Changed` lists every intended policy change and that the summary
+   names, for the ROS container gates, the distributions executed, skipped and
+   excluded; then verify the exact release-branch head. Require successful Test and Client
    discovery workflows on that SHA; earlier runs are not substitutes. If a release
    claim depends on model behavior, capture each named scenario in the actual
    client/model, run judge mode with `--require-complete`, and manually review each

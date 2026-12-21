@@ -71,8 +71,12 @@ rule (`schema_version` the integer 1, `skill_name` exactly
 `ros2-engineering-skills`) that `install_skill.py --verify` applies first;
 `--verify` additionally requires every schema-1 field and a well-formed file
 table. A symlinked or non-file manifest is refused. `install.ps1` also refuses
-a file table with keys that differ only in letter case, because PowerShell's
-`ConvertFrom-Json` cannot read one; `install.sh` and `--verify` accept it.
+a manifest with an empty key, or with keys that differ only in letter case, in
+any nested object (the file table included), because PowerShell's
+`ConvertFrom-Json` cannot read one; `install.sh` checks those keys only at the
+top level and accepts it. `--verify` accepts such keys in a field it does not
+check, judges the keys of the file table as paths (an empty one is invalid) and
+refuses an object, whatever its keys, where it expects a string or a digest.
 Client configuration directories (`~/.claude`, `~/.codex`, any `skills/`
 parent) are refused even when empty, and `--dry-run` applies the same judgement.
 The directory name itself is not restricted, so an older install under a custom
@@ -84,11 +88,16 @@ whose `mv` copies it. Like `install_skill.py`, both build the new
 copy or link next to the target, check it, and replace the previous installation
 only after that passes, so a failed run keeps it; a copy is also checked by
 importing every bundled script and starting each command-line tool with
-`--help`, which `install.ps1` skips with a warning when it finds no working
-Python. All three installers take the same `.ros2-engineering-skills.install-lock`
-directory in the target's parent; a lock left behind by an interrupted run is
-reported with its path and has to be removed by hand. `--verify` never follows a
-symlinked target; its report names the resolved directory to verify instead.
+`--help`. Both run that check with `python3`, the interpreter the hooks run;
+when it is older than Python 3.10, which is not supported, both warn that the
+hooks skip some or all of their checks with it and install without the check.
+`install.sh` does not run without `python3`;
+`install.ps1` then warns that the hooks need it and checks the copy with
+`python` 3.10 or later if it finds one, or installs without the check. All three
+installers take the same `.ros2-engineering-skills.install-lock` directory in
+the target's parent; a lock left behind by an interrupted run is reported with
+its path and has to be removed by hand. `--verify` never follows a symlinked
+target; its report names the resolved directory to verify instead.
 
 A `--link` install points the client at the whole checkout, including
 `.claude-plugin/plugin.json` and `hooks/hooks.json`. A client that scans the
@@ -168,20 +177,25 @@ separated like `PATH`) and colcon's ignore marker files leave directories out
 of this check only. A folder of several workspaces, each with its own `src/`,
 is checked as that many workspaces, and findings in `third_party`, `vendor`
 and similar directories are shown after the workspace's own. The changed-file check runs at the same Stop and
-stays advisory to the user; its findings are added to a handover.
+never continues a turn on its own: when the turn continues, its findings in
+packages the session changed are added to the handover, and the others are
+shown to the user.
 For PreToolUse, Claude Code's shell
 tools are `Bash` and `PowerShell` (enabled on Windows without Git Bash, on by
 default with Git Bash for claude.ai and Console accounts, opt-in on Linux,
 macOS and WSL), so the matcher must cover `Bash`, `Edit`, `Write`,
 `NotebookEdit` and `PowerShell`; `scripts/validate_skill.py` reports a
-narrower matcher as an error. The other matcher names, `MultiEdit`, `pwsh` and
-`cmd`, are compatibility aliases. A working `python3` command
+narrower matcher, or a handler field other than `type`, `command` and `timeout`
+(such as `if`), as an error, and warns about a matcher whose regular expression
+only Python reads, including a quantified lookaround. The other matcher names,
+`MultiEdit`, `pwsh` and `cmd`, are compatibility aliases. A working `python3` command
 is required by this hook configuration. A Windows copy-installer test does not
 establish Windows hook interpreter availability.
 
-The Stop advisory scopes its candidates by `git status`, which cannot tell
-which session created an untracked file, so a file left by another session or
-agent in the same checkout is reported here too. An unchanged advisory is shown
+The Stop advisory scopes its candidates by `git status`, also in submodules,
+nested repositories and, in a workspace that is no repository, each clone. Git
+cannot tell which session created an untracked file, so a file left by another
+session or agent in the same checkout is reported here too. An unchanged advisory is shown
 once per session and again only when a finding or one of its files changes; the
 per-session state lives under `$XDG_CACHE_HOME/ros2-engineering-skills/`
 (`~/.cache` by default) and any failure to read or write it shows the advisory
@@ -191,10 +205,15 @@ user-facing so that no turn is ever continued, or `ROS2_SKILL_DISABLE_HOOKS=Stop
 uninstalling the plugin. A directory whose `INSTALL_PROVENANCE.json` records
 the knowledge-only layout never runs hooks, even for a session that registered
 them before the reinstall. The hooks run Python with `-B` so they never leave
-`__pycache__` in a provenance-tracked installation. A `_launch.py` file is only
-validated as a launch file when it imports a launch package or binds
-`generate_launch_description`; a pytest module or process stub that merely ends
-in `_launch.py` is not. Name real launch files `.launch.py` for the strict check.
+`__pycache__` in a provenance-tracked installation. A `_launch.py` file is
+validated as a launch file when it defines `generate_launch_description`, or
+when it imports a launch package and names that function in code; a pytest
+module or process stub that merely ends in `_launch.py` is not. Outside
+`launch/`, the workspace check takes a `*_launch.py` file only when it defines
+the function at module level. The workspace report does not check a
+`launch/*_launch.py` file that only imports launch; the Stop check and the
+command line report it as missing its entry point. Name real launch files
+`.launch.py` for the strict check.
 
 ## Codex metadata and permission boundary
 
@@ -270,6 +289,25 @@ command that can move hardware is surfaced by the plugin hook: `advise`
 | Destructive command in the same call | This hook exits 2, which blocks | Adapter test only |
 | Command, or part of one, the analysis cannot read | This hook asks instead of passing, also beside a low-confidence finding | Adapter test only |
 | Hook fails or times out | The tool call proceeds; `onFailure: "block"` (Claude Code 2.1.295+) is not set by this plugin | Not yet recorded |
+
+Since 1.13.0, `ask` also asks where these commands used to pass, because they
+are reported as not evaluated: a `ros2` command in the arguments of a program
+outside the hook's tables, a service request that cannot be read, a service
+call whose name has an action verb that cannot be judged from its name and type
+(such as `/dashboard_client/power_on`), `ros2 param load`, a `Bool` published to
+a name with an action verb, an unrecognized ros2 option, a `trap` action or a
+`coproc` whose command name is known only at run time (`trap "$CLEANUP" EXIT`),
+a run-time word where `sg` reads its group or its command
+(`sg dialout -c "$CMD"`), an `env -S` string that holds a run-time part or a
+backslash, a `ros2 run --prefix` with a run-time part in the name of its program
+(`--prefix "$DEBUGGER --args"`), and a `--set-state` of
+`ros2 control load_controller` that is not literal. As everywhere in this check,
+they count only in a call that contains the text `ros2`. The first kind includes
+text that no program runs, such as `perl -pi -e 's|ros2 topic pub ...|...|'`; the
+[skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware) says which
+arguments are searched. A `--help` that a ROS parser takes, and a literal
+read-only service type such as `GetState` under a hardware namespace, no longer
+ask.
 
 Record the client version with each observation before describing `ask` as
 verified. Until the first row is observed, treat `ask` as untested in a client:
