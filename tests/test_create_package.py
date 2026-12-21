@@ -429,7 +429,7 @@ class TestVersion:
     def test_version_flag(self):
         result = run_script("--version")
         assert result.returncode == 0
-        assert "0.1.0" in result.stdout
+        assert "0.2.0" in result.stdout
 
 
 class TestValidation:
@@ -503,3 +503,458 @@ class TestLaunchExecDepends:
         deps = self._exec_depends(tmp_path / "my_mon" / "package.xml")
         assert "launch" in deps
         assert "launch_ros" in deps
+
+
+# --- Release 1.12.1 output, name checks and params.yaml keys -----------------
+
+import hashlib  # noqa: E402
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import keyword  # noqa: E402
+import shutil  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+import create_package as generator  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = json.loads((ROOT / "tests" / "fixtures" / "create_package_v1.12.1.json").read_text(encoding="utf-8"))
+
+
+def _tree(pkg):
+    files = {p.relative_to(pkg).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in sorted(pkg.rglob("*")) if p.is_file()}
+    dirs = sorted(p.relative_to(pkg).as_posix() for p in pkg.rglob("*") if p.is_dir())
+    return files, dirs
+
+
+def run_env(*args, env=None):
+    merged = dict(os.environ)
+    merged.pop("AMENT_PREFIX_PATH", None)
+    merged.update(env or {})
+    return subprocess.run([sys.executable, "-B", SCRIPT, *args],
+                          capture_output=True, text=True, env=merged, timeout=120)
+
+
+def _empty(dest):
+    return not dest.exists() or not any(dest.iterdir())
+
+
+UNBUILDABLE = [
+    ("a", "cpp"), ("x__y", "cpp"), ("robot__msgs", "interfaces"),
+    ("robot_msgs_", "interfaces"), ("class", "python"), ("lambda", "interfaces"),
+    ("class", "cpp"), ("and", "hardware_interface"), ("xor_eq", "interfaces"),
+    ("test", "python"), ("glob", "python"), ("setuptools", "python"), ("pytest", "python"),
+    ("ament_lint_auto", "cpp"), ("ament_cmake", "interfaces"), ("ament_python", "python"),
+    ("rclcpp", "hardware_interface"), ("launch_ros", "cpp"),
+    ("test", "interfaces"), ("test", "hardware_interface"),
+    ("install", "hardware_interface"), ("all", "interfaces"),
+    ("edit_cache", "hardware_interface"), ("rebuild_cache", "interfaces"),
+    ("preinstall", "interfaces")]
+
+
+class TestGoldenOutput:
+    """Accepted names and options render byte for byte what release 1.12.1 wrote."""
+
+    @pytest.mark.parametrize("variant", sorted(FIXTURE["golden"]))
+    def test_output_matches_release_1_12_1(self, tmp_path, variant):
+        entry = FIXTURE["golden"][variant]
+        result = run_env(FIXTURE["package_name"], "--dest", str(tmp_path / variant), *entry["argv"])
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert result.stdout.replace(str(tmp_path), "<tmp>") == entry["stdout"]
+        files, dirs = _tree(tmp_path / variant / FIXTURE["package_name"])
+        assert files == entry["files"]
+        assert dirs == entry["dirs"]
+
+    # --sros2 is accepted for the package types that have launch files.
+    @pytest.mark.parametrize("variant", sorted(
+        key for key, entry in FIXTURE["paths_only"].items() if entry["argv"][1] in ("cpp", "python")))
+    def test_sros2_paths_match_release_1_12_1(self, tmp_path, variant):
+        entry = FIXTURE["paths_only"][variant]
+        result = run_env(FIXTURE["package_name"], "--dest", str(tmp_path), *entry["argv"])
+        assert result.returncode == 0, result.stderr
+        files, dirs = _tree(tmp_path / FIXTURE["package_name"])
+        assert sorted(files) == entry["files"]
+        assert dirs == entry["dirs"]
+
+    def test_fixture_records_the_release_generator(self):
+        git = shutil.which("git")
+        if git is None:
+            pytest.skip("git is not installed")
+        blob = subprocess.run([git, "cat-file", "-p", FIXTURE["source_commit"] + ":scripts/create_package.py"],
+                              cwd=ROOT, capture_output=True)
+        if blob.returncode != 0:
+            pytest.skip("release commit is not in this clone")
+        assert hashlib.sha256(blob.stdout).hexdigest() == FIXTURE["generator_sha256"]
+
+
+def _stub_runner(results):
+    """Runner that answers the startup probe and returns results[label] for setup.py/pytest."""
+    calls = []
+
+    def runner(argv, cwd, timeout):
+        calls.append((list(argv), cwd))
+        if "-I" in argv:
+            return 0, "sys\nbuiltins\n"
+        return results["candidate" if cwd.parent.name == "candidate" else "control"]
+    return runner, calls
+
+
+def _cxx_prefix(tmp_path, standard, extra_link=""):
+    """A sourced-workspace prefix in the CMake 3.28 export file format ament installs."""
+    prefix = tmp_path / f"prefix_{standard}"
+    rclcpp = prefix / "share" / "rclcpp" / "cmake"
+    rclcpp.mkdir(parents=True)
+    (rclcpp / "rclcppExport.cmake").write_text(
+        "# Create imported target rclcpp::rclcpp\n"
+        "add_library(rclcpp::rclcpp SHARED IMPORTED)\n\n"
+        "set_target_properties(rclcpp::rclcpp PROPERTIES\n"
+        '  INTERFACE_INCLUDE_DIRECTORIES "${_IMPORT_PREFIX}/include/rclcpp"\n'
+        f'  INTERFACE_LINK_LIBRARIES "ament_cmake_ros_core::ament_ros_defaults;rcl::rcl{extra_link}"\n'
+        ")\n", encoding="utf-8")
+    core = prefix / "share" / "ament_cmake_ros_core" / "cmake"
+    core.mkdir(parents=True)
+    (core / "ament_ros_core_targetsExport.cmake").write_text(
+        "add_library(ament_cmake_ros_core::ament_ros_defaults INTERFACE IMPORTED)\n\n"
+        "set_target_properties(ament_cmake_ros_core::ament_ros_defaults PROPERTIES\n"
+        '  INTERFACE_LINK_LIBRARIES "ament_cmake_ros_core::ament_ros_cxx_standard"\n'
+        ")\n\n"
+        "add_library(ament_cmake_ros_core::ament_ros_cxx_standard INTERFACE IMPORTED)\n\n"
+        "set_target_properties(ament_cmake_ros_core::ament_ros_cxx_standard PROPERTIES\n"
+        f'  INTERFACE_COMPILE_FEATURES "cxx_std_{standard}"\n'
+        ")\n", encoding="utf-8")
+    return prefix
+
+
+def _compiler():
+    command = (os.environ.get("CXX") or "c++").split()
+    return shutil.which(command[0])
+
+
+def _compiles(code, standard):
+    compiler = _compiler()
+    return subprocess.run([compiler, f"-std={standard}", "-fsyntax-only", "-x", "c++", "-"],
+                          input=code, capture_output=True, text=True, timeout=60).returncode == 0
+
+
+class TestNameValidation:
+    """Names that cannot build or import are refused before anything is written."""
+
+    @pytest.mark.parametrize("name", ["logging", "typing", "email"])
+    def test_stdlib_shadowing_name_rejected(self, tmp_path, name):
+        if importlib.util.find_spec("setuptools") is None:
+            pytest.skip("setup.py evidence needs setuptools")
+        result = run_env(name, "--type", "python", "--dest", str(tmp_path / "ws"))
+        assert result.returncode == 1, result.stderr
+        assert "invalid" in result.stderr and "setup.py --name" in result.stderr
+        assert _empty(tmp_path / "ws")
+        with pytest.raises(ValueError):
+            create_python_package(name, tmp_path / "lib")
+        assert _empty(tmp_path / "lib")
+
+    @pytest.mark.parametrize("kind", ["python", "interfaces"])
+    @pytest.mark.parametrize("name", ["math", "time", "sys", "os"])
+    def test_builtin_or_frozen_name_rejected(self, tmp_path, name, kind):
+        location = generator._module_location(name)
+        startup = generator._startup_modules(generator._run) or set()
+        if location not in ("built-in", "frozen") and name not in startup:
+            pytest.skip(f"{name} is an ordinary path module in this Python build")
+        result = run_env(name, "--type", kind, "--dest", str(tmp_path / "ws"))
+        assert result.returncode == 1
+        assert any(reason in result.stderr for reason in ("built-in", "frozen", "at startup"))
+        assert _empty(tmp_path / "ws")
+        create = create_python_package if kind == "python" else create_interfaces_package
+        with pytest.raises(ValueError):
+            create(name, tmp_path / "lib")
+        assert _empty(tmp_path / "lib")
+
+    @pytest.mark.parametrize("kind", ["cpp", "hardware_interface"])
+    @pytest.mark.parametrize("name", ["concept", "requires", "co_await"])
+    def test_cxx20_keyword_rejected_when_target_requires_cxx20(self, tmp_path, name, kind):
+        # The prefix has no hardware_interface or pluginlib: one reachable
+        # cxx_std_20 is enough (monotone), whatever else cannot be read.
+        prefix = _cxx_prefix(tmp_path, 20)
+        result = run_env(name, "--type", kind, "--dest", str(tmp_path / "ws"),
+                         env={"AMENT_PREFIX_PATH": str(prefix)})
+        assert result.returncode == 1, result.stderr
+        assert "ament_cmake_ros_core::ament_ros_cxx_standard requires cxx_std_20" in result.stderr
+        assert "rclcpp::rclcpp" in result.stderr
+        assert _empty(tmp_path / "ws")
+
+    def test_cxx20_keyword_library_call_rejected(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AMENT_PREFIX_PATH", str(_cxx_prefix(tmp_path, 20)))
+        with pytest.raises(ValueError, match="C\\+\\+20 keyword"):
+            create_cpp_package("concept", tmp_path / "lib")
+        assert _empty(tmp_path / "lib")
+
+    @pytest.mark.parametrize("setup", ["unsourced", "cxx_std_17", "cxx_std_17_unreadable", "no_such_prefix"])
+    def test_cxx20_keyword_note_without_cxx20_evidence(self, tmp_path, setup):
+        env = {}
+        if setup != "unsourced":
+            extra = ";broken_pkg::broken" if setup.endswith("unreadable") else ""
+            env["AMENT_PREFIX_PATH"] = str(tmp_path / ("a" * 300) if setup == "no_such_prefix"
+                                           else _cxx_prefix(tmp_path, 17, extra))
+        result = run_env("concept", "--type", "cpp", "--dest", str(tmp_path / "ws"), env=env)
+        assert result.returncode == 0, result.stderr
+        assert "Note: 'concept' is a C++20 keyword" in result.stderr
+        assert (tmp_path / "ws" / "concept" / "CMakeLists.txt").is_file()
+
+    def test_interfaces_cxx20_keyword_is_a_note_only(self, tmp_path):
+        result = run_env("concept", "--type", "interfaces", "--dest", str(tmp_path / "ws"),
+                         env={"AMENT_PREFIX_PATH": str(_cxx_prefix(tmp_path, 20))})
+        assert result.returncode == 0, result.stderr
+        assert "Note: 'concept' is a C++20 keyword" in result.stderr
+
+    @pytest.mark.parametrize("kind", ["cpp", "hardware_interface", "interfaces"])
+    @pytest.mark.parametrize("name", ["linux", "unix"])
+    def test_gnu_predefined_macro_name_rejected(self, tmp_path, name, kind):
+        compiler = _compiler()
+        if compiler is None:
+            pytest.skip("no C++ compiler")
+        macros = subprocess.run([compiler, "-std=gnu++17", "-dM", "-E", "-x", "c++", os.devnull],
+                                capture_output=True, text=True, timeout=60).stdout
+        if f"#define {name} " not in macros:
+            pytest.skip(f"{compiler} does not predefine {name}")
+        result = run_env(name, "--type", kind, "--dest", str(tmp_path / "ws"))
+        assert result.returncode == 1
+        assert f"predefines the macro '{name}'" in result.stderr and compiler in result.stderr
+        assert _empty(tmp_path / "ws")
+
+    def test_gnu_macro_name_is_fine_for_python(self, tmp_path):
+        result = run_env("linux", "--type", "python", "--dest", str(tmp_path))
+        assert result.returncode == 0
+        assert result.stderr == ""
+
+    @pytest.mark.parametrize("name, kind", UNBUILDABLE)
+    def test_unbuildable_name_rejected(self, tmp_path, name, kind):
+        result = run_env(name, "--type", kind, "--dest", str(tmp_path / "ws"))
+        assert result.returncode == 1, result.stderr
+        assert f"Error: Package name '{name}' is invalid" in result.stderr
+        assert _empty(tmp_path / "ws")
+
+    @pytest.mark.parametrize("name, kind", UNBUILDABLE + [("linux", "cpp"), ("concept", "cpp")])
+    def test_main_in_process_answers_like_the_cli(self, tmp_path, monkeypatch, capsys, name, kind):
+        monkeypatch.delenv("AMENT_PREFIX_PATH", raising=False)
+        expected = run_env(name, "--type", kind, "--dest", str(tmp_path / "cli"))
+        code = 0
+        try:
+            generator.main([name, "--type", kind, "--dest", str(tmp_path / "lib")])
+        except SystemExit as exc:
+            code = exc.code
+        captured = capsys.readouterr()
+        assert code == expected.returncode
+        assert captured.err == expected.stderr
+        assert captured.out == expected.stdout.replace(str(tmp_path / "cli"), str(tmp_path / "lib"))
+
+    def test_reserved_target_table_matches_cmake(self, tmp_path):
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            pytest.skip("no cmake")
+
+        def configures(index, target):
+            src = tmp_path / f"src{index}"
+            src.mkdir()
+            (src / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.8)\nproject(probe NONE)\n"
+                f"add_custom_target({target})\n")
+            return subprocess.run([cmake, "-S", str(src), "-B", str(tmp_path / f"build{index}")],
+                                  capture_output=True, text=True, timeout=120).returncode == 0
+
+        assert configures(0, "zz_control_target")
+        for index, name in enumerate(sorted(generator._CMAKE_RESERVED_TARGETS), 1):
+            assert not configures(index, name), name
+
+    @pytest.mark.parametrize("kind", ["python", "interfaces"])
+    def test_every_python_keyword_is_rejected(self, kind):
+        for name in (k for k in keyword.kwlist if k.islower()):
+            errors, _ = generator._name_findings(name, kind)
+            assert any("Python keyword" in e for e in errors), name
+
+    @pytest.mark.parametrize("kind", ["cpp", "hardware_interface", "interfaces"])
+    def test_every_cxx17_keyword_is_rejected(self, kind):
+        for name in sorted(generator._CXX_KEYWORDS - generator._CXX20_NEW_KEYWORDS):
+            if len(name) < 2:
+                continue
+            errors, _ = generator._name_findings(name, kind, environ={})
+            assert any("C++ keyword" in e for e in errors), name
+
+    def test_library_callers_get_value_error(self, tmp_path):
+        with pytest.raises(ValueError):
+            create_python_package("setuptools", tmp_path)
+        with pytest.raises(ValueError):
+            create_cpp_package("class", tmp_path)
+        assert _empty(tmp_path)
+
+    @pytest.mark.parametrize("name, args", [
+        ("match", ("--type", "python")), ("case", ("--type", "python")),
+        ("type", ("--type", "python", "--lifecycle")), ("config", ("--type", "python")),
+        ("src", ("--type", "python")),
+        ("include", ("--type", "python")), ("final", ("--type", "cpp")),
+        ("override", ("--type", "cpp")), ("import", ("--type", "cpp")),
+        ("module", ("--type", "cpp")), ("contract_assert", ("--type", "hardware_interface")),
+        ("test", ("--type", "cpp"))])
+    def test_usable_names_pass_silently(self, tmp_path, name, args):
+        result = run_env(name, *args, "--dest", str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+
+    def test_builtin_module_follows_this_python(self, tmp_path):
+        # 'resource' names a directory of the generated tree, which is fine;
+        # whether the name is importable depends on how this Python was built.
+        result = run_env("resource", "--type", "python", "--dest", str(tmp_path))
+        unusable = generator._module_location("resource") in ("built-in", "frozen")
+        assert result.returncode == (1 if unusable else 0), result.stderr
+
+    def test_plain_name_starts_no_probe(self):
+        runner, calls = _stub_runner({})
+        assert generator._name_findings("demo", "python", runner=runner) == ([], [])
+        assert calls == []
+
+    def test_stdlib_name_without_failure_is_a_note(self, tmp_path):
+        result = run_env("json", "--type", "python", "--dest", str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "Note: 'json' is also a standard library module" in result.stderr
+
+    def test_host_evidence_rejects_only_against_a_passing_control(self):
+        runner, calls = _stub_runner({"candidate": (1, ""), "control": (0, "zz_control_pkg\n")})
+        errors, notes = generator._name_findings("json", "python", runner=runner)
+        assert len(errors) == 1 and "setup.py --name" in errors[0] and notes == []
+        assert {cwd.parent.name for _, cwd in calls if cwd is not None} == {"candidate", "control"}
+
+    @pytest.mark.parametrize("results", [
+        {"candidate": (1, ""), "control": (1, "")},
+        {"candidate": None, "control": (0, "")},
+        {"candidate": (1, ""), "control": None}])
+    def test_host_evidence_abstains(self, results):
+        runner, _ = _stub_runner(results)
+        errors, notes = generator._name_findings("json", "python", runner=runner)
+        assert errors == []
+        assert any("could not decide" in note for note in notes)
+
+    def test_host_evidence_passing_names_keep_only_the_pythonpath_note(self):
+        runner, _ = _stub_runner({"candidate": (0, "json\n"), "control": (0, "zz_control_pkg\n")})
+        errors, notes = generator._name_findings("json", "python", runner=runner)
+        assert errors == []
+        assert len(notes) == 1 and "also a standard library module" in notes[0]
+
+    def test_host_evidence_abstains_when_the_probe_budget_is_spent(self, monkeypatch):
+        monkeypatch.setattr(generator, "_SHADOW_PROBE_BUDGET", 0.0)
+        runner, calls = _stub_runner({"candidate": (1, ""), "control": (0, "")})
+        errors, notes = generator._name_findings("json", "python", runner=runner)
+        assert errors == [] and any("could not decide" in note for note in notes)
+        assert all(cwd is None for _, cwd in calls)
+
+    def test_module_loaded_at_startup_is_rejected(self):
+        def runner(argv, cwd, timeout):
+            return (0, "pytest\nsys\n") if "-I" in argv else (0, "")
+        assert generator._module_location("pytest") == "path"
+        errors, _ = generator._name_findings("pytest", "interfaces", runner=runner, environ={})
+        assert any("imports 'pytest' at startup" in e for e in errors)
+
+    def test_cxx_keyword_table_matches_the_compiler(self):
+        if _compiler() is None:
+            pytest.skip("no C++ compiler")
+        for name in sorted(generator._CXX_KEYWORDS):
+            new_in_20 = name in generator._CXX20_NEW_KEYWORDS
+            assert _compiles(f"namespace {name} {{}}\n", "c++17") is new_in_20, name
+            assert not _compiles(f"namespace {name} {{}}\n", "c++20"), name
+        for name in ("final", "override", "import", "module", "contract_assert"):
+            for standard in ("c++17", "gnu++17", "c++20"):
+                assert _compiles(f"namespace {name} {{}}\n", standard), (name, standard)
+
+    def test_gnu_mode_is_what_breaks_linux(self):
+        compiler = _compiler()
+        if compiler is None:
+            pytest.skip("no C++ compiler")
+        macros = subprocess.run([compiler, "-std=gnu++17", "-dM", "-E", "-x", "c++", os.devnull],
+                                capture_output=True, text=True, timeout=60).stdout
+        if "#define linux " not in macros:
+            pytest.skip(f"{compiler} does not predefine linux")
+        assert _compiles("namespace linux {}\n", "c++17")
+        assert not _compiles("namespace linux {}\n", "gnu++17")
+
+    def test_interface_cxx_std_20_is_a_floor_for_cxx17_targets(self, tmp_path):
+        cmake = shutil.which("cmake")
+        if cmake is None or _compiler() is None:
+            pytest.skip("cmake and a C++ compiler are needed")
+        (tmp_path / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.8)\nproject(floor CXX)\n"
+            "set(CMAKE_CXX_STANDARD 17)\n"
+            "add_library(requires20 INTERFACE)\n"
+            "target_compile_features(requires20 INTERFACE cxx_std_20)\n"
+            "add_library(consumer STATIC consumer.cpp)\n"
+            "target_link_libraries(consumer PUBLIC requires20)\n", encoding="utf-8")
+        (tmp_path / "consumer.cpp").write_text(
+            "#if __cplusplus < 202002L\n#error built below C++20\n#endif\nint f() { return 0; }\n",
+            encoding="utf-8")
+        build = tmp_path / "build"
+        configured = subprocess.run([cmake, "-S", str(tmp_path), "-B", str(build)],
+                                    capture_output=True, text=True, timeout=120)
+        assert configured.returncode == 0, configured.stderr
+        built = subprocess.run([cmake, "--build", str(build)], capture_output=True, text=True, timeout=120)
+        assert built.returncode == 0, built.stdout + built.stderr
+
+
+class TestParamsYamlKeys:
+    """Node keys in config/params.yaml stay strings for PyYAML (YAML 1.1)."""
+
+    yaml = pytest.importorskip("yaml")
+
+    @pytest.mark.parametrize("kind, name", [
+        *(("python", n) for n in ("on", "yes", "no", "off", "null", "true", "false")),
+        *(("cpp", n) for n in ("on", "yes", "no", "off", "null"))])
+    def test_yaml11_reserved_name_param_key_is_string(self, tmp_path, kind, name):
+        result = run_env(name, "--type", kind, "--dest", str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        params = self.yaml.safe_load((tmp_path / name / "config" / "params.yaml").read_text(encoding="utf-8"))
+        assert list(params) == [name]
+
+    def test_fleet_params_key_rewritten_for_quoted_name(self, tmp_path):
+        result = run_env("on", "--type", "python", "--robots", "2", "--dest", str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        params = self.yaml.safe_load((tmp_path / "on" / "config" / "params.yaml").read_text(encoding="utf-8"))
+        assert list(params) == ["/**"]
+
+    def test_yaml11_reserved_words_are_exhaustive(self):
+        """PyYAML picks implicit resolvers by the first character only; for every
+        lowercase letter they are anchored alternations of literal words, so the
+        lowercase words they match are the complete set a REP 144 name can hit."""
+        try:
+            from re import _parser as sre_parse  # Python 3.11+
+        except ImportError:  # pragma: no cover - Python 3.10
+            import sre_parse
+        resolvers = self.yaml.resolver.Resolver.yaml_implicit_resolvers
+        assert not resolvers.get(None)
+
+        def words(items):
+            items = list(items)
+            if items and items[0][0] == sre_parse.AT:
+                items = items[1:]
+            if items and items[-1][0] == sre_parse.AT:
+                items = items[:-1]
+            if all(op == sre_parse.LITERAL for op, _ in items):
+                return {"".join(chr(code) for _, code in items)}
+            assert len(items) == 1, items
+            op, value = items[0]
+            if op == sre_parse.SUBPATTERN:
+                return words(value[-1])
+            if op == sre_parse.BRANCH:
+                return set().union(*(words(branch) for branch in value[1]))
+            if op == sre_parse.IN:  # a one-character alternative folded into a set
+                assert all(kind == sre_parse.LITERAL for kind, _ in value), value
+                return {chr(code) for _, code in value}
+            raise AssertionError(f"resolver is not a literal alternation: {op}")
+
+        matched = set()
+        for letter in "abcdefghijklmnopqrstuvwxyz":
+            for _, regexp in resolvers.get(letter, []):
+                parsed = sre_parse.parse(regexp.pattern, regexp.flags)
+                matched |= {w for w in words(parsed) if w[:1] == letter and w.islower()}
+        assert matched == set(generator._YAML11_NON_STRING_WORDS)
+        for name in matched:
+            assert not isinstance(next(iter(self.yaml.safe_load(f"{name}: 1"))), str)
+        assert all(isinstance(next(iter(self.yaml.safe_load(f"{a}{b}: 1"))), str)
+                   for a in "abcdefghijklmnopqrstuvwxyz" for b in "abcdefghijklmnopqrstuvwxyz0123456789_"
+                   if a + b not in matched)

@@ -1361,9 +1361,14 @@ class TestParameterSections:
     def test_generated_package_named_like_a_yaml_bool_has_its_section(self, tmp_path, name):
         subprocess.run([sys.executable, str(ROOT / "scripts" / "create_package.py"), name, "--type", "python",
                         "--dest", str(tmp_path)], check=True, capture_output=True, timeout=60)
-        assert (tmp_path / name / "config" / "params.yaml").read_text().startswith(f"{name}:\n")
-        assert found(tmp_path, "parameter-section") == []
-        assert found(tmp_path, "parameter-name") == []
+        # The generator quotes a key YAML 1.1 would read as a bool or null. rcl reads
+        # the section key as written either way, so the unquoted form is judged too.
+        params = tmp_path / name / "config" / "params.yaml"
+        assert params.read_text().startswith(f'"{name}":\n')
+        for _form in ("quoted", "unquoted"):
+            assert found(tmp_path, "parameter-section") == []
+            assert found(tmp_path, "parameter-name") == []
+            params.write_text(params.read_text().replace(f'"{name}":', f"{name}:", 1))
 
 
 class TestDependencies:

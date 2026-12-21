@@ -287,6 +287,7 @@ class TestGeneratedPackages:
         ('--type', 'python'), ('--type', 'python', '--lifecycle'),
         ('--type', 'python', '--lifecycle', '--robots', '2', '--sros2'),
         ('--type', 'cpp'), ('--type', 'cpp', '--component', '--robots', '2'),
+        ('--type', 'cpp', '--component', '--robots', '2', '--sros2'),
         ('--type', 'interfaces'), ('--type', 'hardware_interface')])
     def test_a_package_from_the_generator_has_no_findings(self, tmp_path, arguments):
         done = subprocess.run(

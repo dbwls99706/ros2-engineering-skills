@@ -13,6 +13,8 @@ import ast
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from create_package import (
     create_cpp_package, create_python_package,
@@ -911,6 +913,211 @@ class TestSROS2SecurityEnclave:
         assert "create_keystore" in readme
         assert "create_enclave" in readme
         assert "ROS_SECURITY_ENABLE" in readme
+
+    SROS2_VARIANTS = {
+        "python": ("--type", "python"),
+        "python_lifecycle_robots3": ("--type", "python", "--lifecycle", "--robots", "3"),
+        "cpp": ("--type", "cpp"),
+        "cpp_component_robots2": ("--type", "cpp", "--component", "--robots", "2"),
+    }
+
+    @staticmethod
+    def _generate_secure(tmp_path, variant):
+        import subprocess
+        script = os.path.join(os.path.dirname(__file__), "..", "scripts", "create_package.py")
+        result = subprocess.run(
+            [sys.executable, "-B", script, "sec_bot", "--dest", str(tmp_path), "--sros2",
+             *TestSROS2SecurityEnclave.SROS2_VARIANTS[variant]],
+            capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        return tmp_path / "sec_bot"
+
+    @staticmethod
+    def _policy_enclaves(pkg):
+        import xml.etree.ElementTree as ET
+        root = ET.parse(pkg / "security" / "policies.xml").getroot()
+        return [e.get("path") for e in root.find("enclaves").findall("enclave")]
+
+    @staticmethod
+    def _launched_nodes(pkg):
+        """(launch file, node name, --enclave value, override value) per launched node."""
+        found = []
+        for path in sorted((pkg / "launch").glob("*.launch.py")):
+            for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not (isinstance(call, ast.Call) and getattr(call.func, "id", "") in ("Node", "LifecycleNode")):
+                    continue
+                kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords
+                          if kw.arg in ("name", "ros_arguments", "additional_env")}
+                ros_arguments = kwargs.get("ros_arguments", [])
+                enclave = ros_arguments[ros_arguments.index("--enclave") + 1] if "--enclave" in ros_arguments else None
+                override = kwargs.get("additional_env", {}).get("ROS_SECURITY_ENCLAVE_OVERRIDE")
+                found.append((path.name, kwargs["name"], enclave, override))
+        return found
+
+    @staticmethod
+    def _readme_commands(pkg):
+        import shlex
+        from tests.doc_fences import fences
+        commands = []
+        for fence in fences("bash", files=["README.md"], references=pkg / "security"):
+            for line in fence.code.splitlines():
+                if line.strip() and not line.lstrip().startswith("#"):
+                    commands.append(shlex.split(line))
+        return commands
+
+    @pytest.mark.parametrize("variant", sorted(SROS2_VARIANTS))
+    def test_launch_nodes_select_distinct_enclaves(self, tmp_path, variant):
+        pkg = self._generate_secure(tmp_path, variant)
+        enclaves = self._policy_enclaves(pkg)
+        nodes = self._launched_nodes(pkg)
+        robots = int(self.SROS2_VARIANTS[variant][-1]) if "--robots" in self.SROS2_VARIANTS[variant] else 0
+        assert len(nodes) == 1 + robots
+        for launch_file, name, enclave, override in nodes:
+            assert enclave is not None and enclave == override, (launch_file, name)
+            assert enclave in enclaves, (launch_file, name)
+        node_enclaves = [enclave for _, _, enclave, _ in nodes]
+        assert len(set(node_enclaves)) == len(node_enclaves)
+        # Exactly one policy enclave is left for the launch process, and none
+        # for a test observer: those permissions belong to the tests only.
+        assert len(set(enclaves) - set(node_enclaves)) == 1
+        assert len(enclaves) == len(set(enclaves))
+        assert not any(path.startswith("/observer") for path in enclaves)
+        assert (pkg / "security" / "enclaves" / "sec_bot").is_dir()
+
+    @pytest.mark.parametrize("variant", sorted(SROS2_VARIANTS))
+    def test_readme_runs_launch_with_launch_enclave(self, tmp_path, variant):
+        pkg = self._generate_secure(tmp_path, variant)
+        enclaves = self._policy_enclaves(pkg)
+        node_enclaves = {enclave for _, _, enclave, _ in self._launched_nodes(pkg)}
+        (launch_enclave,) = set(enclaves) - node_enclaves
+        commands = self._readme_commands(pkg)
+        launches = [c for c in commands if "ros2" in c and c[c.index("ros2") + 1] == "launch"]
+        assert sorted(c[-1] for c in launches) == sorted(p.name for p in (pkg / "launch").glob("*.launch.py"))
+        for command in launches:
+            assert command[:command.index("ros2")] == [f"ROS_SECURITY_ENCLAVE_OVERRIDE={launch_enclave}"]
+            assert command[command.index("ros2") + 2] == "sec_bot"
+        # The keystore gets this governance before create_keystore signs one,
+        # and generate_artifacts reads the generated policy file.
+        order = [" ".join(c[:3]) for c in commands]
+        copy = next(i for i, c in enumerate(commands) if c[:2] == ["cp", "security/governance.xml"])
+        create = order.index("ros2 security create_keystore")
+        generate = order.index("ros2 security generate_artifacts")
+        assert copy < create < generate < commands.index(launches[0])
+        artifacts = commands[generate]
+        assert (pkg / artifacts[artifacts.index("-p") + 1]).is_file()
+        keystore = artifacts[artifacts.index("-k") + 1]
+        assert ["export", f"ROS_SECURITY_KEYSTORE={keystore}"] in commands
+        assert ["export", "ROS_SECURITY_ENABLE=true"] in commands
+        assert ["export", "ROS_SECURITY_STRATEGY=Enforce"] in commands
+        assert not any("ROS_SECURITY_ENCLAVE_OVERRIDE" in word for c in commands if c[0] in ("export", "unset")
+                       for word in c)
+        readme = (pkg / "security" / "README.md").read_text(encoding="utf-8")
+        bullets = [b for b in readme.split("\n- ")]
+        assert any("ROS_DOMAIN_ID" in b and "generate_artifacts" in b for b in bullets)
+        assert any("governance.p7s" in b and "create_keystore" in b for b in bullets)
+        if "--component" in self.SROS2_VARIANTS[variant]:
+            container = [c for c in bullets if "component_container" in c]
+            assert container and any(f"--enclave {e}`" in container[0] for e in node_enclaves)
+
+    @pytest.mark.parametrize("variant", sorted(SROS2_VARIANTS))
+    def test_readme_allow_all_alternative_creates_every_selected_enclave(self, tmp_path, variant):
+        import re
+        import subprocess
+        pkg = self._generate_secure(tmp_path, variant)
+        readme = (pkg / "security" / "README.md").read_text(encoding="utf-8")
+        (bullet,) = [b for b in readme.split("\n- ") if "ros2 security create_enclave" in b]
+        (command,) = [c for c in re.findall(r"`([^`]*)`", bullet) if "ros2 security create_enclave" in c]
+        # The documented command, run by bash with ros2 replaced by a recorder.
+        calls = tmp_path / "calls.txt"
+        script = 'ros2() { printf "%s\\n" "$*" >> "$CALLS"; }\nKEYSTORE=/keystore\n' + command + "\n"
+        done = subprocess.run(["bash", "-c", script], env={**os.environ, "CALLS": str(calls)},
+                              capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        created = [line.split() for line in calls.read_text(encoding="utf-8").splitlines()]
+        assert all(words[:3] == ["security", "create_enclave", "/keystore"] and len(words) == 4
+                   for words in created)
+        enclaves = [words[3] for words in created]
+        # Under Enforce a process whose enclave does not exist fails to start:
+        # every enclave a launch file or a README launch line selects is created.
+        selected = {enclave for _, _, enclave, _ in self._launched_nodes(pkg)}
+        launches = [c for c in self._readme_commands(pkg) if "ros2" in c and c[c.index("ros2") + 1] == "launch"]
+        selected |= {word.split("=", 1)[1] for c in launches for word in c[:c.index("ros2")]}
+        assert sorted(enclaves) == sorted(set(enclaves)) == sorted(selected) == sorted(self._policy_enclaves(pkg))
+
+    @pytest.mark.parametrize("kind", ["interfaces", "hardware_interface"])
+    def test_sros2_rejected_for_interfaces_and_hw(self, tmp_path, kind):
+        import subprocess
+        script = os.path.join(os.path.dirname(__file__), "..", "scripts", "create_package.py")
+        result = subprocess.run([sys.executable, "-B", script, "sec_bot", "--type", kind, "--sros2",
+                                 "--dest", str(tmp_path / "ws")], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 2
+        assert "--sros2" in result.stderr
+        assert not (tmp_path / "ws").exists()
+
+    def test_runtime_gate_counts_only_an_explicit_refusal_as_denied(self):
+        from tests import check_generated_sros2 as gate
+        assert gate.classify_change_state(
+            {"change_state": {"created": False, "error": "RCLError: could not create client"}})[0] == "DENIED"
+        # A request that goes unanswered proves nothing about access control.
+        assert gate.classify_change_state(
+            {"change_state": {"created": True, "service_ready": True, "response": None}})[0] == "INCONCLUSIVE"
+        assert gate.classify_change_state(
+            {"change_state": {"created": True, "service_ready": False}})[0] == "INCONCLUSIVE"
+        assert gate.classify_change_state(
+            {"change_state": {"created": True, "service_ready": True, "response": False}})[0] == "DELIVERED"
+
+    def test_runtime_gate_takes_only_a_security_failure_as_diagnostic(self):
+        from tests import check_generated_sros2 as gate
+        # rcl logs this at INFO for every secured process, also one that keeps running.
+        assert gate.SECURITY_ERROR.search("[sros2_probe_node-1] [INFO] [1797850021.030893981] [rcl]: "
+                                          "Found security directory: /tmp/ks/enclaves/sros2_probe/robot_1") is None
+        for failure in (
+                "[sros2_probe_node-1]   'couldn't find all security files!, at ./src/participant.cpp:274, "
+                "at ./src/rcl/node.c:263'",
+                "rclpy._rclpy_pybind11.RCLError: error creating node: couldn't find all security files!, "
+                "at ./src/participant.cpp:360, at ./src/rcl/node.c:252",
+                "[ERROR] [launch]: Caught exception in launch (see debug for traceback): failed to initialize "
+                "rcl: SECURITY ERROR: directory '/ks/enclaves/demo/launch' does not exist., "
+                "at ./src/rcl/security.c:202"):
+            assert gate.SECURITY_ERROR.search(failure) is not None
+
+    def test_runtime_gate_names_the_endpoint_the_rmw_refuses_first(self):
+        # rmw_fastrtps creates a client's response DataReader before its
+        # request DataWriter, so the refusal the observer sees is the reader's.
+        from tests import check_generated_sros2 as gate
+        with open(gate.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        assert "response\n  DataReader before its request DataWriter" in gate.__doc__
+        assert "refuses the request writer" not in source
+        assert "refuses to create a local writer the permissions" not in gate.__doc__
+
+    def test_runtime_gate_names_the_release_tags_of_the_versions_it_cites(self):
+        # A fact cited at one version per distribution names the rosdistro
+        # release tags those versions come from; the ROS images the gate runs
+        # in can hold an earlier patch release.
+        from tests import check_generated_sros2 as gate
+        doc = " ".join(gate.__doc__.split())
+        for tag in ("humble/2026-11-23", "jazzy/2026-11-16", "kilted/2026-11-30", "lyrical/2026-12-17"):
+            assert tag in doc
+        assert "earlier patch release" in doc
+
+    def test_runtime_gate_observer_policy_grants_reads_only(self, tmp_path):
+        import xml.etree.ElementTree as ET
+        from tests import check_generated_sros2 as gate
+        endpoints = {"publish": ["/parameter_events", "/rosout"], "subscribe": [],
+                     "reply": ["/observer/get_parameters", "/observer/set_parameters"], "request": []}
+        gate.build_observer_policy(endpoints, ["/robot_1/bot_robot_1/get_state"], tmp_path / "observer.xml")
+        root = ET.parse(tmp_path / "observer.xml").getroot()
+        assert [e.get("path") for e in root.iter("enclave")] == ["/observer"]
+        granted = {(group.tag, rule): sorted(item.text for item in group)
+                   for group in root.iter() if group.tag in ("topics", "services")
+                   for rule in group.attrib}
+        assert granted == {("topics", "subscribe"): ["/rosout"],
+                           ("topics", "publish"): ["/parameter_events", "/rosout"],
+                           ("services", "reply"): ["/observer/get_parameters", "/observer/set_parameters"],
+                           ("services", "request"): ["/robot_1/bot_robot_1/get_state"]}
+        with pytest.raises(gate.GateFailure):
+            gate.build_observer_policy(endpoints, ["/robot_1/bot_robot_1/change_state"], tmp_path / "bad.xml")
 
 
 class TestQoSEventCallbacksInGeneratedCode:

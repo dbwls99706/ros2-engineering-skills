@@ -261,7 +261,7 @@ permission boundaries, protocol behavior, and context-budget limitations.
 
 | Utility | Purpose | Boundary |
 |---|---|---|
-| `create_package.py` | Generate package scaffolds | Build in the target distribution |
+| `create_package.py` | Generate package scaffolds, with one SROS2 enclave per launched process for C++ and Python packages | Build in the target distribution; rejects names it can show will not build or import, prints a note when a host-dependent name check cannot decide, and `--force` never deletes files and stops when files generated with other options would remain |
 | `qos_checker.py` | Compare offered/requested QoS | Compatibility is not delivery quality |
 | `qos_audit.py` | Pair QoS declarations across a package by topic and type | Static; unresolved values are never guessed, and a Python profile modified after construction is not judged from its constructor |
 | `rosbag2_qos_checker.py` | Compare the QoS recorded in a bag with a subscriber's | The recorded publishers, not what the player offers; a policy the metadata does not establish makes the topic inconclusive and is never guessed |
