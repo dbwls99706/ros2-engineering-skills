@@ -15,6 +15,11 @@ from urllib.parse import unquote, urlsplit
 
 FIELDS = {'name', 'description', 'license', 'compatibility', 'metadata',
           'allowed-tools'}
+# Claude Code hook matchers (hooks reference, "Matcher patterns"): "*", "" or
+# no matcher match every tool; one made only of these characters is a list of
+# exact names split on | or , ; anything else is an unanchored JavaScript
+# regular expression. docs/sources.json `claude-hooks-matcher`.
+EXACT_MATCHER = re.compile(r'[A-Za-z0-9_\- ,|]*')
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.S)
 
@@ -140,6 +145,126 @@ def check_sources(root, today):
     return {'reviewed': len(entries), 'overdue': overdue, 'due_soon': due_soon}
 
 
+# Regular-expression syntax that Python's re accepts and JavaScript's RegExp
+# (no flags) rejects or reads another way: the escapes \A, \Z, \z, \a, \N and
+# \U; the groups (?flags), (?P...), (?#...), (?>...) and (?(...); a
+# possessive quantifier such as `*+`; the quantifier `{,n}`, which is text in
+# JavaScript; a class that starts with `]`, which in JavaScript is the empty
+# class `[]` or `[^]`; and a quantifier after a lookaround group, which
+# JavaScript refuses after a lookbehind and accepts after a lookahead only
+# through its web-compatibility grammar.
+_PYTHON_ESCAPES = 'AZzaNU'
+_PYTHON_GROUPS = 'aiLmsux-P#>('
+_QUANTIFIER = re.compile(r'\{(\d*)(,?)(\d*)\}')
+
+
+def python_only_syntax(pattern):
+    """Whether Python's re would read *pattern* differently from JavaScript's RegExp."""
+    i, n, quantifier = 0, len(pattern), False
+    groups, lookaround = [], False  # open groups (True for a lookaround)
+    while i < n:
+        char, after = pattern[i], pattern[i + 1:i + 2]
+        follows_quantifier, quantifier = quantifier, False
+        follows_lookaround, lookaround = lookaround, False
+        if follows_lookaround:
+            match = _QUANTIFIER.match(pattern, i)
+            if char in '*+?' or (match and match.group(1)):
+                return True
+        if char == '\\':
+            if after and after in _PYTHON_ESCAPES:
+                return True
+            i += 2
+        elif char == '[':
+            i += 2 if after == '^' else 1
+            if pattern[i:i + 1] == ']':
+                return True
+            while i < n and pattern[i] != ']':
+                if pattern[i] == '\\' and pattern[i + 1:i + 2] and pattern[i + 1] in _PYTHON_ESCAPES:
+                    return True
+                i += 2 if pattern[i] == '\\' else 1
+            i += 1
+        elif char == '(' and after == '?':
+            if pattern[i + 2:i + 3] and pattern[i + 2] in _PYTHON_GROUPS:
+                return True
+            groups.append(pattern[i + 2:i + 3] in ('=', '!')
+                          or pattern[i + 2:i + 4] in ('<=', '<!'))
+            i += 2
+        elif char == '(':
+            groups.append(False)
+            i += 1
+        elif char == ')':
+            lookaround = bool(groups) and groups.pop()
+            i += 1
+        elif char == '+' and follows_quantifier:
+            return True
+        elif char == '{':
+            match = _QUANTIFIER.match(pattern, i)
+            if match and match.group(2) and not match.group(1):
+                return True
+            quantifier = bool(match and match.group(1))
+            i = match.end() if match and quantifier else i + 1
+        else:
+            quantifier = char in '*+?'
+            i += 1
+    return False
+
+
+def matched_tools(matcher, tools):
+    """The names in *tools* that a hook *matcher* selects, or None when Python cannot tell.
+
+    The client tests a regular expression with JavaScript's
+    RegExp.prototype.test. It is evaluated here with Python's re only when
+    both engines read it the same way: a pattern with syntax that only Python
+    has or reads its own way (python_only_syntax), and one that Python
+    rejects, such as a JavaScript named group, is not guessed at.
+    """
+    if matcher is None or matcher in ('', '*'):
+        return set(tools)
+    if not isinstance(matcher, str):
+        return None
+    if EXACT_MATCHER.fullmatch(matcher):
+        names = {part.strip() for part in re.split(r'[|,]', matcher)}
+        return {tool for tool in tools if tool in names}
+    if python_only_syntax(matcher):
+        return None
+    try:
+        pattern = re.compile(matcher)
+    except re.error:
+        return None
+    return {tool for tool in tools if pattern.search(tool)}
+
+
+def required_pre_tool_use_tools():
+    """hook_contract.PRE_TOOL_USE_TOOLS of the scripts next to this file."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import hook_contract
+    finally:
+        sys.path.pop(0)
+    return hook_contract.PRE_TOOL_USE_TOOLS
+
+
+def check_pre_tool_use_matchers(groups, errors, warnings):
+    """The PreToolUse groups together must select every required tool.
+
+    A narrower matcher silently turns off the destructive-command and
+    actuation checks for the tools it leaves out.
+    """
+    required = required_pre_tool_use_tools()
+    covered, unknown = set(), False
+    for group in groups:
+        names = matched_tools(group.get('matcher'), required)
+        if names is None:
+            unknown = True
+        else:
+            covered |= names
+    missing = [tool for tool in required if tool not in covered]
+    if missing and unknown:
+        warnings.append('PreToolUse matcher is not evaluable in Python; tool coverage not checked')
+    elif missing:
+        errors.append('PreToolUse matcher does not cover: ' + ', '.join(missing))
+
+
 def validate(root, installed=False, sources=False, today=None, portable=False,
              overdue='error'):
     root = Path(root).absolute()
@@ -223,12 +348,18 @@ def validate(root, installed=False, sources=False, today=None, portable=False,
                             'python3 -B "${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook.py" ' + event,
                             'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook.py" ' + event,
                         }
+                        # Any other field changes when or how the handler runs:
+                        # `if` narrows it to one permission rule (and on Stop or
+                        # SessionStart turns it off), `async` keeps it from
+                        # blocking, `args` replaces the shell command.
                         if (not isinstance(hook, dict) or hook.get('type') != 'command'
-                                or hook.get('command') not in expected):
+                                or hook.get('command') not in expected
+                                or set(hook) - {'type', 'command', 'timeout'}):
                             raise ValueError('Unexpected hook command: ' + event)
                         timeout = hook.get('timeout')
                         if type(timeout) not in (int, float) or not 0 < timeout <= 600:
                             raise ValueError('Invalid hook timeout: ' + event)
+            check_pre_tool_use_matchers(hooks['PreToolUse'], errors, warnings)
             for script in ('claude_hook.py', 'skill_workspace_hook.py', 'workspace_checks.py',
                            'skill_validate_hook.py', 'skill_stop_hook.py', 'hook_contract.py',
                            'source_encoding.py'):

@@ -138,9 +138,13 @@ of this check only. A folder of several workspaces, each with its own `src/`,
 is checked as that many workspaces, and findings in `third_party`, `vendor`
 and similar directories are shown after the workspace's own. The changed-file check runs at the same Stop and
 stays advisory to the user; its findings are added to a handover.
-For PreToolUse, `Bash` is the primary
-shell tool; extra matcher names are compatibility aliases, not a claim that every
-client exposes PowerShell or `cmd` as a native tool. A working `python3` command
+For PreToolUse, Claude Code's shell
+tools are `Bash` and `PowerShell` (enabled on Windows without Git Bash, on by
+default with Git Bash for claude.ai and Console accounts, opt-in on Linux,
+macOS and WSL), so the matcher must cover `Bash`, `Edit`, `Write`,
+`NotebookEdit` and `PowerShell`; `scripts/validate_skill.py` reports a
+narrower matcher as an error. The other matcher names, `MultiEdit`, `pwsh` and
+`cmd`, are compatibility aliases. A working `python3` command
 is required by this hook configuration. A Windows copy-installer test does not
 establish Windows hook interpreter availability.
 
@@ -268,6 +272,7 @@ and [Gemini CLI skill listing implementation](https://github.com/google-gemini/g
 - [Claude Code skills](https://code.claude.com/docs/en/skills)
 - [Claude plugin reference](https://code.claude.com/docs/en/plugins-reference)
 - [Claude hooks reference](https://code.claude.com/docs/en/hooks)
+- [Claude Code tools reference](https://code.claude.com/docs/en/tools-reference)
 - [OpenAI skill authoring and Codex installation](https://learn.chatgpt.com/docs/build-skills)
 - [Cursor skills](https://docs.grok.com/build/agents-window/skills) (`cursor.com/docs/skills` redirects here)
 - [Gemini CLI skills](https://geminicli.com/docs/cli/skills/)

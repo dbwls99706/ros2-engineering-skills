@@ -17,6 +17,14 @@ import re
 from pathlib import Path
 
 CONTRACT_VERSION = '1.10.0'
+# Claude Code tools whose PreToolUse calls the hook must see: the shell tools
+# Bash and PowerShell (tools-reference: "Match `Bash|PowerShell` in hooks
+# that inspect shell commands"; PowerShell is on by default on Windows for
+# claude.ai and Console accounts and opt-in on Linux, macOS and WSL) and the
+# file tools whose content is checked. MultiEdit, pwsh and cmd in
+# hooks/hooks.json are compatibility aliases, not required.
+# docs/sources.json `claude-tools-reference`, `claude-hooks-matcher`.
+PRE_TOOL_USE_TOOLS = ('Bash', 'Edit', 'Write', 'NotebookEdit', 'PowerShell')
 # A note in checks_skipped that contains one of these says the result is partial.
 PARTIAL_NOTES = ('time limit reached', 'more than ', 'could not be read or parsed',
                  'further findings are not listed')

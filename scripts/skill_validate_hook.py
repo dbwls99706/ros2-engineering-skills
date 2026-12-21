@@ -79,7 +79,9 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -636,6 +638,10 @@ DANGEROUS_COMMAND_PATTERNS = [
 
 def _match_dangerous(text):
     """Every destructive pattern that matches *text* as written."""
+    # Every line can begin a command, and what is before a command may be any
+    # white space: a run of blank lines costs the square of its length, and a
+    # long one the whole time of the hook. No pattern counts them.
+    text = re.sub(r'\n\s*\n', '\n\n', text)
     issues = []
     for check in DANGEROUS_COMMAND_PATTERNS:
         if re.search(check['pattern'], text, check.get('flags', 0)):
@@ -1134,6 +1140,8 @@ def _command_shape(command):
         _traverse(command, out)
     except (_Unparsed, RecursionError):
         return None
+    except Exception:  # noqa: BLE001 - the pattern verdict stands; the hook must live to give it
+        return None
     return out
 
 
@@ -1197,27 +1205,52 @@ def _check_dangerous_commands(command, tool_name='bash'):
 #   * leading assignments, whose values may be dynamic, and wrappers (sudo,
 #     env, timeout, nice, ...);
 #   * strings handed to a shell or a remote shell: `bash -c`, `bash -lc`,
-#     `bash --login -c`, `ssh host '...'`, `su -c`, `eval`, `watch`, and the
-#     tmux subcommands that type or run a command;
+#     `bash --login -c`, `ssh host '...'`, `su -c`, `sg group [-c] '...'`,
+#     `eval`, the action of `trap`, `watch`, and the tmux subcommands that
+#     type or run a command;
 #   * the program run by `docker|podman exec|run` (and compose), `kubectl
 #     exec ... --`, `xargs`, and `find -exec`, located from each program's own
 #     option table so that `docker exec c echo ros2 ...` stays data;
 #   * here-documents: the body is a script when it feeds a shell, and
 #     otherwise only its `$(...)` is executed, and only when the delimiter is
-#     unquoted.
+#     unquoted;
+#   * `coproc`, `env -S` (its string split as GNU env splits it), and the
+#     `ros2` options read by the ros2 parsers themselves (global options,
+#     option abbreviations, `ros2 run --prefix`).
 #
 # What it cannot interpret is reported in `checks_skipped`, never as a pass:
 # unbalanced quoting, an unterminated here-document, nesting beyond
 # _ACTUATION_MAX_DEPTH, a command name that is a variable or substitution
-# (which covers `bash -c "$CMD"` and `ssh host "$CMD"`), a dynamic `eval`,
-# a shell reading commands from a pipe, a `ros2` target that is not literal
-# and matches no known pattern, an option of docker, kubectl, xargs, watch or
-# tmux outside the table, and the arguments of parallel, script, flock,
-# chroot and screen. An unrelated dynamic command in the same call is
-# reported too: an unread command is not assumed to be harmless. A command
-# without the literal text `ros2` is not analyzed at all, so `$CMD /cmd_vel`,
-# an alias, or a script that publishes is not detected. PowerShell and cmd
-# are not parsed.
+# (which covers `bash -c "$CMD"`, `ssh host "$CMD"`, `trap "$CMD" EXIT` and
+# `env -S "$CMD"`), an `env -S` string with a backslash, `$`, an open quote or
+# whitespace other than space and tab, a dynamic `eval`, a dynamic word where
+# `sg` decides its command, a shell reading commands from a pipe, a `ros2` target
+# that is not literal and matches no known pattern, an option of docker,
+# kubectl, xargs, watch or tmux outside the table, the arguments of parallel,
+# script, flock, chroot and screen, and a `ros2` command in the arguments of
+# any other program (`unbuffer`, `xterm -e`, `systemd-run`, ...), whose own
+# syntax is not modelled. There a command is looked for from a literal word
+# that names a program this analysis follows (ros2, a wrapper, a shell, ssh,
+# sg, ...: `strace -f env -S '...'`, `xterm -e ssh robot '...'`), and in the
+# value of -c, -e, -x, --command, --exec or --execute; any other word is read
+# as data, so `prog "ros2 topic pub ..."` and `gdb -ex 'shell ros2 ...'` are
+# not seen. A path names a program there only if it leads into a bin directory
+# (`src/ros2` and `docs/ssh` are files). A word named ros2 is a command there
+# only when a ros2 verb or a dynamic word follows and no option of another
+# program after it (`conda create -n ros2 -y`, `search ros2 control --limit 5`),
+# and what cannot be read there is reported only when such a command stands in
+# it, so `git add script ros2_control.yaml` and `rsync -e ssh ros2_ws/ "$HOST:"`
+# are data. Elsewhere in the call an unrelated dynamic command is reported
+# too: an unread command is not assumed to be harmless. A command without the
+# literal text `ros2` is not analyzed at all, so `$CMD /cmd_vel`, an alias, or
+# a script that publishes is not detected. A job that `at` or `batch` reads
+# from standard input is not followed. PowerShell and cmd are not parsed.
+#
+# Reasons recorded by the scanner and the 1.12 judgement (`_Analysis.skip`)
+# are also read by the destructive check (`_mask_data_arguments`), so they
+# stay as they were. Everything added since is actuation-only: it runs only in
+# the analysis built by analyze_actuation, and what it cannot judge goes to
+# `_Analysis.notes`, which the destructive check never reads.
 ACTUATION_ENV = 'ROS2_SKILL_ACTUATION'
 ACTUATION_MODES = ('advise', 'ask', 'off')
 _ACTUATION_MAX_CHARS = 64 * 1024
@@ -1328,6 +1361,15 @@ _CONTROLLER_SERVICE = re.compile(
 _GATE_PARAMETER = re.compile(
     r'(?:max|min)[_.]?\w*(?:vel|speed|acc|decel|jerk|effort|torque|current)'
     r'|limit|timeout|watchdog|deadman|safety|e_?stop|collision', re.IGNORECASE)
+# _GATE_PARAMETER.search backtracks over the word characters after every max
+# and min, which is quadratic in the length of a name; _gate_parameter gives
+# the same answer from these parts in one pass.
+_GATE_WORD = re.compile(r'limit|timeout|watchdog|deadman|safety|e_?stop|collision',
+                        re.IGNORECASE)
+_GATE_BOUND = re.compile(r'max|min', re.IGNORECASE)
+_GATE_QUANTITY = re.compile(r'(?=vel|speed|acc|decel|jerk|effort|torque|current)',
+                            re.IGNORECASE)
+_WORD_RUN = re.compile(r'\w*')
 _TOPIC_PUB_VALUE_OPTIONS = frozenset((
     '-r', '--rate', '-p', '--print', '-t', '--times', '-w',
     '--wait-matching-subscriptions', '--keep-alive', '-n', '--node-name',
@@ -1342,25 +1384,197 @@ _ACTUATION_ADVICE = (
     'stop path before running it; see references/safety-estop.md and '
     'references/evidence-progression.md section 2')
 
+# Budget of the actuation-only work, shared by everything one input causes:
+# embedded commands analyzed on their own (at most _ACTUATION_CANDIDATES, and
+# their text plus parsed request payloads within the character budget) and
+# one deadline per process, well inside the PreToolUse time limit. The clock
+# and the start time are module attributes so that tests can move them.
+_ACTUATION_CANDIDATES = 8
+_ACTUATION_SECONDS = 4.0
+_PAYLOAD_MAX_CHARS = 4096
+_clock = time.monotonic
+_PROCESS_START = _clock()
+_TOO_MANY = 'too many embedded commands are not inspected'
+_TOO_MUCH_TEXT = 'embedded text beyond the analysis budget is not inspected'
+_OUT_OF_TIME = 'the analysis stopped at its time budget'
+_BUDGET_NOTES = (_TOO_MANY, _TOO_MUCH_TEXT, _OUT_OF_TIME)
+
+# Options of the ros2 command-line parsers, as (options that take a value,
+# flags, whether an option looks like a negative number). Each table is the
+# union of the releases Humble ros2cli 0.18.21, Jazzy 0.32.14, Kilted 0.38.6,
+# Lyrical 0.40.11 and Rolling 0.43.0 (docs/sources.json `ros2run-run-*`,
+# `ros2cli-*`, `ros2topic-pub-rolling`, `ros2service-call-*`, `ros2param-*`,
+# `ros2lifecycle-set-rolling`, `ros2action-send-goal-rolling`). An
+# option missing from one release only makes that release reject the
+# command, so the union never hides a command that runs.
+#   ros2cli/cli.py: --use-python-default-buffering (all), --color (Rolling).
+_ROS2_GLOBAL_FLAGS = frozenset(('--use-python-default-buffering', '--color'))
+#   ros2topic/command/topic.py and ros2service/command/service.py (all);
+#   ros2controlcli/command/control.py adds no option of its own (ros2_control
+#   2.54.4 to 6.14.0, docs/sources.json `ros2controlcli-command-rolling`).
+_ROS2_COMMAND_FLAGS = {'topic': frozenset(('--include-hidden-topics',)),
+                       'service': frozenset(('--include-hidden-services',)),
+                       'param': frozenset(), 'action': frozenset(),
+                       'lifecycle': frozenset(), 'control': frozenset()}
+#   ros2cli/node/direct.py add_arguments (humble L90-97, jazzy and kilted
+#   L96-103, lyrical and rolling L93-100) and node/strategy.py --no-daemon
+#   (humble L74-80, lyrical and rolling L81-87).
+_DIRECT_VALUES = ('--spin-time',)
+_DIRECT_FLAGS = ('-s', '--use-sim-time')
+_STRATEGY_FLAGS = _DIRECT_FLAGS + ('--no-daemon',)
+#   add_qos_arguments: ros2topic/api (Jazzy, Kilted), ros2cli/qos.py (Lyrical,
+#   Rolling); Humble pub.py declares the first five itself.
+_QOS_VALUES = ('--qos-profile', '--qos-depth', '--qos-history', '--qos-reliability',
+               '--qos-durability', '--qos-liveliness',
+               '--qos-liveliness-lease-duration-seconds')
+_VERB_OPTIONS = {
+    # ros2topic/verb/pub.py: --stdin (Jazzy on), --yaml-file (Kilted on).
+    ('topic', 'pub'): (
+        frozenset(('-r', '--rate', '-p', '--print', '-t', '--times', '-w',
+                   '--wait-matching-subscriptions', '--max-wait-time-secs',
+                   '--keep-alive', '-n', '--node-name', '--yaml-file')
+                  + _QOS_VALUES + _DIRECT_VALUES),
+        frozenset(('-1', '--once', '--stdin') + _DIRECT_FLAGS), True),
+    # ros2service/verb/call.py: --stdin (Jazzy on), QoS (Kilted on),
+    # --timeout (Lyrical on). No node options.
+    ('service', 'call'): (frozenset(('-r', '--rate', '--timeout') + _QOS_VALUES),
+                          frozenset(('--stdin',)), False),
+    # ros2action/verb/send_goal.py: --stdin (Jazzy on).
+    ('action', 'send_goal'): (frozenset(('-t', '--timeout')),
+                              frozenset(('-f', '--feedback', '--stdin')), False),
+    # ros2param/verb/set.py: --timeout (Jazzy on); params_and_values nargs='+',
+    # --atomic and --service-timeout (Lyrical on).
+    ('param', 'set'): (frozenset(('--timeout', '--service-timeout') + _DIRECT_VALUES),
+                       frozenset(('--include-hidden-nodes', '--atomic') + _STRATEGY_FLAGS),
+                       False),
+    # ros2param/verb/load.py: --timeout (Jazzy on), --service-timeout (Lyrical
+    # on).
+    ('param', 'load'): (frozenset(('--timeout', '--service-timeout') + _DIRECT_VALUES),
+                        frozenset(('--include-hidden-nodes', '--no-use-wildcard')
+                                  + _STRATEGY_FLAGS), False),
+    # ros2lifecycle/verb/set.py: --timeout (Lyrical on).
+    ('lifecycle', 'set'): (frozenset(('--timeout',) + _DIRECT_VALUES),
+                           frozenset(('--include-hidden-nodes',) + _STRATEGY_FLAGS), False),
+    # ros2controlcli/verb/load_controller.py of ros2_control 2.54.4 (Humble),
+    # 4.50.0 (Jazzy), 5.21.0 (Kilted) and 6.14.0 (Lyrical, Rolling): the direct
+    # node options, --set-state and api add_controller_mgr_parsers (-c,
+    # --include-hidden-nodes, and from 4.50.0 --ros-args, an
+    # argparse.REMAINDER read here as taking one word, which can only
+    # over-report). docs/sources.json `ros2controlcli-load-controller-*` and
+    # `ros2controlcli-api-*`.
+    ('control', 'load_controller'): (
+        frozenset(('--set-state', '-c', '--controller-manager', '--ros-args')
+                  + _DIRECT_VALUES),
+        frozenset(('--include-hidden-nodes',) + _DIRECT_FLAGS), False),
+}
+# argparse treats a word like `-5` or `-.5` as a positional unless the parser
+# has an option that looks like a negative number (CPython Lib/argparse.py,
+# _negative_number_matcher in 3.10 to 3.13). Python 3.14 matches only the
+# start (`-\.?\d`), so a word such as `-1e5` that it alone reads as a number
+# is noted here as an unknown option: not read, never clean.
+_NEGATIVE_NUMBER = re.compile(r'^-\d+$|^-\d*\.\d+$')
+
+# Vocabulary of service and topic names (heuristic). The verbs come from
+# drivers whose services switch power, execution or motion: the Universal
+# Robots dashboard client (power_on, play, resume, brake_release,
+# unlock_protective_stop) and spot_ros2 (power_on, stand, sit, undock), see
+# docs/sources.json `ur-dashboard-client-services` and `spot-ros2-services`.
+# A name outside it (`resend_robot_program`, Spot `claim`) is not detected.
+_ENERGIZE = frozenset(('enable', 'power', 'energize', 'engage', 'unlock', 'release'))
+_EXECUTE = frozenset(('play', 'resume', 'continue', 'unpause', 'start'))
+_MOTION_VERBS = frozenset(('stand', 'sit', 'dock', 'undock', 'move', 'jog', 'homing'))
+_HARDWARE = frozenset(('motor', 'drive', 'servo', 'actuator', 'joint', 'wheel', 'axis',
+                       'brake', 'torque', 'robot', 'base', 'arm', 'manipulator', 'leg',
+                       'gripper'))
+_QUERY = frozenset(('get', 'list', 'describe', 'is', 'has', 'query', 'read', 'count'))
+# A status or state noun after the verb names a reading (`power_status`);
+# heuristic as well.
+_STATE_NOUNS = frozenset(('status', 'state'))
+_PARTICLES = frozenset(('on', 'up'))
+_ACTION_VERBS = _ENERGIZE | _EXECUTE | _MOTION_VERBS
+_VOCABULARY = _ACTION_VERBS | _HARDWARE | _QUERY | _STATE_NOUNS | _PARTICLES
+# std_srvs/srv/SetBool.srv L1 and example_interfaces/srv/SetBool.srv: "bool
+# data # e.g. for hardware enabling / disabling" (all five releases). Bool
+# messages carry no such meaning (std_msgs/msg/Bool.msg L1-4 is a deprecated
+# example type), so a Bool topic is never more than unread.
+_SET_BOOL_PACKAGES = frozenset(('std_srvs', 'example_interfaces', ''))
+_BOOL_PACKAGES = frozenset(('std_msgs', 'example_interfaces', ''))
+# rcl_interfaces/srv/SetParameters[Atomically]: rclpy parameter_service.py
+# sets every entry of `parameters` (humble L145-171, rolling L133-167).
+_PARAMETER_SERVICES = frozenset(('SetParameters', 'SetParametersAtomically'))
+# lifecycle_msgs/msg/Transition.msg L22: TRANSITION_ACTIVATE = 3. The
+# lifecycle node matches the label first and the id only when the label is
+# empty (rclpy lifecycle/node.py humble L352-358; rclcpp humble
+# lifecycle_node_interface_impl.hpp L234-235, rolling .cpp L236-237).
+_TRANSITION_ACTIVATE = 3
+
 
 class _Unparsed(Exception):
     """The scanner met shell syntax it does not interpret."""
 
 
-class _Analysis:
+class _Budget:
+    """Actuation-only work allowed for one input (see _ACTUATION_CANDIDATES)."""
+
     def __init__(self):
+        self.candidates_left = _ACTUATION_CANDIDATES
+        self.chars_left = (_ACTUATION_MAX_DEPTH + 1) * _ACTUATION_MAX_CHARS
+
+    @staticmethod
+    def expired():
+        return _clock() - _PROCESS_START > _ACTUATION_SECONDS
+
+    def spend(self, chars, out, candidate=True):
+        """Take *chars* characters (and one candidate); False after a note when over budget."""
+        if self.expired():
+            out.abstain(_OUT_OF_TIME)
+            return False
+        if candidate and self.candidates_left <= 0:
+            out.abstain(_TOO_MANY)
+            return False
+        if chars > self.chars_left:
+            out.abstain(_TOO_MUCH_TEXT)
+            return False
+        self.candidates_left -= 1 if candidate else 0
+        self.chars_left -= chars
+        return True
+
+
+class _Analysis:
+    def __init__(self, actuation=False, budget=None, embedded=False, fed=False):
         # (words, here-documents, depth, meta); a word is (text, dynamic) and
         # meta holds the word spans in the scanned text, whether the command
-        # redirects its output to a file, and the separator that ended it.
+        # redirects its output to a file, the separator that ended it, and
+        # `fed` and `last` as below.
         self.commands = []
         self.executed = []  # (program, arguments) of every command that would run
         self.grouped = False  # a subshell or brace group appears at the top level
         self.issues = []
         self.reasons = []
+        # Actuation-only: the analysis built by analyze_actuation. Its own
+        # abstentions go to notes, never to reasons (see the comment above).
+        self.actuation = actuation
+        self.budget = budget
+        self.notes = []
+        self._noted = set()
+        self.unread_ros2 = False  # a ros2 command here could not be judged
+        # Actuation-only: a command guessed in the arguments of a program
+        # outside the tables (see _inspect_other and _mentions_ros2).
+        self.embedded = embedded
+        # Of the command being inspected, read by _inspect_shell only: a pipe,
+        # a redirection or a here-document gives it input, and no command
+        # follows it in its text, outside any group or compound command.
+        self.fed = fed
+        self.last = True
 
     def skip(self, reason):
         if reason not in self.reasons:
             self.reasons.append(reason)
+
+    def abstain(self, reason):
+        if reason not in self._noted:
+            self._noted.add(reason)
+            self.notes.append(reason)
 
     def add(self, confidence, what):
         message = (('Actuation command: ' if confidence == 'high' else 'Possible actuation: ')
@@ -1417,7 +1631,8 @@ def _scan_commands(text, depth, out):
     words, heredocs, pending, spans = [], [], [], []
     state = {'buf': [], 'word': False, 'dynamic': False, 'skip': False,
              'delimiter': None, 'quoted': False, 'pos': 0, 'start': 0,
-             'redirect': '', 'to_file': False}
+             'redirect': '', 'to_file': False, 'fed': out.fed}
+    final = None  # the meta of the last command, unless a parenthesis follows it
 
     def literal(chunk):
         if not state['word']:
@@ -1445,16 +1660,22 @@ def _scan_commands(text, depth, out):
         state.update(buf=[], word=False, dynamic=False, quoted=False)
 
     def end_command(separator):
-        nonlocal words, heredocs, spans
+        nonlocal words, heredocs, spans, final
         end_word()
         if words or heredocs:
-            out.commands.append((words, heredocs, depth, {
-                'spans': spans, 'redirect_out': state['to_file'], 'sep': separator}))
+            final = {'spans': spans, 'redirect_out': state['to_file'], 'sep': separator,
+                     'fed': state['fed'], 'last': False}
+            out.commands.append((words, heredocs, depth, final))
+            state['fed'] = out.fed
             if depth == 0 and any(text in ('{', '}') and not dynamic
                                   for text, dynamic in words):
                 out.grouped = True
         words, heredocs, spans = [], [], []
         state.update(skip=False, delimiter=None, to_file=False)
+        if separator == '|':
+            state['fed'] = True
+        elif separator in ('(', ')'):
+            final = None
 
     def substitution(start, placeholder):
         """`$(`, `<(` or `>(` at *start*: its commands run; return the next index."""
@@ -1620,6 +1841,7 @@ def _scan_commands(text, depth, out):
                 state.update(buf=[], word=False)  # a file descriptor, not a word
             else:
                 end_word()
+            state['fed'] = state['fed'] or char == '<'
             if text.startswith('<<<', i):
                 i += 3
                 state.update(skip=True, redirect='in')
@@ -1645,6 +1867,8 @@ def _scan_commands(text, depth, out):
             i += 1
     state['pos'] = n
     end_command('end')
+    if final is not None:
+        final['last'] = True
     if pending:
         out.skip('a here-document is not terminated')
 
@@ -1715,7 +1939,72 @@ def _skip_options(words, value_options, flags, bundle=''):
     return i
 
 
-def _mentions_ros2(words):
+# The words of a string that may be a command: `bash -c 'cd x && ros2 ...'`.
+_STRING_WORD_SEPARATORS = re.compile(r'[\s;&|()<>`\'"=]+')
+# A command string glued to its option: `script -qc'ros2 ...'`.
+_GLUED_COMMAND_OPTION = re.compile(r'^-[A-Za-z]*c(?=ros2$)')
+
+
+def _is_program_name(word):
+    """Whether a word among the arguments of another program may name a program.
+
+    A bare name, a path into a bin directory, where ros2 and the programs of
+    _COMMAND_STARTS are installed, or one that starts with a variable. Any
+    other path is a file or a part of an expression there: `src/ros2`,
+    `docs/ssh`, `s/ros2 topic/$NEW/`.
+    """
+    return '/' not in word or word[0] == '$' or os.path.dirname(word).endswith('bin')
+
+
+def _names_ros2(word):
+    """Whether a word of a command string is ros2."""
+    word = _GLUED_COMMAND_OPTION.sub('', word)
+    return os.path.basename(word) == 'ros2' and _is_program_name(word)
+
+
+def _is_ros2_command(words, start):
+    """Whether the words from *start* on, after a word named ros2, make it a command.
+
+    Used where the words may be data, and a word named ros2 a directory
+    (`--from-paths src/ros2 -y`), a unit or a repository (`-R ros2/ros2 12`).
+    A ros2 command goes on with a verb this analysis judges, or a dynamic
+    word in its place, and one more word, which is no option but one of that
+    verb (`search ros2 control --limit 10`, `-n ros2 "$PKG" --yes`). A dynamic
+    word after an option ros2 does not have is the value of it (`-u ros2
+    --since $DAY -f`), and one with a slash is a path (`cp ros2 "$WS/x" y`).
+
+    An option that is itself named ros2 (`-cros2`) ends the options: the
+    caller looks at it too, so that a run of them is read once.
+    """
+    verb, own = start, True
+    while (verb < len(words) and words[verb][0].startswith('-')
+           and not _names_ros2(words[verb][0])):
+        own = own and (words[verb][0] == '--' or words[verb][0] in _ROS2_GLOBAL_FLAGS)
+        verb += 1
+    if verb + 1 >= len(words):
+        return False
+    (text, dynamic), (following, _dynamic) = words[verb:verb + 2]
+    if dynamic:
+        return own and '/' not in text and not following.startswith('-')
+    options = ('--prefix',) if text == 'run' else _ROS2_COMMAND_FLAGS.get(text)
+    return options is not None and (not following.startswith('-') or following == '--'
+                                    or bool(_match_long(following, options)))
+
+
+def _mentions_ros2(words, out):
+    """Whether a command whose arguments are not read may run ros2.
+
+    Any word that contains `ros2` or names a shell may. In a command guessed
+    in the arguments of a program outside the tables (out.embedded), whose
+    words may all be data, only a ros2 command counts, in words of its own or
+    in a string. `git add script ros2_control.yaml` names no ros2 command;
+    `unbuffer screen -dmS x ros2 topic list` does.
+    """
+    if out.embedded:
+        parts = [(part, '$' in part) for text, _dynamic in words
+                 for part in _STRING_WORD_SEPARATORS.split(text.replace('\\', '')) if part]
+        return any(_names_ros2(part) and _is_ros2_command(parts, index + 1)
+                   for index, (part, _dynamic) in enumerate(parts))
     return any(not dynamic and ('ros2' in text or os.path.basename(text) in _SHELLS)
                for text, dynamic in words)
 
@@ -1781,7 +2070,7 @@ def _inspect_launcher(name, rest, heredocs, depth, out):
     if name == 'watch':
         i = _skip_options(rest, *_WATCH_OPTIONS)
         if i is None:
-            if _mentions_ros2(rest):
+            if _mentions_ros2(rest, out):
                 out.skip('an unrecognized watch option hides the command position')
         elif i < len(rest):
             # watch hands its arguments, joined, to `sh -c`.
@@ -1790,7 +2079,7 @@ def _inspect_launcher(name, rest, heredocs, depth, out):
     if name == 'tmux':
         i = _skip_options(rest, *_TMUX_GLOBAL)
         if i is None:
-            if _mentions_ros2(rest):
+            if _mentions_ros2(rest, out):
                 out.skip('an unrecognized tmux option hides the command position')
             return False
         if i >= len(rest) or rest[i][1] or rest[i][0] not in _TMUX_COMMAND_VERBS:
@@ -1813,7 +2102,7 @@ def _inspect_launcher(name, rest, heredocs, depth, out):
         return False
     argv = _launched_argv(name, rest)
     if argv is None:
-        if _mentions_ros2(rest):
+        if _mentions_ros2(rest, out):
             out.skip('an unrecognized ' + name + ' option hides the command position')
         return False
     return _inspect_command(argv, heredocs, depth, out)
@@ -1849,8 +2138,41 @@ def _is_tutorial(name, type_name):
             or any(_TURTLE_SEGMENT.match(part) for part in _segments(name)))
 
 
-def _classify_ros2(args, out):
-    """Judge one `ros2 ...` invocation; *args* excludes the program name."""
+def _gate_parameter(name):
+    """Whether _GATE_PARAMETER.search(name) matches, in time linear in the name.
+
+    After max or min, and one optional `_` or `.`, the pattern needs a
+    quantity (vel, acc, ...) within the same run of word characters. Each run
+    is searched once for its last quantity, and every max or min in the run is
+    compared with that position.
+    """
+    if _GATE_WORD.search(name):
+        return True
+    run_end = last = -1
+    for bound in _GATE_BOUND.finditer(name):
+        start, end = bound.span()
+        if start >= run_end:
+            run_end, last = _WORD_RUN.match(name, start).end(), -1
+            for quantity in _GATE_QUANTITY.finditer(name, start, run_end):
+                last = quantity.start()
+        if end < run_end:
+            if last >= end:
+                return True
+        elif name[end:end + 1] == '.':
+            # `max.vel`: the quantity is in the run after the dot.
+            after = _WORD_RUN.match(name, end + 1).end()
+            if _GATE_QUANTITY.search(name, end + 1, after):
+                return True
+    return False
+
+
+def _classify_ros2_legacy(args, out):
+    """The 1.12 judgement of one `ros2 ...` invocation.
+
+    The destructive check reads the reasons recorded here (an unread command
+    keeps its pattern verdict), so this stays as it was; its findings are not
+    used. _classify_ros2 is the actuation judgement.
+    """
     if len(args) < 2:
         return
     if args[0][1] or args[1][1]:
@@ -1925,7 +2247,7 @@ def _classify_ros2(args, out):
     elif (verb, sub) == ('param', 'set'):
         (node, parameter), dynamic = named(
             _positionals(rest, frozenset(('--spin-time',))), 2)
-        if _GATE_PARAMETER.search(parameter):
+        if _gate_parameter(parameter):
             out.add('high', '`ros2 param set` of ' + parameter + ' on ' + node)
         elif dynamic:
             out.skip('ros2 param set target is not literal')
@@ -1933,6 +2255,620 @@ def _classify_ros2(args, out):
         words = [sub] + [text for text, dynamic in rest[:1] if not dynamic]
         if any('teleop' in word.lower() for word in words):
             out.add('high', '`ros2 run` of a teleoperation node')
+
+
+def _tokens(text):
+    """Lower-case tokens of a name segment or type: snake_case and camelCase.
+
+    A plural folds to its singular only when the singular is vocabulary, so
+    `motors` is `motor` and `status` stays `status`.
+    """
+    tokens = []
+    for token in re.split(r'[^a-z0-9]+', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', text).lower()):
+        if not token:
+            continue
+        if token not in _VOCABULARY and token.endswith('s') and token[:-1] in _VOCABULARY:
+            token = token[:-1]
+        tokens.append(token)
+    return tokens
+
+
+def _name_tokens(text, dynamic):
+    """(tokens of the last segment or None when unknown, tokens of the namespace)."""
+    segments = [part for part in text.strip('/').split('/') if part]
+    if not segments:
+        return None, []
+    known = [not (dynamic and '$' in part) for part in segments]
+    last = _tokens(segments[-1]) if known[-1] else None
+    space = [token for part, ok in zip(segments[:-1], known) if ok for token in _tokens(part)]
+    return last, space
+
+
+def _action_verb(tokens):
+    """The vocabulary verb in action position of *tokens*, or None.
+
+    Action position: the only token; the first token followed only by
+    hardware nouns or a particle (`enable_robot`, `power_on`); or the last
+    token after only hardware nouns (`robot_enable`).
+    """
+    for index, token in enumerate(tokens):
+        if token not in _ACTION_VERBS:
+            continue
+        if (len(tokens) == 1
+                or (index == 0 and all(t in _HARDWARE or t in _PARTICLES for t in tokens[1:]))
+                or (index == len(tokens) - 1 and all(t in _HARDWARE for t in tokens[:-1]))):
+            return token
+    return None
+
+
+def _match_long(text, options):
+    """Options of *options* that a long option word names: exact or a unique prefix."""
+    name = text.partition('=')[0]
+    if name in options:
+        return [name]
+    return [option for option in options if option.startswith(name)]
+
+
+def _leading_options(args, flags, where, out):
+    """Index of the first positional after the options of a ros2 (sub)parser.
+
+    None when -h/--help is among them: argparse prints help and nothing runs.
+    An option outside the table is passed over, and noted when a word follows
+    the options: `ros2 --version` alone names no verb, so nothing can run.
+    """
+    longs = sorted(option for option in flags if option.startswith('--')) + ['--help']
+    unknown, start = '', len(args)
+    for index, (text, dynamic) in enumerate(args):
+        if dynamic or not text.startswith('-') or text == '-':
+            start = index
+            break
+        if text == '--':
+            start = index + 1
+            break
+        matches = _match_long(text, longs) if text.startswith('--') else (
+            [text] if text in flags or text == '-h' else [])
+        if matches in (['-h'], ['--help']):
+            return None
+        if len(matches) != 1:
+            unknown = unknown or text
+    if unknown and start < len(args):
+        out.abstain('unrecognized option ' + unknown.partition('=')[0][:20] + ' of ' + where)
+    return start
+
+
+def _verb_options(args, verb, out):
+    """(positional words, {option: value word or None for a flag}) of a ros2 verb.
+
+    The words are split as the verb's argparse parser splits them.
+
+    None when -h/--help is consumed as an option: argparse prints help and
+    nothing runs. Accepted forms: `--opt=value`, a unique prefix of a long
+    option (argparse allow_abbrev), `-r10`, bundled flags, and `--` before
+    positionals. A value option takes the next word whatever it is, so
+    `-r --help` is not help (argparse would refuse it; reading on is the
+    conservative side). An option outside the table, or an ambiguous prefix,
+    is noted and read as a flag.
+    """
+    value_options, flags, negative = _VERB_OPTIONS[verb]
+    where = 'ros2 ' + ' '.join(verb)
+    longs = sorted(option for option in value_options | flags if option.startswith('--'))
+    longs.append('--help')
+    positionals, values, i = [], {}, 0
+    unknowns = []
+
+    def unknown(text):
+        if not unknowns:  # the first one says enough
+            out.abstain('unrecognized option ' + text.partition('=')[0][:20] + ' of ' + where)
+        unknowns.append(text)
+
+    while i < len(args):
+        text, dynamic = args[i]
+        i += 1
+        if (dynamic or not text.startswith('-') or text == '-'
+                or (not negative and _NEGATIVE_NUMBER.match(text))):
+            positionals.append((text, dynamic))
+            continue
+        if text == '--':
+            positionals.extend(args[i:])
+            break
+        if text.startswith('--'):
+            matches = _match_long(text, longs)
+            if len(matches) != 1:
+                if not matches and ' ' in text:
+                    positionals.append((text, dynamic))
+                else:
+                    unknown(text)
+                continue
+            option = matches[0]
+            if option == '--help':
+                return None
+            if option in flags:
+                values[option] = None
+            elif '=' in text:
+                values[option] = (text.partition('=')[2], False)
+            elif i < len(args):
+                values[option] = args[i]
+                i += 1
+            continue
+        if '-' + text[1] not in value_options | flags | {'-h'}:
+            if ' ' in text:
+                positionals.append((text, dynamic))
+            else:
+                unknown(text)
+            continue
+        for index in range(1, len(text)):
+            option = '-' + text[index]
+            if option == '-h':
+                return None
+            if option in value_options:
+                attached = text[index + 1:]
+                if attached.startswith('='):
+                    attached = attached[1:]
+                if attached:
+                    values[option] = (attached, False)
+                elif i < len(args):
+                    values[option] = args[i]
+                    i += 1
+                break
+            if option not in flags:
+                unknown(text)
+                break
+            values[option] = None
+    return positionals, values
+
+
+def _padded(words, count):
+    """The first *count* words; missing ones are empty literals."""
+    words = list(words[:count])
+    return words + [('', False)] * (count - len(words))
+
+
+def _turtle(name):
+    return any(_TURTLE_SEGMENT.match(part) for part in _segments(name))
+
+
+class _HelpRequested(Exception):
+    """argparse would print help and exit: nothing runs."""
+
+
+class _ParserExit(Exception):
+    """argparse would print an error and exit: nothing runs."""
+
+
+class _HelpAction(argparse.Action):
+    """-h/--help of an upstream parser, raised when argparse consumes it."""
+
+    def __init__(self, option_strings, dest, **_kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        raise _HelpRequested()
+
+
+class _QuietParser(argparse.ArgumentParser):
+    """argparse calls error() for a usage error; it would print and exit."""
+
+    def error(self, message):
+        raise _ParserExit(message)
+
+
+_RUN_PARSERS: dict = {}
+# Words read to find the package and the executable of `ros2 run`. argparse of
+# Python 3.10 to 3.12 needs a time that grows with the square of the options
+# before them; what follows the executable is passed on as it stands.
+_RUN_WORDS = 200
+_RUN_NOT_READ = 'the arguments of ros2 run could not be read'
+
+
+def _run_parser(optional):
+    """The parser of `ros2 run` (ros2run/command/run.py), built once per signature.
+
+    Humble, Jazzy and Kilted (L31-53): package_name and executable_name are
+    required. Lyrical and Rolling (L40-60): both are nargs='?' and a missing
+    executable is chosen interactively. Both take --prefix and pass the
+    rest (argparse.REMAINDER) to the executable, whose `--help` is its own.
+    """
+    if optional not in _RUN_PARSERS:
+        parser = _QuietParser(prog='ros2 run', add_help=False)
+        parser.add_argument('-h', '--help', action=_HelpAction)
+        parser.add_argument('--prefix')
+        nargs = '?' if optional else None
+        parser.add_argument('package_name', nargs=nargs)
+        parser.add_argument('executable_name', nargs=nargs)
+        parser.add_argument('argv', nargs=argparse.REMAINDER)
+        _RUN_PARSERS[optional] = parser
+    return _RUN_PARSERS[optional]
+
+
+def _one_word(value):
+    """The word of a nargs='?' argument: argparse up to Python 3.12 gives a list when a second `--` is by it."""
+    if isinstance(value, list):
+        return next((text for text in value if text != '--'), None)
+    return value
+
+
+def _ros2_run(rest, depth, out):
+    """`ros2 run`, read with both upstream signatures; findings of either count.
+
+    The distro the command will run on is not known here (the hook's own
+    environment does not prove it), so the union is the conservative answer.
+    """
+    texts = ['\0%d' % index if dynamic else text for index, (text, dynamic) in enumerate(rest)]
+
+    def word(value):
+        """The word a parsed value came from; a dynamic word is a placeholder."""
+        if value.startswith('\0') and value[1:].isdigit() and int(value[1:]) < len(rest):
+            return rest[int(value[1:])]
+        return value, False
+
+    later = texts[_RUN_WORDS:]
+    for optional in (False, True):
+        try:
+            parsed = _run_parser(optional).parse_args(texts[:_RUN_WORDS])
+        except _HelpRequested:
+            continue  # nothing runs in this signature
+        except _ParserExit:
+            if later:  # the words left out may complete the command
+                out.abstain(_RUN_NOT_READ)
+            continue  # an argparse error: nothing runs in this signature
+        except Exception:  # noqa: BLE001 - an emulation failure is not a pass
+            out.abstain(_RUN_NOT_READ)
+            continue
+        package, executable = (_one_word(value) for value in (parsed.package_name, parsed.executable_name))
+        if later and executable is None and not parsed.argv:
+            out.abstain(_RUN_NOT_READ)
+        prefix = []
+        if parsed.prefix is not None:
+            text, dynamic = word(parsed.prefix)
+            try:
+                prefix = [(part, dynamic and '$' in part) for part in shlex.split(text)]
+            except ValueError:
+                if not dynamic:
+                    continue  # ros2run's own shlex.split (L69, L109) fails: nothing runs
+                prefix = [(text, True)]
+        named = [word(value) for value in (package, executable) if value is not None]
+        if any('teleop' in text.lower() for text, dynamic in named if not dynamic):
+            out.add('high', '`ros2 run` of a teleoperation node')
+        if not prefix or executable is None:
+            continue  # an interactive choice is not followed
+        if prefix[0][1]:
+            out.abstain('the command name is a variable or substitution')
+            continue
+        if depth >= _ACTUATION_MAX_DEPTH:
+            out.abstain('command nesting is deeper than the analysis follows')
+            continue
+        # ros2run: shlex.split(prefix) + [executable path] + argv.
+        _inspect_command(prefix + [word(executable)] + [word(value) for value in parsed.argv + later],
+                         [], depth + 1, out)
+
+
+def _request(payload, stdin, service, out):
+    """The parsed request of a service call, or None after a note.
+
+    ros2service call reads the request with yaml.safe_load (humble L80,
+    rolling L102); without one the request is '{}'.
+    """
+    if payload is None and not stdin:
+        return {}
+    why = _unreadable_request(payload, stdin, out)
+    if why is None:
+        data, why = _load_yaml(payload[0])
+        if why is None:
+            if data is None:
+                return {}
+            if isinstance(data, dict):
+                return data
+            why = _WRONG_FIELDS
+    if why:
+        out.abstain('the request to ' + service[:40] + ' is not read: ' + why)
+    return None
+
+
+_WRONG_FIELDS = 'it does not have the fields of the request'
+
+
+def _unreadable_request(payload, stdin, out):
+    """Why a request payload is not parsed: a reason, '' when the budget noted it, or None."""
+    if stdin:
+        return 'it comes from standard input'
+    text, dynamic = payload
+    if dynamic:
+        return 'it is not literal'
+    if len(text) > _PAYLOAD_MAX_CHARS:
+        return 'it is longer than the analysis reads'
+    if not out.budget.spend(len(text), out, candidate=False):
+        return ''
+    return None
+
+
+def _load_yaml(text):
+    """(data, None) as yaml.safe_load reads *text*, or (None, why it was not read).
+
+    PyYAML is imported on first use (as scripts/eval_runner.py _import_yaml
+    does), so a command without a request payload never loads it; the C
+    loader is used when PyYAML has one.
+    """
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return None, 'PyYAML is not available'
+    try:
+        return yaml.load(text, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader)), None
+    except yaml.YAMLError:
+        return None, 'it is not valid YAML'
+    except Exception:  # noqa: BLE001 - whatever stops the parser is not a pass
+        return None, 'it could not be parsed'
+
+
+def _parameter_names(data):
+    """Names set by a SetParameters request, or None when the shape is unexpected."""
+    entries = data.get('parameters', [])
+    if not isinstance(entries, list):
+        return None
+    names = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('name', ''), str):
+            return None
+        names.append(entry.get('name', ''))
+    return names
+
+
+def _activates(data):
+    """Whether a ChangeState request asks for activate; None when the shape is unexpected."""
+    transition = data.get('transition', {})
+    if not isinstance(transition, dict):
+        return None
+    label, ident = transition.get('label', ''), transition.get('id', 0)
+    if not isinstance(label, str) or isinstance(ident, bool) or not isinstance(ident, int):
+        return None
+    return label == 'activate' if label else ident == _TRANSITION_ACTIVATE
+
+
+def _ros2_service_call(rest, out):
+    split = _verb_options(rest, ('service', 'call'), out)
+    if split is None:
+        return
+    positionals, values = split
+    (name, name_dynamic), (type_name, type_dynamic) = _padded(positionals, 2)
+    if _turtle(name):
+        return
+    literal = not name_dynamic and not type_dynamic
+    package, interface = _interface(type_name)
+    type_tokens = [] if type_dynamic else _tokens(interface)
+    # A literal query type changes nothing, even under a hardware namespace.
+    if literal and type_tokens and type_tokens[0] in _QUERY:
+        return
+    parts = _segments(name)
+    if (_STOP_PATH_SERVICE.search(name.lower())
+            or (parts and _CONTROLLER_SERVICE.match(parts[-1]))):
+        out.add('high', '`ros2 service call` to ' + name)
+        return
+    last, space = _name_tokens(name, name_dynamic)
+    if literal and last and last[0] in _QUERY:
+        return
+    unread = ('whether `ros2 service call ' + name[:40] + '` enables, powers or starts '
+              'hardware cannot be told from its name and type')
+    verb = _action_verb(last or [])
+    if verb in _MOTION_VERBS or (verb and any(t in _HARDWARE for t in last + space)):
+        out.add('high', '`ros2 service call` to ' + name)
+        return
+    if verb:
+        out.abstain(unread)
+        return
+    if (interface == 'SetBool' and package in _SET_BOOL_PACKAGES and last
+            and all(t in _HARDWARE for t in last)):
+        out.add('high', '`ros2 service call` to ' + name)
+        return
+    if not type_dynamic and package in ('rcl_interfaces', '') and interface in _PARAMETER_SERVICES:
+        data = _request(positionals[2] if len(positionals) > 2 else None,
+                        '--stdin' in values, name, out)
+        if data is None:
+            return
+        names = _parameter_names(data)
+        if names is None:
+            out.abstain('the request to ' + name[:40] + ' is not read: ' + _WRONG_FIELDS)
+            return
+        gates = [entry for entry in names if _gate_parameter(entry)]
+        for entry in gates:
+            out.add('high', '`ros2 service call` ' + interface + ' of ' + entry[:40]
+                    + ' on ' + name[:40])
+        if not gates and name_dynamic:
+            out.skip('ros2 service call target is not literal')
+        return
+    if not type_dynamic and package in ('lifecycle_msgs', '') and interface == 'ChangeState':
+        if name_dynamic:
+            out.skip('ros2 service call target is not literal')
+            return
+        data = _request(positionals[2] if len(positionals) > 2 else None,
+                        '--stdin' in values, name, out)
+        if data is None:
+            return
+        activates = _activates(data)
+        if activates is None:
+            out.abstain('the request to ' + name[:40] + ' is not read: ' + _WRONG_FIELDS)
+        elif activates:
+            out.add('low', '`ros2 service call ' + name[:40] + '` ChangeState activate may '
+                    'enable a driver or controller, and if it does it')
+        return
+    if last and any(t in _ACTION_VERBS for t in last):
+        if not (literal and last[-1] in _STATE_NOUNS and all(t in _VOCABULARY for t in last)):
+            out.abstain(unread)
+        return
+    if package in _TUTORIAL_PACKAGES and interface != 'SetBool':
+        return
+    if name_dynamic or type_dynamic:
+        out.skip('ros2 service call target is not literal')
+
+
+def _ros2_topic_pub(rest, out):
+    split = _verb_options(rest, ('topic', 'pub'), out)
+    if split is None:
+        return
+    (topic, topic_dynamic), (type_name, type_dynamic) = _padded(split[0], 2)
+    if _turtle(topic):
+        return
+    package, interface = _interface(type_name)
+    parts = _segments(topic)
+    controller_command = (len(parts) >= 2 and parts[-2].endswith('controller')
+                          and parts[-1] in ('commands', 'command', 'reference'))
+    if (controller_command or (parts and _MOTION_TOPIC.match(parts[-1]))
+            or interface in _MOTION_MESSAGES):
+        out.add('high', '`ros2 topic pub` to ' + (topic or 'a ' + type_name + ' topic'))
+        return
+    last = _name_tokens(topic, topic_dynamic)[0]
+    if (not type_dynamic and interface == 'Bool' and package in _BOOL_PACKAGES
+            and _action_verb(last or [])):
+        out.abstain('whether publishing Bool to ' + topic[:40] + ' enables hardware cannot be '
+                    'told from its name and type')
+        return
+    if (topic_dynamic or type_dynamic) and (package not in _TUTORIAL_PACKAGES
+                                            or interface == 'Bool'):
+        # A harmless-looking type does not settle it: controller command
+        # topics carry plain std_msgs arrays.
+        out.skip('ros2 topic pub target is not literal')
+
+
+def _ros2_send_goal(rest, out):
+    split = _verb_options(rest, ('action', 'send_goal'), out)
+    if split is None:
+        return
+    (name, name_dynamic), (type_name, type_dynamic) = _padded(split[0], 2)
+    if _turtle(name):
+        return
+    package, interface = _interface(type_name)
+    parts = _segments(name)
+    if interface in _MOTION_ACTIONS or (parts and _MOTION_ACTION_NAME.match(parts[-1])):
+        out.add('high', '`ros2 action send_goal` to ' + (name or type_name))
+    elif package in _TUTORIAL_PACKAGES:
+        return
+    elif name_dynamic or type_dynamic:
+        out.skip('ros2 action send_goal target is not literal')
+    else:
+        out.add('low', '`ros2 action send_goal` to ' + (name or 'an action')
+                + ' may command motion, and if it does it')
+
+
+def _ros2_param(sub, rest, out):
+    split = _verb_options(rest, ('param', sub), out)
+    if split is None:
+        return
+    positionals, values = split
+    if sub == 'load':
+        # ros2param load hands the file to SetParameters; the file is not
+        # opened here, so what it sets is unknown.
+        if len(positionals) > 1:
+            out.abstain('parameters loaded from ' + positionals[1][0][:40] + ' are not read')
+        return
+    # Humble to Kilted: node, name, value. Lyrical and Rolling: node and
+    # name/value pairs (params_and_values nargs='+'). Every name is checked.
+    node = _padded(positionals, 1)[0]
+    names = positionals[1::2] or [('', False)]
+    gates = [text for text, _dynamic in names if _gate_parameter(text)]
+    for parameter in gates:
+        out.add('high', '`ros2 param set` of ' + parameter + ' on ' + node[0])
+    if not gates and any(dynamic for _text, dynamic in [node] + names):
+        out.skip('ros2 param set target is not literal')
+
+
+def _ros2_lifecycle_set(rest, out):
+    split = _verb_options(rest, ('lifecycle', 'set'), out)
+    if split is None:
+        return
+    (node, node_dynamic), (transition, transition_dynamic) = _padded(split[0], 2)
+    if node_dynamic or transition_dynamic:
+        out.skip('ros2 lifecycle set target is not literal')
+    elif transition in ('activate', str(_TRANSITION_ACTIVATE)):
+        # ros2lifecycle set compares the label, then str(id) (humble L62-75).
+        out.add('low', '`ros2 lifecycle set ' + node + ' ' + transition + '` may enable '
+                'a driver or controller, and if it does it')
+
+
+def _asks_for_help(rest):
+    """Whether -h or --help is an option among *rest*: argparse prints help.
+
+    For the verbs of ros2 control that are findings whatever their options.
+    After `--` it is an argument, and so it is after --ros-args, an
+    argparse.REMAINDER (api add_controller_mgr_parsers, which these verbs use
+    as load_controller does; see _VERB_OPTIONS).
+    """
+    for text, _dynamic in rest:
+        if text == '--':
+            return False
+        option = _match_long(text, ['--help', '--ros-args']) if text.startswith('--') else [text]
+        if option == ['--ros-args']:
+            return False
+        if option in (['--help'], ['-h']):
+            return True
+    return False
+
+
+def _ros2_control(sub, rest, out):
+    if sub in ('switch_controllers', 'set_controller_state', 'set_hardware_component_state'):
+        if not _asks_for_help(rest):
+            out.add('high', '`ros2 control ' + sub + '`')
+    elif sub == 'load_controller':
+        # Read as the verb's parser reads it: `--set active` and
+        # `--set-s=active` are unique prefixes of --set-state.
+        split = _verb_options(rest, ('control', 'load_controller'), out)
+        if split is None:
+            return
+        positionals, values = split
+        state = values.get('--set-state')
+        if state is not None and not state[1] and state[0] in ('active', 'start'):
+            out.add('high', '`ros2 control load_controller --set-state active`')
+        elif (state is not None and state[1]) or any(
+                dynamic and text.startswith('-') for text, dynamic in positionals):
+            # `--set-state "$STATE"`; `--set-state=$STATE` is one dynamic word,
+            # which _verb_options keeps as a positional.
+            out.skip('ros2 control load_controller target is not literal')
+
+
+def _classify_ros2(args, out, depth=0):
+    """Judge one `ros2 ...` invocation; *args* excludes the program name.
+
+    In every branch the literal part is classified first: `/$NS/cmd_vel` ends
+    in a motion topic whatever the namespace expands to. Only when nothing
+    matches and a name is not literal is the command reported as unread.
+    """
+    if not out.actuation:
+        _classify_ros2_legacy(args, out)
+        return
+    if out.embedded and not _is_ros2_command(args, 0):
+        return
+    start = _leading_options(args, _ROS2_GLOBAL_FLAGS, 'ros2', out)
+    if start is None:
+        return
+    args = args[start:]
+    if len(args) < 2:
+        return
+    if args[0][1] or args[1][1]:
+        out.skip('ros2 verb is not literal')
+        return
+    verb, rest = args[0][0], args[1:]
+    if verb == 'run':
+        _ros2_run(rest, depth, out)
+        return
+    if verb in _ROS2_COMMAND_FLAGS:
+        start = _leading_options(rest, _ROS2_COMMAND_FLAGS[verb], 'ros2 ' + verb, out)
+        if start is None or start >= len(rest):
+            return
+        if rest[start][1]:
+            out.skip('ros2 verb is not literal')
+            return
+        rest = rest[start:]
+    sub, rest = rest[0][0], rest[1:]
+    if (verb, sub) == ('topic', 'pub'):
+        _ros2_topic_pub(rest, out)
+    elif (verb, sub) == ('action', 'send_goal'):
+        _ros2_send_goal(rest, out)
+    elif (verb, sub) == ('service', 'call'):
+        _ros2_service_call(rest, out)
+    elif verb == 'control':
+        _ros2_control(sub, rest, out)
+    elif (verb, sub) == ('lifecycle', 'set'):
+        _ros2_lifecycle_set(rest, out)
+    elif verb == 'param' and sub in ('set', 'load'):
+        _ros2_param(sub, rest, out)
 
 
 def _inspect_shell(rest, heredocs, depth, out):
@@ -1965,9 +2901,263 @@ def _inspect_shell(rest, heredocs, depth, out):
     bodies = [doc['body'] for doc in heredocs if doc['body'] is not None]
     for body in bodies:
         _scan_commands(body, depth + 1, out)
-    if not bodies:
+    # In a string given to another program (`xterm -e "ros2 topic list; bash"`)
+    # a shell that ends it, with nothing to feed it, reads the keyboard.
+    if not bodies and not (out.embedded and out.last and not out.fed):
         out.skip('commands fed to a shell on standard input are not inspected')
     return True
+
+
+# GNU env options as getopt_long reads them (coreutils src/env.c L76-103,
+# v8.32 and v9.4; docs/sources.json `coreutils-env-options`): short options
+# "+C:iS:u:v0", where C, S and u take the rest of the word or the next word,
+# and long options of which only --split-string starts with `--s`, --unset
+# with `--u` and --chdir with `--c`.
+_ENV_SHORT_VALUES = 'CSu'
+_ENV_LONG_VALUES = ('--split-string', '--unset', '--chdir')
+
+
+def _split_string(rest):
+    """(the STRING word of `env -S STRING` or --split-string, index after it), or None.
+
+    The options before it are read as getopt_long reads them: `-vS STRING`,
+    `-SSTRING`, `--split-string=STRING` and a unique prefix such as
+    `--s STRING`.
+    """
+    i = 0
+    while i < len(rest):
+        text, dynamic = rest[i]
+        i += 1
+        if text == '--' or not text.startswith('-') or len(text) == 1:
+            if _ASSIGNMENT.match(text):
+                continue
+            return None
+        if text.startswith('--'):
+            name, equals, value = text.partition('=')
+            option = [long for long in _ENV_LONG_VALUES if len(name) >= 3 and long.startswith(name)]
+            if option == ['--split-string']:
+                if equals:
+                    return (value, dynamic), i
+                return (rest[i], i + 1) if i < len(rest) else None
+            if option and not equals:
+                i += 1  # --unset NAME, --chdir DIR
+            continue
+        for index in range(1, len(text)):
+            if text[index] in _ENV_SHORT_VALUES:
+                attached = text[index + 1:]
+                if text[index] == 'S':
+                    if attached:
+                        return (attached, dynamic), i
+                    return (rest[i], i + 1) if i < len(rest) else None
+                if not attached:
+                    i += 1
+                break
+    return None
+
+
+# How GNU env splits the STRING of -S (coreutils src/env.c build_argv, v9.4
+# L349-485 and v8.32; docs/sources.json `coreutils-env-split-string`): single
+# and double quotes group, a blank outside them separates, and `#` at the
+# start of an argument ends the string. Not read here: a backslash (escapes
+# such as `\_`, a separator), `$` (`${VAR}`), the whitespace other than space
+# and tab that only v9.4 splits on (newline, carriage return, vertical tab,
+# form feed), and an open quote, which env refuses.
+_ENV_SPLIT_UNREAD = ('an env -S string with a backslash, `$`, an open quote or whitespace '
+                     'other than space and tab is not read')
+
+
+def _env_split(text):
+    """The words GNU env makes of an -S STRING, or None when they are not read here."""
+    if any(char in text for char in '\\$\n\r\v\f'):
+        return None
+    words, chars, started, quote = [], [], False, ''
+    for char in text:
+        if quote:
+            if char == quote:
+                quote = ''
+            else:
+                chars.append(char)
+        elif char in '\'"':
+            quote, started = char, True
+        elif char in ' \t':
+            if started:
+                words.append(''.join(chars))
+                chars, started = [], False
+        elif char == '#' and not started:
+            break
+        else:
+            chars.append(char)
+            started = True
+    if quote:
+        return None
+    if started:
+        words.append(''.join(chars))
+    return words
+
+
+# Options whose value is a command string in many programs (`xterm -e`,
+# `gnome-terminal --command`, `su -c`); outside a table this is a guess.
+_COMMAND_STRING_OPTIONS = ('-c', '-e', '-x', '--command', '--exec', '--execute')
+# Every program whose command _inspect_command reads: ros2, the wrappers it
+# strips, the shells, the launchers of the tables above, those it reports as
+# not inspected, and the programs its dispatch names. In the arguments of a
+# program outside the tables a command may start at any of them.
+_COMMAND_STARTS = (frozenset(('ros2', 'ssh', 'su', 'sg', 'eval', 'trap')) | frozenset(_WRAPPERS)
+                   | _SHELLS | _LAUNCHERS | _UNREAD_LAUNCHERS)
+
+
+def _wrapped(rest, index):
+    """Index in *rest* of the program that the wrapper at *index* runs."""
+    after = rest[index + 1:]
+    return len(rest) - len(_strip_wrapper(os.path.basename(rest[index][0]), after))
+
+
+def _embedded_candidates(rest, heredocs):
+    """Where a ros2 command may start in the arguments of an unknown program.
+
+    A literal word that names a program of _COMMAND_STARTS (`unbuffer ros2
+    ...`, `strace -f env -S '...'`, `xterm -e ssh robot '...'`; see
+    _is_program_name) starts a command made of the words from it on; a run of wrappers and the program they run
+    is one command. The value of a command option (-c, --command, ...) is
+    taken as a command string. Any other word is read as data
+    (`git commit -m "..."`, `gdb -ex '...'`, `notify-send "..."`): what the
+    program does with it is not known.
+
+    A generator: the caller stops taking candidates when the budget ends.
+    """
+    wrapped = -1  # the program run by the wrapper of the last candidate
+    string = -1  # the command string of the last shell: `bash -c '...'`
+    for index, (text, dynamic) in enumerate(rest):
+        base = os.path.basename(text) if not dynamic and _is_program_name(text) else ''
+        if index == wrapped:
+            if base in _WRAPPERS:
+                wrapped = _wrapped(rest, index)
+            continue
+        if base in _SHELLS:
+            if index + 1 < len(rest) or heredocs:
+                yield 'shell', rest[index:]  # `... bash -c '...'`
+                if rest[index + 1:index + 2] == [('-c', False)]:
+                    string = index + 2
+        elif base in _COMMAND_STARTS:
+            yield 'words', rest[index:]  # `unbuffer ros2 ...`, `xterm -e ssh ...`
+            if base in _WRAPPERS:
+                wrapped = _wrapped(rest, index)
+        elif (text in _COMMAND_STRING_OPTIONS and index + 1 < len(rest)
+              and index + 1 != string and 'ros2' in rest[index + 1][0]):
+            yield 'string', rest[index + 1]
+        elif (text.startswith('--') and text.partition('=')[0] in _COMMAND_STRING_OPTIONS
+              and 'ros2' in text.partition('=')[2]):
+            yield 'string', (text.partition('=')[2], dynamic)
+
+
+def _inspect_other(name, rest, heredocs, depth, out):
+    """A program in no table whose arguments name `ros2` (actuation only).
+
+    Its own syntax is not modelled, so where a ros2 command would start is
+    guessed (see _embedded_candidates). Each guess is analyzed on its own,
+    within the shared budget, and never adds to this analysis' executed
+    programs or reasons. If any guess holds a ros2 command that is not
+    plainly harmless, the command is reported as unread; which guess is right
+    is not known. A guess that cannot be read counts only when a ros2 command
+    stands in its words or here-documents: `rsync -e ssh ros2_ws/ "$HOST:"`.
+    """
+    if not (any('ros2' in text for text, _dynamic in rest)
+            or any(doc['body'] and 'ros2' in doc['body'] for doc in heredocs)):
+        return False
+    found = unreadable = False
+    for kind, value in _embedded_candidates(rest, heredocs):
+        size = len(value[0]) if kind == 'string' else sum(len(text) + 1 for text, _d in value)
+        if not out.budget.spend(size, out):
+            break
+        scratch = _Analysis(actuation=True, budget=out.budget, embedded=True, fed=out.fed)
+        try:
+            if depth >= _ACTUATION_MAX_DEPTH:
+                scratch.skip('command nesting is deeper than the analysis follows')
+            elif kind == 'string':
+                _scan_commands(value[0], depth + 1, scratch)
+            else:
+                _inspect_command(value, heredocs, depth + 1, scratch)
+            _drain(scratch)
+        except _Unparsed as exc:
+            scratch.skip(str(exc))
+        except RecursionError:
+            scratch.skip('command nesting is deeper than the analysis follows')
+        for note in scratch.notes:
+            if note in _BUDGET_NOTES:
+                out.abstain(note)
+        if scratch.issues or scratch.unread_ros2:
+            found = True
+        elif (scratch.reasons or scratch.notes) and _mentions_ros2(
+                ([value] if kind == 'string' else value)
+                + [(doc['body'], False) for doc in heredocs if doc['body']], scratch):
+            unreadable = True
+    if found:
+        out.unread_ros2 = True
+        out.abstain('arguments of `' + name[:40] + '` are not interpreted, and they include '
+                    'a ros2 command that can move hardware')
+    elif unreadable:
+        out.abstain('could not read the arguments of `' + name[:40] + '`')
+    return False
+
+
+def _sg_command(rest):
+    """(the word that `sg` runs with a shell or None, whether that is known).
+
+    shadow-utils sg (src/newgrp.c, 4.8.1, 4.13 and 4.17.4): `sg [-|-l] group
+    [[-c] command]`. A group that starts with `-` is refused with the usage
+    message; the command is the word after `-c` when one follows it, else
+    the word after the group. sg runs it with execl(SHELL, "sh", "-c",
+    command), SHELL being the shell configure found when sg was built, not
+    the caller's $SHELL. Later words are not read. docs/sources.json
+    `shadow-sg-command`.
+
+    A dynamic word where -, the group or -c is decided leaves the command
+    unknown: `sg "$FLAG" group 'cmd'` runs cmd when FLAG is - or empty. The
+    command of the literal reading is still returned.
+    """
+    known, i = True, 0
+    if len(rest) > 1 and rest[0][1]:
+        known = False
+    elif rest and rest[0] in (('-', False), ('-l', False)):
+        i = 1
+    if i >= len(rest) or (not rest[i][1] and rest[i][0].startswith('-')):
+        return None, known
+    operands = rest[i + 1:]
+    if operands and rest[i][1]:
+        known = False
+    if len(operands) > 1 and operands[0][1]:
+        return None, False
+    if len(operands) > 1 and operands[0] == ('-c', False):
+        return operands[1], known
+    return (operands[0] if operands else None), known
+
+
+def _trap_action(rest):
+    """The action word of `trap action condition...`, or None (POSIX trap).
+
+    The first operand is the action and the others are conditions, unless
+    the first is a number (all are conditions), `-` (reset) or empty
+    (ignore). The shell runs the action as `eval action` when a condition
+    arises, EXIT included. -p and the listing options set nothing, and
+    neither does a lone operand. docs/sources.json `posix-trap`.
+    """
+    if rest and rest[0] == ('--', False):
+        rest = rest[1:]
+    elif rest and not rest[0][1] and rest[0][0].startswith('-') and rest[0][0] != '-':
+        return None
+    if len(rest) < 2 or (not rest[0][1] and (rest[0][0] in ('', '-') or rest[0][0].isdigit())):
+        return None
+    return rest[0]
+
+
+def _calls_ssh(options, host):
+    """Whether `ssh` among the arguments of another program calls a host.
+
+    There the word may be a label, and the here-document text (`--label ssh
+    --title "Nav fails"`): ssh has no long option and a host no blank in it.
+    """
+    return not re.search(r'\s', host) and not any(
+        text.startswith('--') and text != '--' for text, _dynamic in options)
 
 
 def _inspect_command(words, heredocs, depth, out):
@@ -1983,6 +3173,27 @@ def _inspect_command(words, heredocs, depth, out):
             break
         elif text in _RESERVED:
             args.pop(0)
+        elif out.actuation and text == 'coproc':
+            # bash `coproc [NAME] command` (Bash manual 3.2.6): a NAME comes
+            # only before a compound command, here a brace group.
+            args.pop(0)
+            if len(args) > 1 and not args[0][1] and args[1] == ('{', False):
+                args.pop(0)
+        elif out.actuation and os.path.basename(text) == 'env' and _split_string(args[1:]):
+            # env replaces the options up to STRING with the words of STRING,
+            # keeps the words after it, and reads its options again from the
+            # start (coreutils src/env.c parse_split_string, v9.4 L509-536).
+            (string, string_dynamic), after = _split_string(args[1:])
+            if string_dynamic:
+                out.abstain('the command name is a variable or substitution')
+                return False
+            split = _env_split(string)
+            if split is None:
+                out.abstain(_ENV_SPLIT_UNREAD)
+                return False
+            if not out.budget.spend(len(string), out):
+                return False
+            args = args[:1] + [(word, False) for word in split] + args[1 + after:]
         elif os.path.basename(text) in _WRAPPERS:
             args = _strip_wrapper(os.path.basename(text), args[1:])
         else:
@@ -1995,11 +3206,17 @@ def _inspect_command(words, heredocs, depth, out):
     if dynamic and ('$' in name or not name):
         # What runs is decided at run time. `$HOME/bin/ros2` is still ros2;
         # `$CMD`, `$(which tool)` and `"$PREFIX"` are not known.
+        if out.embedded and head in ('$SHELL', '${SHELL}'):
+            # The user's shell: `xterm -e "ros2 topic echo /odom; exec $SHELL"`.
+            return _inspect_shell(rest, heredocs, depth, out)
         out.skip('the command name is a variable or substitution')
         return False
     out.executed.append((name, rest))
-    if name == 'ros2':
-        _classify_ros2(rest, out)
+    if name == 'ros2' and (not out.embedded or _is_program_name(head)):
+        judged = len(out.reasons) + len(out.notes)
+        _classify_ros2(rest, out, depth)
+        if len(out.reasons) + len(out.notes) != judged:
+            out.unread_ros2 = True
     elif name in _SHELLS:
         return _inspect_shell(rest, heredocs, depth, out)
     elif name == 'ssh':
@@ -2009,7 +3226,7 @@ def _inspect_command(words, heredocs, depth, out):
         remote = rest[i + 1:]
         if remote:
             _scan_commands(' '.join(text for text, _dynamic in remote), depth + 1, out)
-        else:
+        elif not out.embedded or (i < len(rest) and _calls_ssh(rest[:i], rest[i][0])):
             for doc in heredocs:
                 if doc['body'] is not None:
                     _scan_commands(doc['body'], depth + 1, out)
@@ -2018,6 +3235,19 @@ def _inspect_command(words, heredocs, depth, out):
         for index, (text, _dynamic) in enumerate(rest[:-1]):
             if text in ('-c', '--command'):
                 _scan_commands(rest[index + 1][0], depth + 1, out)
+    elif out.actuation and name == 'sg':
+        command, known = _sg_command(rest)
+        if not known:
+            out.abstain('could not read the arguments of `sg`')
+        if command is not None:
+            _scan_commands(command[0], depth + 1, out)
+    elif out.actuation and name == 'trap':
+        action = _trap_action(rest)
+        if action is not None:
+            # Read as the string of `bash -c`: `kill $PID` has a known command
+            # name, and the scan reports `"$CMD"` and a ros2 command that
+            # cannot be judged.
+            _scan_commands(action[0], depth + 1, out)
     elif name == 'eval':
         # The literal part is judged. A dynamic part can expand to separators
         # and further commands, so the result is also marked as incomplete.
@@ -2026,22 +3256,46 @@ def _inspect_command(words, heredocs, depth, out):
             out.skip('eval builds its command at run time')
     elif name in _LAUNCHERS:
         return _inspect_launcher(name, rest, heredocs, depth, out)
-    elif name in _UNREAD_LAUNCHERS and _mentions_ros2(rest):
-        out.skip('arguments of ' + name + ' are not inspected')
+    elif name in _UNREAD_LAUNCHERS:
+        if _mentions_ros2(rest, out):
+            out.skip('arguments of ' + name + ' are not inspected')
+    elif out.actuation and not (_plain_program(args) in _DATA_PROGRAMS | {'sed'}
+                                and not _runs_a_program(name, args)):
+        # grep, echo, printf, ... named without a path only read their
+        # arguments as data (the destructive check relies on the same). So
+        # does sed, for this check only; text that GNU sed runs with its `e`
+        # command is not seen.
+        return _inspect_other(name, rest, heredocs, depth, out)
     return False
+
+
+def _drain(out):
+    """Visit every command queued in *out*, including those queued meanwhile."""
+    index = 0
+    while index < len(out.commands):
+        if out.budget is not None and out.budget.expired():
+            out.abstain(_OUT_OF_TIME)
+            return
+        words, heredocs, depth, meta = out.commands[index]
+        index += 1
+        out.fed, out.last = meta['fed'], meta['last']
+        try:
+            if not _inspect_command(words, heredocs, depth, out):
+                for doc in heredocs:
+                    if doc['body'] is not None and not doc['quoted']:
+                        _scan_heredoc_substitutions(doc['body'], depth, out)
+        except _Unparsed as exc:
+            if not out.actuation:
+                raise
+            # The string of one command (`trap 'x=$(date' EXIT`) does not
+            # scan: the others are still judged.
+            out.skip(str(exc))
 
 
 def _traverse(command, out):
     """Scan *command* and visit every command in it that would run."""
     _scan_commands(command, 0, out)
-    index = 0
-    while index < len(out.commands):
-        words, heredocs, depth, _meta = out.commands[index]
-        index += 1
-        if not _inspect_command(words, heredocs, depth, out):
-            for doc in heredocs:
-                if doc['body'] is not None and not doc['quoted']:
-                    _scan_heredoc_substitutions(doc['body'], depth, out)
+    _drain(out)
 
 
 def analyze_actuation(command, tool_name='bash'):
@@ -2057,7 +3311,7 @@ def analyze_actuation(command, tool_name='bash'):
         return result
     if not isinstance(command, str) or 'ros2' not in command:
         return result
-    out = _Analysis()
+    out = _Analysis(actuation=True, budget=_Budget())
     family = tool_name.lower().rstrip('_').split('__')[-1]
     if family not in _POSIX_TOOLS:
         out.skip('only POSIX shell commands are analyzed, not ' + (family or 'this tool'))
@@ -2070,13 +3324,16 @@ def analyze_actuation(command, tool_name='bash'):
             out.skip(str(exc))
         except RecursionError:
             out.skip('command nesting is deeper than the analysis follows')
+        except Exception as exc:  # noqa: BLE001 - it must not end the hook: a refusal of the same command would go
+            out.skip('the analysis of the command failed (' + type(exc).__name__ + ')')
     result['issues'] = out.issues
-    result['reasons'] = out.reasons
+    # The notes join the scanner's reasons: one list, in order, once each.
+    result['reasons'] = out.reasons + [note for note in out.notes if note not in out.reasons]
     if out.issues:
         result['status'] = 'detected'
         result['confidence'] = ('high' if any(
             issue['confidence'] == 'high' for issue in out.issues) else 'low')
-    elif out.reasons:
+    elif result['reasons']:
         result['status'] = 'not_evaluated'
     return result
 

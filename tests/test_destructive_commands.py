@@ -12,9 +12,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 
 import pytest
+
+from tests.timing import cpu_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -612,11 +613,12 @@ class TestRenderLimits:
         assert hook._render_echo(['y' * self.LIMIT], dialect) is None  # the newline is one more
         assert len(hook._render_echo(['-n', 'y' * self.LIMIT], dialect)) == self.LIMIT
 
+    @pytest.mark.no_cover
     def test_a_huge_width_returns_at_once(self):
-        started = time.monotonic()
+        used = cpu_clock()
         for _ in range(200):
             assert hook._render_printf(['%2000000000s', 'x']) is None
-        assert time.monotonic() - started < 2
+        assert used() < 2
 
 
 class TestFailedRefinementKeepsRefusals:
@@ -775,3 +777,91 @@ def test_each_shell_agrees_with_its_renderer(dialect):
                 assert real(program + ' "$@"', args) == rendered.encode(), (dialect, program, args)
                 compared += 1
     assert compared > 400
+
+
+# --- The actuation analysis of 1.13 does not change these verdicts -----------
+#
+# Everything the actuation check learned in 1.13 (requests, launchers outside
+# its tables, option parsing, budgets) runs only in the analysis built by
+# analyze_actuation. The destructive check keeps the 1.12 reasons, so text
+# given to grep stays data beside a command that is now unread for actuation.
+
+GREP_DD = "grep 'dd if=/dev/zero of=/dev/sda' f; "
+
+
+NEWLY_UNREAD = [
+    'unbuffer ros2 topic pub /cmd_vel geometry_msgs/msg/Twist {}',
+    'ros2 param load /ctl limits.yaml',
+    'ros2 service call /x/set_parameters rcl_interfaces/srv/SetParameters "$P"',
+    "ros2 topic pub /enable std_msgs/msg/Bool '{data: true}'",
+    'ros2 service call /dashboard_client/power_on std_srvs/srv/Trigger',
+    'ros2 param set --bogus 5 /ctl max_velocity 5',
+    "env -S 'ros2\\_topic\\_pub /cmd_vel x'",
+]
+
+
+@pytest.mark.parametrize('command', NEWLY_UNREAD)
+def test_these_commands_are_unread_for_actuation(command):
+    assert hook.analyze_actuation(command)['status'] == 'not_evaluated'
+
+
+@pytest.mark.parametrize('command', NEWLY_UNREAD)
+def test_text_beside_a_new_unread_ros2_command_stays_data(command):
+    assert _check_dangerous_commands(GREP_DD + command) == []
+
+
+def test_text_beside_an_env_split_string_command_stays_data(monkeypatch):
+    # The -S string is split for actuation only (within its time budget).
+    monkeypatch.setattr(hook, '_PROCESS_START', hook._clock())
+    command = "env -S 'ros2 topic pub /cmd_vel x'"
+    assert hook.analyze_actuation(command)['status'] == 'detected'
+    assert _check_dangerous_commands(GREP_DD + command) == []
+
+
+@pytest.mark.no_cover
+def test_a_long_parameter_name_does_not_slow_the_refusal():
+    command = 'rm -rf --no-preserve-root /; ros2 param set /ctl ' + 'max' * 10000 + ' 1'
+    used = cpu_clock()
+    messages = [issue['message'] for issue in _check_dangerous_commands(command)]
+    assert used() < 2.0
+    assert messages == ['Refusing to remove root filesystem (rm -rf /)']
+
+
+def test_an_unread_command_still_keeps_the_pattern_verdict():
+    issues = _check_dangerous_commands(GREP_DD + 'ros2 service call $SVC std_srvs/srv/Trigger')
+    assert [issue['message'] for issue in issues] == [
+        'Refusing to write directly to block device (dd)']
+
+
+def test_a_nested_string_that_does_not_scan_leaves_the_pattern_verdict():
+    # The command is not read completely, so the patterns alone decide, also
+    # about the commands beside the string. Only the actuation analysis goes
+    # on past such a string.
+    root = 'Refusing to remove root filesystem (rm -rf /)'
+    for string in ('bash -c "it\'s"; ', "bash <<EOF\nit's\nEOF\n"):
+        for command, expected in (('rm -rf /', [root]), ('echo "rm -rf /" | sh', [])):
+            assert [issue['message'] for issue in _check_dangerous_commands(string + command)
+                    ] == expected, (string, command)
+    assert [issue['message'] for issue in _check_dangerous_commands(
+        'bash -c "its"; echo "rm -rf /" | sh')] == [root]
+
+
+def test_the_actuation_time_budget_does_not_reach_the_destructive_check(monkeypatch):
+    monkeypatch.setattr(hook, '_PROCESS_START', -1000.0, raising=False)
+    assert _check_dangerous_commands('bash -c "r\'\'m -rf /"') != []
+    chain = "echo 1; echo 2; echo 3; echo 4; echo 5; echo 6; echo 7; echo 8; echo 9; echo 'rm -rf /' | sh"
+    assert [issue['message'] for issue in _check_dangerous_commands(chain)] == [
+        'Refusing to remove root filesystem (rm -rf /)']
+    echoed = ("echo 'rm -rf /'; echo 'dd if=/dev/zero of=/dev/sda'; echo x; echo y; echo z; "
+              "echo 'mkfs.ext4 /dev/sda'; echo a; echo b; echo c; echo 'rm -rf /'")
+    assert _check_dangerous_commands(echoed) == []
+
+
+@pytest.mark.no_cover
+@pytest.mark.parametrize('blank', ['\n', ' \n', '\r\n', '\n\t'])
+def test_blank_lines_do_not_use_up_the_time_of_the_hook(blank):
+    used = cpu_clock()
+    lines = blank * (60000 // len(blank))
+    assert not blocked('sleep 1' + lines + 'ls -la')
+    assert blocked('sleep 1' + lines + 'rm -rf /' + lines)
+    assert used() < 5.0

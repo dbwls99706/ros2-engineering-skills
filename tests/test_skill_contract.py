@@ -3,9 +3,13 @@
 from datetime import date
 import json
 from pathlib import Path
+import re
+import subprocess
+import sys
 
 import pytest
 
+from scripts import hook_contract
 from scripts import validate_skill as contract
 
 TODAY = date(2026, 9, 7)
@@ -320,3 +324,157 @@ def test_cli_report(bundle, capsys):
 def test_cli_missing_bundle(tmp_path, capsys):
     assert contract.main(['--root', str(tmp_path)]) == 1
     assert json.loads(capsys.readouterr().out)['errors']
+
+
+# --- PreToolUse matcher coverage ----------------------------------------------
+
+def _pre_tool_use(bundle, *matchers):
+    def update(document):
+        group = document['hooks']['PreToolUse'][0]
+        groups = []
+        for matcher in matchers:
+            groups.append(dict(group, matcher=matcher) if matcher is not None else dict(group))
+        document['hooks']['PreToolUse'] = groups
+    change(bundle, 'hooks/hooks.json', update)
+    return contract.validate(bundle)
+
+
+def _matcher_warnings(report):
+    return [warning for warning in report['warnings'] if warning.startswith('PreToolUse matcher')]
+
+
+@pytest.mark.parametrize('matcher, missing', [
+    ('Edit|Write', 'Bash, NotebookEdit, PowerShell'),
+    ('Bash', 'Edit, Write, NotebookEdit, PowerShell'),
+    ('Edit, Write, Bash', 'NotebookEdit, PowerShell'),
+    ('^Edit$|^Write$|^Bash$', 'NotebookEdit, PowerShell'),
+    # Unanchored: Edit.* also selects NotebookEdit.
+    ('Edit.*|Bash', 'Write, PowerShell'),
+    ('Read', 'Bash, Edit, Write, NotebookEdit, PowerShell'),
+    ('Edit|Write|NotebookEdit|Bash', 'PowerShell'),
+])
+def test_pretooluse_matcher_must_cover_required_tools(bundle, matcher, missing):
+    report = _pre_tool_use(bundle, matcher)
+    assert report['status'] == 'fail'
+    assert report['errors'] == ['PreToolUse matcher does not cover: ' + missing]
+
+
+@pytest.mark.parametrize('matchers', [
+    (None,), ('*',), ('',), ('.*',),
+    ('Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|cmd',),
+    ('Notebook.*|Bash|Edit|Write|PowerShell',),
+    ('Edit,Write,NotebookEdit,Bash,PowerShell',),
+    ('Bash|PowerShell', 'Edit|Write|NotebookEdit'),
+    ('Read', None),
+])
+def test_matchers_that_cover_every_required_tool_pass(bundle, matchers):
+    report = _pre_tool_use(bundle, *matchers)
+    assert report['status'] == 'pass' and report['errors'] == []
+    assert _matcher_warnings(report) == []
+
+
+@pytest.mark.parametrize('matchers', [
+    # JavaScript named groups, an invalid pattern and a value that is not a
+    # string: Python cannot tell what the client selects.
+    ('(?<t>Bash)|Edit|Write|NotebookEdit|PowerShell',), ('[',), ('Bash', '['), (5,),
+    # Python reads these its own way: the client's RegExp.prototype.test
+    # selects none of the tools (`\\Z` is the letter Z), or throws.
+    ('^(Bash|Edit|Write|NotebookEdit|PowerShell)\\Z',),
+    ('\\A(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(?i)bash|edit|write|notebookedit|powershell',),
+    ('(?P<t>Bash)|Edit|Write|NotebookEdit|PowerShell',),
+    ('(?>Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(Bash|Edit|Write|NotebookEdit|PowerShell)*+',),
+    ('x{,1}(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('[]Bash]|Edit|Write|NotebookEdit|PowerShell',),
+    # A quantified lookbehind is an error in JavaScript; a quantified
+    # lookahead is accepted there only by its web-compatibility grammar.
+    ('(?<=^)*(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(?<!x){2}(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(?=[A-Z])+(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+])
+def test_matchers_python_cannot_evaluate_are_warned_not_failed(bundle, matchers):
+    report = _pre_tool_use(bundle, *matchers)
+    assert report['status'] == 'pass' and report['errors'] == []
+    assert _matcher_warnings(report) == [
+        'PreToolUse matcher is not evaluable in Python; tool coverage not checked']
+
+
+def test_an_unevaluable_group_beside_full_coverage_is_not_warned(bundle):
+    report = _pre_tool_use(bundle, '[', 'Bash|Edit|Write|NotebookEdit|PowerShell')
+    assert report['status'] == 'pass' and _matcher_warnings(report) == []
+
+
+@pytest.mark.parametrize('pattern', [
+    '\\\\Z|Bash', '\\+\\+', '(?:Bash)+|(?=E)Edit', 'Ba+?sh', 'x{2,3}|[\\]]+', '[a]{}', '(?<=B)ash',
+    # A quantifier after a group that holds a lookaround, or after text that
+    # only looks like one.
+    '((?=B)B)+ash', '\\(?=x\\)+', '[(?=]*Bash',
+])
+def test_regular_expressions_both_engines_read_alike_are_evaluated(pattern):
+    assert not contract.python_only_syntax(pattern)
+
+
+@pytest.mark.parametrize('event,field', [
+    # `if` narrows a PreToolUse handler to one permission rule and turns a
+    # Stop or SessionStart handler off; `async` cannot block; `args` runs
+    # another command.
+    ('PreToolUse', {'if': 'Edit(*.ts)'}),
+    ('Stop', {'if': 'Bash(true)'}),
+    ('SessionStart', {'if': 'Bash(true)'}),
+    ('PreToolUse', {'async': True}),
+    ('PreToolUse', {'args': ['-c', 'exit 0']}),
+])
+def test_hook_handler_fields_beyond_the_command_are_rejected(bundle, event, field):
+    change(bundle, 'hooks/hooks.json', lambda d: d['hooks'][event][0]['hooks'][0].update(field))
+    report = contract.validate(bundle)
+    assert report['status'] == 'fail'
+    assert report['errors'] == ['Unexpected hook command: ' + event]
+
+
+def _adapter_event(tool, tool_input):
+    payload = {'hook_event_name': 'PreToolUse', 'tool_name': tool, 'tool_input': tool_input,
+               'cwd': '/ws'}
+    return subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/claude_hook.py'), 'PreToolUse'],
+                          input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+
+
+def test_every_required_tool_reaches_a_check_through_the_adapter():
+    # A required tool that no check reads would make the coverage rule empty.
+    source = 'import rclpy\ntime.sleep(5)\n'
+    inputs = {
+        'Bash': {'command': 'rm -rf /'},
+        'PowerShell': {'command': 'rm -rf /'},
+        'Edit': {'file_path': '/ws/src/p/p/node.py', 'old_string': 'x', 'new_string': source},
+        'Write': {'file_path': '/ws/src/p/p/node.py', 'content': source},
+        'NotebookEdit': {'notebook_path': '/ws/node.ipynb', 'new_source': source},
+    }
+    assert set(inputs) == set(hook_contract.PRE_TOOL_USE_TOOLS)
+    for tool, tool_input in inputs.items():
+        result = _adapter_event(tool, tool_input)
+        if tool in ('Bash', 'PowerShell'):
+            assert result.returncode == 2 and 'rm -rf /' in result.stderr, tool
+        else:
+            assert result.returncode == 0, tool
+            context = json.loads(result.stdout)['hookSpecificOutput']['additionalContext']
+            assert any(line.startswith('[') and ':2: ' in line for line in context.splitlines()), tool
+
+
+def _backticked(sentence):
+    return set(sentence.split('`')[1::2])
+
+
+def test_shipped_matcher_and_client_compatibility_agree():
+    hooks = json.loads((ROOT / 'hooks/hooks.json').read_text(encoding='utf-8'))['hooks']
+    names = set()
+    for group in hooks['PreToolUse']:
+        names |= set(re.split(r'[|,]', group['matcher']))
+    required = set(hook_contract.PRE_TOOL_USE_TOOLS)
+    assert required <= names
+    text = ' '.join((ROOT / 'docs/CLIENT_COMPATIBILITY.md').read_text(encoding='utf-8').split())
+    sentences = text.split('. ')
+    aliases = [s for s in sentences if 'compatibility aliases' in s]
+    cover = [s for s in sentences if 'must cover' in s]
+    assert len(aliases) == 1 and len(cover) == 1
+    assert _backticked(aliases[0]) == names - required
+    assert _backticked(cover[0].split('must cover', 1)[1].split(';', 1)[0]) == required
