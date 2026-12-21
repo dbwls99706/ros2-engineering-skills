@@ -7,9 +7,12 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
+
+from tests import run_unit_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(os.name != 'posix' or not shutil.which('timeout'),
@@ -140,7 +143,7 @@ def test_rolling_builds_ros2_control_from_source_and_the_other_distros_install_i
 
 def test_runtime_runner_retains_every_gate_and_explicit_rolling_exclusions():
     text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
-    for command in ('python3 -m pytest tests/', 'colcon build', 'colcon test ',
+    for command in ('python3 tests/run_unit_tests.py 2 ', 'colcon build', 'colcon test ',
                     'colcon test-result --verbose', 'python3 -m pytest test/',
                     'launch_validator.py', 'qos_checker.py', 'smoke_test_nodes.sh', 'qos_roundtrip.py'):
         assert command in text
@@ -157,6 +160,70 @@ def test_runtime_runner_retains_every_gate_and_explicit_rolling_exclusions():
     assert 'if [[ "$ROS_DISTRO" == humble ]]; then' in text
     assert "expected='HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES:INTERNAL='" in text
     assert 'Unexpected ros2_control API detection' in text
+
+
+# The test files of the directory argv[1] in two parts, with the pytest options from argv[2] on.
+PARTS_OF = """import sys
+from pathlib import Path
+from tests import run_unit_tests
+sys.exit(run_unit_tests.main(['2', *sys.argv[2:], '-p', 'no:cacheprovider'], Path(sys.argv[1])))
+"""
+
+
+def test_the_parts_of_the_unit_tests_hold_every_file_once():
+    files = sorted((ROOT / 'tests').rglob('test_*.py'))
+    parts = run_unit_tests.split(files, 2)
+    assert len(parts) == 2 and sorted(parts[0] + parts[1]) == files
+    collected = subprocess.run(
+        [sys.executable, '-m', 'pytest', 'tests/', '--collect-only', '-q', '-p', 'no:cacheprovider'],
+        cwd=ROOT, capture_output=True, text=True)
+    assert {line.split('::')[0] for line in collected.stdout.splitlines() if '::' in line} <= {
+        path.relative_to(ROOT).as_posix() for path in files}
+
+
+@pytest.mark.parametrize('second,status', [('assert True', 0), ('assert False', 1)])
+def test_a_failure_in_any_part_of_the_unit_tests_fails_the_run(tmp_path, second, status):
+    (tmp_path / 'test_a.py').write_text(f'def test_first():\n    assert True\n{"# larger" * 20}\n')
+    (tmp_path / 'test_b.py').write_text(f'def test_second():\n    {second}\n')
+    result = subprocess.run([sys.executable, '-c', PARTS_OF, str(tmp_path), '-v'],
+                            cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert result.returncode == status, result.stdout + result.stderr
+    assert 'test_first PASSED' in result.stdout
+    assert ('test_second PASSED' if status == 0 else 'test_second FAILED') in result.stdout
+    assert '=== part 1 of 2: 1 test files, exit 0 ===' in result.stdout
+
+
+def test_each_part_of_the_unit_tests_has_its_own_report_and_coverage_data(tmp_path):
+    for name in 'ab':
+        (tmp_path / f'test_{name}.py').write_text(
+            'import os\n\n\ndef test_name():\n    print("data in", os.environ["COVERAGE_FILE"])\n')
+    result = subprocess.run(
+        [sys.executable, '-c', PARTS_OF, str(tmp_path), f'--junitxml={tmp_path}/report-{{part}}.xml', '-s'],
+        cwd=ROOT, capture_output=True, text=True, timeout=60, env={**os.environ, 'COVERAGE_FILE': 'all'})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'data in all.1\n' in result.stdout and 'data in all.2\n' in result.stdout
+    assert {path.name for path in tmp_path.glob('*.xml')} == {'report-1.xml', 'report-2.xml'}
+
+
+def test_no_test_file_is_not_a_pass(tmp_path):
+    assert run_unit_tests.main(['2'], tmp_path) != 0
+
+
+def test_a_stopped_run_shows_what_the_parts_had_printed(tmp_path):
+    (tmp_path / 'test_a.py').write_text(
+        'import pathlib\nimport time\n\n\ndef test_slow():\n    print("reached", flush=True)\n'
+        '    pathlib.Path(__file__).with_name("running").touch()\n    time.sleep(60)\n')
+    process = subprocess.Popen([sys.executable, '-c', PARTS_OF, str(tmp_path), '-s'],
+                               cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 40  # how long pytest takes to start depends on the load
+        while not (tmp_path / 'running').exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        process.terminate()
+        stdout, _ = process.communicate(timeout=20)
+    finally:
+        process.kill()
+    assert process.returncode == 143 and 'reached' in stdout
 
 
 @pytest.mark.parametrize('outcome', ['success', 'failure', 'cancelled', 'skipped', 'missing'])
@@ -191,10 +258,13 @@ def test_unit_job_is_bounded_without_removing_coverage_or_diagnostics():
     assert job['timeout-minutes'] == 12
     commands = '\n'.join(step.get('run', '') for step in job['steps'])
     assert 'timeout --signal=TERM --kill-after=10s 8m' in commands
-    assert 'python -m pytest tests/' in commands
+    assert 'python tests/run_unit_tests.py 2 ' in commands
     assert 'faulthandler_timeout=60' in commands
-    assert '--cov-fail-under=90' in commands
-    assert '--junitxml=pytest-results.xml' in commands
+    assert '--cov=scripts' in commands and job['env']['COVERAGE_FILE']
+    combined = commands.index('python -m coverage combine\n')
+    assert combined < commands.index('python -m coverage xml\n')
+    assert combined < commands.index('python -m coverage report --show-missing --fail-under=90')
+    assert '--junitxml=pytest-results-{part}.xml' in commands
     assert 'set -o pipefail' in commands
     assert any(step.get('if') == 'always()' and 'pytest-output.log' in step.get('with', {}).get('path', '')
                for step in job['steps'])
@@ -392,3 +462,36 @@ def test_no_runner_grants_device_or_privileges():
     for path in (ROOT / 'tests/reference_gates').glob('*.sh'):
         for flag in ('--privileged', '--device', '--cap-add', 'sudo '):
             assert flag not in path.read_text(), (path.name, flag)
+
+
+# Reference gates per sub-commit: {gate file: {gate name: kind}} and the time budget
+# sum(limit + 25 s) of that file. Each sub-commit adds its own pair of constants; the
+# two tests below read every _REFERENCE_GATES_* / _TIMEOUT_BLOCKS_* constant.
+_REFERENCE_GATES_5A = {'5a-communication.sh': {'5a-tools': 'tool', '5a-build': 'tool', '5a-graph': 'node'}}
+_TIMEOUT_BLOCKS_5A = {'5a-communication.sh': 270}
+
+
+def _area_constants(prefix):
+    return {name: value for name, value in sorted(globals().items()) if name.startswith(prefix)}
+
+
+def test_reference_tier_b_gates_follow_rolling_rule():
+    """Each area's gate file declares exactly its gates, with the kind that decides
+    whether Rolling EXCLUDES them (node) or runs them (tool)."""
+    declared = {}
+    for path_name, name, kind, _ in _gate_declarations():
+        declared.setdefault(path_name, {})[name] = kind
+    constants = _area_constants('_REFERENCE_GATES_')
+    assert constants
+    for constant in constants.values():
+        for path_name, gates in constant.items():
+            assert declared.get(path_name) == gates, (path_name, declared.get(path_name))
+
+
+def test_reference_gate_area_budgets():
+    constants = _area_constants('_TIMEOUT_BLOCKS_')
+    assert constants
+    for constant in constants.values():
+        for path_name, budget in constant.items():
+            limits = [limit for name, _, _, limit in _gate_declarations() if name == path_name]
+            assert limits and sum(limit + 25 for limit in limits) <= budget, (path_name, limits, budget)

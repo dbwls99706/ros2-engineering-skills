@@ -277,8 +277,8 @@ control which callbacks may overlap (see section 3).
 
 ### StaticSingleThreadedExecutor (deprecated)
 
-> **Deprecated in Jazzy/Kilted, removed in Rolling.** Migrate to
-> `SingleThreadedExecutor` or `EventsExecutor`. The performance gap between
+> **Deprecated in Kilted (not in Humble or Jazzy); removed in Lyrical and
+> Rolling.** Migrate to `SingleThreadedExecutor` or `EventsExecutor`. The performance gap between
 > `SingleThreadedExecutor` and `StaticSingleThreadedExecutor` has been largely
 > eliminated in recent releases.
 
@@ -289,18 +289,25 @@ executor.add_node(node);
 executor.spin();
 ```
 
-Like `SingleThreadedExecutor` but pre-computes the callback schedule at startup.
-Lower overhead per spin iteration — use for nodes with a fixed set of subscriptions
-and timers (no dynamic creation/destruction at runtime).
+Like `SingleThreadedExecutor`, but it does not rebuild its entity list on every
+iteration (as `SingleThreadedExecutor` did before the Jazzy rewrite): it collects
+the entities when a node is added and collects them again only when the node
+reports that an entity was added or removed. Use it for nodes with a fixed set of
+subscriptions and timers, created during initialization.
 
 ### EventsExecutor (Jazzy+)
 
 Event-driven instead of polling-based. Lower CPU usage when idle, faster wake-up
 on incoming data. Preferred for systems with many nodes and intermittent traffic.
 
-`EventsExecutor` remains in the experimental namespace across all current distros
-(Jazzy, Kilted, Rolling): `rclcpp::experimental::executors::EventsExecutor`.
-There is no rclpy port of `EventsExecutor` — it is C++ only.
+`EventsExecutor` stays in the experimental namespace in every supported
+distribution that has it (Jazzy, Lyrical, Rolling; also Kilted, now end of life):
+`rclcpp::experimental::executors::EventsExecutor`. rclpy has a port too,
+`rclpy.experimental.EventsExecutor`, in Jazzy (rclpy 7.1.4+) and later.
+Separately, the non-experimental `rclcpp::executors::EventsCBGExecutor`
+(callback-group events executor, multi-threaded capable) ships with rclcpp
+28.1.20+ on Jazzy, 29.5.9+ on Kilted, 32.0.0+ on Lyrical, and in Rolling; it is
+not in Humble.
 
 **Benchmark note:** Per the iRobot 2023 paper, `EventsExecutor` achieves approximately
 90% reduction in wake-up latency compared to polling-based `SingleThreadedExecutor`
@@ -315,10 +322,19 @@ pattern (section 5) lets you use `SingleThreadedExecutor` on the RT path and
 `EventsExecutor` on the non-RT path.
 
 ```cpp
-// All distros (Jazzy / Kilted / Rolling) — experimental namespace
+// Jazzy+ (not Humble) — experimental namespace
 rclcpp::experimental::executors::EventsExecutor executor;
 executor.add_node(node);
 executor.spin();
+```
+
+```python
+# Jazzy (rclpy 7.1.4+) and later
+from rclpy.experimental import EventsExecutor
+
+executor = EventsExecutor()
+executor.add_node(node)
+executor.spin()
 ```
 
 ### Choosing an executor
@@ -368,87 +384,244 @@ handle your own synchronization.
 There are scenarios where `MutuallyExclusiveCallbackGroup` fundamentally cannot
 work and `ReentrantCallbackGroup` is the only correct choice:
 
-#### a) Action server with concurrent goals
+#### a) Action server whose goals execute inside executor callbacks
 
-`rclcpp_action::create_server` registers goal, cancel, and accepted/execute
-callbacks. When a goal is executing (publishing feedback in a loop), the executor
-must still be able to process new goal requests and cancel requests. If these
-callbacks are in a `MutuallyExclusiveCallbackGroup`, new goal and cancel requests
-are blocked until the current goal finishes -- defeating the purpose of actions.
+`rclcpp_action::create_server` registers goal, cancel, and accepted callbacks.
+If a goal's work runs inside an executor callback (for example a loop in the
+accepted callback), the executor must still process new goal and cancel requests
+meanwhile, so those callbacks need a `ReentrantCallbackGroup` and a
+`MultiThreadedExecutor` with enough threads. The better design keeps every
+action callback short and runs the work on threads the node owns; then any
+callback group works, because the executor is never blocked.
+
+The example below serves up to `kMaxGoals` goals at once with a fixed pool of
+worker threads: the callbacks only reserve a slot and enqueue, nothing is
+detached, and nothing is joined inside a callback. Each goal follows the
+terminal-state policy of the single-goal server in
+`references/communication.md` (section 4): the worker owns the terminal call,
+and an accepted cancel, then shutdown, then completion decide the outcome under
+one mutex shared with `handle_cancel`.
 
 ```cpp
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <my_robot_interfaces/action/move_to_position.hpp>
+
+using MyAction = my_robot_interfaces::action::MoveToPosition;  // any action type
+using GoalHandle = rclcpp_action::ServerGoalHandle<MyAction>;
+
 class MultiGoalActionServer : public rclcpp::Node
 {
 public:
+  static constexpr std::size_t kMaxGoals = 2;  // also the number of workers
+
   MultiGoalActionServer()
   : Node("multi_goal_server")
   {
-    // ReentrantCallbackGroup is required so the executor can accept
-    // new goals and cancellations while a goal is actively executing.
-    action_group_ = create_callback_group(
-      rclcpp::CallbackGroupType::Reentrant);
-
     action_server_ = rclcpp_action::create_server<MyAction>(
-      this,
-      "my_action",
-      std::bind(&MultiGoalActionServer::handle_goal, this, _1, _2),
-      std::bind(&MultiGoalActionServer::handle_cancel, this, _1),
-      std::bind(&MultiGoalActionServer::handle_accepted, this, _1),
-      rcl_action_server_get_default_options(),
-      action_group_);
+      this, "my_action",
+      [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const MyAction::Goal>) {
+        return handle_goal();
+      },
+      [this](const std::shared_ptr<GoalHandle> goal_handle) {
+        return handle_cancel(goal_handle);
+      },
+      [this](const std::shared_ptr<GoalHandle> goal_handle) {
+        handle_accepted(goal_handle);
+      });
+    for (std::size_t i = 0; i < kMaxGoals; ++i) {
+      workers_.emplace_back([this]() {worker_loop();});
+    }
+  }
+
+  // Queued and running goals are aborted, then the workers are joined.
+  ~MultiGoalActionServer() override
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    for (auto & worker : workers_) {
+      worker.join();
+    }
   }
 
 private:
-  rclcpp_action::GoalResponse handle_goal(
-    const rclcpp_action::GoalUUID &,
-    std::shared_ptr<const MyAction::Goal>)
+  enum class Outcome { Running, Succeeded, Canceled, Aborted };
+
+  struct Job
   {
+    std::shared_ptr<GoalHandle> handle;
+    float progress{0.0f};
+    bool cancel_requested{false};
+    bool decided{false};
+  };
+
+  rclcpp_action::GoalResponse handle_goal()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || in_flight_ >= kMaxGoals) {
+      return rclcpp_action::GoalResponse::REJECT;
+    }
+    ++in_flight_;  // released when the goal's outcome is decided
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
   }
 
-  rclcpp_action::CancelResponse handle_cancel(
-    const std::shared_ptr<rclcpp_action::ServerGoalHandle<MyAction>>)
+  rclcpp_action::CancelResponse handle_cancel(const std::shared_ptr<GoalHandle> & goal_handle)
   {
-    return rclcpp_action::CancelResponse::ACCEPT;
-  }
-
-  void handle_accepted(
-    const std::shared_ptr<rclcpp_action::ServerGoalHandle<MyAction>> goal_handle)
-  {
-    // Join any previously running execution thread before starting a new one.
-    // NEVER use .detach() — detached threads risk accessing destroyed resources
-    // after the node shuts down, causing segfaults or undefined behavior.
-    if (execution_thread_.joinable()) {
-      execution_thread_.join();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto & job : jobs_) {
+      if (job->handle == goal_handle && !job->decided) {
+        job->cancel_requested = true;
+        return rclcpp_action::CancelResponse::ACCEPT;
+      }
     }
-    execution_thread_ = std::thread([this, goal_handle]() { execute(goal_handle); });
+    return rclcpp_action::CancelResponse::REJECT;
   }
 
-  void execute(
-    const std::shared_ptr<rclcpp_action::ServerGoalHandle<MyAction>> goal_handle)
+  void handle_accepted(const std::shared_ptr<GoalHandle> & goal_handle)
   {
-    auto feedback = std::make_shared<MyAction::Feedback>();
-    for (int i = 0; i < 100 && rclcpp::ok(); ++i) {
-      if (goal_handle->is_canceling()) {
-        goal_handle->canceled(std::make_shared<MyAction::Result>());
+    auto job = std::make_shared<Job>();
+    job->handle = goal_handle;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!stopping_) {
+        jobs_.push_back(job);
+        queue_.push_back(job);
+        cv_.notify_one();
         return;
       }
-      feedback->progress = static_cast<float>(i) / 100.0f;
-      goal_handle->publish_feedback(feedback);
-      std::this_thread::sleep_for(100ms);
+      --in_flight_;
     }
-    goal_handle->succeed(std::make_shared<MyAction::Result>());
+    abort_if_active(goal_handle);
   }
 
-  ~MultiGoalActionServer() {
-    if (execution_thread_.joinable()) {
-      execution_thread_.join();
+  void worker_loop()
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      cv_.wait(lock, [this]() {return stopping_ || !queue_.empty();});
+      if (queue_.empty()) {
+        return;
+      }
+      auto job = queue_.front();
+      queue_.pop_front();
+      lock.unlock();
+      execute(*job);
+      lock.lock();
     }
   }
 
-  rclcpp::CallbackGroup::SharedPtr action_group_;
+  void execute(Job & job)
+  {
+    auto feedback = std::make_shared<MyAction::Feedback>();
+    try {
+      while (true) {
+        const Outcome outcome = decide(job);
+        if (outcome != Outcome::Running) {
+          report(job.handle, outcome);
+          return;
+        }
+        job.progress = advance(job);
+        feedback->progress = job.progress;
+        job.handle->publish_feedback(feedback);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Goal execution failed: %s", e.what());
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        mark_decided(job);
+      }
+      abort_if_active(job.handle);
+    }
+  }
+
+  Outcome decide(Job & job)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Outcome outcome = Outcome::Running;
+    if (job.cancel_requested && job.handle->is_canceling()) {
+      outcome = Outcome::Canceled;
+    } else if (stopping_ || !rclcpp::ok()) {
+      outcome = Outcome::Aborted;
+    } else if (job.cancel_requested) {
+      outcome = Outcome::Running;  // CANCELING follows once handle_cancel returns
+    } else if (job.progress >= 1.0f) {
+      outcome = Outcome::Succeeded;
+    }
+    if (outcome != Outcome::Running) {
+      mark_decided(job);
+    }
+    return outcome;
+  }
+
+  // Caller holds mutex_.
+  void mark_decided(Job & job)
+  {
+    if (job.decided) {
+      return;
+    }
+    job.decided = true;
+    --in_flight_;
+    for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
+      if (it->get() == &job) {
+        jobs_.erase(it);
+        break;
+      }
+    }
+  }
+
+  void report(const std::shared_ptr<GoalHandle> & goal_handle, Outcome outcome)
+  {
+    auto result = std::make_shared<MyAction::Result>();
+    result->success = (outcome == Outcome::Succeeded);
+    try {
+      if (outcome == Outcome::Succeeded) {
+        goal_handle->succeed(result);
+      } else if (outcome == Outcome::Canceled) {
+        goal_handle->canceled(result);
+      } else {
+        goal_handle->abort(result);
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Reporting the goal result failed: %s", e.what());
+      abort_if_active(goal_handle);
+    }
+  }
+
+  void abort_if_active(const std::shared_ptr<GoalHandle> & goal_handle)
+  {
+    try {
+      if (goal_handle->is_active()) {
+        goal_handle->abort(std::make_shared<MyAction::Result>());
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Abort failed: %s", e.what());
+    }
+  }
+
+  // One step of the work in the motion layer or a simulation; returns progress in [0, 1].
+  float advance(const Job & job);
+
   rclcpp_action::Server<MyAction>::SharedPtr action_server_;
-  std::thread execution_thread_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<Job>> queue_;  // accepted, waiting for a worker
+  std::vector<std::shared_ptr<Job>> jobs_;  // queued or running, not yet decided
+  std::size_t in_flight_{0};
+  bool stopping_{false};
+  std::vector<std::thread> workers_;
 };
 ```
 
@@ -571,16 +744,17 @@ the caller share the same group, the response callback runs after the
 calling callback returns.
 
 ```cpp
-// WRONG — deadlocks in ANY of these conditions:
-//   1. SingleThreadedExecutor (only one thread — cannot deliver response while blocked)
-//   2. MultiThreadedExecutor when client and caller share a MutuallyExclusive group
-//      (group lock prevents response delivery)
-// Even with MultiThreadedExecutor + separate groups, spin_until_future_complete
-// creates a nested spin that can cause subtle reentrancy bugs. Avoid entirely.
+// WRONG — never spin the node again from one of its own callbacks.
+// rclcpp: spin_until_future_complete(shared_from_this(), future) adds the node to
+//   a temporary executor and throws std::runtime_error ("Node '...' has already
+//   been added to an executor"), because the node belongs to the executor that is
+//   running this callback.
+// Blocking on future.get()/wait() here instead deadlocks on a SingleThreadedExecutor,
+// or when client and caller share a MutuallyExclusive group.
 void timer_callback() {
   auto future = client_->async_send_request(request);
   auto result = rclcpp::spin_until_future_complete(shared_from_this(), future);
-  // This blocks the executor, which cannot deliver the response → deadlock
+  // never returns a result: the call above throws
 }
 
 // CORRECT — use a separate callback group + async handling
@@ -891,6 +1065,7 @@ entirely and use `rclcpp::WaitSet`.
 
 ```cpp
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/string.hpp>
 
 int main(int argc, char ** argv)
 {
@@ -902,7 +1077,10 @@ int main(int argc, char ** argv)
   auto sub = node->create_subscription<std_msgs::msg::String>(
     "topic", 10, [](std_msgs::msg::String::UniquePtr) {});
 
-  auto timer = node->create_wall_timer(std::chrono::seconds(1), nullptr);
+  // A timer needs a callable (nullptr does not compile); the loop below runs
+  // it through execute_callback().
+  auto timer = node->create_wall_timer(
+    std::chrono::seconds(1), [&node]() {RCLCPP_INFO(node->get_logger(), "tick");});
 
   // 1. Create a WaitSet that can hold 1 subscription and 1 timer.
   // Note: Only SubscriptionEntry and WaitableEntry are type aliases on WaitSet.
@@ -923,8 +1101,13 @@ int main(int argc, char ** argv)
     if (wait_result.kind() == rclcpp::WaitResultKind::Ready) {
       // 3. Check what woke us up and handle it manually
       if (wait_result.get_wait_set().get_rcl_wait_set().timers[0]) {
-        // Timer fired
-        timer->execute_callback();
+        // Timer fired: call() updates the timer and says whether to run it.
+        // Jazzy, Kilted, Lyrical, Rolling (call() returns the callback data):
+        if (auto data = timer->call()) {
+          timer->execute_callback(data);
+        }
+        // Humble (call() returns bool, execute_callback() takes no argument):
+        //   if (timer->call()) { timer->execute_callback(); }
       }
 
       if (wait_result.get_wait_set().get_rcl_wait_set().subscriptions[0]) {
@@ -963,8 +1146,9 @@ dropout. The stamp's own age belongs on the node's ROS clock, never against
 
 > **Note:** The `rclcpp::Executor` protected API varies across distros and is not
 > fully stable. The following shows the architectural pattern — adapt method names
-> to your target distro. For production, consider the `EventsExecutor` (Kilted+)
-> as a higher-performance alternative.
+> to your target distro. For production, consider the experimental `EventsExecutor`
+> (Jazzy+) or, where available, `rclcpp::executors::EventsCBGExecutor` (rclcpp
+> 28.1.20+ on Jazzy, 29.5.9+ on Kilted, 32.0.0+ on Lyrical, and Rolling).
 
 ```cpp
 #include <rclcpp/rclcpp.hpp>
@@ -1065,9 +1249,12 @@ int main(int argc, char ** argv)
 }
 ```
 
-This is rarely needed but powerful for real-time systems where certain callbacks
-must preempt others. For most applications, splitting callback groups across
-separate executors (see below) is simpler and achieves a similar effect.
+This only changes the order in which ready callbacks start: a single-threaded
+executor never interrupts a callback that is already running, so a high-priority
+callback still waits for the current one to finish. To keep a critical callback
+from waiting behind slow work, put its callback group in a separate executor on
+its own OS thread (see below) and give that thread a higher OS priority
+(`references/realtime.md`).
 
 ### Two-executor pattern with `add_callback_group`
 
@@ -1191,7 +1378,9 @@ container = ComposableNodeContainer(
     name='my_container',
     namespace='',
     package='rclcpp_components',
-    executable='component_container_mt',  # _mt = MultiThreadedExecutor
+    # Humble–Lyrical. Rolling has only `component_container`: use
+    # executable='component_container', arguments=['--executor-type', 'multi-threaded']
+    executable='component_container_mt',  # MultiThreadedExecutor
     composable_node_descriptions=[
         ComposableNode(
             package='my_robot_driver',
@@ -1220,11 +1409,14 @@ ros2 component load /ComponentManager my_robot_driver my_robot_driver::DriverCom
 
 ### Container types
 
-| Container | Threads | Use case |
-|---|---|---|
-| `component_container` | Single | Simple, all callbacks serial |
-| `component_container_mt` | Multi | Independent components need parallelism |
-| `component_container_isolated` | Multi + isolation | Each component gets its own executor |
+| Container | Distributions | Threads | Use case |
+|---|---|---|---|
+| `component_container` | Humble, Jazzy, Kilted, Lyrical, Rolling | Single (Lyrical/Rolling: `--executor-type`, `--isolated`) | Simple, all callbacks serial |
+| `component_container_mt` | Humble, Jazzy, Kilted, Lyrical (deprecated wrapper) | Multi | Independent components need parallelism |
+| `component_container_isolated` | Humble, Jazzy, Kilted, Lyrical (deprecated wrapper) | Multi + isolation | Each component gets its own executor |
+
+`references/lifecycle-components.md` (section 6) lists the per-release executables
+in full, including `component_container_events_cbg` and `component_container_event`.
 
 ## 7. Patterns by use case
 

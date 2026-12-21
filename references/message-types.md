@@ -504,15 +504,22 @@ geometry_msgs/TransformStamped[] transforms
 - **Static transforms are latched:** Late-subscribing nodes immediately receive
   all previously published static transforms thanks to TRANSIENT_LOCAL durability.
 - **Dynamic transforms need continuous publishing.** If a broadcaster stops,
-  the transform becomes stale and `lookupTransform` will eventually fail
-  with extrapolation errors.
+  its last samples stay in the buffer: a latest (time 0) lookup of that edge
+  alone keeps succeeding with an old `header.stamp`, while a lookup through a
+  chain that also contains a live edge fails with an extrapolation error after
+  about the cache time (10 s by default). Check the stamp's age instead of
+  waiting for a failure (`references/runtime-provenance.md` §7).
 
 ### Transform conventions
 
 - **Each parent→child pair must have exactly ONE publisher.** Two nodes
-  publishing the same transform creates flickering and "multiple authority" warnings.
-- **Timestamps must be monotonically increasing.** Publishing a transform with
-  an older timestamp than the last one causes "TF_OLD_DATA" warnings.
+  publishing the same transform interleave their samples in one history, so
+  lookups flicker between them. ROS 2 tf2 prints no warning for this; find the
+  publishers with `ros2 topic info /tf -v`.
+- **Keep timestamps increasing per edge.** tf2 drops a sample older than the
+  edge's newest stamp minus the cache time (10 s by default) with a
+  `TF_OLD_DATA` warning; an older sample inside that window is inserted into
+  the history in time order without any warning.
 - **`tf2::TimePointZero`** (C++) or **`rclpy.time.Time()`** (Python) means
   "get the latest available transform" — use this for most lookups.
 

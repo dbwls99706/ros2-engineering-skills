@@ -33,6 +33,11 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    from tests.doc_fences import fences
+except ImportError:  # run as a script: python3 tests/check_dds_examples.py
+    from doc_fences import fences
+
 ROOT = Path(__file__).resolve().parent.parent
 ENFORCED = ('humble', 'jazzy', 'kilted', 'lyrical')
 PROBE = (
@@ -52,18 +57,17 @@ GENERATION = re.compile(r'(Fast DDS \d\.x|CycloneDDS\s+\d+\.\d+)')
 def examples(references=None):
     """[(source, kind, text)] for every CycloneDDS or Fast DDS configuration in the references."""
     found = []
-    for path in sorted(Path(references or ROOT / 'references').glob('*.md')):
-        text = path.read_text(encoding='utf-8')
-        for match in re.finditer(r'```(\w*)\n(.*?)```', text, re.S):
-            language, body = match.group(1), match.group(2)
-            source = '%s:%d' % (path.name, text[:match.start()].count('\n') + 1)
-            if language in ('xml', '') and '<CycloneDDS' in body:
-                found.append((source, 'cyclonedds', body))
-            elif (language in ('xml', '') and re.search(r'<profiles|<dds[ >]', body)
-                  and not NOT_PROFILES.search(body)):
-                found.append((source, 'fastdds', body))
-            for inline in INLINE.finditer(body):
-                found.append((source, 'cyclonedds', inline.group(1)))
+    for fence in fences(references=references or ROOT / 'references'):
+        language, body = fence.lang, fence.code
+        # The source names the opening fence line, one above the first body line.
+        source = '%s:%d' % (fence.path.name, fence.line - 1)
+        if language in ('xml', '') and '<CycloneDDS' in body:
+            found.append((source, 'cyclonedds', body))
+        elif (language in ('xml', '') and re.search(r'<profiles|<dds[ >]', body)
+              and not NOT_PROFILES.search(body)):
+            found.append((source, 'fastdds', body))
+        for inline in INLINE.finditer(body):
+            found.append((source, 'cyclonedds', inline.group(1)))
     return found
 
 

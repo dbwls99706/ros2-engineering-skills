@@ -587,7 +587,7 @@ map
 | "Could not find a connection between X and Y" | Missing link in the TF chain | Run `ros2 run tf2_tools view_frames`, check for broken chain |
 | TF tree has two separate trees | No transform connecting subtrees | Ensure localization publishes `map → odom` and odometry publishes `odom → base_link` |
 | Frames appear at wrong position in RViz | Wrong URDF origin or joint axis | Check `<origin>` xyz/rpy values; test with `joint_state_publisher_gui` |
-| "Multiple authority errors" for same transform | Two nodes publishing the same transform | Only one node should own each parent → child transform |
+| One edge flickers between two poses (ROS 2 tf2 prints no warning for this) | Two nodes publishing the same transform | Find the publishers with `ros2 topic info /tf -v`; only one node should own each parent → child transform |
 | Camera data appears rotated | Optical frame convention not followed | Add optical frame child with `rpy="-π/2 0 -π/2"` rotation |
 | Transform delay causes stale data | High-latency TF publisher | Increase TF buffer duration, check publisher rate |
 | `frame_prefix` not applied | Using wrong RSP version or missing parameter | Verify `frame_prefix` parameter is set in robot_state_publisher |

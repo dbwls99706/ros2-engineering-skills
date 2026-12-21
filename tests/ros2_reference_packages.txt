@@ -2,3 +2,6 @@
 # "{distro}" is replaced by ROS_DISTRO. Packages without an apt candidate for a
 # distro are recorded as unreleased; their gates may then report SKIPPED, which
 # is never counted as a pass. Each commit that adds a gate adds what it needs.
+# 5a
+ros-{distro}-rmw-zenoh-cpp
+ros-{distro}-ros2trace

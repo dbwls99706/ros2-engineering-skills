@@ -39,7 +39,8 @@ and decide whether to retire the job; do not edit the tests to keep it green.
 
 ## Gates retained
 
-The runtime suite executes the repository Python tests, generates all four
+The runtime suite executes the repository Python tests (`tests/run_unit_tests.py`
+runs them in two processes at once, each test file in one of them), generates all four
 package types, compiles them with testing enabled, runs CTest and checks its
 results, runs the generated Python tests, validates both launch directories,
 and checks all seven QoS presets. Stable distributions additionally run live

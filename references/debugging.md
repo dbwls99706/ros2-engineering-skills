@@ -85,9 +85,9 @@ Node name: nav2_controller
 Node namespace: /
 Topic type: geometry_msgs/msg/Twist
 Endpoint type: PUBLISHER
-GID: 01.0f.d0.1a.00.00.00.01.00.00.00.00|00.00.12.03
+GID: 01.0f.d0.1a.6c.3e.5a.8b.00.00.00.00.00.00.12.03
 QoS profile:
-  Reliability: RELIABLE
+  Reliability: BEST_EFFORT
   History (Depth): KEEP_LAST (1)
   Durability: VOLATILE
   Lifespan: Infinite
@@ -101,9 +101,9 @@ Node name: diff_drive_controller
 Node namespace: /
 Topic type: geometry_msgs/msg/Twist
 Endpoint type: SUBSCRIPTION
-GID: 01.0f.d0.1a.00.00.00.02.00.00.00.00|00.00.15.04
+GID: 01.0f.d0.1a.6c.3e.5a.8b.00.00.00.00.00.00.15.04
 QoS profile:
-  Reliability: BEST_EFFORT         ← mismatch! subscriber won't receive messages
+  Reliability: RELIABLE            ← mismatch! subscriber won't receive messages
   History (Depth): KEEP_LAST (10)
   Durability: VOLATILE
   Lifespan: Infinite
@@ -112,7 +112,7 @@ QoS profile:
   Liveliness lease duration: Infinite
 ```
 
-Use this output to diagnose QoS mismatches — if publisher is `BEST_EFFORT` and subscriber is `RELIABLE`, no messages will be delivered. Compare the `Reliability` and `Durability` fields between publisher and subscriber.
+Use this output to diagnose QoS mismatches — if publisher is `BEST_EFFORT` and subscriber is `RELIABLE`, no messages will be delivered. The reverse (`RELIABLE` publisher, `BEST_EFFORT` subscriber) is compatible. Compare the `Reliability` and `Durability` fields between publisher and subscriber. The GID is printed as dot-separated bytes: 16 bytes on Jazzy and later, 24 bytes on Humble.
 
 **`ros2 topic hz /joint_states` (rate check):**
 

@@ -8,7 +8,7 @@
 4. Actions
 5. Custom interfaces
 6. Type adapters (REP-2007)
-7. Content-filtered topics (Jazzy+)
+7. Content-filtered topics (rclcpp: Humble+; rclpy: Jazzy+)
 8. Service introspection (Jazzy+)
 9. QoS deep dive
 10. DDS configuration
@@ -125,79 +125,260 @@ that every wait deadlocks or that adding threads alone fixes it.
 
 ### Server (C++)
 
+The example below is a complete node. Its policy, which you can change, is:
+
+- **One goal at a time.** `handle_goal` rejects a new goal while one is pending
+  or running, and after `stop()`. Queueing or preempting are alternatives you
+  must choose and implement explicitly.
+- **The worker thread owns every terminal call** (`succeed`, `canceled`,
+  `abort`). The only exception is `handle_accepted`, which aborts a goal that
+  arrives after `stop()`.
+- **While the outcome is undecided, each cycle checks in order:** an accepted
+  cancel (the goal is CANCELING), then `stop()` or shutdown, then whether the
+  target was reached. A decided outcome is never changed.
+- **Cancel and completion decide under one mutex.** rclcpp moves the goal to
+  CANCELING only after `handle_cancel` returns, and rcl also allows
+  CANCELING → SUCCEEDED, so ordering the `if` checks alone does not settle a
+  race. Here `handle_cancel` rejects a cancel that arrives after the worker
+  decided, and once a cancel is accepted the worker never reports success.
+
 ```cpp
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <my_robot_interfaces/action/move_to_position.hpp>
 
 using MoveToPosition = my_robot_interfaces::action::MoveToPosition;
 using GoalHandle = rclcpp_action::ServerGoalHandle<MoveToPosition>;
 
-auto server = rclcpp_action::create_server<MoveToPosition>(
-  this, "move_to_position",
-  // Goal callback — accept or reject
-  [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const MoveToPosition::Goal> goal)
+class MoveToPositionServer : public rclcpp::Node
+{
+public:
+  MoveToPositionServer()
+  : Node("move_to_position_server")
   {
-    if (goal->target_position.z < 0) {
+    server_ = rclcpp_action::create_server<MoveToPosition>(
+      this, "move_to_position",
+      [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const MoveToPosition::Goal> goal) {
+        return handle_goal(*goal);
+      },
+      [this](const std::shared_ptr<GoalHandle> goal_handle) {
+        return handle_cancel(goal_handle);
+      },
+      [this](const std::shared_ptr<GoalHandle> goal_handle) {
+        handle_accepted(goal_handle);
+      });
+    start();
+  }
+
+  // Plain Node: start in the constructor, stop in the destructor.
+  // LifecycleNode: call start() in on_activate() and stop() in on_deactivate().
+  ~MoveToPositionServer() override
+  {
+    stop();
+  }
+
+  void start()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (worker_.joinable()) {
+      return;
+    }
+    stopping_ = false;
+    worker_ = std::thread([this]() {worker_loop();});
+  }
+
+  // Aborts the pending or running goal and joins the worker. Never call it
+  // from the worker thread.
+  void stop()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+private:
+  enum class Outcome { Running, Succeeded, Canceled, Aborted };
+
+  struct Job
+  {
+    std::shared_ptr<GoalHandle> handle;
+    bool cancel_requested{false};  // handle_cancel returned ACCEPT
+    bool decided{false};           // terminal outcome chosen; never changes
+  };
+
+  rclcpp_action::GoalResponse handle_goal(const MoveToPosition::Goal & goal)
+  {
+    if (goal.target_position.z < 0) {
       return rclcpp_action::GoalResponse::REJECT;
     }
-    return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-  },
-  // Cancel callback
-  [this](const std::shared_ptr<GoalHandle>)
-  {
-    return rclcpp_action::CancelResponse::ACCEPT;
-  },
-  // Accepted callback — called when goal is accepted.
-  // Store the execution thread as a member to ensure clean shutdown.
-  // NEVER use .detach() — it risks accessing destroyed resources after
-  // the node shuts down.
-  [this](const std::shared_ptr<GoalHandle> goal_handle)
-  {
-    // Join any previously running execution thread before starting a new one
-    if (execution_thread_.joinable()) {
-      execution_thread_.join();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || busy_) {
+      return rclcpp_action::GoalResponse::REJECT;
     }
-    execution_thread_ = std::thread{[this, goal_handle]() {
-      auto feedback = std::make_shared<MoveToPosition::Feedback>();
-      auto result = std::make_shared<MoveToPosition::Result>();
+    busy_ = true;  // released when this goal's outcome is decided
+    return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+  }
 
-      try {
-        while (rclcpp::ok() && !at_target()) {
-          if (goal_handle->is_canceling()) {
-            result->success = false;
-            goal_handle->canceled(result);
-            return;
-          }
-          feedback->progress = compute_progress();
-          goal_handle->publish_feedback(feedback);
-          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  rclcpp_action::CancelResponse handle_cancel(const std::shared_ptr<GoalHandle> & goal_handle)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto & job : {active_, pending_}) {
+      if (job && job->handle == goal_handle && !job->decided) {
+        job->cancel_requested = true;
+        return rclcpp_action::CancelResponse::ACCEPT;
+      }
+    }
+    return rclcpp_action::CancelResponse::REJECT;  // unknown or already decided
+  }
+
+  // Runs on the executor thread: hand the goal to the worker and return.
+  void handle_accepted(const std::shared_ptr<GoalHandle> & goal_handle)
+  {
+    auto job = std::make_shared<Job>();
+    job->handle = goal_handle;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!stopping_) {
+        pending_ = job;
+        cv_.notify_one();
+        return;
+      }
+      job->decided = true;  // stop() ran between handle_goal and here
+      busy_ = false;
+    }
+    abort_if_active(goal_handle);
+  }
+
+  void worker_loop()
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      cv_.wait(lock, [this]() {return stopping_ || pending_ != nullptr;});
+      if (!pending_) {
+        return;  // stopping and nothing left to finish
+      }
+      active_ = std::move(pending_);
+      auto job = active_;
+      lock.unlock();
+      execute(*job);  // a goal taken after stop() is aborted on its first cycle
+      lock.lock();
+      active_.reset();
+    }
+  }
+
+  void execute(Job & job)
+  {
+    auto feedback = std::make_shared<MoveToPosition::Feedback>();
+    try {
+      while (true) {
+        const Outcome outcome = decide(job);
+        if (outcome != Outcome::Running) {
+          report(job.handle, outcome);
+          return;
         }
-        result->success = true;
+        feedback->progress = compute_progress();
+        job.handle->publish_feedback(feedback);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Goal execution failed: %s", e.what());
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!job.decided) {
+          job.decided = true;
+          busy_ = false;
+        }
+      }
+      abort_if_active(job.handle);
+    }
+  }
+
+  // The only place the outcome is chosen. Holding mutex_ orders it against
+  // handle_cancel; at_target() is read before taking the lock.
+  Outcome decide(Job & job)
+  {
+    const bool reached = at_target();
+    std::lock_guard<std::mutex> lock(mutex_);
+    Outcome outcome = Outcome::Running;
+    if (job.cancel_requested && job.handle->is_canceling()) {
+      outcome = Outcome::Canceled;
+    } else if (stopping_ || !rclcpp::ok()) {
+      outcome = Outcome::Aborted;
+    } else if (job.cancel_requested) {
+      outcome = Outcome::Running;  // CANCELING follows once handle_cancel returns
+    } else if (reached) {
+      outcome = Outcome::Succeeded;
+    }
+    if (outcome != Outcome::Running) {
+      job.decided = true;
+      busy_ = false;  // released before the terminal call, so a follow-up goal is accepted
+    }
+    return outcome;
+  }
+
+  void report(const std::shared_ptr<GoalHandle> & goal_handle, Outcome outcome)
+  {
+    auto result = std::make_shared<MoveToPosition::Result>();
+    result->success = (outcome == Outcome::Succeeded);
+    try {
+      if (outcome == Outcome::Succeeded) {
         goal_handle->succeed(result);
-      } catch (const std::exception & e) {
-        RCLCPP_ERROR(get_logger(), "Action execution failed: %s", e.what());
-        result->success = false;
+      } else if (outcome == Outcome::Canceled) {
+        goal_handle->canceled(result);
+      } else {
         goal_handle->abort(result);
       }
-    }};
-  });
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Reporting the goal result failed: %s", e.what());
+      abort_if_active(goal_handle);  // no-op if the goal is already terminal
+    }
+  }
 
-// Class member and destructor pattern:
-// std::thread execution_thread_;
-//
-// ~MyActionServer() {
-//   if (execution_thread_.joinable()) {
-//     execution_thread_.join();
-//   }
-// }
-//
-// For lifecycle nodes, join in on_deactivate():
-// CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override {
-//   if (execution_thread_.joinable()) {
-//     execution_thread_.join();
-//   }
-//   return CallbackReturn::SUCCESS;
-// }
+  void abort_if_active(const std::shared_ptr<GoalHandle> & goal_handle)
+  {
+    try {
+      if (goal_handle->is_active()) {
+        goal_handle->abort(std::make_shared<MoveToPosition::Result>());
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Abort failed: %s", e.what());
+    }
+  }
+
+  // Provided by the motion layer (a mock or simulation in tests).
+  bool at_target();
+  double compute_progress();
+
+  rclcpp_action::Server<MoveToPosition>::SharedPtr server_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::shared_ptr<Job> pending_;  // accepted, not yet taken by the worker
+  std::shared_ptr<Job> active_;   // being executed by the worker
+  bool busy_{false};
+  bool stopping_{true};
+  std::thread worker_;
+};
 ```
+
+`stop()` reports every unfinished goal itself instead of leaving it to
+`ServerGoalHandle`'s destructor, whose behaviour differs by release: Humble,
+Jazzy and Kilted cancel such a goal and do not catch the exception if that
+fails; Lyrical and Rolling abort it when it is executing or canceling and
+otherwise cancel it, catching errors. `abort()` and `canceled()` only report a
+result to the client. They do not stop actuators: stopping motion belongs to a
+separate stop path in the motion layer (see `references/safety-estop.md`), and
+the example is meant to be exercised against a mock or simulation.
 
 ### Client (C++)
 
@@ -464,11 +645,14 @@ against the installed version.
   transport. Then attach a CPU-only subscriber and confirm it still receives
   correct data.
 
-## 7. Content-filtered topics (Jazzy+)
+## 7. Content-filtered topics (rclcpp: Humble+; rclpy: Jazzy+)
 
 Content-filtered topics allow subscribers to receive only messages matching a
-filter expression, evaluated at the DDS layer before delivery. This reduces CPU
-overhead and network bandwidth for subscribers that only need a subset of messages.
+filter expression. The filter is applied by the RMW implementation, so support
+depends on the RMW, not on the client library: where it is not supported, the
+subscription is still created and **every message is delivered**. Check
+`is_cft_enabled()` after creating the subscription, and keep the condition in the
+callback when the filter is an optimization rather than a guarantee.
 
 ### Basic API
 
@@ -482,7 +666,10 @@ options.content_filter_options.expression_parameters = {"80.0"};
 auto sub = create_subscription<sensor_msgs::msg::Temperature>(
   "diagnostics/temperature", rclcpp::SensorDataQoS(),
   [this](const sensor_msgs::msg::Temperature::SharedPtr msg) {
-    // Only called when temperature > 80.0 — filtering happens at DDS layer
+    // The RMW may ignore the filter (see the table below): re-check the condition.
+    if (msg->temperature <= 80.0) {
+      return;
+    }
     RCLCPP_WARN(get_logger(), "High engine temperature: %.1f", msg->temperature);
   },
   options);
@@ -490,7 +677,7 @@ auto sub = create_subscription<sensor_msgs::msg::Temperature>(
 
 **Limitation:** Content filters support dot-notation for nested fields (e.g.,
 `header.frame_id`) but cannot filter on array elements (e.g., `status[0].level`
-inside `DiagnosticArray`). Support for nested fields may vary by DDS vendor.
+inside `DiagnosticArray`). Support for nested fields may vary by RMW implementation.
 
 ### Practical example: filtering by string field
 
@@ -503,11 +690,37 @@ options.content_filter_options.expression_parameters = {"'base_link'"};
 auto sub = create_subscription<sensor_msgs::msg::Imu>(
   "/imu", rclcpp::SensorDataQoS(),
   [this](const sensor_msgs::msg::Imu::SharedPtr msg) {
+    if (msg->header.frame_id != "base_link") {
+      return;  // the RMW did not apply the filter
+    }
     RCLCPP_INFO(get_logger(), "Received filtered IMU from %s",
                 msg->header.frame_id.c_str());
   },
   options);
 ```
+
+### rclpy (Jazzy+)
+
+```python
+from rclpy.subscription_content_filter_options import ContentFilterOptions
+from sensor_msgs.msg import Temperature
+
+
+def on_temperature(msg):
+    if msg.temperature <= 80.0:
+        return  # the RMW did not apply the filter
+    node.get_logger().warning(f'High engine temperature: {msg.temperature:.1f}')
+
+
+sub = node.create_subscription(
+    Temperature, 'diagnostics/temperature', on_temperature, 10,
+    content_filter_options=ContentFilterOptions(
+        filter_expression='temperature > %0', expression_parameters=['80.0']))
+if not sub.is_cft_enabled:
+    node.get_logger().warning('Content filter not applied by this RMW')
+```
+
+Humble's rclpy has no `content_filter_options` parameter.
 
 ### Checking content filter support at runtime
 
@@ -515,19 +728,22 @@ auto sub = create_subscription<sensor_msgs::msg::Imu>(
 auto sub = create_subscription<MyMsg>("topic", 10, callback, options);
 if (!sub->is_cft_enabled()) {
   RCLCPP_WARN(get_logger(),
-    "Content filter not supported by this DDS vendor — "
+    "Content filter not supported by this RMW implementation — "
     "falling back to application-level filtering");
 }
 ```
 
-**DDS vendor support:**
+**RMW implementation support** (read from each release's source):
 
-| Vendor | Content filter support |
-|---|---|
-| FastDDS | Full support |
-| CycloneDDS | Limited support (basic expressions only) |
-| Connext DDS | Full support |
-| Zenoh (rmw_zenoh) | Not currently supported |
+| RMW implementation | Content filter | Source checked |
+|---|---|---|
+| `rmw_fastrtps_cpp` | Supported | Humble, Jazzy, Kilted, Lyrical, Rolling |
+| `rmw_fastrtps_dynamic_cpp` | Not supported | Humble, Jazzy, Kilted, Lyrical (not released for Rolling) |
+| `rmw_connextdds` | Supported | Humble, Jazzy, Kilted, Lyrical, Rolling |
+| `rmw_cyclonedds_cpp` | Not supported | Humble, Jazzy, Kilted, Lyrical, Rolling |
+| `rmw_zenoh_cpp` | Not supported | Humble, Jazzy, Kilted, Lyrical, Rolling |
+
+"Not supported" means `is_cft_enabled()` returns false and every message arrives.
 
 ## 8. Service introspection (Jazzy+)
 
@@ -537,17 +753,23 @@ compliance auditing, and building service-level observability tools.
 
 ### Command-line usage
 
+Introspection is off until the node turns it on. The parameter below belongs to
+the `demo_nodes_cpp` demo node, which declares it and calls
+`configure_introspection()` when it changes; it is not a library parameter, so
+your own node needs its own switch (see "Switching at runtime" below).
+
 ```bash
-# Enable service introspection on a running node
-ros2 param set /my_node service_configure_introspection "contents"
+# Jazzy+ (ros2 service echo is not available on Humble)
+ros2 run demo_nodes_cpp introspection_service
+ros2 param set /introspection_service service_configure_introspection contents
 
-# Echo service request/response pairs in real time
-ros2 service echo /my_service
+# Echo the request/response events published on /add_two_ints/_service_event
+ros2 service echo /add_two_ints
 
-# Available modes:
-#   "disabled"  — no introspection (default)
-#   "metadata"  — publish only metadata (timestamps, client/server IDs)
-#   "contents"  — publish full request/response contents
+# Values of the demo parameter:
+#   disabled  — no introspection (the demo's default)
+#   metadata  — publish only metadata (timestamps, client/server IDs)
+#   contents  — publish full request/response contents
 ```
 
 ### Programmatic configuration
@@ -560,21 +782,43 @@ class IntrospectableServer : public rclcpp::Node
 public:
   IntrospectableServer() : Node("introspectable_server")
   {
-    auto srv = create_service<example_interfaces::srv::AddTwoInts>(
+    // Keep the service in a member: its callback group holds only a weak
+    // pointer, so a local `auto srv` would be destroyed when the constructor
+    // returns.
+    srv_ = create_service<example_interfaces::srv::AddTwoInts>(
       "add_two_ints",
-      [this](const std::shared_ptr<example_interfaces::srv::AddTwoInts::Request> req,
-             std::shared_ptr<example_interfaces::srv::AddTwoInts::Response> res) {
+      [](const std::shared_ptr<example_interfaces::srv::AddTwoInts::Request> req,
+         std::shared_ptr<example_interfaces::srv::AddTwoInts::Response> res) {
         res->sum = req->a + req->b;
       });
 
-    // Enable service introspection programmatically
-    srv->configure_introspection(
-      get_clock(),
-      rclcpp::SystemDefaultsQoS(),
-      RCL_SERVICE_INTROSPECTION_CONTENTS);  // or RCL_SERVICE_INTROSPECTION_METADATA
+    // Jazzy+: RCL_SERVICE_INTROSPECTION_OFF, _METADATA or _CONTENTS
+    srv_->configure_introspection(
+      get_clock(), rclcpp::SystemDefaultsQoS(), RCL_SERVICE_INTROSPECTION_CONTENTS);
   }
+
+private:
+  rclcpp::Service<example_interfaces::srv::AddTwoInts>::SharedPtr srv_;
 };
 ```
+
+rclpy (Jazzy+) has the same call on the service object:
+
+```python
+from rclpy.qos import qos_profile_system_default
+from rclpy.service_introspection import ServiceIntrospectionState
+
+srv.configure_introspection(
+    node.get_clock(), qos_profile_system_default, ServiceIntrospectionState.CONTENTS)
+```
+
+### Switching at runtime
+
+To switch introspection from the command line, do what the demo node does:
+declare a string parameter and call `configure_introspection()` from a
+post-set parameters callback (`add_post_set_parameters_callback`), mapping
+`disabled`, `metadata` and `contents` to `RCL_SERVICE_INTROSPECTION_OFF`,
+`RCL_SERVICE_INTROSPECTION_METADATA` and `RCL_SERVICE_INTROSPECTION_CONTENTS`.
 
 ### Use cases
 
@@ -772,10 +1016,11 @@ guessing; confirm the running graph with `ros2 topic info -v`.
 
 ## 10. DDS configuration
 
-**Default RMW:** every current release — Humble, Jazzy, Kilted, Lyrical, and
-Rolling — defaults to `rmw_fastrtps_cpp` (Fast DDS). Galactic was the only
-distro that defaulted to CycloneDDS. Select a different vendor with
-`RMW_IMPLEMENTATION=<rmw_pkg>` on **every** node in the graph.
+**Default RMW:** the supported releases — Humble, Jazzy, Lyrical, and Rolling —
+default to `rmw_fastrtps_cpp` (Fast DDS), as did Kilted (end of life since
+November 2026). Galactic was the only distro that defaulted to CycloneDDS.
+Select a different vendor with `RMW_IMPLEMENTATION=<rmw_pkg>` on **every**
+node in the graph.
 
 ### CycloneDDS tuning
 
@@ -840,38 +1085,79 @@ export ROS_DOMAIN_ID=42  # Isolate from other ROS 2 systems on the network
 
 ### Zenoh as an alternative middleware
 
-Zenoh (`rmw_zenoh_cpp`) is an emerging ROS 2 middleware option — experimental in Jazzy,
-Tier 1 in Kilted (May 2025) with production-ready binaries. It was the first non-DDS
-middleware to reach Tier 1 status in ROS 2. It offers lower wire overhead and better
+Zenoh (`rmw_zenoh_cpp`) is a non-DDS ROS 2 middleware. Binary packages exist for
+Humble, Jazzy, Kilted, Lyrical, and Rolling. It is Tier 1 from Kilted (May 2025;
+Kilted is now end of life) and in Lyrical; Humble and Jazzy ship it as a binary
+release outside the REP 2000 tier table. It offers lower wire overhead and better
 performance in challenging network conditions compared to DDS.
+`rmw_zenoh_cpp` on Humble does not interoperate with newer distributions: nodes
+discover each other, but messages are silently dropped because Iron and later
+include type hashes in the key expressions.
 
 ```bash
-# Install (available as binary in Jazzy+)
-sudo apt install ros-jazzy-rmw-zenoh-cpp
+# Install for the distribution you have sourced
+sudo apt install ros-${ROS_DISTRO}-rmw-zenoh-cpp
 
 # Use Zenoh instead of a DDS-based RMW
 export RMW_IMPLEMENTATION=rmw_zenoh_cpp
 ```
 
-**Router modes:**
+**Router and session modes:**
 
-- **Standalone router:** Required for multi-machine setups. Start before launching nodes:
+- **Router (default setup, also on a single machine):** with the default session
+  config, multicast scouting is disabled and each node connects to the router on
+  `tcp/localhost:7447` to learn about other nodes. Start one router per host
+  before launching nodes:
 
   ```bash
   ros2 run rmw_zenoh_cpp rmw_zenohd
   ```
 
-- **Peer-to-peer:** For small deployments (e.g., single robot), nodes can discover
-  each other directly without a router using multicast scouting.
-- **Client mode:** For constrained devices (e.g., microcontrollers, edge devices),
-  connect to a router without participating in mesh routing:
+  By default all discovery and traffic stay on that host. To bridge hosts, make
+  one host's router connect to the other host's router (copy
+  `DEFAULT_RMW_ZENOH_ROUTER_CONFIG.json5` from
+  `$(ros2 pkg prefix rmw_zenoh_cpp)/share/rmw_zenoh_cpp/config/`, add the remote
+  router to `connect/endpoints`, and point `ZENOH_ROUTER_CONFIG_URI` at the copy),
+  or use client mode below.
 
   ```bash
-  export ZENOH_SESSION_CONFIG_URI=file://$(pwd)/zenoh_client_config.json5
+  export ZENOH_ROUTER_CONFIG_URI="$HOME/zenoh_router_config.json5"
+  ros2 run rmw_zenoh_cpp rmw_zenohd
   ```
 
-**Shared memory:** Zenoh supports shared memory transport via the Zenoh SHM plugin,
-enabling zero-copy communication for nodes on the same host without iceoryx.
+- **Without a router (multicast scouting):** enable scouting in every session
+  and skip the router check, otherwise each node waits for a router first:
+
+  ```bash
+  export ZENOH_ROUTER_CHECK_ATTEMPTS=-1
+  export ZENOH_CONFIG_OVERRIDE='scouting/multicast/enabled=true'
+  ```
+
+  This finds nodes on the same host only; across hosts the sessions must also
+  listen on a non-localhost endpoint (`listen/endpoints=["tcp/0.0.0.0:0"]`).
+- **Client mode:** a node that connects directly to a router on another host
+  (for example RViz on a laptop talking to the robot's router). Copy
+  `DEFAULT_RMW_ZENOH_SESSION_CONFIG.json5`, set `mode: "client"` and
+  `connect: { endpoints: ["tcp/<robot-ip>:7447"] }`, and point
+  `ZENOH_SESSION_CONFIG_URI` at it. The variable takes a plain filesystem path
+  (rmw_zenoh passes it to `zenoh::Config::from_file`), not a `file://` URI; quote
+  it so a path with spaces stays one word:
+
+  ```bash
+  export ZENOH_SESSION_CONFIG_URI="$PWD/zenoh_client_config.json5"
+  # or, without a file:
+  export ZENOH_CONFIG_OVERRIDE='mode="client";connect/endpoints=["tcp/192.168.1.1:7447"]'
+  ```
+
+**Shared memory:** Zenoh shared memory is enabled through Zenoh configuration
+keys, not a plugin: set `transport/shared_memory/enabled` to `true` in every
+session and in the router (for example with
+`ZENOH_CONFIG_OVERRIDE='transport/shared_memory/enabled=true'`). It works for
+nodes on the same host without iceoryx.
+
+`ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`, and `ROS_LOCALHOST_ONLY`
+do not apply to `rmw_zenoh_cpp`; scope Zenoh traffic through the router and
+session configuration.
 
 ### DDS vendor comparison
 
@@ -879,8 +1165,8 @@ enabling zero-copy communication for nodes on the same host without iceoryx.
 |---|---|---|---|---|
 | License | Eclipse Public 2.0 | Apache 2.0 | Commercial | Eclipse Public 2.0 |
 | Default RMW | Galactic only | **Default** (Foxy, Humble, and every release since) | Never default | Never default |
-| ROS support tier | Tier 1 | Tier 1 | Tier 2 | Tier 1 (Kilted+) |
-| Shared memory | iceoryx/PSMX (version-specific, see below) | Built-in DataSharing | Built-in | SHM plugin |
+| ROS support tier (REP 2000; Lyrical: its supported-platforms page) | Tier 1 | Tier 1 | Tier 1 (Ubuntu, Windows, macOS; not arm64) | Tier 1 in Kilted (end of life) and Lyrical; not in the Humble or Jazzy tier table |
+| Shared memory | iceoryx/PSMX (version-specific, see below) | Built-in DataSharing | Built-in | Zenoh SHM (config keys) |
 | Latency | No universal ranking — measure (see below) | — | — | — |
 | Discovery | SPDP/SEDP (multicast) | SPDP/SEDP (multicast) | SPDP/SEDP + Discovery Server | Zenoh router/scouting |
 | Configuration | XML file | XML profile | XML + QoS file | JSON5 config |
@@ -1019,11 +1305,12 @@ file, and confirm the result with `ros2 topic info -v <topic>`.
 ### Localhost-only communication (for development)
 
 ```bash
-# Jazzy+ (preferred):
+# Jazzy+ (DDS-based RMWs; not read by rmw_zenoh_cpp):
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 
-# Humble (or Jazzy backward-compatible):
-export ROS_LOCALHOST_ONLY=1  # Deprecated in Jazzy+, still functional
+# Humble only. Jazzy: deprecated, still honored (and it overrides the
+# discovery range). Kilted, Lyrical, Rolling: removed, has no effect.
+export ROS_LOCALHOST_ONLY=1
 
 # Or in CycloneDDS (all distros):
 # <General><AllowMulticast>false</AllowMulticast></General>
@@ -1085,7 +1372,7 @@ For high-bandwidth data (images, point clouds):
 | Messages arrive out of order | BEST_EFFORT over lossy network | Use RELIABLE for ordering guarantees, or handle reordering in logic |
 | High CPU from subscriber | Callback slower than publish rate | Increase subscriber queue depth, add `KEEP_LAST` with small depth |
 | QoS deadline missed events not firing | Deadline policy not supported by DDS vendor for this topic type | Use CycloneDDS or FastDDS; verify with `ros2 topic info -v` |
-| Content filter has no effect | DDS vendor does not support content filtering | Check vendor docs; CycloneDDS has limited support, FastDDS has full support |
+| Content filter has no effect | The RMW implementation does not support content filtering (`rmw_cyclonedds_cpp`, `rmw_fastrtps_dynamic_cpp`, `rmw_zenoh_cpp`); `is_cft_enabled()` is false | Keep the condition in the callback, or use an RMW that supports it (`rmw_fastrtps_cpp`, `rmw_connextdds`) |
 | Shared memory transport not working | iceoryx RouDi daemon not running or CYCLONEDDS_URI not set | Start `iox-roudi` first, export CYCLONEDDS_URI, ensure same user/permissions |
 
 ---

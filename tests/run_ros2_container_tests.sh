@@ -23,7 +23,7 @@ echo '=== Offline XML schema controls ==='
 python3 tests/check_offline_xml.py
 
 echo '=== Repository unit tests ==='
-python3 -m pytest tests/ -ra --tb=short --durations=15 -o faulthandler_timeout=45
+python3 tests/run_unit_tests.py 2 -ra --tb=short --durations=15 -o faulthandler_timeout=45
 
 if [[ "$ROS_DISTRO" != rolling ]]; then
     # Rolling is excluded like the other gates that create a node: its middleware libraries do not load here.

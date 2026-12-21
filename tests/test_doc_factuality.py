@@ -262,7 +262,7 @@ class TestDistroMatrix:
     def test_kilted_eol_cell_records_the_end_of_life(self):
         # Kilted is past its end of life: the cell says it ended, and the
         # note names the final sync and the notice instead of a planned date.
-        cell = self._distro_table()['EOL']['Kilted (non-LTS)']
+        cell = self._distro_table()['EOL']['Kilted (non-LTS, EOL)']
         assert cell == 'Ended Nov 30, 2026 (end of life)'
         note = _read(PRINCIPLES_MD).split('**Kilted end of life:**', 1)[1].split('\n\n', 1)[0]
         flat = ' '.join(note.split())
@@ -305,12 +305,12 @@ class TestDistroMatrix:
 
     def test_ros2_control_versions_per_distro(self):
         row = self._distro_table()['ros2_control interface']
-        assert row['Kilted (non-LTS)'] == '5.x'
+        assert row['Kilted (non-LTS, EOL)'] == '5.x'
         assert '6.x' in row['Lyrical (LTS)']
 
     def test_events_executor_cells(self):
         row = self._distro_table()['EventsExecutor']
-        assert 'Experimental' in row['Kilted (non-LTS)']
+        assert 'Experimental' in row['Kilted (non-LTS, EOL)']
         assert 'EventsCBGExecutor' in row['Lyrical (LTS)']
 
     def test_hardware_interface_agrees_on_kilted_5x(self):
@@ -857,12 +857,21 @@ class TestTfAuthorityLimitation:
             'the /tf endpoint listing must not be presented as per-edge '
             'broadcaster attribution')
 
-    def test_repeated_data_is_a_clue_not_proof(self):
-        section = self._tf_section()
-        assert 'TF_REPEATED_DATA' in section
-        assert 'clue, not proof' in _flat(section), (
-            'TF_REPEATED_DATA has other causes (identical-stamp resends, bag '
-            'replay) and must not be presented as proof of duplicates')
+    def test_tf_duplicate_semantics_match_ros2_tf2(self):
+        # Replaces the old 'clue, not proof' pin, which required the ROS 1
+        # TF_REPEATED_DATA warning to be presented as a ROS 2 signal. Every TF_*
+        # token a reference names must be one ROS 2 tf2 prints, unless the same
+        # sentence says it is ROS 1; the duplicate-sample behaviour must match the
+        # cache model in TestTfCacheModel5a.
+        bad = [(name, token) for name, token, sentence in _tf_token_sentences()
+               if token not in ROS2_TF_TOKENS and 'ROS 1' not in sentence]
+        assert not bad, bad
+        claims = _tf_duplicate_claims(self._tf_section())
+        assert claims == _tf_cache_model_duplicates(), claims
+
+    def test_principles_row18_has_no_ros1_warning(self):
+        row = _skill_row('Checking that a TF chain connects')
+        assert not (set(re.findall(r'\bTF_[A-Z_]+\b', row)) - ROS2_TF_TOKENS)
 
     def test_freshness_is_checked_separately(self):
         assert 'tf2_monitor' in self._tf_section()
@@ -1690,3 +1699,403 @@ class TestNitrosSupersededByRosidlBuffer:
         # GPU-only consumer may reject them, provided the limit is documented.
         assert re.search(r'explicitly gpu-only may reject cpu-backed frames.{0,40}'
                          r'must document that limitation', section)
+
+
+# ---------------------------------------------------------------------------
+# 5a: communication, executor, build and migration references.
+# Shared helpers first; the classes follow.
+
+# Every TF_* token ROS 2 tf2 prints (tf2/src/buffer_core.cpp at 0.25.24, 0.36.23
+# and 0.47.0). TF_REPEATED_DATA exists only in ROS 1 (ros/geometry2 noetic-devel
+# tf2/src/cache.cpp).
+ROS2_TF_TOKENS = frozenset({'TF_SELF_TRANSFORM', 'TF_NO_CHILD_FRAME_ID', 'TF_NO_FRAME_ID',
+                            'TF_NAN_INPUT', 'TF_DENORMALIZED_QUATERNION', 'TF_OLD_DATA'})
+_SENTENCE = re.compile(r'(?<=[.!?])\s+(?=[A-Z`*(])')
+
+
+def _tf_token_sentences():
+    found = []
+    for name in sorted(os.listdir(os.path.join(ROOT, 'references'))):
+        if not name.endswith('.md'):
+            continue
+        for paragraph in re.split(r'\n\s*\n', _read(os.path.join(ROOT, 'references', name))):
+            for sentence in _SENTENCE.split(' '.join(paragraph.split())):
+                for cell in sentence.split(' | '):
+                    for token in set(re.findall(r'\bTF_[A-Z_]+\b', cell)):
+                        found.append((name, token, cell))
+    return found
+
+
+class _TimeCache:
+    """tf2 TimeCache insert/prune/lookup as in tf2/src/cache.cpp.
+
+    0.36.23 insertData (L248-288): reject a sample older than the newest stamp
+    minus the cache time (TF_OLD_DATA in buffer_core.cpp), insert before the
+    stored samples with the same stamp (newest first), skip a sample equal to a
+    stored one (the check exists from 0.25.6; 0.25.0 has none), then prune
+    relative to the newest stamp. getData at time 0 returns storage_.front().
+    """
+
+    def __init__(self, cache_time=10.0, duplicate_check=True):
+        self.cache_time, self.duplicate_check, self.items = cache_time, duplicate_check, []
+
+    def insert(self, stamp, value):
+        if self.items and stamp < self.items[0][0] - self.cache_time:
+            return 'TF_OLD_DATA'
+        index = 0
+        while index < len(self.items) and self.items[index][0] > stamp:
+            index += 1
+        if self.duplicate_check and (stamp, value) in self.items:
+            return None
+        self.items.insert(index, (stamp, value))
+        newest = self.items[0][0]
+        self.items = [item for item in self.items if item[0] >= newest - self.cache_time]
+        return None
+
+    def latest(self):
+        return self.items[0]
+
+    def covers(self, stamp):
+        return self.items[-1][0] <= stamp <= self.items[0][0]
+
+
+def _tf_cache_model_duplicates():
+    cache = _TimeCache()
+    warnings = {cache.insert(1.0, 'A'), cache.insert(1.0, 'B'), cache.insert(1.0, 'B')} - {None}
+    old = _TimeCache(duplicate_check=False)
+    for value in 'ABB':
+        old.insert(1.0, value)
+    since = '0.25.6' if len(cache.items) == 2 and len(old.items) == 3 else None
+    return {
+        'same_stamp_different_value': 'stored' if len(cache.items) == 2 else 'dropped',
+        'latest_returns': 'last_arrival' if cache.latest()[1] == 'B' else 'first_arrival',
+        'identical_dropped_since': since,
+        'duplicate_warning': 'warns' if warnings else 'none',
+    }
+
+
+def _tf_cache_model_freshness():
+    # Both edges publish from t=0; one stops after t=5, the other keeps going.
+    stopped, live = _TimeCache(), _TimeCache()
+    for tick in range(6):
+        stopped.insert(float(tick), 'stopped')
+        live.insert(float(tick), 'live')
+    single_ok = all(stopped.latest()[0] == 5.0 for _wall in range(100))  # no insert, no prune
+    results = {}
+    for tick in range(6, 30):
+        live.insert(float(tick), 'live')
+        common = min(stopped.latest()[0], live.latest()[0])  # getLatestCommonTime
+        results[tick] = live.covers(common)
+    first_failure = min(tick for tick, ok in results.items() if not ok)
+    return {
+        'stopped_edge_alone': 'resolves' if single_ok else 'fails',
+        'chain_with_live_edge': ('fails_after_cache_time'
+                                 if first_failure - 5 == pytest.approx(10, abs=1) else 'other'),
+    }
+
+
+def _tf_old_data_model():
+    cache = _TimeCache()
+    cache.insert(20.0, 'x')
+    inside, outside = cache.insert(15.0, 'y'), cache.insert(5.0, 'z')
+    return 'window' if inside is None and outside == 'TF_OLD_DATA' else 'any_older'
+
+
+def _bullet(section, title):
+    flat = ' '.join(section.split())
+    match = re.search(r'\*\*%s\.?\*\*(.*?)(?= - \*\*|$)' % re.escape(title), flat)
+    return match.group(1) if match else ''
+
+
+def _tf_duplicate_claims(section):
+    claims = {'same_stamp_different_value': None, 'latest_returns': None,
+              'identical_dropped_since': None, 'duplicate_warning': None}
+    for sentence in _SENTENCE.split(_bullet(section, 'Duplicate edges')):
+        if claims['same_stamp_different_value'] is None and re.search(
+                r'identical timestamp|timestamp is already|redundant timestamp|same stamp', sentence):
+            claims['same_stamp_different_value'] = (
+                'stored' if 'is stored' in sentence else
+                'dropped' if re.search(r'ignor|dropped', sentence) else None)
+        if 'time 0' in sentence and 'arrived last' in sentence:
+            claims['latest_returns'] = 'last_arrival'
+        match = re.search(r'identical in every field is dropped.*?tf2 (\d+\.\d+\.\d+)', sentence)
+        if match:
+            claims['identical_dropped_since'] = match.group(1)
+        if 'TF_REPEATED_DATA' in sentence:
+            claims['duplicate_warning'] = 'none' if 'ROS 1' in sentence else 'warns'
+    return claims
+
+
+def _tf_freshness_claims(text):
+    claims = {}
+    for sentence in _SENTENCE.split(' '.join(text.split())):
+        for part in re.split(r'[:;] ', sentence):
+            if re.search(r'single stopped edge|edge alone|stopped updating|broadcaster stops', part):
+                if re.search(r'until[^.]*fail|eventually fail|stale within', part):
+                    outcome = 'fails'
+                elif re.search(r'keeps (resolving|succeeding)|still resolves|indefinitely', part):
+                    outcome = 'resolves'
+                else:
+                    outcome = 'fails' if 'fail' in part else None
+                if outcome:
+                    claims.setdefault('stopped_edge_alone', outcome)
+            if re.search(r'chain', part) and re.search(r'\blive\b', part):
+                claims.setdefault('chain_with_live_edge',
+                                  'fails_after_cache_time'
+                                  if 'extrapolation' in part and 'cache time' in part else 'other')
+    return claims
+
+
+class TestTfCacheModel5a:
+    """D06/D07/D06-S1: TF claims are compared with a model of tf2's cache."""
+
+    def test_duplicate_claims_match_the_cache_model(self):
+        claims = _tf_duplicate_claims(_md_section(RUNTIME_PROVENANCE_MD, 'TF provenance'))
+        assert claims == _tf_cache_model_duplicates()
+
+    def test_freshness_claims_match_the_cache_model(self):
+        model = _tf_cache_model_freshness()
+        provenance = _tf_freshness_claims(
+            _bullet(_md_section(RUNTIME_PROVENANCE_MD, 'TF provenance'), 'Freshness'))
+        assert provenance == model
+        for path in (MESSAGE_TYPES_MD, PROVENANCE_MD):
+            for paragraph in re.split(r'\n\s*\n', _read(path)):
+                claims = _tf_freshness_claims(paragraph)
+                assert all(model[key] == value for key, value in claims.items()), (path, claims)
+
+    def test_old_data_claims_name_the_cache_window(self):
+        assert _tf_old_data_model() == 'window'
+        for name, token, sentence in _tf_token_sentences():
+            if token == 'TF_OLD_DATA':
+                assert 'cache time' in sentence, (name, sentence)
+
+    def test_failure_rows_do_not_describe_freshness_as_cache_expiry(self):
+        rows = [line for line in _lines(PROVENANCE_MD) if line.startswith('| Pose looks right')]
+        assert len(rows) == 1
+        claims = _tf_freshness_claims(rows[0].replace('|', '.'))
+        assert claims.get('stopped_edge_alone', 'resolves') == 'resolves'
+        assert 'cache window' not in rows[0]
+
+
+def _distros_in(text):
+    names = {name for name in ('humble', 'jazzy', 'kilted', 'lyrical', 'rolling')
+             if re.search(r'\b%s\b' % name, text, re.I)}
+    if re.search(r'\bJazzy\+', text):
+        names |= {'jazzy', 'kilted', 'lyrical', 'rolling'}
+    return names
+
+
+_FILES_5A = ('communication.md', 'nodes-executors.md', 'engineering-principles.md', 'deployment.md',
+             'lifecycle-components.md', 'migration-ros1.md', 'multi-robot.md', 'debugging.md',
+             'runtime-provenance.md', 'realtime.md', 'workspace-build.md', 'launch-system.md',
+             'message-types.md')
+_CURRENT_LIST = re.compile(r'\b(?:every|all|the)\s+(?:current|supported)\s+(?:releases?|distros?|distributions?)',
+                           re.I)
+_EOL_MARK = re.compile(r'end of life|\bEOL\b', re.I)
+
+
+def _current_list_claims(text):
+    """(sentence, distros named, kilted qualified as EOL) for every 'current/supported' list."""
+    found = []
+    for paragraph in re.split(r'\n\s*\n', text):
+        for sentence in _SENTENCE.split(' '.join(paragraph.split())):
+            if _CURRENT_LIST.search(sentence) and len(_distros_in(sentence)) >= 2:
+                found.append((sentence, _distros_in(sentence), bool(_EOL_MARK.search(sentence))))
+    return found
+
+
+class TestDistroStatusTables:
+    """ADJ-K2, ADJ-K3: a 'current' or 'supported' list matches rosdistro's status
+    (tests/distro_status.py, index-v4 8bb5ae4): it names Lyrical, and names
+    Kilted only as end of life."""
+
+    def test_current_lists_match_the_distribution_status(self):
+        from tests.distro_status import END_OF_LIFE
+        checked = 0
+        for name in _FILES_5A:
+            for sentence, names, eol_marked in _current_list_claims(
+                    _read(os.path.join(ROOT, 'references', name))):
+                checked += 1
+                assert 'lyrical' in names, (name, sentence)
+                assert not (names & END_OF_LIFE) or eol_marked, (name, sentence)
+        assert checked >= 2
+
+    def test_kilted_is_never_current_latest_or_recommended(self):
+        for name in _FILES_5A:
+            for paragraph in re.split(r'\n\s*\n', _read(os.path.join(ROOT, 'references', name))):
+                for sentence in _SENTENCE.split(' '.join(paragraph.split())):
+                    for part in re.split(r'[;:] |, (?=and )', sentence):
+                        if 'Kilted' in part and re.search(r'\b(current|latest|recommended)\b', part, re.I):
+                            assert _EOL_MARK.search(part) or re.search(r'\bnot\b', part), (name, part)
+
+    def test_rule_flags_the_old_lists(self):
+        assert _current_list_claims('Fast DDS is the default in every current release — Humble, Jazzy, '
+                                    'Kilted, Lyrical, and Rolling.')[0][2] is False
+        assert 'lyrical' not in _current_list_claims(
+            'It stays experimental across all current distros (Jazzy, Kilted, Rolling).')[0][1]
+
+
+# rclcpp executors.hpp includes the EventsCBGExecutor header from 28.1.20 (Jazzy),
+# 29.5.9 (Kilted) and 32.0.0 (Lyrical; 31.0.3 has none), and in Rolling 33.2.2;
+# never in Humble 16.0.23.
+EVENTS_CBG_FIRST = {'jazzy': '28.1.20', 'kilted': '29.5.9', 'lyrical': '32.0.0'}
+# REP 2000 (rep-2000-kilted): rmw_zenoh_cpp is Tier 1 in the Kilted table and absent from
+# the Humble and Jazzy tables; Lyrical supported-platforms.rst lists it as Tier 1; Rolling
+# has no tier table.
+ZENOH_TIER = {'humble': None, 'jazzy': None, 'kilted': 'Tier 1', 'lyrical': 'Tier 1', 'rolling': None}
+# ament_cmake_target_dependencies: DEPRECATION message in 2.7.6 (Kilted); the extras
+# file no longer includes the function in 2.8.10 (Lyrical) and 2.9.4 (Rolling).
+AMENT_TARGET_DEPS = {'humble': 'works', 'jazzy': 'works', 'kilted': 'deprecated', 'lyrical': 'removed',
+                     'rolling': 'removed'}
+
+
+class TestDistroTableFacts5a:
+    """ADJ-9 and A5-4/A5-5/R13/R31 cells of the engineering-principles.md table."""
+
+    _table = TestDistroMatrix._distro_table
+
+    def _row(self, feature):
+        """{distro: cell} for one row, keyed by the distro name that starts each header."""
+        row = {column.split()[0].lower(): cell for column, cell in self._table()[feature].items()}
+        assert set(row) == set(ZENOH_TIER), sorted(row)
+        return row
+
+    def test_events_cbg_cells(self):
+        for distro, cell in self._row('EventsExecutor').items():
+            present = 'EventsCBGExecutor' in cell
+            assert present == (distro != 'humble'), (distro, cell)
+            versions = re.findall(r'(\d+\.\d+\.\d+)\+', cell.partition('EventsCBGExecutor')[2])
+            if distro in EVENTS_CBG_FIRST:
+                assert versions == [EVENTS_CBG_FIRST[distro]], (distro, cell)
+
+    def test_zenoh_cells(self):
+        for distro, cell in self._row('Zenoh support').items():
+            tier = re.search(r'Tier \d', cell)
+            assert (tier.group(0) if tier else None) == ZENOH_TIER[distro], (distro, cell)
+
+    def test_cmake_cells(self):
+        for distro, cell in self._row('CMake recommendation').items():
+            status = re.search(r'ament_target_deps (works|deprecated|removed)', cell)
+            assert status and status.group(1) == AMENT_TARGET_DEPS[distro], (distro, cell)
+            assert cell.startswith('target_link_libs'), (distro, cell)
+
+    def test_kilted_eol_date_matches_the_release_list(self):
+        # ros2_documentation rolling source/Releases.rst gives "November 30, 2026"
+        # (registered as ros2-release-list).
+        import json
+        note = ' '.join(_read(PRINCIPLES_MD).split('**Kilted end of life:**', 1)[1].split('\n\n', 1)[0].split())
+        quoted = re.search(r'release list (?:gives|prints)[^.]*?((?:January|February|March|April|May|June|July|'
+                           r'August|September|October|November|December) \d+, \d{4})', note).group(1)
+        sources = {entry['id']: entry for entry in json.loads(
+            _read(os.path.join(ROOT, 'docs', 'sources.json')))['sources']}
+        claim = ' '.join(sources['ros2-release-list']['claims'])
+        assert '"%s"' % quoted in claim and quoted == 'November 30, 2026'
+
+    def test_reference_sources_of_this_review_pin_a_revision(self):
+        # A review certifies the revision it read; a branch keeps moving after the
+        # review date. A GitHub source for a reference that was (re)viewed with the EOL
+        # row names a release tag or a commit (rosdistro release tags for packages).
+        import json
+        from datetime import date
+        checked = date.fromisoformat(
+            re.search(r'<!-- EOL_ROW_CHECKED: (\d{4}-\d{2}-\d{2}) ', _read(PRINCIPLES_MD)).group(1))
+        sources = json.loads(_read(os.path.join(ROOT, 'docs', 'sources.json')))['sources']
+        pinned, moving = [], []
+        for entry in sources:
+            ref = _github_revision(entry['url'])
+            if (ref is None or date.fromisoformat(entry['reviewed_on']) < checked
+                    or not any(path.startswith('references/') for path in entry['covers'])):
+                continue
+            (pinned if ref[1] else moving).append((entry['id'], ref[0]))
+        assert pinned, 'no reference source of this review was found'
+        assert moving == [], moving
+
+    @pytest.mark.parametrize('url, expected', [
+        ('https://github.com/ros/rosdistro/blob/humble/2026-11-23/humble/distribution.yaml',
+         ('humble/2026-11-23', True)),
+        ('https://github.com/ros2/rclcpp/blob/28.1.24/rclcpp/include/rclcpp/timer.hpp', ('28.1.24', True)),
+        ('https://github.com/ros/rosdistro/blob/' + '0' * 40 + '/index-v4.yaml', ('0' * 40, True)),
+        ('https://github.com/ros2/rclcpp/blob/rolling/rclcpp/CMakeLists.txt', ('rolling', False)),
+        ('https://github.com/ros/rosdistro/blob/humble/humble/distribution.yaml', ('humble', False)),
+        ('https://github.com/ros-perception/vision_opencv/blob/ros2/cv_bridge/package.xml', ('ros2', False)),
+        ('https://github.com/eProsima/Fast-DDS/blob/v2.14.8/include/fastdds/dds/core/policy/QosPolicies.hpp',
+         ('v2.14.8', True)),
+        ('https://docs.ros.org/en/jazzy/index.html', None),
+    ])
+    def test_github_revision_tells_a_release_tag_from_a_branch(self, url, expected):
+        # rosdistro release tags are named <distro>/<date>; a bare distro name is a branch.
+        assert _github_revision(url) == expected
+
+    def test_process_exited_returncode_cites_the_event_class(self):
+        # launch-system.md gates on event.returncode. on_process_exit.py only types the
+        # callback; ProcessExited defines returncode in launch/events/process/process_exited.py.
+        import json
+        sources = json.loads(_read(os.path.join(ROOT, 'docs', 'sources.json')))['sources']
+        claims = [(entry['url'], claim) for entry in sources for claim in entry.get('claims', [])
+                  if 'ProcessExited' in claim and 'returncode' in claim]
+        assert claims, 'no source shows where ProcessExited defines returncode'
+        for url, claim in claims:
+            assert url.endswith('/launch/events/process/process_exited.py'), (url, claim)
+
+
+def _github_revision(url):
+    """(revision, pinned) of a github.com blob/tree URL, or None for another URL.
+
+    A revision is pinned when it is a commit, a dotted version tag (`1.2.3`, `v2.6.13`)
+    or a rosdistro release tag `<distro>/<YYYY-MM-DD>`; any other first path part,
+    such as the `ros2` branch many ROS packages use, is a branch.
+    """
+    match = re.match(r'https://github\.com/[^/]+/[^/]+/(?:blob|tree)/([a-z]+/\d{4}-\d{2}-\d{2}(?=/)|[^/]+)/', url)
+    if match is None:
+        return None
+    revision = match.group(1)
+    pinned = re.fullmatch(r'[0-9a-f]{40}|v?\d+(?:\.\d+)+|[a-z]+/\d{4}-\d{2}-\d{2}', revision)
+    return revision, bool(pinned)
+
+
+def _status_sets(text, subject):
+    """{'deprecated': {...}, 'removed': {...}} from sentences about `subject`."""
+    found = {'deprecated': set(), 'removed': set()}
+    distro = r'(?:Humble|Jazzy|Kilted|Lyrical|Rolling)'
+    names = r'(%s(?:(?:,|\s+and|\s+or)\s+%s)*)' % (distro, distro)
+    for paragraph in re.split(r'\n\s*\n', text):
+        flat = ' '.join(re.sub(r'^\s*>\s?', '', paragraph, flags=re.M).split())
+        if subject not in flat:
+            continue
+        for status in found:
+            for match in re.finditer(r'%s in %s' % (status, names), flat, re.I):
+                found[status] |= {n.lower() for n in re.findall(r'[A-Z]\w+', match.group(1))}
+    return found
+
+
+class TestStaticExecutorStatus5a:
+    """A5-5/DEC6: StaticSingleThreadedExecutor is [[deprecated]] in rclcpp 29.5.12
+    (Kilted) only and absent from 32.0.7/33.2.2; it re-collects entities when a
+    node reports an added or removed entity (executor_entities_collector.cpp)."""
+
+    def test_status_sets_match_rclcpp(self):
+        for path in (PRINCIPLES_MD, EXECUTORS_MD):
+            sets = _status_sets(_read(path), 'StaticSingleThreadedExecutor')
+            assert sets == {'deprecated': {'kilted'}, 'removed': {'lyrical', 'rolling'}}, (path, sets)
+
+    def test_no_claim_that_new_entities_are_never_collected(self):
+        for path in (PRINCIPLES_MD, EXECUTORS_MD):
+            for line in _lines(path):
+                if 'StaticSingleThreadedExecutor' in line:
+                    assert not re.search(r'never (picked up|collected)|pre-computes', line), (path, line)
+
+
+class TestLaunchMigrationLinks5a:
+    """DC-sources-14: the rolling migration page is gone (404); the references link
+    the Lyrical page that docs/sources.json registers."""
+
+    def test_launch_migration_links_are_not_rolling(self):
+        import json
+        sources = {entry['id']: entry for entry in json.loads(
+            _read(os.path.join(ROOT, 'docs', 'sources.json')))['sources']}
+        lyrical = sources['ros2-launch-migration-lyrical']['url']
+        for path in (LAUNCH_MD, MIGRATION_MD):
+            links = re.findall(r'\]\((\S*Migrating-Launch-Files\S*)\)', _read(path))
+            assert links, path
+            assert not [link for link in links if '/rolling/' in link], (path, links)
+            assert lyrical in links, (path, links)

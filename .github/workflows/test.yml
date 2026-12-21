@@ -78,6 +78,8 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    env:
+      COVERAGE_FILE: /tmp/unit-tests.coverage
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -90,13 +92,18 @@ jobs:
         # local run without dev dependencies still collects; CI must have it.
         run: python -c "import hypothesis, setuptools"
       - name: Run tests with coverage
+        # Every test file, in two pytest processes at once: one after another they need the whole limit.
         run: |
           set -o pipefail
           timeout --signal=TERM --kill-after=10s 8m \
-            python -m pytest tests/ -ra --tb=short --durations=15 \
-              -o faulthandler_timeout=60 --junitxml=pytest-results.xml \
-              --cov=scripts --cov-report=term-missing --cov-report=xml \
-              --cov-fail-under=90 2>&1 | tee pytest-output.log
+            python tests/run_unit_tests.py 2 -ra --tb=short --durations=15 \
+              -o faulthandler_timeout=60 '--junitxml=pytest-results-{part}.xml' \
+              --cov=scripts --cov-report= 2>&1 | tee pytest-output.log
+      - name: Enforce total coverage
+        run: |
+          python -m coverage combine
+          python -m coverage xml
+          python -m coverage report --show-missing --fail-under=90
       - name: Enforce individual validator coverage
         run: |
           for module in skill_validate_hook skill_stop_hook skill_workspace_hook workspace_checks claude_hook source_encoding validate_skill install_skill verify_eval_capture benchmark_capture measure_context; do
@@ -120,7 +127,7 @@ jobs:
           name: unit-evidence-${{ matrix.python-version }}
           path: |
             pytest-output.log
-            pytest-results.xml
+            pytest-results-*.xml
             test-environment.txt
             coverage.xml
           if-no-files-found: error

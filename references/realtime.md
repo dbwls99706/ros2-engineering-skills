@@ -552,7 +552,9 @@ hardware_interface::return_type MyHardware::read(
 ### ros2_tracing for latency analysis
 
 ```bash
-# Enable tracing (requires ros2_tracing package)
+# Enable tracing (sudo apt install ros-${ROS_DISTRO}-ros2trace).
+# Jazzy+: start/stop take the session name. Humble has no start/stop verbs:
+# `ros2 trace -s my_trace` runs interactively and waits for Enter instead.
 ros2 trace start my_trace
 
 # Run your system

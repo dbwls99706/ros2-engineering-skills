@@ -73,7 +73,7 @@ def test_image_prepares_pinned_schema_and_transitive_include_before_offline_runt
     assert 'sha256sum --check SHA256SUMS' in dockerfile
     assert 'XML_CATALOG_FILES=/opt/ros2-test-schemas/catalog.xml' in dockerfile
     runtime = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
-    assert runtime.index('check_offline_xml.py') < runtime.index('python3 -m pytest tests/')
+    assert runtime.index('check_offline_xml.py') < runtime.index('python3 tests/run_unit_tests.py ')
     assert 'colcon test-result --verbose' in runtime
     runner = (ROOT / 'tests/run_ros2_tests.sh').read_text()
     assert '--network none' in runner

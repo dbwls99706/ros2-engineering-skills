@@ -274,7 +274,9 @@ export CYCLONEDDS_URI='<CycloneDDS><Domain><Internal><SocketReceiveBufferSize mi
 - Use `ros-jazzy-ros-base` (no GUI packages)
 - Compile with `-DCMAKE_BUILD_TYPE=Release` (smaller binaries, faster execution)
 - Use `component_container` (single process) instead of multiple processes
-- Limit DDS discovery scope with `ROS_LOCALHOST_ONLY=1`
+- Limit discovery scope with `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` (Jazzy
+  and later); `ROS_LOCALHOST_ONLY=1` applies to Humble only (deprecated in
+  Jazzy, removed in Kilted, Lyrical, and Rolling)
 - Disable unused DDS features in CycloneDDS config
 
 ## 4. Fleet management and OTA updates
@@ -438,9 +440,9 @@ sd_notify(0, "READY=1");
 | Variable | Purpose | Default |
 |---|---|---|
 | `ROS_DOMAIN_ID` | DDS domain isolation | 0 |
-| `RMW_IMPLEMENTATION` | DDS middleware selection | `rmw_fastrtps_cpp` (Humble/Jazzy/Kilted) |
+| `RMW_IMPLEMENTATION` | DDS middleware selection | `rmw_fastrtps_cpp` (Humble, Jazzy, Lyrical, Rolling; also Kilted, end of life) |
 | `CYCLONEDDS_URI` | CycloneDDS configuration file | None |
-| `ROS_LOCALHOST_ONLY` | Restrict to localhost | 0 (disabled) |
+| `ROS_LOCALHOST_ONLY` | Restrict to localhost (Humble; deprecated in Jazzy; removed in Kilted, Lyrical, Rolling) | 0 (disabled) |
 | `ROS_LOG_DIR` | Log file directory | `~/.ros/log` |
 | `RCUTILS_COLORIZED_OUTPUT` | Colorized console output | 1 |
 | `RCUTILS_CONSOLE_OUTPUT_FORMAT` | Log format string | `[{severity}] [{time}] [{name}]: {message}` |
@@ -455,25 +457,31 @@ export ROBOT_TYPE="diff_drive"
 export SERIAL_PORT="/dev/ttyUSB0"
 ```
 
-### Discovery range control (Jazzy+)
+### Discovery range control (Jazzy+; not in Humble)
 
-Jazzy introduced `ROS_AUTOMATIC_DISCOVERY_RANGE` as a more flexible replacement for `ROS_LOCALHOST_ONLY`:
+`ROS_AUTOMATIC_DISCOVERY_RANGE` and `ROS_STATIC_PEERS` arrived in Iron, so
+Jazzy is the first LTS that has them and Humble does not. They replace
+`ROS_LOCALHOST_ONLY` for the DDS-based RMWs:
 
 ```bash
-# Restrict discovery to localhost (replaces ROS_LOCALHOST_ONLY=1)
+# Discover only nodes on this machine (replaces ROS_LOCALHOST_ONLY=1)
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 
-# Allow discovery within the subnet (default behavior)
+# Discover any node reachable via multicast (the default when unset)
 export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 
-# Disable automatic discovery entirely (manual peer configuration only)
+# Discover no other node, not even on this machine; ROS_STATIC_PEERS is ignored too
 export ROS_AUTOMATIC_DISCOVERY_RANGE=OFF
 
-# Use system default (no restriction)
+# Leave discovery to the middleware's own configuration (for example an XML profile)
 export ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT
 ```
 
-**Note:** `ROS_LOCALHOST_ONLY` is deprecated in Jazzy+ but still works. Prefer `ROS_AUTOMATIC_DISCOVERY_RANGE` for new deployments.
+**`ROS_LOCALHOST_ONLY` by release:** Humble — the only localhost switch.
+Jazzy — deprecated but still honored, and when set to `1` it overrides
+`ROS_AUTOMATIC_DISCOVERY_RANGE`. Kilted, Lyrical, Rolling — removed; setting it
+has no effect. `rmw_zenoh_cpp` reads none of these variables; configure it
+through its Zenoh configuration (`references/communication.md`).
 
 ### ROS 2 Daemon behavior
 
@@ -488,7 +496,7 @@ ros2 daemon start
 ros2 daemon status
 ```
 
-The daemon runs as a background process. It connects to the DDS network independently of your nodes. If you change `ROS_DOMAIN_ID` or `RMW_IMPLEMENTATION` after the daemon starts, CLI commands will show data from the old configuration until the daemon is restarted.
+The daemon runs as a background process, one per domain: it listens on port 11511 + `ROS_DOMAIN_ID`, so a shell with a different domain ID talks to a different daemon (started on first use). It connects to the middleware independently of your nodes. If you change `RMW_IMPLEMENTATION` or the discovery variables after the daemon for that domain started, CLI commands that use it show data from the old configuration until it is restarted. Verbs that accept `--no-daemon` can bypass it.
 
 ## 7. Security (SROS2)
 

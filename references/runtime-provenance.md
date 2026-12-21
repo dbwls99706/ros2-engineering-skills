@@ -226,9 +226,10 @@ mean the file did not reach the node — wrong node name key, wrong namespace,
 
 ## 6. Who actually publishes this topic?
 
-`ros2 topic echo` shows *a* message. It never shows who sent it, and it cannot
-show that two nodes are alternating writes on the same topic — which is exactly
-the failure mode behind "the stop command worked, then the robot kept moving."
+`ros2 topic echo` shows *a* message. It does not print which endpoint sent it,
+and it cannot show that two nodes are alternating writes on the same topic —
+which is exactly the failure mode behind "the stop command worked, then the
+robot kept moving."
 
 ```bash
 ros2 topic info /cmd_vel -v      # per-endpoint node name, namespace, GID, and full QoS
@@ -253,6 +254,15 @@ Caveats worth knowing before you trust the output:
   different absolute topics — check the namespace column, not just the name.
 - QoS is reported per endpoint, so this same command answers "why does nobody
   receive it" (`references/communication.md`).
+- Each received message carries the sending endpoint's GID in its message
+  info: `rclcpp::MessageInfo` (`get_rmw_message_info().publisher_gid`) in every
+  release, and the `publisher_gid` entry of the rclpy message-info dictionary
+  from rclpy 9.1.1 (Kilted, end of life), in Lyrical, and in Rolling — the
+  Humble and Jazzy rclpy releases do not expose it. Matching it against the
+  GIDs from `ros2 topic info -v` tells you **which endpoint** sent a message.
+  It does not prove which node or process that is, and it is not
+  authentication: any participant on the domain can publish
+  (`references/security.md`).
 
 ## 7. TF provenance: authority, duplicates, freshness
 
@@ -261,11 +271,16 @@ prove the transform is fresh, nor that one node owns that edge.
 
 **Authority cannot be recovered from the TF buffer in ROS 2.** ROS 1 attributed
 each transform to its publisher via the connection header; ROS 2 has no such
-header, so `tf2_ros::TransformListener` stores the literal string
-`"Authority undetectable"` for every transform it receives. Anything built on
-the buffer's authority field — `tf2_monitor`'s broadcaster column, the
-`Broadcaster:` line in `view_frames` output — inherits that placeholder. Do not
-read it as an answer.
+header, so each tool fills the authority with a fixed placeholder — the same
+string for every transform and every publisher:
+
+| Where you read it | Placeholder shown |
+|---|---|
+| C++ `tf2_ros::TransformListener` (buffer authority; `broadcaster:` in `allFramesAsYAML()`) | `Authority undetectable` |
+| `view_frames` (`Broadcaster:` line; filled by the Python listener) | `default_authority` |
+| `tf2_monitor` (`published by …` and `Node: …` lines) | `<no authority available>` |
+
+Do not read any of them as an answer.
 
 Start from the topic's endpoints instead:
 
@@ -303,20 +318,33 @@ ros2 run tf2_ros tf2_echo odom base_link
 
 - **Duplicate edges.** Two broadcasters publishing the same parent→child pair
   both insert into that edge's history, and a lookup returns whatever the
-  interleaved history yields for the requested time — note that an identical
-  timestamp is *ignored* rather than overwriting the earlier sample. tf2 logs
-  `TF_REPEATED_DATA ignoring data with redundant timestamp` when the *same*
-  stamp arrives twice — treat that as a **clue, not proof**: a single publisher
-  resending an identical stamp, or a bad replay path (a bag played back
-  alongside the live publisher), produces the same warning. Equally, the warning
-  is *absent* when two broadcasters emit different timestamps, which is the
-  worse case. Confirm structurally instead: every edge should have exactly one
-  owner, written down. `robot_state_publisher` plus a driver both publishing an
-  odom→base_link or a joint-derived edge is the classic collision.
-- **Freshness.** `tf2_monitor`'s average/max delay is the number to watch. A
-  chain that stopped updating still resolves for as long as the buffer's cache
-  window holds data (10 s by default), so a stale pose looks like a working one
-  until the lookups start failing.
+  interleaved history yields for the requested time. A sample whose timestamp
+  is already in the history but whose value differs **is stored** next to it,
+  and a latest (time 0) lookup returns the one that arrived last. A sample
+  identical in every field is dropped silently (tf2 0.25.6 and later in Humble,
+  and every later distribution; earlier Humble releases store the copy too).
+  ROS 2 tf2 logs no warning in either case — `TF_REPEATED_DATA` is a ROS 1
+  message, so its absence proves nothing. `TF_OLD_DATA` appears only for a
+  sample older than the edge's newest stamp minus the cache time (10 s by
+  default); that points at a clock or replay problem (a bag played back
+  alongside the live publisher), not at a second owner. Confirm structurally
+  instead: every edge should have exactly one owner, written down.
+  `robot_state_publisher` plus a driver both publishing an odom→base_link or a
+  joint-derived edge is the classic collision.
+- **Freshness.** A successful time 0 ("latest") lookup says nothing about age.
+  tf2 prunes an edge's history only when a new sample for that edge arrives,
+  measured against that edge's own newest stamp, so a stopped edge keeps its
+  last samples: a single stopped edge — or a chain in which every edge stopped —
+  keeps resolving at time 0 indefinitely. A chain that mixes a stopped edge with
+  a live one fails with an extrapolation error once the live edge has moved
+  about the cache time (10 s by default) past the stopped edge's last sample.
+  Check age directly: compare the returned `header.stamp` with now on the
+  **same clock** the publishers use (sim time vs wall time); static transforms
+  are exempt. In `tf2_monitor`, per-frame delay and rate update only when
+  messages arrive; for a chain, watch `max`, not `avg` — `avg` is a slow
+  low-pass filter that takes about 50 s to catch up. When the chain can no
+  longer be resolved, `tf2_monitor <parent> <child>` exits with an uncaught tf2
+  exception; treat that exit as the signal.
 - **Time source.** If some nodes run `use_sim_time: true` and others do not,
   timestamps come from two clocks and the extrapolation errors will name a
   frame that is not the actual problem (`references/tf2-urdf.md`).
@@ -333,9 +361,13 @@ ros2 daemon stop && ros2 daemon start
 ros2 daemon status
 ```
 
-If `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`, or the discovery range changed after
-the daemon started, every CLI answer reflects the old configuration until it is
-restarted (`references/deployment.md` §"ROS 2 daemon").
+The daemon is per domain: it listens on port 11511 + `ROS_DOMAIN_ID`, so a
+shell with a different domain ID talks to a different daemon (and starts one if
+none is running). If `RMW_IMPLEMENTATION` or the discovery range changed after
+the daemon for that domain started, every CLI answer that goes through it
+reflects the old configuration until it is restarted
+(`references/deployment.md` §"ROS 2 daemon"). `--no-daemon` bypasses it only
+for the verbs that accept that option.
 
 Then confirm against the operating system, which does not cache:
 
@@ -401,9 +433,9 @@ commands motion.
 | Deleted file still loads | `install/` keeps artifacts of removed sources | Delete `build/`, `install/`, `log/` for that package and rebuild |
 | YAML values ignored, defaults in force | Node-name key or namespace in the YAML does not match the running node | Compare `ros2 param dump` against the file; fix the key or pass `--params-file` correctly |
 | Stop command "sent" but robot moves | A second publisher on the command topic overwrites it | `ros2 topic info <topic> -v` — enforce a single arbiter (`references/safety-estop.md` §3) |
-| Pose looks right, robot behaves wrong | TF edge published by two broadcasters, or stale within the cache window | Identify `/tf` publishers, map edge ownership, check `tf2_monitor` delay |
-| `view_frames` broadcaster says nothing useful | ROS 2 stores `"Authority undetectable"` — there is no per-transform publisher identity | Use `ros2 topic info /tf -v` instead |
-| Node listed but nothing responds | Stale CLI daemon cache, or discovery env changed after the daemon started | `--no-daemon`, then `ros2 daemon stop && ros2 daemon start` |
+| Pose looks right, robot behaves wrong | TF edge published by two broadcasters, or an edge that stopped updating (it still resolves at time 0) | Identify `/tf` publishers, map edge ownership, compare `header.stamp` with now on the same clock, watch `tf2_monitor` max delay |
+| `view_frames` broadcaster says nothing useful | No per-transform publisher identity in ROS 2: `view_frames` shows `default_authority`, `tf2_monitor` shows `<no authority available>` | Use `ros2 topic info /tf -v` instead |
+| Node listed but nothing responds | Stale CLI daemon cache, or RMW or discovery env changed after this domain's daemon started | `--no-daemon` on verbs that accept it, then `ros2 daemon stop && ros2 daemon start` |
 | Two behaviors from "one" node | Duplicate node names — an orphan process from a previous run | `pgrep -af` against the expected process list; kill the orphan |
 
 ---

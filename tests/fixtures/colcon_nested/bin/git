@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stub git: `git diff --name-only <rev>` prints the file list in $GIT_STUB_CHANGED.
+if [ "$1" = diff ] && [ "$2" = --name-only ]; then
+  cat "$GIT_STUB_CHANGED"
+  exit 0
+fi
+echo "stub git: unsupported: $*" >&2
+exit 2
