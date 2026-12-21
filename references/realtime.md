@@ -201,70 +201,80 @@ private:
 };
 ```
 
-### Lock-free data structures for RT-safe communication
+### Sharing data between RT and non-RT threads
 
-```cpp
-#include <atomic>
-#include <array>
+Three properties get confused here. **Try-lock**: the RT side never waits; if the
+lock is busy it skips or reuses the previous value. **Lock-free**: no thread can
+block the others' progress (no mutex at all). **Wait-free**: every operation
+finishes in a bounded number of steps. The realtime_tools primitives below are
+try-lock on the RT side, not lock-free.
 
-// Simplified RT-safe flag for passing data between RT and non-RT threads.
-// WARNING: This is a simplified illustration. It has a race condition for
-// non-trivially-copyable types (non-RT can overwrite while RT is copying).
-// Use realtime_tools::RealtimeBuffer (below) in production.
-template<typename T>
-class SimpleRealtimeFlag
-{
-public:
-  void writeFromNonRT(const T & data)
-  {
-    *non_rt_data_ = data;
-    new_data_available_.store(true, std::memory_order_release);
-  }
-
-  T readFromRT()
-  {
-    if (new_data_available_.load(std::memory_order_acquire)) {
-      rt_data_ = *non_rt_data_;
-      new_data_available_.store(false, std::memory_order_release);
-    }
-    return rt_data_;
-  }
-
-private:
-  std::unique_ptr<T> non_rt_data_ = std::make_unique<T>();
-  T rt_data_{};
-  std::atomic<bool> new_data_available_{false};
-};
-```
+A hand-rolled "write the payload, then set an atomic flag" exchange is a data race
+for any payload type, trivially copyable or not: the non-RT writer can overwrite
+the payload while the RT thread is copying it, and the RT thread then reads a mix
+of old and new values. Use the realtime_tools primitives, or `std::atomic<T>` only
+where `std::atomic<T>::is_always_lock_free` holds (section 6).
 
 ### realtime_tools library (ros2_control) — recommended
 
-The `realtime_tools` package from ros2_control provides production-ready RT-safe primitives
-using a proper triple-buffer scheme. **Always prefer these over custom implementations:**
+**`RealtimeBuffer`** keeps two copies of `T` behind a `std::mutex`. `readFromRT()`
+only *tries* the lock: when the non-RT side holds it, the RT thread gets the
+previous value instead of waiting. `writeFromNonRT()` takes the lock. It is
+non-blocking on the RT side, not lock-free. realtime_tools 5.x (Lyrical, Rolling)
+deprecates `RealtimeBuffer` (the header emits a `#warning` and points to the
+realtime_tools guidelines); `RealtimeThreadSafeBox` (realtime_tools 3.x and later)
+offers non-blocking `try_set()` / `try_get()` instead.
 
 ```cpp
-// From ros2_control's realtime_tools package
+// realtime_tools 2.x-4.x (Humble, Jazzy, Kilted)
 #include <realtime_tools/realtime_buffer.hpp>
+
+realtime_tools::RealtimeBuffer<geometry_msgs::msg::Twist> cmd_buf;
+// Non-RT thread writes (takes the mutex):
+cmd_buf.writeFromNonRT(twist_msg);
+// RT thread reads (try-lock; the previous value if the writer holds the lock):
+auto cmd = *cmd_buf.readFromRT();
+```
+
+**`RealtimePublisher`** publishes from its own non-RT thread. The API depends on
+the realtime_tools major version:
+
+```cpp
+// realtime_tools 2.x (Humble) and 3.x (Jazzy): fill the public msg_ under trylock()
 #include <realtime_tools/realtime_publisher.hpp>
 
-// RT-safe publisher — buffers messages and publishes from a non-RT thread
 realtime_tools::RealtimePublisher<sensor_msgs::msg::JointState> rt_pub(
   node->create_publisher<sensor_msgs::msg::JointState>("joint_states", 10));
 
 // In RT callback:
 if (rt_pub.trylock()) {
   rt_pub.msg_.header.stamp = now;
-  rt_pub.msg_.position = current_positions;
+  rt_pub.msg_.position = current_positions;  // reuses msg_'s capacity once it is sized
   rt_pub.unlockAndPublish();
 }
-
-// RT-safe buffer — lock-free data sharing between RT and non-RT threads
-realtime_tools::RealtimeBuffer<geometry_msgs::msg::Twist> cmd_buf;
-// Non-RT thread writes:
-cmd_buf.writeFromNonRT(twist_msg);
-// RT thread reads:
-auto cmd = *cmd_buf.readFromRT();
 ```
+
+```cpp
+// realtime_tools 4.x (Kilted) and 5.x (Lyrical, Rolling); also available in 3.x.
+// msg_, trylock() and unlockAndPublish() are deprecated in 4.x and gone in 5.x.
+#include <realtime_tools/realtime_publisher.hpp>
+
+realtime_tools::RealtimePublisher<sensor_msgs::msg::JointState> rt_pub(
+  node, "joint_states", rclcpp::QoS(10));
+sensor_msgs::msg::JointState state_msg;  // owned by the RT side
+
+// In RT callback:
+state_msg.header.stamp = now;
+state_msg.position = current_positions;
+if (!rt_pub.try_publish(state_msg)) {
+  // the publisher thread still holds the previous message: skip this cycle
+}
+```
+
+`try_publish()` copies the message into the publisher (`msg_ = msg`), so it is not
+allocation-free when the message holds dynamic arrays that grow; `reserve()` on
+your own message only avoids reallocation in your copy, and only the 2.x/3.x
+public `msg_` can be sized in place.
 
 ### What to avoid in the RT path
 
@@ -275,7 +285,7 @@ auto cmd = *cmd_buf.readFromRT();
 | `std::string` construction | 5–100 µs | Use `std::string_view` or pre-allocated strings |
 | `std::shared_ptr` creation | 5–50 µs | Use raw pointers or pre-existing shared_ptrs |
 | File I/O / logging | 100–10000 µs | Log to a lock-free queue, flush from non-RT thread |
-| `std::mutex::lock` | Unbounded (priority inversion) | Use `rt_mutex` or lock-free algorithms |
+| `std::mutex::lock` | Unbounded (priority inversion) | Use a `PTHREAD_PRIO_INHERIT` mutex (section 6), a try-lock, or a lock-free design |
 | System calls (`read`, `write`) | 1–10000 µs | Use non-blocking I/O, poll from non-RT thread |
 
 ## 5. Callback group strategies for RT paths
@@ -376,20 +386,29 @@ medium-priority thread.
 
 ### Use priority-inheritance mutexes
 
+User space gets priority inheritance from a `PTHREAD_PRIO_INHERIT` pthread mutex
+(the kernel's rt-mutex is the in-kernel mechanism behind it, not an API to call).
+Initialise the mutex where it lives and never copy or return it by value: using a
+copy of an initialised `pthread_mutex_t` is undefined behaviour in POSIX.
+
 ```cpp
 #include <pthread.h>
-#include <mutex>
 
-// Create a mutex with priority inheritance protocol
-pthread_mutex_t create_pi_mutex()
+// Initialise a priority-inheritance mutex in place, e.g. a member of the object
+// it protects. Returns 0 or an error number.
+int init_pi_mutex(pthread_mutex_t * mutex)
 {
-  pthread_mutex_t mutex;
   pthread_mutexattr_t attr;
-  pthread_mutexattr_init(&attr);
-  pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
-  pthread_mutex_init(&mutex, &attr);
+  int rc = pthread_mutexattr_init(&attr);
+  if (rc != 0) {
+    return rc;
+  }
+  rc = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+  if (rc == 0) {
+    rc = pthread_mutex_init(mutex, &attr);
+  }
   pthread_mutexattr_destroy(&attr);
-  return mutex;
+  return rc;
 }
 ```
 
@@ -397,7 +416,9 @@ pthread_mutex_t create_pi_mutex()
 
 In the RT path, avoid mutexes entirely where possible:
 
-- Use `std::atomic` for simple shared state
+- Use `std::atomic<T>` for simple shared state, and check
+  `static_assert(std::atomic<T>::is_always_lock_free)`: `std::atomic` of a larger
+  struct may be implemented with a lock
 - Use lock-free queues for producer/consumer patterns
 - Use double-buffering (RT reads buffer A, non-RT writes buffer B, swap atomically)
 

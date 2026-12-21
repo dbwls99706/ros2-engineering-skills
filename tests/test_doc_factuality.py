@@ -2099,3 +2099,49 @@ class TestLaunchMigrationLinks5a:
             assert links, path
             assert not [link for link in links if '/rolling/' in link], (path, links)
             assert lyrical in links, (path, links)
+
+
+class TestSecurityEnvironmentReader:
+    """5b: who reads the ROS_SECURITY_* variables (claim vs. upstream fact).
+
+    rcl security.c (rcl 5.3.14 Humble and 9.2.12 Jazzy L74/L94, 10.6.3 Rolling
+    L79/L99) reads ROS_SECURITY_ENABLE and ROS_SECURITY_STRATEGY;
+    rcl_get_secure_root (L149-208) reads ROS_SECURITY_KEYSTORE and
+    ROS_SECURITY_ENCLAVE_OVERRIDE and the result reaches the RMW as
+    security_options->security_root_path (L57; Rolling L62).
+    """
+
+    READER = {'ROS_SECURITY_ENABLE': 'rcl', 'ROS_SECURITY_STRATEGY': 'rcl',
+              'ROS_SECURITY_KEYSTORE': 'rcl', 'ROS_SECURITY_ENCLAVE_OVERRIDE': 'rcl'}
+    CLAIM = re.compile(r'(?:^|(?<=[.;] ))(?P<subject>[A-Za-z][\w` ]{0,40}?)'
+                       r'(?:, not [^,]{1,30},)? reads?\b')
+
+    @classmethod
+    def claims(cls, text):
+        """(subject, variables) for each 'X reads ...' claim in a paragraph naming variables."""
+        found = []
+        for paragraph in re.split(r'\n\s*\n', text):
+            flat = ' '.join(paragraph.split())
+            names = set(re.findall(r'ROS_SECURITY_[A-Z_]+', flat)) & set(cls.READER)
+            if not names:
+                continue
+            for match in cls.CLAIM.finditer(flat):
+                subject = match.group('subject').replace('`', '').strip().lower()
+                subject = re.sub(r'^(?:the|a|an)\s+', '', subject)
+                found.append((subject, names))
+        return found
+
+    def test_security_env_is_read_by_rcl(self):
+        section = _md_section(SECURITY_MD, 'How SROS2 configures the plugins')
+        claims = self.claims(section)
+        assert claims, 'the section no longer says which layer reads ROS_SECURITY_*'
+        for subject, names in claims:
+            for name in names:
+                assert subject == self.READER[name], (subject, name)
+
+    def test_reader_claim_controls(self):
+        assert self.claims('The RMW reads `ROS_SECURITY_KEYSTORE`.') == [
+            ('rmw', {'ROS_SECURITY_KEYSTORE'})]
+        assert self.claims('rcl, not the RMW, reads `ROS_SECURITY_ENABLE`.') == [
+            ('rcl', {'ROS_SECURITY_ENABLE'})]
+        assert self.claims('Set `ROS_SECURITY_ENABLE=true` in every launch file.') == []

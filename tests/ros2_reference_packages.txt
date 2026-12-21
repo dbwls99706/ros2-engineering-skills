@@ -5,3 +5,12 @@
 # 5a
 ros-{distro}-rmw-zenoh-cpp
 ros-{distro}-ros2trace
+# 5b
+ros-{distro}-controller-interface
+ros-{distro}-controller-manager
+ros-{distro}-control-toolbox
+ros-{distro}-realtime-tools
+ros-{distro}-forward-command-controller
+ros-{distro}-joint-state-broadcaster
+ros-{distro}-diagnostic-aggregator
+ros-{distro}-sros2
