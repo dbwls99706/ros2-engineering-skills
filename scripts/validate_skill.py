@@ -397,8 +397,8 @@ def validate(root, installed=False, sources=False, today=None, portable=False,
                 for key in dates['overdue'])
             warnings.extend('Source review is due within %d days: %s' % (DUE_SOON_DAYS, key)
                             for key in dates['due_soon'])
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        errors.append(str(exc))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        errors.append(str(exc))  # RuntimeError: a link loop, up to Python 3.12
     return {'status': 'fail' if errors else 'pass', 'scope': 'static packaging only',
             'errors': errors, 'warnings': warnings, 'metrics': metrics}
 

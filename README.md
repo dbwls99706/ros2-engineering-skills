@@ -187,21 +187,34 @@ python3 scripts/install_skill.py --client codex
 ```
 
 Use a virtual environment as required by your Python installation. The installer
-copies a validated bundle, not client settings. Existing skills need `--force`;
-it stages the replacement before touching the old installation. It excludes
-Claude plugin manifests and hook registration intentionally. The portable files
-and manual validators do not require the Claude plugin.
+copies a validated bundle, not client settings, and excludes Claude plugin
+manifests and hook registration intentionally. Existing skills need `--force`.
+This installer, `install.sh` and `install.ps1` all build the new copy next to
+the target and check it first; a copy is also checked by importing every bundled
+script and starting each command-line tool with `--help`. Both shell installers
+run that check with `python3`, the interpreter the hooks run; when it is older
+than Python 3.10, which is not supported, they warn that the hooks skip some or
+all of their checks with it and install the copy without the check. When
+`python3` is missing or does not run, `install.ps1` warns that the hooks need it
+and checks the copy with `python` 3.10 or later if it finds one. The old
+installation is replaced only after the checks pass, so a failed run keeps it.
+The portable files and manual validators do not require the Claude plugin.
 
 Every installation records `INSTALL_PROVENANCE.json`: the source version and
 Git commit, the installer version, and a SHA-256 digest of each installed file.
-`python3 scripts/install_skill.py --verify --client codex` reports whether the
-installation still matches that manifest (exit 0 only when clean). `--force`
-refuses to replace an installation that differs from its manifest or has none;
-add `--force --discard-local-changes` to replace it anyway. The manifest is an
-installation snapshot for detecting accidental or local drift, not a signed
-attestation: it cannot prove the absence of deliberate tampering, because the
-manifest and the files can be edited together. The installer never searches for
-custom installation locations; name them with `--target`.
+`python3 scripts/install_skill.py --verify --client codex` exits 0 only when
+the installation is `clean`: the manifest is a valid schema-1 record of this
+skill and the files match it. `drifted` means installed files changed under a
+valid manifest. `unverified` means nothing could be compared: the manifest is
+missing or invalid (each problem listed under `manifest_errors`), or the target
+is missing or a symbolic link. `--force` refuses to replace an installation
+that is not clean; add `--force --discard-local-changes` to replace it anyway,
+unless its manifest is a valid record of another skill, which has to be removed
+by hand. The manifest is an installation snapshot for detecting accidental or
+local drift, not a signed attestation: it cannot prove the absence of deliberate
+tampering, because the manifest and the files can be edited together. The
+installer never searches for custom installation locations; name them with
+`--target`.
 
 Codex's optional display and invocation policy live in `agents/openai.yaml`.
 Supported discovery paths, explicit invocation, remote-environment caveats, and

@@ -161,6 +161,13 @@ def test_escaping_symlink(bundle):
         contract.bundled_file(bundle, 'references/link.md')
 
 
+def test_a_root_that_is_a_link_to_itself_is_reported(tmp_path):
+    root = tmp_path / 'loop'
+    root.symlink_to(root.name)
+    report = contract.validate(root)
+    assert report['status'] == 'fail' and report['errors']
+
+
 def test_broken_router_link(bundle):
     (bundle / 'references/test.md').unlink()
     assert contract.validate(bundle)['status'] == 'fail'
