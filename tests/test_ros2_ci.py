@@ -495,3 +495,78 @@ def test_reference_gate_area_budgets():
         for path_name, budget in constant.items():
             limits = [limit for name, _, _, limit in _gate_declarations() if name == path_name]
             assert limits and sum(limit + 25 for limit in limits) <= budget, (path_name, limits, budget)
+
+
+# 5c reference gates ----------------------------------------------------------
+
+_GATES_5C = 'tests/reference_gates/5c-nav-tf-sensor.sh'
+_BUDGET_5C = 270  # sum(limit + 25) for this file's gates
+
+
+def test_5c_gates_fit_their_budget_and_run_known_checks():
+    declared = [(name, kind, limit) for path, name, kind, limit in _gate_declarations()
+                if path == Path(_GATES_5C).name]
+    assert {name: kind for name, kind, _ in declared} == {
+        '5c-nav2-config': 'node', '5c-tf-listing': 'node', '5c-reference-compile': 'tool'}
+    assert sum(limit + 25 for *_, limit in declared) <= _BUDGET_5C
+    sys.path.insert(0, str(ROOT))
+    from tests.check_reference_5c import CHECKS
+    modes = re.findall(r'check_reference_5c\.py"\s+(\w+)\s*$', (ROOT / _GATES_5C).read_text(), re.M)
+    assert sorted(modes) == sorted(CHECKS)
+    packages = (ROOT / 'tests/ros2_reference_packages.txt').read_text().split('# 5c\n', 1)[1]
+    listed = {line.strip() for line in packages.splitlines() if line.strip() and not line.startswith('#')}
+    assert all(re.fullmatch(r'ros-\{distro\}-[a-z0-9-]+', p) for p in listed), listed
+
+
+@pytest.mark.parametrize('mode,package', [
+    ('nav2', 'ros-nodistro-nav2-controller'),
+    ('tf', 'ros-nodistro-tf2-ros'),
+    ('compile', 'ros-nodistro-message-filters'),
+])
+def test_5c_checker_reports_a_missing_package_as_its_first_line(mode, package):
+    """The gate library accepts the skip only when the image build recorded the package as unreleased."""
+    env = dict(os.environ, ROS_DISTRO='nodistro')
+    result = subprocess.run([sys.executable, str(ROOT / 'tests/check_reference_5c.py'), mode],
+                            capture_output=True, text=True, timeout=60, env=env)
+    assert result.returncode == 77, result.stdout + result.stderr
+    assert result.stdout.splitlines()[0] == 'SKIP: unreleased ' + package
+
+
+@pytest.mark.parametrize('distro', ['humble', 'jazzy', 'kilted', 'lyrical', 'rolling'])
+def test_5c_checker_selects_one_block_set_per_distro(distro, monkeypatch):
+    sys.path.insert(0, str(ROOT))
+    from tests import check_reference_5c as checker
+    monkeypatch.setattr(checker, 'DISTRO', distro)
+    names = [unit[0] for unit in checker._cpp_units()]
+    if distro == 'humble':
+        assert 'cartesian_jazzy_form_on_humble' in names and 'pick' not in names
+    else:
+        assert 'cartesian' in names and 'pick' in names
+    if distro != 'rolling':  # Nav2 is not released on Rolling, and the gate is a node gate
+        collision, dwb = checker._nav2_params()
+        stamped = collision['collision_monitor']['ros__parameters'].get('enable_stamped_cmd_vel')
+        assert (stamped is None) == (distro == 'humble')
+        assert dwb['controller_server']['ros__parameters']['FollowPath']['critics']
+
+
+def test_5c_compile_flags_never_shadow_a_system_header(tmp_path, monkeypatch):
+    """A flat include/<pkg>/ with a header named like a system one (CycloneDDS's
+    include/idl/string.h) is left out of -isystem; package layouts stay in."""
+    sys.path.insert(0, str(ROOT))
+    from tests import check_reference_5c as checker
+    system = tmp_path / 'sys'
+    system.mkdir()
+    (system / 'string.h').write_text('')
+    include = tmp_path / 'prefix' / 'include'
+    for relative in ('idl/string.h', 'tf2_ros/tf2_ros/buffer.hpp', 'moveit_core/moveit/robot.hpp',
+                     'moveit_core/moveit_core_export.h'):
+        (include / relative).parent.mkdir(parents=True, exist_ok=True)
+        (include / relative).write_text('')
+    monkeypatch.setattr(checker, 'PREFIX', str(tmp_path / 'prefix'))
+    monkeypatch.setattr(checker, '_system_include_dirs', lambda: [str(system)])
+    flags = checker._include_flags()
+    dirs = [flags[i + 1] for i, flag in enumerate(flags) if flag == '-isystem']
+    assert str(include / 'idl') not in dirs
+    assert {str(include / 'tf2_ros'), str(include / 'moveit_core'), str(include)} <= set(dirs)
+    assert checker._system_include_dirs is not None and checker._shadows_a_system_header(
+        str(include / 'idl'), [str(system)])

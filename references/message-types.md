@@ -202,9 +202,10 @@ float64[] velocity        # rad/s or m/s
 float64[] effort          # Nm or N
 ```
 
-- **Array alignment:** `position`, `velocity`, and `effort` arrays MUST have
-  the same length as `name`, and the indices correspond 1:1.
-  `position[i]` is the position of `name[i]`.
+- **Array alignment:** each of `position`, `velocity`, and `effort` is either
+  empty or has the same length as `name` (the message definition: "All arrays in
+  this message should have the same size, or be empty"), and the indices
+  correspond 1:1: `position[i]` is the position of `name[i]`.
 - **Partial data allowed:** If velocity or effort data is unavailable, the
   array MAY be empty (length 0). But if it has any elements, it must have
   ALL elements (same length as `name`). No partial arrays.
@@ -212,9 +213,15 @@ float64[] effort          # Nm or N
   look up by name, never assume index order.
 
 ```cpp
-// GOOD — look up by name
+// GOOD — look up by name, and check the array before indexing it. An empty
+// position array means "no position provided", which is not the same as 0.0.
+if (!msg->position.empty() && msg->position.size() != msg->name.size()) {
+  RCLCPP_WARN(get_logger(), "JointState: %zu names but %zu positions; message ignored",
+              msg->name.size(), msg->position.size());
+  return;
+}
 for (size_t i = 0; i < msg->name.size(); ++i) {
-  if (msg->name[i] == "joint_1") {
+  if (msg->name[i] == "joint_1" && !msg->position.empty()) {
     double pos = msg->position[i];
   }
 }

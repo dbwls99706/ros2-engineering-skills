@@ -98,7 +98,7 @@ Node(
 )
 ```
 
-This produces frames: `robot_01/base_link`, `robot_01/odom`, etc. Without `frame_prefix`, all robots publish identically-named frames, causing TF to oscillate between conflicting transforms.
+This produces `robot_01/base_link` and the other URDF frames. `frame_prefix` applies only to the frames robot_state_publisher broadcasts from the URDF; frames published by other nodes (odometry's `odom`, localization's `map → odom`) are named by those nodes' own parameters (for example the odometry node's frame id parameters set to `robot_01/odom`). Without per-robot frame names, all robots publish identically-named frames, causing TF to oscillate between conflicting transforms.
 
 ### Nav2 with namespace
 
@@ -117,7 +117,19 @@ global_costmap:
       global_frame: map  # Shared map frame across all robots
 ```
 
-Shared topics (`/tf`, `/tf_static`, `/map`) remain global. Per-robot topics (`/cmd_vel`, `/scan`, `/amcl_pose`) are isolated via namespace.
+Pick one TF layout per system:
+
+- **Shared `/tf` with per-robot frame names** (above). tf2 broadcasters publish on the
+  absolute `/tf` and `/tf_static`, so a pushed namespace does not move them.
+- **Per-robot TF topics.** Nav2's `bringup_launch.py` and `navigation_launch.py`
+  remap `/tf` → `tf` and `/tf_static` → `tf_static` (Humble through Lyrical), so a
+  namespaced Nav2 stack uses `/robot_01/tf`. Every TF publisher of that robot then
+  needs the same remap.
+
+Relative names follow the namespace: `cmd_vel`, `scan`, and map_server's default
+`topic_name` (`map`) become `/robot_01/...`. Absolute names do not: Humble's and
+Jazzy's stock `nav2_params.yaml` set bt_navigator `odom_topic: /odom` (Kilted and
+Lyrical use `odom`), so drop the leading slash in a namespaced setup.
 
 ---
 

@@ -14,3 +14,17 @@ ros-{distro}-forward-command-controller
 ros-{distro}-joint-state-broadcaster
 ros-{distro}-diagnostic-aggregator
 ros-{distro}-sros2
+# 5c
+ros-{distro}-nav2-controller
+ros-{distro}-nav2-collision-monitor
+ros-{distro}-dwb-core
+ros-{distro}-dwb-critics
+ros-{distro}-dwb-plugins
+ros-{distro}-tf2-sensor-msgs
+ros-{distro}-message-filters
+ros-{distro}-cv-bridge
+ros-{distro}-diagnostic-updater
+ros-{distro}-apriltag-msgs
+ros-{distro}-rclc
+ros-{distro}-moveit-core
+ros-{distro}-moveit-ros-planning-interface

@@ -2145,3 +2145,68 @@ class TestSecurityEnvironmentReader:
         assert self.claims('rcl, not the RMW, reads `ROS_SECURITY_ENABLE`.') == [
             ('rcl', {'ROS_SECURITY_ENABLE'})]
         assert self.claims('Set `ROS_SECURITY_ENABLE=true` in every launch file.') == []
+
+
+# --- 5c: distro coverage claims (ADJ-K4) and static_transform_publisher positional
+# arguments (A5-6). Facts: tests/distro_status.py (rosdistro index-v4 8bb5ae4) and
+# geometry2 static_transform_broadcaster_program.cpp (0.41.10 L257-258 warn and
+# accept; 0.45.12 rejects: "Frame id must not be empty").
+SENSOR_MD = os.path.join(ROOT, 'references', 'sensor-integration.md')
+_DISTRO_ORDER = ('humble', 'jazzy', 'kilted', 'lyrical', 'rolling')
+
+
+def _distros_in_clause(clause):
+    """Distro names a clause refers to, expanding "X through Y" and "X+"."""
+    text = clause.lower()
+    found = set()
+    for start, end in re.findall(r'(\w+) through (\w+)', text):
+        if start in _DISTRO_ORDER and end in _DISTRO_ORDER:
+            found.update(_DISTRO_ORDER[_DISTRO_ORDER.index(start):_DISTRO_ORDER.index(end) + 1])
+    for start in re.findall(r'(\w+)\+', text):
+        if start in _DISTRO_ORDER:
+            found.update(_DISTRO_ORDER[_DISTRO_ORDER.index(start):])
+    found.update(d for d in _DISTRO_ORDER if re.search(r'\b%s\b' % d, text))
+    return found
+
+
+def _logical_blocks(path):
+    """Paragraphs, list items and table rows outside code fences, whitespace-collapsed."""
+    text = re.sub(r'^```.*?^```', '', _read(path), flags=re.S | re.M)
+    blocks = []
+    for chunk in re.split(r'\n\s*\n', text):
+        for item in re.split(r'\n(?=\s*(?:[-*] |\d+\. |\|))', chunk):
+            blocks.append(_flat(item.replace('>', ' ')))
+    return blocks
+
+
+class TestSensorDistroCoverage5C:
+    def test_coverage_note_lists_supported_distros_and_marks_end_of_life(self):
+        from tests import distro_status
+        note = next(b for b in _logical_blocks(SENSOR_MD) if 'Distro' in b and 'Humble' in b)
+        named = _distros_in_clause(note)
+        assert distro_status.SUPPORTED <= named, sorted(distro_status.SUPPORTED - named)
+        for clause in re.split(r'[;.]', note):
+            eol = 'end-of-life' in clause.lower()
+            for distro in re.findall(r'\b(\w+) \(end-of-life', clause.lower()):
+                assert distro in distro_status.END_OF_LIFE, clause
+            if not eol:
+                assert not (_distros_in_clause(clause) & distro_status.END_OF_LIFE
+                            and re.search(r'\b(current|latest|stable across)\b', clause.lower())), clause
+        assert all(re.search(r'%s \(end-of-life' % d, note.lower()) for d in distro_status.END_OF_LIFE), note
+
+    def test_positional_static_transform_arguments_rejected_only_on_lyrical_and_rolling(self):
+        rejected, deprecated = {'lyrical', 'rolling'}, {'humble', 'jazzy', 'kilted'}
+        checked = 0
+        for block in _logical_blocks(SENSOR_MD):
+            if 'positional' not in block.lower():
+                continue
+            for clause in re.split(r'[;|]|, where', block):
+                low = clause.lower()
+                if ('rejected' in low or 'removed' in low) and _distros_in_clause(low):
+                    part = low.split('rejected' if 'rejected' in low else 'removed', 1)[1]
+                    head = low.split('deprecated', 1)[1] if 'deprecated' in low else ''
+                    if 'deprecated' in low:
+                        assert _distros_in_clause(head.split('rejected')[0].split('removed')[0]) == deprecated, clause
+                    checked += 1
+                    assert _distros_in_clause(part) == rejected, clause
+        assert checked >= 3

@@ -51,14 +51,25 @@ auto pub = create_publisher<sensor_msgs::msg::LaserScan>(
 ### Subscriber with message filter
 
 ```cpp
-#include <message_filters/subscriber.h>
-#include <message_filters/time_synchronizer.h>
+#include <message_filters/subscriber.hpp>  // .h is deprecated and missing on Lyrical/Rolling
+#include <message_filters/time_synchronizer.hpp>
+#include <rclcpp/version.h>
 
-message_filters::Subscriber<Image> image_sub(this, "camera/image");
-message_filters::Subscriber<CameraInfo> info_sub(this, "camera/info");
+// message_filters takes rmw_qos_profile_t on Humble/Jazzy (default: reliable) and
+// rclcpp::QoS from Kilted; Lyrical and Rolling require an rclcpp::QoS argument.
+#if RCLCPP_VERSION_MAJOR >= 29
+const rclcpp::QoS qos = rclcpp::SensorDataQoS();
+#else
+const rmw_qos_profile_t qos = rmw_qos_profile_sensor_data;
+#endif
+message_filters::Subscriber<Image> image_sub(this, "camera/image", qos);
+message_filters::Subscriber<CameraInfo> info_sub(this, "camera/info", qos);
 
-auto sync = std::make_shared<message_filters::TimeSynchronizer<Image, CameraInfo>>(
-  image_sub, info_sub, 10);
+// Queue size first, inputs connected after: the (sub1, sub2, queue) constructor
+// is deprecated on Kilted and gone on Lyrical and Rolling, while Humble and Jazzy
+// have no (queue, subs...) form; this pair works on all of them.
+auto sync = std::make_shared<message_filters::TimeSynchronizer<Image, CameraInfo>>(10);
+sync->connectInput(image_sub, info_sub);
 sync->registerCallback(&MyNode::synced_callback, this);
 ```
 

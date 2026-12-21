@@ -1,0 +1,543 @@
+{
+ "_comment": "Upstream facts for the Nav2, TF, sensor, MoveIt and micro-ROS reference checks. Every group names the docs/sources.json ids it was read from (tag-pinned files, reviewed 2026-12-21).",
+ "nav2_release": {
+  "humble": "1.1.20",
+  "jazzy": "1.3.14",
+  "kilted": "1.4.2",
+  "lyrical": "1.5.4",
+  "rolling": null,
+  "sources": [
+   "rosdistro-humble-distribution-8bb5ae4",
+   "rosdistro-jazzy-distribution-8bb5ae4",
+   "rosdistro-kilted-distribution-8bb5ae4",
+   "rosdistro-lyrical-distribution-8bb5ae4",
+   "rosdistro-rolling-distribution-8bb5ae4"
+  ]
+ },
+ "collision_monitor": {
+  "humble": {
+   "points": "double_array",
+   "threshold_key": "max_points",
+   "threshold_default": 3,
+   "compare": ">",
+   "per_source_timeout": false,
+   "stale_source": "ignored",
+   "cmd_vel_in_default": "cmd_vel_raw",
+   "enable_stamped_default": null
+  },
+  "jazzy": {
+   "points": "string",
+   "threshold_key": "min_points",
+   "threshold_default": 4,
+   "compare": ">=",
+   "per_source_timeout": true,
+   "stale_source": "stop_unless_zero_timeout",
+   "cmd_vel_in_default": "cmd_vel_smoothed",
+   "enable_stamped_default": false
+  },
+  "kilted": {
+   "points": "string",
+   "threshold_key": "min_points",
+   "threshold_default": 4,
+   "compare": ">=",
+   "per_source_timeout": true,
+   "stale_source": "stop_unless_zero_timeout",
+   "cmd_vel_in_default": "cmd_vel_smoothed",
+   "enable_stamped_default": true
+  },
+  "lyrical": {
+   "points": "string",
+   "threshold_key": "min_points",
+   "threshold_default": 4,
+   "compare": ">=",
+   "per_source_timeout": true,
+   "stale_source": "stop_unless_zero_timeout",
+   "cmd_vel_in_default": "cmd_vel_smoothed",
+   "enable_stamped_default": true
+  },
+  "deprecated_max_points_offset": 1,
+  "sources": [
+   "nav2-collision-polygon-1.1.20",
+   "nav2-collision-polygon-1.3.14",
+   "nav2-collision-polygon-1.4.2",
+   "nav2-collision-polygon-1.5.4",
+   "nav2-collision-node-1.1.20",
+   "nav2-collision-node-1.3.14",
+   "nav2-collision-node-1.4.2",
+   "nav2-collision-node-1.5.4",
+   "nav2-collision-source-1.1.20",
+   "nav2-collision-source-1.3.14",
+   "nav2-twist-publisher-1.3.14",
+   "nav2-twist-publisher-1.4.2",
+   "nav2-twist-publisher-1.5.4"
+  ]
+ },
+ "dwb": {
+  "critic_classes": [
+   "BaseObstacleCritic",
+   "GoalAlignCritic",
+   "GoalDistCritic",
+   "ObstacleFootprintCritic",
+   "OscillationCritic",
+   "PathAlignCritic",
+   "PathDistCritic",
+   "PreferForwardCritic",
+   "RotateToGoalCritic",
+   "TwirlingCritic"
+  ],
+  "default_namespace": "dwb_critics",
+  "reference_critics": [
+   "RotateToGoal",
+   "Oscillation",
+   "BaseObstacle",
+   "GoalAlign",
+   "PathAlign",
+   "PathDist",
+   "GoalDist"
+  ],
+  "missing_critics_error": {
+   "humble": "No critics defined for FollowPath",
+   "jazzy": "No critics defined for FollowPath",
+   "kilted": "No critics defined for FollowPath",
+   "lyrical": "Parameter FollowPath.critics not in overrides"
+  },
+  "sources": [
+   "nav2-dwb-local-planner-1.1.20",
+   "nav2-dwb-local-planner-1.3.14",
+   "nav2-dwb-local-planner-1.4.2",
+   "nav2-dwb-local-planner-1.5.4",
+   "nav2-dwb-critics-1.5.4",
+   "nav2-params-1.1.20",
+   "nav2-system-params-1.3.14",
+   "nav2-system-params-1.5.4",
+   "nav2-ros-common-node-utils-1.5.4"
+  ]
+ },
+ "bringup_namespace": {
+  "bringup_launch.py": {
+   "humble": "push_if_use_namespace",
+   "jazzy": "push_if_use_namespace",
+   "kilted": "push_always",
+   "lyrical": "node_namespace"
+  },
+  "navigation_launch.py": {
+   "humble": "none",
+   "jazzy": "none",
+   "kilted": "none",
+   "lyrical": "push_always"
+  },
+  "tf_remapped_relative": {
+   "humble": true,
+   "jazzy": true,
+   "kilted": true,
+   "lyrical": true
+  },
+  "odom_topic": {
+   "humble": "/odom",
+   "jazzy": "/odom",
+   "kilted": "odom",
+   "lyrical": "odom"
+  },
+  "sources": [
+   "nav2-bringup-launch-1.1.20",
+   "nav2-bringup-launch-1.3.14",
+   "nav2-bringup-launch-1.4.2",
+   "nav2-bringup-launch-1.5.4",
+   "nav2-navigation-launch-1.1.20",
+   "nav2-navigation-launch-1.3.14",
+   "nav2-navigation-launch-1.4.2",
+   "nav2-navigation-launch-1.5.4",
+   "nav2-params-1.1.20",
+   "nav2-params-1.3.14",
+   "nav2-params-1.4.2",
+   "nav2-params-1.5.4"
+  ]
+ },
+ "map_server": {
+  "lifecycle": true,
+  "publishes_on": "activate",
+  "durability": "transient_local",
+  "tilde_image_path_unexpanded": {
+   "humble": true,
+   "jazzy": false,
+   "kilted": true,
+   "lyrical": false
+  },
+  "sources": [
+   "nav2-map-server-1.1.20",
+   "nav2-map-server-main-1.3.14",
+   "nav2-map-io-1.1.20",
+   "nav2-map-io-1.3.14",
+   "nav2-map-io-1.4.2",
+   "nav2-lifecycle-manager-1.3.14"
+  ]
+ },
+ "tf2_ros_py_exports": {
+  "names": [
+   "Buffer",
+   "BufferClient",
+   "BufferInterface",
+   "TransformListener",
+   "TransformBroadcaster",
+   "StaticTransformBroadcaster",
+   "TransformException",
+   "LookupException",
+   "ConnectivityException",
+   "ExtrapolationException",
+   "InvalidArgumentException",
+   "TimeoutException"
+  ],
+  "sources": [
+   "tf2-ros-py-init-0.25.24",
+   "tf2-ros-py-init-0.36.23",
+   "tf2-ros-py-init-0.47.0",
+   "tf2-py-exceptions-0.36.23"
+  ]
+ },
+ "cpp_headers": {
+  "_comment": "Header files present at each distro's release tag (false = 404 at that tag).",
+  "humble": {
+   "message_filters/subscriber.h": true,
+   "message_filters/subscriber.hpp": true,
+   "tf2_ros/buffer.h": true,
+   "tf2_ros/buffer.hpp": true,
+   "cv_bridge/cv_bridge.h": true,
+   "cv_bridge/cv_bridge.hpp": false
+  },
+  "jazzy": {
+   "message_filters/subscriber.h": true,
+   "message_filters/subscriber.hpp": true,
+   "tf2_ros/buffer.h": true,
+   "tf2_ros/buffer.hpp": true,
+   "cv_bridge/cv_bridge.h": false,
+   "cv_bridge/cv_bridge.hpp": true
+  },
+  "kilted": {
+   "message_filters/subscriber.h": true,
+   "message_filters/subscriber.hpp": true,
+   "tf2_ros/buffer.h": true,
+   "tf2_ros/buffer.hpp": true,
+   "cv_bridge/cv_bridge.h": false,
+   "cv_bridge/cv_bridge.hpp": true
+  },
+  "lyrical": {
+   "message_filters/subscriber.h": false,
+   "message_filters/subscriber.hpp": true,
+   "tf2_ros/buffer.h": true,
+   "tf2_ros/buffer.hpp": true,
+   "cv_bridge/cv_bridge.h": false,
+   "cv_bridge/cv_bridge.hpp": true
+  },
+  "rolling": {
+   "message_filters/subscriber.h": false,
+   "message_filters/subscriber.hpp": true,
+   "tf2_ros/buffer.h": false,
+   "tf2_ros/buffer.hpp": true,
+   "cv_bridge/cv_bridge.h": false,
+   "cv_bridge/cv_bridge.hpp": true
+  },
+  "rclcpp_version_major": {
+   "humble": 16,
+   "jazzy": 28,
+   "kilted": 29,
+   "lyrical": 32,
+   "rolling": 33
+  },
+  "message_filters_qos": {
+   "humble": "rmw",
+   "jazzy": "rmw",
+   "kilted": "both",
+   "lyrical": "rclcpp",
+   "rolling": "rclcpp"
+  },
+  "tf2_ros_ctor": {
+   "humble": "interfaces",
+   "jazzy": "interfaces",
+   "kilted": "interfaces",
+   "lyrical": "both",
+   "rolling": "node_interfaces"
+  },
+  "message_filters_time_synchronizer": {
+   "humble": "legacy",
+   "jazzy": "legacy",
+   "kilted": "both",
+   "lyrical": "variadic",
+   "rolling": "variadic"
+  },
+  "sources": [
+   "message-filters-subscriber-4.11.18",
+   "message-filters-subscriber-7.1.12",
+   "message-filters-subscriber-7.4.4",
+   "cv-bridge-header-3.2.1",
+   "cv-bridge-header-4.1.0",
+   "tf2-create-timer-ros-0.41.10",
+   "tf2-create-timer-ros-0.45.12",
+   "tf2-create-timer-ros-0.47.0",
+   "tf2-message-filter-0.41.10",
+   "tf2-message-filter-0.45.12",
+   "tf2-message-filter-0.47.0",
+   "rclcpp-version-header-16.0.23",
+   "rclcpp-version-header-32.0.7",
+   "rclcpp-node-interfaces-32.0.7",
+   "message-filters-time-synchronizer-4.3.20",
+   "message-filters-time-synchronizer-4.11.18",
+   "message-filters-time-synchronizer-7.1.12",
+   "message-filters-time-synchronizer-7.4.4",
+   "message-filters-time-synchronizer-8.1.0"
+  ]
+ },
+ "diagnostic_updater": {
+  "frequency_warn_low": "min*(1-tolerance)",
+  "frequency_warn_high": "max*(1+tolerance)",
+  "no_events_level": 2,
+  "stamp_out_of_range_level": 2,
+  "sources": [
+   "diag-updater-publisher-4.2.7",
+   "diag-updater-update-functions-4.2.7"
+  ]
+ },
+ "static_transform_publisher": {
+  "positional": {
+   "humble": "deprecated",
+   "jazzy": "deprecated",
+   "kilted": "deprecated",
+   "lyrical": "rejected",
+   "rolling": "rejected"
+  },
+  "sources": [
+   "tf2-static-publisher-program-0.25.24",
+   "tf2-static-publisher-program-0.36.23",
+   "tf2-static-publisher-program-0.41.10",
+   "tf2-static-publisher-program-0.45.12",
+   "tf2-static-publisher-program-0.47.0"
+  ]
+ },
+ "apriltag": {
+  "detection_fields": [
+   "family",
+   "id",
+   "hamming",
+   "goodness",
+   "decision_margin",
+   "centre",
+   "corners",
+   "homography"
+  ],
+  "default_child_frame": "{family}:{id}",
+  "family_example": "tag36h11",
+  "publish_order": [
+   "detections",
+   "tf"
+  ],
+  "input_qos": {
+   "3.2.2": "sensor_data",
+   "3.4.0": "default"
+  },
+  "detections_qos_depth": {
+   "3.2.2": 1,
+   "3.4.0": 1
+  },
+  "release": {
+   "humble": "3.4.0",
+   "jazzy": "3.4.0",
+   "kilted": "3.2.2",
+   "lyrical": "3.4.0",
+   "rolling": "3.4.0"
+  },
+  "release_tag": {
+   "humble": {
+    "tag": "humble/2026-11-23",
+    "version": "3.4.0"
+   },
+   "jazzy": {
+    "tag": "jazzy/2026-11-16",
+    "version": "3.4.0"
+   },
+   "kilted": {
+    "tag": "kilted/2026-11-30",
+    "version": "3.2.2"
+   },
+   "lyrical": {
+    "tag": "lyrical/2026-12-17",
+    "version": "3.4.0"
+   },
+   "rolling": {
+    "revision": "8bb5ae4",
+    "version": "3.4.0"
+   }
+  },
+  "tf_sent": {
+   "3.2.2": "every_detection",
+   "3.3.0": "pose_estimation_and_calibrated",
+   "3.4.0": "pose_estimation_and_calibrated"
+  },
+  "pose_estimation_can_be_off": {
+   "3.2.2": false,
+   "3.3.0": true,
+   "3.4.0": true
+  },
+  "sources": [
+   "apriltag-ros-node-3.2.2",
+   "apriltag-ros-node-3.4.0",
+   "apriltag-ros-readme-3.4.0",
+   "apriltag-msgs-detection-2.0.2",
+   "rosdistro-humble-distribution-8bb5ae4",
+   "rosdistro-jazzy-distribution-8bb5ae4",
+   "rosdistro-kilted-distribution-8bb5ae4",
+   "rosdistro-lyrical-distribution-8bb5ae4",
+   "rosdistro-rolling-distribution-8bb5ae4",
+   "apriltag-ros-node-3.3.0",
+   "apriltag-ros-pose-estimation-3.2.2",
+   "rosdistro-humble-release-2026-11-23",
+   "rosdistro-jazzy-release-2026-11-16",
+   "rosdistro-kilted-release-2026-11-30",
+   "rosdistro-lyrical-release-2026-12-17"
+  ]
+ },
+ "compressed_image_params": {
+  "humble": "{topic}.{param}",
+  "jazzy": "{topic}.compressed.{param}",
+  "kilted": "{topic}.compressed.{param}",
+  "lyrical": "{topic}.compressed.{param}",
+  "sources": [
+   "compressed-publisher-2.5.5",
+   "compressed-publisher-4.0.7",
+   "compressed-publisher-5.1.3",
+   "compressed-publisher-6.2.6"
+  ]
+ },
+ "joint_state": {
+  "rule": "same_size_or_empty",
+  "sources": [
+   "jointstate-msg-4.9.2",
+   "jointstate-msg-5.3.8",
+   "jointstate-msg-5.5.3",
+   "jointstate-msg-5.9.4",
+   "jointstate-msg-5.11.0"
+  ]
+ },
+ "moveit": {
+  "servo_humble_prefix": "moveit_servo",
+  "servo_humble_keys": [
+   "cartesian_command_in_topic",
+   "check_collisions",
+   "collision_check_rate",
+   "command_in_type",
+   "command_out_topic",
+   "command_out_type",
+   "ee_frame_name",
+   "halt_all_joints_in_cartesian_mode",
+   "halt_all_joints_in_joint_mode",
+   "hard_stop_singularity_threshold",
+   "incoming_command_timeout",
+   "is_primary_planning_scene_monitor",
+   "joint_command_in_topic",
+   "joint_limit_margin",
+   "joint_topic",
+   "leaving_singularity_threshold_multiplier",
+   "low_latency_mode",
+   "lower_singularity_threshold",
+   "monitored_planning_scene_topic",
+   "move_group_name",
+   "num_outgoing_halt_msgs_to_publish",
+   "override_velocity_scaling_factor",
+   "planning_frame",
+   "publish_joint_accelerations",
+   "publish_joint_positions",
+   "publish_joint_velocities",
+   "publish_period",
+   "robot_link_command_frame",
+   "scale.joint",
+   "scale.linear",
+   "scale.rotational",
+   "scene_collision_proximity_threshold",
+   "self_collision_proximity_threshold",
+   "smoothing_filter_plugin_name",
+   "status_topic",
+   "use_gazebo"
+  ],
+  "servo_jazzy_keys": [
+   "active_subgroup",
+   "apply_twist_commands_about_ee_frame",
+   "cartesian_command_in_topic",
+   "check_collisions",
+   "check_octomap_collisions",
+   "collision_check_rate",
+   "command_in_type",
+   "command_out_topic",
+   "command_out_type",
+   "halt_all_joints_in_cartesian_mode",
+   "halt_all_joints_in_joint_mode",
+   "hard_stop_singularity_threshold",
+   "incoming_command_timeout",
+   "is_primary_planning_scene_monitor",
+   "joint_command_in_topic",
+   "joint_limit_margins",
+   "joint_topic",
+   "leaving_singularity_threshold_multiplier",
+   "lower_singularity_threshold",
+   "max_expected_latency",
+   "monitored_planning_scene_topic",
+   "move_group_name",
+   "override_velocity_scaling_factor",
+   "pose_command_in_topic",
+   "pose_tracking",
+   "publish_joint_accelerations",
+   "publish_joint_positions",
+   "publish_joint_velocities",
+   "publish_period",
+   "scale",
+   "scene_collision_proximity_threshold",
+   "self_collision_proximity_threshold",
+   "singularity_step_scale",
+   "smoothing_filter_plugin_name",
+   "status_topic",
+   "thread_priority",
+   "use_smoothing"
+  ],
+  "cartesian_error_value": -1.0,
+  "sources": [
+   "moveit-servo-params-cpp-2.5.10",
+   "moveit-servo-params-2.12.4",
+   "moveit-servo-params-2.15.3",
+   "moveit-totg-2.5.10",
+   "moveit-totg-2.12.4",
+   "moveit-mgi-2.5.10",
+   "moveit-mgi-2.12.4"
+  ]
+ },
+ "micro_ros": {
+  "framing_stream": true,
+  "framing_packet": false,
+  "apt_released": {
+   "micro_ros_agent": [],
+   "micro_ros_setup": []
+  },
+  "agent_middlewares": [
+   "FASTDDS",
+   "CED"
+  ],
+  "branches": {
+   "humble": "humble",
+   "jazzy": "jazzy",
+   "kilted": "kilted",
+   "lyrical": "lyrical",
+   "rolling": "rolling"
+  },
+  "sources": [
+   "uros-custom-transport-jazzy",
+   "micro-ros-arduino-jazzy",
+   "uros-time-sync-jazzy",
+   "rclc-executor-4.0.2",
+   "rclc-executor-6.1.2",
+   "rclc-executor-6.2.3",
+   "rclc-executor-6.3.0",
+   "micro-ros-setup-readme-jazzy",
+   "xrce-agent-middleware-v3.0.2",
+   "micro-ros-agent-jazzy",
+   "rmw-zenoh-readme-0.2.13",
+   "uros-cmake-options-jazzy",
+   "rosdistro-index-v4-8bb5ae4"
+  ]
+ }
+}
