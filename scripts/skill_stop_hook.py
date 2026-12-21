@@ -50,6 +50,7 @@ import sys
 import time
 import ast
 import importlib.util
+import warnings
 from itertools import chain
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -419,7 +420,7 @@ def validate_launch_file_syntax(filepath):
         # UnicodeDecodeError that aborts the whole hook. A `_launch.py` the
         # parser rejects is still judged by its text, so a launch file with
         # a syntax error is reported rather than skipped.
-        source = importlib.util.decode_source(raw)
+        source = (_source_encoding() or importlib.util).decode_source(raw)
         tree = ast.parse(source, filename=filepath)
     except (UnicodeError, LookupError) as e:  # LookupError: a coding line names no text codec
         if strict or _looks_like_launch_source(raw):
@@ -441,7 +442,10 @@ def validate_launch_file_syntax(filepath):
                 issue['line'] = e.lineno
             issues.append(issue)
         return issues
-    symbols = _module_symbols(tree.body)
+    try:
+        symbols = _module_symbols(tree.body)
+    except RecursionError:  # Python reads it; this walk of the branches is not that deep
+        return [{'file': filepath, 'severity': 'skipped', 'message': 'nested too deeply for this check'}]
     state = symbols.get(entry, _MISSING)
     if state == _MISSING and _not_a_launch_description(filepath, tree, symbols):
         return issues
@@ -568,17 +572,46 @@ def _distro_at_least(distro, minimum):
 
 
 def _walk_yaml(node, keys, values):
-    """Collect all mapping keys and string scalars from a parsed YAML tree."""
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if isinstance(k, str):
-                keys.add(k)
-            _walk_yaml(v, keys, values)
-    elif isinstance(node, list):
-        for item in node:
-            _walk_yaml(item, keys, values)
-    elif isinstance(node, str):
-        values.append(node)
+    """Collect all mapping keys and string scalars from a parsed YAML tree.
+
+    Each mapping and sequence is visited once: an alias is the same object
+    wherever it is used, so a recursive alias (`a: &x [1, *x]`) ends and an
+    alias used many times over is read once, not once per use.
+    """
+    seen = set()
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (dict, list)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+        if isinstance(item, dict):
+            for k, v in item.items():
+                if isinstance(k, str):
+                    keys.add(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str):
+            values.append(item)
+
+
+def _source_encoding():
+    """The source_encoding module, which ships next to this hook; None when it cannot be imported."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import source_encoding
+        return source_encoding
+    except ImportError:  # pragma: no cover - ships next to this file
+        return None
+    finally:
+        sys.path.pop(0)
+
+
+def _yaml_loader():
+    """source_encoding.load_yaml; None when it cannot be imported."""
+    return getattr(_source_encoding(), 'load_yaml', None)
 
 
 def validate_nav2_yaml(filepath):
@@ -600,13 +633,18 @@ def validate_nav2_yaml(filepath):
     that the stack builds, or lifecycle behavior. Working with parsed keys
     and values means commented-out mentions are never flagged.
 
+    The file is read as rcl reads a parameter file (source_encoding.load_yaml):
+    keys as written and an unquoted date as text. Only text that is not YAML
+    is a syntax error; a value that cannot be built (a custom tag, `!!bool
+    maybe`) leaves the file unlinted and says so (severity 'skipped'): rcl of
+    Humble and Jazzy reads custom tags without an error.
+
     Requires PyYAML; returns no issues when it is unavailable (main()
     surfaces that condition via checks_skipped).
     """
     issues = []
     if not _HAVE_YAML:
         return issues
-    import yaml  # type: ignore[import-untyped]
 
     nav2_path = 'nav2' in filepath.lower()
     try:
@@ -629,15 +667,19 @@ def validate_nav2_yaml(filepath):
             'severity': 'skipped',
             'message': f'larger than {_MAX_YAML_BYTES} bytes; not parsed',
         }]
-    try:
-        docs = list(yaml.safe_load_all(raw))
-    except yaml.YAMLError as e:
-        if nav2_path:
+    load_yaml = _yaml_loader()
+    if load_yaml is None:  # pragma: no cover - ships next to this file
+        return [{'file': filepath, 'severity': 'skipped', 'message': 'loader unavailable'}]
+    docs, failure = load_yaml(raw, 'ros_params')
+    if failure is not None:
+        if failure.syntax and nav2_path:
             issues.append({
                 'file': filepath,
                 'severity': 'error',
-                'message': f'YAML syntax error: {e}',
+                'message': f'YAML syntax error: {failure}',
             })
+        elif not failure.syntax:
+            issues.append({'file': filepath, 'severity': 'skipped', 'message': str(failure)})
         return issues
 
     keys = set()
@@ -1167,6 +1209,7 @@ def _report_versions():
 
 
 def main():
+    warnings.filterwarnings('ignore', category=SyntaxWarning)  # what Python says about the files under check
     start = time.monotonic()
     deadline = start + _STOP_SECONDS
     workspace = _resolve_workspace()
@@ -1190,7 +1233,8 @@ def main():
         checked[kind] += 1
         for issue in (validate_launch_file_syntax, validate_package_xml, validate_nav2_yaml)[kind](path):
             if issue['severity'] == 'skipped':
-                checks_skipped.append(f"nav2_yaml: {_shown(issue['file'])}: {_text(issue['message'])}")
+                step = 'launch' if kind == 0 else 'nav2_yaml'
+                checks_skipped.append(f"{step}: {_shown(issue['file'])}: {_text(issue['message'])}")
             else:
                 all_issues.append(issue)
         return True

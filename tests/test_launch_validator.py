@@ -6,6 +6,8 @@ import sys
 
 import pytest
 
+from tests.timing import cpu_clock
+
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "scripts", "launch_validator.py")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -263,7 +265,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     return LaunchDescription([
         Node(  # noqa
-            executable='my_node',
+            package='my_pkg',
             name='my_node',
         ),
     ])
@@ -358,10 +360,20 @@ class TestValidateFile:
         assert any("generate_launch_description" in i.message for i in errors)
 
     def test_missing_package_arg(self, tmp_path):
+        # package is Optional in launch_ros: without it launch runs the
+        # executable through PATH. That is worth a note, not an error.
         path = write_launch_file(tmp_path, "bad.launch.py", MISSING_PACKAGE)
         issues = validate_file(path)
-        errors = [i for i in issues if i.severity == "error"]
-        assert any("package" in i.message for i in errors)
+        assert not [i for i in issues if i.severity == "error"]
+        infos = [i.message for i in issues if i.severity == "info" and "'package'" in i.message]
+        assert infos == ["Node() has no 'package': launch runs 'my_node' through PATH; "
+                         "executables installed to lib/<package> are found only with package=."]
+
+    def test_missing_executable_is_still_an_error(self, tmp_path):
+        content = MISSING_PACKAGE.replace("executable='my_node',", "package='my_pkg',")
+        path = write_launch_file(tmp_path, "bad.launch.py", content)
+        errors = [i.message for i in validate_file(path) if i.severity == "error"]
+        assert errors == ["Node() missing required 'executable' argument"]
 
     def test_duplicate_node_names(self, tmp_path):
         path = write_launch_file(tmp_path, "dup.launch.py", DUPLICATE_NODES)
@@ -537,9 +549,13 @@ class TestValidateFile:
     def test_suppression_respected(self, tmp_path):
         path = write_launch_file(tmp_path, "sup.launch.py", WITH_SUPPRESSION)
         issues = validate_file(path)
-        # The Node() missing 'package' error on the suppressed line should be gone
-        errors = [i for i in issues if i.severity == "error" and "package" in i.message.lower()]
+        # The Node() missing 'executable' error on the suppressed line is gone
+        errors = [i for i in issues if i.severity == "error" and "executable" in i.message.lower()]
         assert len(errors) == 0
+        unsuppressed = WITH_SUPPRESSION.replace("  # noqa", "")
+        path = write_launch_file(tmp_path, "nosup.launch.py", unsuppressed)
+        assert [i.message for i in validate_file(path) if i.severity == "error"] == [
+            "Node() missing required 'executable' argument"]
 
     def test_composable_missing_plugin(self, tmp_path):
         path = write_launch_file(tmp_path, "comp.launch.py", COMPOSABLE_MISSING_PLUGIN)
@@ -797,6 +813,20 @@ class TestAdditionalVisitors:
         warnings = [i for i in issues if i.severity == "warning"]
         assert any("not found" in i.message for i in warnings)
 
+    @pytest.mark.parametrize("path", ["launch\\0_base.launch.py", "x\\ud800y.launch.py", "/launch\\0_base.launch.py"])
+    def test_include_of_a_path_no_file_can_have(self, tmp_path, path):
+        source = INCLUDE_LAUNCH_RELATIVE.split("PythonLaunchDescriptionSource(")
+        text = f"PythonLaunchDescriptionSource('{path}')".join([source[0], source[-1].split(")", 1)[1]])
+        launch = write_launch_file(tmp_path, "inc.launch.py", text)
+        issue, = [issue for issue in validate_file(launch) if "IncludeLaunchDescription" in issue.message]
+        assert issue.severity == "warning" and "no file name can have" in issue.message
+        result = run_script(launch)
+        assert result.returncode == 0 and "Traceback" not in result.stderr, result.stderr
+
+    def test_a_path_argument_longer_than_a_file_name(self, tmp_path):
+        result = run_script(str(tmp_path / ("a" * 300)))
+        assert result.returncode == 1 and result.stderr.startswith("Error: Path does not exist"), result.stderr
+
     def test_hardcoded_executable_reported_once(self, tmp_path):
         # AST and regex passes both detect this; only one issue should remain
         path = write_launch_file(tmp_path, "exec1.launch.py",
@@ -808,11 +838,14 @@ class TestAdditionalVisitors:
         assert len(hardcoded) == 1
 
     def test_composable_container_missing_package(self, tmp_path):
+        # Same rule as Node: package is Optional, so its absence is an info.
         path = write_launch_file(tmp_path, "cont.launch.py",
                                  COMPOSABLE_CONTAINER_MISSING_PKG)
         issues = validate_file(path)
-        errors = [i for i in issues if i.severity == "error"]
-        assert any("package" in i.message.lower() for i in errors)
+        assert not [i for i in issues if i.severity == "error"]
+        infos = [i.message for i in issues if i.severity == "info" and "'package'" in i.message]
+        assert infos == ["ComposableNodeContainer() has no 'package': launch runs 'component_container' "
+                         "through PATH; executables installed to lib/<package> are found only with package=."]
 
     def test_validation_result_counts(self, tmp_path):
         from launch_validator import ValidationResult
@@ -836,7 +869,7 @@ class TestVersion:
     def test_version_flag(self):
         result = run_script("--version")
         assert result.returncode == 0
-        assert "0.1.0" in result.stdout
+        assert "0.2.0" in result.stdout
 
 
 class TestIssueDisplay:
@@ -972,6 +1005,8 @@ class TestEntryPointBinding:
         legacy = tmp_path / "legacy.launch.py"
         legacy.write_bytes(("# -*- coding: cp949 -*-\n# 로봇\n" + VALID_LAUNCH).encode("cp949"))
         assert not any("Cannot read" in i.message for i in validate_file(str(legacy)))
+        legacy.write_bytes(("# 로봇\n# -*- coding: cp949 -*-\n" + VALID_LAUNCH).encode("cp949"))
+        assert not [i for i in validate_file(str(legacy)) if i.severity == "error"]
         broken = tmp_path / "broken.launch.py"
         broken.write_bytes(("# 로봇\n" + VALID_LAUNCH).encode("cp949"))
         issues = validate_file(str(broken))
@@ -1088,15 +1123,498 @@ class TestCandidateSelectionUsesTheSyntaxTree:
         assert any("Syntax error" in i.message for i in result.issues)
 
 
+@pytest.mark.no_cover
 def test_many_nodes_of_one_name_are_compared_in_linear_time(tmp_path):
-    import time
     from launch_validator import validate_file
     nodes = "".join("        Node(package='p', executable='e', name='worker'),\n" for _ in range(5000))
     path = tmp_path / "crowd.launch.py"
     path.write_text("from launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n"
                     "def generate_launch_description():\n    return LaunchDescription([\n" + nodes + "    ])\n")
-    start = time.monotonic()
+    used = cpu_clock()
     issues = validate_file(str(path))
-    assert time.monotonic() - start < 3
+    assert used() < 3
     duplicates = [issue for issue in issues if "Duplicate node name 'worker'" in issue.message]
     assert len(duplicates) == 4999 and all("first defined at line 6" in issue.message for issue in duplicates)
+
+
+# --- launch and launch_ros names resolved through the file's imports -------
+
+_TWO_ROBOTS = """{imports}
+
+def generate_launch_description():
+    return LaunchDescription([
+        GroupAction([
+            {push}('robot1'),
+            {node}(package='demo', executable='talker', name='talker', output='screen'),
+        ]),
+        GroupAction([
+            {push}('robot2'),
+            {node}(package='demo', executable='talker', name='talker', output='screen'),
+        ]),
+    ])
+"""
+
+_HEADER = "from launch import LaunchDescription\nfrom launch.actions import GroupAction\n"
+
+
+class TestPushNamespaceSpellings:
+    @pytest.mark.parametrize("imports,push,node", [
+        pytest.param(_HEADER + "from launch_ros.actions import Node, PushROSNamespace",
+                     "PushROSNamespace", "Node", id="PushROSNamespace"),
+        pytest.param(_HEADER + "from launch_ros.actions import Node\n"
+                     "from launch_ros.actions import PushROSNamespace as Push",
+                     "Push", "Node", id="as_alias"),
+        pytest.param(_HEADER + "import launch_ros.actions",
+                     "launch_ros.actions.PushROSNamespace", "launch_ros.actions.Node", id="qualified"),
+        pytest.param(_HEADER + "import launch_ros.actions as lra",
+                     "lra.PushROSNamespace", "lra.Node", id="lra_alias"),
+        pytest.param(_HEADER + "from launch_ros.actions import Node\n"
+                     "from launch_ros.actions.push_ros_namespace import PushROSNamespace",
+                     "PushROSNamespace", "Node", id="submodule"),
+        pytest.param(_HEADER + "from launch_ros.actions import *",
+                     "PushROSNamespace", "Node", id="star"),
+        # A wrapper from another module: what it pushes is unknown, so the two
+        # nodes are not compared (no finding either way).
+        pytest.param(_HEADER + "from launch_ros.actions import Node\nfrom my_shim import PushROSNamespace",
+                     "PushROSNamespace", "Node", id="shim"),
+    ])
+    def test_jazzy_spelling_scopes_duplicates(self, tmp_path, imports, push, node):
+        source = _TWO_ROBOTS.format(imports=imports, push=push, node=node)
+        path = write_launch_file(tmp_path, "robots.launch.py", source)
+        issues = validate_file(path)
+        assert not [i for i in issues if "Duplicate" in i.message]
+        assert not [i for i in issues if i.severity in ("error", "warning")]
+
+    def test_one_namespace_for_both_is_still_a_duplicate(self, tmp_path):
+        source = _TWO_ROBOTS.format(imports=_HEADER + "from launch_ros.actions import Node, PushROSNamespace",
+                                    push="PushROSNamespace", node="Node").replace("'robot2'", "'robot1'")
+        errors = [i.message for i in validate_file(write_launch_file(tmp_path, "r.launch.py", source))
+                  if i.severity == "error"]
+        assert errors == ["Duplicate node name 'talker' in namespace 'robot1' (first defined at line 9)"]
+
+    def test_humble_spelling_messages_are_unchanged(self, tmp_path):
+        source = (_HEADER + "from launch_ros.actions import PushRosNamespace\n\n"
+                  "def generate_launch_description():\n"
+                  "    return LaunchDescription([GroupAction([PushRosNamespace('')]), PushRosNamespace()])\n")
+        messages = sorted(i.message for i in validate_file(write_launch_file(tmp_path, "h.launch.py", source)))
+        assert messages == ["PushRosNamespace(''): empty namespace has no effect.",
+                            "PushRosNamespace() called without a namespace argument."]
+        jazzy = source.replace("PushRosNamespace", "PushROSNamespace")
+        messages = sorted(i.message for i in validate_file(write_launch_file(tmp_path, "j.launch.py", jazzy)))
+        assert messages == ["PushROSNamespace(''): empty namespace has no effect.",
+                            "PushROSNamespace() called without a namespace argument."]
+
+    def test_rclpy_node_is_not_launch_node(self, tmp_path):
+        source = ("from launch import LaunchDescription\nfrom rclpy.node import Node\n\n\n"
+                  "def make():\n    return Node('x')\n\n\n"
+                  "def generate_launch_description():\n    return LaunchDescription([])\n")
+        assert validate_file(write_launch_file(tmp_path, "r.launch.py", source)) == []
+        shim = source.replace("from rclpy.node import Node", "from my_shim import Node")
+        assert validate_file(write_launch_file(tmp_path, "s.launch.py", shim)) == []
+
+    def test_action_kind_follows_imports(self):
+        import ast
+        from launch_validator import action_kind, import_names
+        tree = ast.parse("import launch_ros.actions as lra\nfrom rclpy.node import Node\n"
+                         "from launch.actions import GroupAction as G\nA = lra.Node\n"
+                         "lra.Node(); Node(); G(); A(); LifecycleNode(); x.Node()\n")
+        names = import_names(tree)
+        calls = [statement.value for statement in tree.body[4:]]
+        assert [action_kind(c, names) for c in calls] == [
+            "node", None, "group_action", "node", "lifecycle_node", None]
+        assert action_kind(calls[1], None) == "node"  # no table: by spelling
+
+
+def _lines(issues, severity=None):
+    return [i.message for i in issues if severity is None or i.severity == severity]
+
+
+def _launch(body: str, imports: str = "") -> str:
+    return ("from launch import LaunchDescription\n"
+            "from launch.actions import DeclareLaunchArgument, ExecuteProcess, GroupAction\n"
+            "from launch_ros.actions import ComposableNodeContainer, LifecycleNode, Node\n"
+            "from launch_ros.descriptions import ComposableNode\n" + imports + "\n\n"
+            "def generate_launch_description(*a, **kw):\n"
+            "    return LaunchDescription([\n        " + body + ",\n    ])\n")
+
+
+class TestConstructorSignatures:
+    @pytest.mark.parametrize("call", [
+        pytest.param("Node(**kw)", id="node"),
+        pytest.param("LifecycleNode(**kw)", id="lifecycle"),
+        pytest.param("ComposableNodeContainer(**kw)", id="container"),
+        pytest.param("ExecuteProcess(**kw)", id="execute_process"),
+        pytest.param("ComposableNodeContainer(name='c', namespace='', package='rclcpp_components', "
+                     "executable='component_container', output='screen', "
+                     "composable_node_descriptions=[ComposableNode(**kw)])", id="composable_node"),
+        pytest.param("DeclareLaunchArgument(**kw)", id="declare_argument"),
+    ])
+    def test_double_star_supplies_required_args(self, tmp_path, call):
+        path = write_launch_file(tmp_path, "kw.launch.py", _launch(call))
+        assert validate_file(path) == []
+
+    def test_missing_package_is_info_for_path_lookup(self, tmp_path):
+        path = write_launch_file(tmp_path, "p.launch.py", _launch(
+            "Node(executable='talker', name='t', output='screen'),\n"
+            "        Node(executable=a[0], name='u', output='screen'),\n"
+            "        Node(executable='/opt/demo/bin/talker', name='v', output='screen'),\n"
+            "        Node(executable='talker', name='w', output='screen', **kw)"))
+        issues = validate_file(path)
+        assert _lines(issues, "error") == []
+        assert _lines(issues, "info") == [
+            "Node() has no 'package': launch runs 'talker' through PATH; "
+            "executables installed to lib/<package> are found only with package=.",
+            "Node() has no 'package': launch runs the executable through PATH; "
+            "executables installed to lib/<package> are found only with package=."]
+        assert _lines(issues, "warning") == [
+            "Hardcoded absolute path '/opt/demo/bin/talker' in 'executable' and no 'package': launch "
+            "runs this path as written. For an installed executable give package= and the bare executable name."]
+
+    def test_lifecycle_node_requires_name(self, tmp_path):
+        path = write_launch_file(tmp_path, "l.launch.py", _launch(
+            "LifecycleNode(package='demo', executable='driver', namespace='/', output='screen')"))
+        assert _lines(validate_file(path)) == ["LifecycleNode() missing required 'name' argument"]
+        path = write_launch_file(tmp_path, "s.launch.py", _launch(
+            "LifecycleNode(*a, package='demo', executable='e', namespace='', output='screen')"))
+        assert _lines(validate_file(path)) == ["LifecycleNode() missing required 'name' argument"]
+        path = write_launch_file(tmp_path, "ok.launch.py", _launch(
+            "LifecycleNode(package='demo', executable='e', name='n', namespace='', output='screen')"))
+        assert validate_file(path) == []
+
+    @pytest.mark.parametrize("argument", ["namespace", "name", "executable"])
+    def test_container_requires(self, tmp_path, argument):
+        arguments = {"name": "'c'", "namespace": "''", "package": "'rclcpp_components'",
+                     "executable": "'component_container'", "output": "'screen'",
+                     "composable_node_descriptions": "[ComposableNode(package='p', plugin='p::C')]"}
+        del arguments[argument]
+        call = "ComposableNodeContainer(" + ", ".join(f"{k}={v}" for k, v in arguments.items()) + ")"
+        path = write_launch_file(tmp_path, "c.launch.py", _launch(call))
+        assert _lines(validate_file(path)) == [f"ComposableNodeContainer() missing required '{argument}' argument"]
+
+    @pytest.mark.parametrize("call,expected", [
+        pytest.param("ExecuteProcess(['echo', 'one'])", "ExecuteProcess() takes keyword arguments only",
+                     id="execute_process"),
+        pytest.param("ExecuteProcess(['echo'], **kw)", "ExecuteProcess() takes keyword arguments only",
+                     id="execute_process_starstar"),
+        pytest.param("ExecuteProcess(*a)", "ExecuteProcess() missing 'cmd' argument", id="execute_process_star_only"),
+        pytest.param("Node('pkg', 'exe', output='screen')", "Node() takes keyword arguments only", id="node"),
+        pytest.param("ComposableNodeContainer(name='c', namespace='', package='rclcpp_components', "
+                     "executable='component_container', output='screen', "
+                     "composable_node_descriptions=[ComposableNode('p', 'p::C')])",
+                     "ComposableNode() takes keyword arguments only", id="composable_node"),
+        pytest.param("LifecycleNode('n', namespace='')", "LifecycleNode() takes keyword arguments only",
+                     id="lifecycle_node"),
+    ])
+    def test_positional_to_keyword_only(self, tmp_path, call, expected):
+        path = write_launch_file(tmp_path, "pos.launch.py", _launch(call))
+        errors = _lines(validate_file(path), "error")
+        assert len(errors) == 1 and errors[0].startswith(expected), errors
+        if "keyword arguments only" in expected:
+            assert "raise TypeError when the launch description is built" in errors[0]
+
+    @pytest.mark.parametrize("call,name,slot", [
+        pytest.param("DeclareLaunchArgument('x', 'false', description='d')", "DeclareLaunchArgument", "name",
+                     id="declare_argument"),
+        pytest.param("GroupAction([Node(package='p', executable='e', output='screen')], True)", "GroupAction",
+                     "actions", id="group_action"),
+    ])
+    def test_extra_positional_after_name(self, tmp_path, call, name, slot):
+        path = write_launch_file(tmp_path, "pos.launch.py", _launch(call))
+        assert _lines(validate_file(path), "error") == [
+            f"{name}() takes only '{slot}' positionally; the extra positional argument(s) raise "
+            f"TypeError when the launch description is built."]
+
+    @pytest.mark.parametrize("call,expected", [
+        pytest.param("ExecuteProcess(cmd=['echo'])", [], id="cmd_keyword"),
+        pytest.param("ExecuteProcess(*a, cmd=['echo'])", [], id="cmd_keyword_star"),
+        pytest.param("ExecuteProcess()", ["ExecuteProcess() missing 'cmd' argument"], id="no_cmd"),
+        pytest.param("Node(*a)", ["Node() missing required 'executable' argument"], id="star_node"),
+        pytest.param("DeclareLaunchArgument('x', description='d')", [], id="declare_positional_name"),
+        pytest.param("DeclareLaunchArgument(*a)", [], id="declare_star"),
+        pytest.param("DeclareLaunchArgument(description='d')",
+                     ["DeclareLaunchArgument() missing required 'name' argument"], id="declare_no_name"),
+    ])
+    def test_controls(self, tmp_path, call, expected):
+        path = write_launch_file(tmp_path, "c.launch.py", _launch(call))
+        assert _lines(validate_file(path), "error") == expected
+
+    def test_star_args_keep_the_description_warning(self, tmp_path):
+        path = write_launch_file(tmp_path, "c.launch.py", _launch("DeclareLaunchArgument(*a)"))
+        assert _lines(validate_file(path)) == [
+            "DeclareLaunchArgument has no 'description'. Add description for --show-args output."]
+
+    @pytest.mark.parametrize("call,errors", [
+        pytest.param("GroupAction()", ["GroupAction() has no 'actions' argument; GroupAction requires it, "
+                                       "so building the launch description raises TypeError."], id="none"),
+        pytest.param("GroupAction(scoped=False)", ["GroupAction() has no 'actions' argument; GroupAction "
+                                                   "requires it, so building the launch description raises "
+                                                   "TypeError."], id="keywords_only"),
+        pytest.param("GroupAction(actions=[])", [], id="actions_keyword"),
+        pytest.param("GroupAction([])", [], id="actions_positional"),
+        pytest.param("GroupAction(*a)", [], id="star"),
+        pytest.param("GroupAction(**kw)", [], id="double_star"),
+    ])
+    def test_group_action_requires_actions(self, tmp_path, call, errors):
+        path = write_launch_file(tmp_path, "g.launch.py", _launch(call))
+        issues = validate_file(path)
+        assert _lines(issues, "error") == errors
+        assert _lines(issues, "warning") == []
+
+    def test_group_action_from_another_library_is_left_alone(self, tmp_path):
+        source = ("from launch import LaunchDescription\nfrom my_lib import GroupAction\n\n"
+                  "def generate_launch_description():\n    return LaunchDescription([GroupAction()])\n")
+        assert validate_file(write_launch_file(tmp_path, "g.launch.py", source)) == []
+
+
+# --- duplicates in helpers the entry point may not run together ------------
+
+_HELPERS = """import os
+
+from launch import LaunchDescription
+from launch.actions import OpaqueFunction
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def sim_nodes(context=None):
+    controller = Node(package='controller_manager', executable='ros2_control_node', name='cm', output='screen')
+    return [controller]
+
+
+def hw_nodes(context=None):
+    controller = Node(package='controller_manager', executable='ros2_control_node', name='cm', output='screen')
+    return [controller]
+"""
+
+_METHOD = """import os
+
+from launch import LaunchDescription
+from launch_ros.actions import Node
+
+
+class Bringup:
+    def sim_nodes(self):
+        controller = Node(package='controller_manager', executable='ros2_control_node', name='cm', output='screen')
+        return [controller]
+
+    def hw_nodes(self):
+        controller = Node(package='controller_manager', executable='ros2_control_node', name='cm', output='screen')
+        return [controller]
+
+
+def generate_launch_description():
+    bringup = Bringup()
+    return LaunchDescription(bringup.sim_nodes() if os.environ.get('SIM') else bringup.hw_nodes())
+"""
+
+_ALTERNATIVES = {
+    "simhw": """
+def generate_launch_description():
+    if os.environ.get('SIM') == '1':
+        actions = sim_nodes()
+    else:
+        actions = hw_nodes()
+    return LaunchDescription(actions)
+""",
+    "ifexp": """
+def generate_launch_description():
+    return LaunchDescription(sim_nodes() if os.environ.get('SIM') else hw_nodes())
+""",
+    "dict_dispatch": """
+def generate_launch_description():
+    return LaunchDescription({'sim': sim_nodes, 'hw': hw_nodes}[os.environ.get('MODE', 'hw')]())
+""",
+    "opaque_condition": """
+def generate_launch_description():
+    sim = LaunchConfiguration('sim')
+    return LaunchDescription([
+        OpaqueFunction(function=sim_nodes, condition=IfCondition(sim)),
+        OpaqueFunction(function=hw_nodes, condition=UnlessCondition(sim)),
+    ])
+""",
+    "early_return": """
+def generate_launch_description():
+    if os.environ.get('SIM') == '1':
+        return LaunchDescription(sim_nodes())
+    return LaunchDescription(hw_nodes())
+""",
+}
+
+_REACH_SUFFIX = "(in different functions; the file does not show that both are used in one launch)"
+
+
+def _duplicates(tmp_path, source, name="dup.launch.py"):
+    return [i for i in validate_file(write_launch_file(tmp_path, name, source)) if "Duplicate" in i.message]
+
+
+class TestReachabilityDuplicates:
+    @pytest.mark.parametrize("shape", [*_ALTERNATIVES, "method"])
+    def test_alternative_helpers_are_warnings(self, tmp_path, shape):
+        source = _METHOD if shape == "method" else _HELPERS + _ALTERNATIVES[shape]
+        dups = _duplicates(tmp_path, source)
+        assert [d.severity for d in dups] == ["warning"]
+        assert dups[0].message.endswith(_REACH_SUFFIX)
+        assert run_script(str(tmp_path / "dup.launch.py")).returncode == 0
+
+    @pytest.mark.parametrize("entry", [
+        pytest.param("""
+def generate_launch_description():
+    return LaunchDescription(sim_nodes() + hw_nodes())
+""", id="entry_calls_both"),
+        pytest.param("""
+def build():
+    with open(os.devnull):
+        nodes = sim_nodes()
+    return LaunchDescription(nodes + hw_nodes())
+
+
+generate_launch_description = build
+""", id="alias_entry"),
+        pytest.param("""
+def generate_launch_description():
+    return LaunchDescription([OpaqueFunction(function=sim_nodes), hw_nodes()[0]])
+""", id="opaque_function"),
+    ])
+    def test_helpers_the_entry_point_always_runs_stay_errors(self, tmp_path, entry):
+        dups = _duplicates(tmp_path, _HELPERS + entry)
+        assert [d.severity for d in dups] == ["error"]
+        assert dups[0].message.endswith("(first defined at line 11)")
+
+    def test_a_helper_and_the_function_that_always_calls_it_are_one_component(self, tmp_path):
+        source = _HELPERS + """
+
+def mk():
+    controller = Node(package='p', executable='e', name='mk', output='screen')
+    return [controller]
+
+
+def sim_setup():
+    extra = Node(package='p', executable='e', name='mk', output='screen')
+    return mk() + [extra]
+
+
+def generate_launch_description():
+    return LaunchDescription(sim_setup() if os.environ.get('SIM') else [])
+"""
+        dups = [d for d in _duplicates(tmp_path, source) if "'mk'" in d.message]
+        assert [d.severity for d in dups] == ["error"]
+
+    @pytest.mark.parametrize("definition", [
+        pytest.param("def unused():\n    return mk()\n", id="def"),
+        pytest.param("class Unused:\n    def build(self):\n        return mk()\n", id="method"),
+    ])
+    def test_a_def_statement_does_not_run_the_calls_in_its_body(self, tmp_path, definition):
+        source = ("from launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n\n"
+                  + definition + """
+
+def mk():
+    controller = Node(package='p', executable='e', name='mk', output='screen')
+    return [controller]
+
+
+def generate_launch_description():
+    extra = Node(package='p', executable='e', name='mk', output='screen')
+    return LaunchDescription([extra])
+""")
+        dups = _duplicates(tmp_path, source)
+        assert [d.severity for d in dups] == ["warning"]
+        assert dups[0].message.endswith(_REACH_SUFFIX)
+        # Once the entry point calls mk, both are built in one launch.
+        called = source.replace("LaunchDescription([extra])", "LaunchDescription(mk() + [extra])")
+        assert [d.severity for d in _duplicates(tmp_path, called)] == ["error"]
+
+    def test_a_helper_reached_from_two_alternatives_is_a_warning(self, tmp_path):
+        source = _HELPERS + """
+
+def mk():
+    controller = Node(package='p', executable='e', name='mk', output='screen')
+    return [controller]
+
+
+def sim_setup():
+    extra = Node(package='p', executable='e', name='mk', output='screen')
+    return mk() + [extra]
+
+
+def hw_setup():
+    return mk()
+
+
+def generate_launch_description():
+    return LaunchDescription(sim_setup() if os.environ.get('SIM') else hw_setup())
+"""
+        dups = [d for d in _duplicates(tmp_path, source) if "'mk'" in d.message]
+        assert [d.severity for d in dups] == ["warning"]
+        assert dups[0].message.endswith(_REACH_SUFFIX)
+
+    def test_two_nodes_in_one_helper_stay_an_error(self, tmp_path):
+        source = _HELPERS.replace("    return [controller]\n\n\ndef hw_nodes",
+                                  "    spare = Node(package='p', executable='e', name='cm', output='screen')\n"
+                                  "    return [controller, spare]\n\n\ndef hw_nodes") + _ALTERNATIVES["ifexp"]
+        dups = _duplicates(tmp_path, source)
+        assert [d.severity for d in dups] == ["error", "warning"]
+        assert dups[0].message == "Duplicate node name 'cm' in namespace '' (first defined at line 11)"
+
+    def test_opaque_function_and_an_unconditional_node(self, tmp_path):
+        # Both start at launch. The helper's node is assigned to a variable:
+        # an error. Built in its return statement it carries the return's
+        # flow marker and stays the warning it was (under-reported).
+        entry = """
+def generate_launch_description():
+    controller = Node(package='controller_manager', executable='ros2_control_node', name='cm', output='screen')
+    return LaunchDescription([OpaqueFunction(function=sim_nodes), controller])
+"""
+        source = _HELPERS.split("\n\ndef hw_nodes")[0] + "\n" + entry
+        assert [d.severity for d in _duplicates(tmp_path, source)] == ["error"]
+        direct = source.replace(
+            "    controller = Node(package='controller_manager', executable='ros2_control_node', name='cm', "
+            "output='screen')\n    return [controller]",
+            "    return [Node(package='controller_manager', executable='ros2_control_node', name='cm', "
+            "output='screen')]")
+        dups = _duplicates(tmp_path, direct, "direct.launch.py")
+        assert [d.severity for d in dups] == ["warning"]
+        assert "conditional; collides" in dups[0].message
+
+    def test_mutual_recursion_terminates(self, tmp_path):
+        source = _HELPERS + """
+
+def ping(n=0):
+    controller = Node(package='p', executable='e', name='loop', output='screen')
+    return [controller] + pong(n + 1)
+
+
+def pong(n=0):
+    controller = Node(package='p', executable='e', name='loop', output='screen')
+    return [controller] + ping(n + 1)
+
+
+def generate_launch_description():
+    return LaunchDescription(sim_nodes() + hw_nodes())
+"""
+        dups = _duplicates(tmp_path, source)
+        assert [(d.severity, d.message.split("'")[1]) for d in dups] == [("error", "cm"), ("warning", "loop")]
+
+    def test_a_file_without_an_entry_point_is_compared_as_before(self, tmp_path):
+        source = _HELPERS + "\n\nACTIONS = sim_nodes() if os.environ.get('SIM') else hw_nodes()\n"
+        assert [d.severity for d in _duplicates(tmp_path, source)] == ["error"]
+
+    @pytest.mark.no_cover
+    def test_two_thousand_functions_are_linear(self, tmp_path):
+        chain = "".join(f"def f{i}():\n    return f{i + 1}()\n\n\n" for i in range(2000))
+        fan = "".join(f"def g{i}():\n    return f0() + f{i}()\n\n\n" for i in range(2000))
+        source = (_HELPERS + "\n\n" + chain + "def f2000():\n    return []\n\n\n" + fan
+                  + "def generate_launch_description():\n    return LaunchDescription(g0() if X else [])\n")
+        used = cpu_clock()
+        validate_file(write_launch_file(tmp_path, "big.launch.py", source))
+        assert used() < 5
+
+    def test_duplicate_wording_is_neutral(self, tmp_path):
+        sources = [_HELPERS + body for body in _ALTERNATIVES.values()] + [
+            _METHOD, DUPLICATE_NODES, OPAQUE_EXCLUSIVE_RETURNS,
+            _HELPERS + "\ndef generate_launch_description():\n    return LaunchDescription(sim_nodes() + hw_nodes())\n"]
+        messages = [d.message for n, s in enumerate(sources) for d in _duplicates(tmp_path, s, f"d{n}.launch.py")]
+        assert len(messages) == len(sources)
+        for message in messages:
+            for word in ("refuse", "reject", "fails to start", "will not launch"):
+                assert word not in message.lower(), message

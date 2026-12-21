@@ -1,7 +1,8 @@
 # Dockerfile for testing ROS 2 code examples across distros.
 #
 # Build args:
-#   ROS_DISTRO  — humble | jazzy | kilted | lyrical | rolling (default: jazzy)
+#   ROS_DISTRO      — humble | jazzy | kilted | lyrical | rolling (default: jazzy)
+#   ROS_TEST_SUITE  — core (default) | reference (adds tests/ros2_reference_packages.txt)
 #
 # Usage:
 #   docker build -f tests/Dockerfile.ros2-test --build-arg ROS_DISTRO=humble -t ros2-test:humble .
@@ -175,6 +176,17 @@ print('overlay repos (typesupport/python/dds excluded to preserve binary ABI):',
       cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; \
       cd / && rm -rf /tmp/fp_check; \
       echo "[overlay] OK"; \
+    fi
+
+# Reference-suite dependencies (ROS_TEST_SUITE=reference only). Packages with no
+# apt candidate for this distro are recorded as unreleased; a package that has a
+# candidate but fails to install fails the build instead of becoming a skip.
+ARG ROS_TEST_SUITE=core
+COPY tests/install_reference_deps.sh tests/ros2_reference_packages.txt /opt/ros2-test-reference/
+RUN if [ "${ROS_TEST_SUITE}" = "reference" ]; then \
+      bash /opt/ros2-test-reference/install_reference_deps.sh /opt/ros2-test-reference/ros2_reference_packages.txt; \
+    else \
+      : > /opt/ros2-test-unreleased.txt; \
     fi
 
 WORKDIR /ws/ros2-engineering-skills

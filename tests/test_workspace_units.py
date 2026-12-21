@@ -14,12 +14,15 @@ import importlib.util
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 import types
 from pathlib import Path
 
 import pytest
+
+from tests.timing import cpu_clock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -30,7 +33,8 @@ import skill_validate_hook  # noqa: E402
 import source_encoding  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from scripts import skill_workspace_hook as hook  # noqa: E402
-from tests.test_workspace_checks import LAUNCH, NODE, make_package  # noqa: E402
+from tests.test_workspace_checks import (  # noqa: E402
+    LAUNCH, NODE, deep_alias_overrides, make_package)
 
 BOM = b"\xef\xbb\xbf"
 BROKEN_LAUNCH = LAUNCH.replace("executable='driver'", "executable='other'")
@@ -154,6 +158,27 @@ class TestSourceEncoding:
     def test_decode(self, raw, python, text):
         assert source_encoding.decode(raw, python) == text
 
+    # What the compiler of every release reads: bytes that are not UTF-8 above or behind the coding line.
+    @pytest.mark.parametrize("codec", ["cp949", "euc-kr"])
+    @pytest.mark.parametrize("lines", [
+        ["# 주행 노드", "# -*- coding: {} -*-", "x = 1"], ["# -*- coding: {} -*- 주행", "x = 1"],
+        ["", "# vim: set fileencoding={} : 주행", "x = '주행'"],
+    ], ids=["above", "behind", "second-line"])
+    def test_a_coding_line_counts_for_the_bytes_around_it(self, codec, lines):
+        text = "\n".join(lines).format(codec) + "\n"
+        raw = text.replace("\n", "\r\n").encode(codec)
+        compile(raw, "x.py", "exec")
+        assert source_encoding.decode(raw, True) == text
+
+    @pytest.mark.parametrize("raw", [
+        "# 주행\nx = 1\n# coding: cp949\n".encode("cp949"), "x = 1\n# coding: cp949\n# 주행\n".encode("cp949"),
+        "# 주행\n# coding: utf-8\n".encode("cp949"), "# 주행\n# coding: no-such\n".encode("cp949"),
+        BOM + "# 주행\n# coding: cp949\n".encode("cp949"),
+    ], ids=["third-line", "below-code", "utf-8", "unknown", "byte-order-mark"])
+    def test_no_other_coding_line_does(self, raw):
+        with pytest.raises(source_encoding.DECODE_ERRORS):
+            source_encoding.decode(raw, True)
+
     def test_a_bom_is_not_text_in_any_kind_of_file(self):
         assert source_encoding.decode_path("x.yaml", BOM + b"a: 1\n") == "a: 1\n"
         assert source_encoding.decode_path("x.py", BOM + b"a = 1\n") == "a = 1\n"
@@ -164,12 +189,130 @@ class TestSourceEncoding:
         assert source_encoding.reason(error) == "not valid cp1252"
 
     def test_it_needs_nothing_outside_the_standard_library(self):
+        # The module itself imports the standard library only; PyYAML is imported
+        # inside the YAML loader, which says when it is missing (next test).
         spec = importlib.util.find_spec("source_encoding")
         tree = ast.parse(Path(spec.origin).read_text(encoding="utf-8"))
-        imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
-                    for alias in node.names}
-        imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-        assert imported <= set(sys.stdlib_module_names)
+
+        def roots(nodes):
+            found = {alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
+                     for alias in node.names}
+            return found | {node.module.split(".")[0] for node in nodes if isinstance(node, ast.ImportFrom)}
+        assert roots(tree.body) <= set(sys.stdlib_module_names)
+        assert roots(ast.walk(tree)) - set(sys.stdlib_module_names) <= {"yaml"}
+
+    def test_yaml_value_failure_wording_is_shared(self):
+        # validate_skill and eval_runner do not import this module (the installers import
+        # validate_skill); the words for a value PyYAML fails to build are the same.
+        yaml = pytest.importorskip("yaml")
+        import eval_runner
+        import validate_skill
+        text = "a: !!bool maybe\n"
+        _documents, failure = source_encoding.load_yaml(text, "generic")
+        with pytest.raises(ValueError) as validated:
+            validate_skill.yaml_object(text)
+        with pytest.raises(ValueError) as evaluated:
+            eval_runner._load_config(yaml, text, yaml.SafeLoader)
+        assert str(failure) == source_encoding.YAML_VALUE_FAILURE + " (line 1): KeyError"
+        assert str(validated.value) == str(evaluated.value) == source_encoding.YAML_VALUE_FAILURE + ": KeyError"
+
+    def test_ros_params_reads_keys_as_written(self):
+        pytest.importorskip("yaml")
+        assert source_encoding.load_yaml("on:\n  ros__parameters:\n    x: on\n", single=True) == (
+            {"on": {"ros__parameters": {"x": True}}}, None)
+        documents, failure = source_encoding.load_yaml("017: 1\n2026-02-30: 2026-02-30\n~: null\n")
+        assert failure is None and documents == [{"017": 1, "2026-02-30": "2026-02-30", "~": None}]
+
+    def test_ros_params_leaves_the_shared_safe_loader_alone(self):
+        yaml = pytest.importorskip("yaml")
+        source_encoding.load_yaml("a: 2026-12-19\n")
+        assert yaml.safe_load("a: 2026-12-19\n")["a"].year == 2026
+        assert yaml.safe_load("on: 1\n") == {True: 1}
+
+    @pytest.mark.parametrize("text,syntax,line", [
+        ("a: [unclosed\n", True, 2),
+        ("a: !custom 3\n", False, 1),
+        ("? [a, b]\n: 1\n", False, 1),
+        (b"a: \xff\n", True, None),  # a ReaderError has no mark
+    ])
+    def test_failures_say_what_kind_they_are(self, text, syntax, line):
+        pytest.importorskip("yaml")
+        documents, failure = source_encoding.load_yaml(text)
+        assert documents is None and failure.syntax is syntax and failure.line == line
+        assert str(failure).startswith(source_encoding.YAML_VALUE_FAILURE) is not syntax
+
+    def test_recursive_and_merged_aliases_load(self):
+        pytest.importorskip("yaml")
+        (loop,), failure = source_encoding.load_yaml("a: &x [1, *x]\n")
+        assert failure is None and loop["a"][1] is loop["a"]
+        (merged,), failure = source_encoding.load_yaml("b: &b {x: 1}\nc:\n  <<: *b\n  y: 2\n")
+        assert failure is None and merged["c"] == {"x": 1, "y": 2}
+
+    def test_unknown_profile_is_a_caller_error(self):
+        pytest.importorskip("yaml")
+        with pytest.raises(ValueError):
+            source_encoding._loader("other")
+
+    @pytest.mark.parametrize("value,converted,types", [
+        (__import__("datetime").date(2026, 12, 19), "2026-12-19", ["timestamp"]),
+        (b"hi", "aGk=", ["binary"]),
+        ({"b", "a"}, ["a", "b"], ["set"]),
+        (float("-inf"), "-.inf", ["float"]),
+        ({1: [1.5, None, True]}, {"1": [1.5, None, True]}, ["key"]),
+        (complex(1, 2), "(1+2j)", ["complex"]),
+    ])
+    def test_json_value(self, value, converted, types):
+        assert source_encoding.json_value(value, [100]) == (converted, types)
+
+    def test_json_value_stops_at_a_cycle_and_at_the_budget(self):
+        loop: list = [1]
+        loop.append(loop)
+        with pytest.raises(source_encoding.ValueBudgetExceeded, match="recursive alias"):
+            source_encoding.json_value(loop, [100])
+        with pytest.raises(source_encoding.ValueBudgetExceeded, match="budget"):
+            source_encoding.json_value(list(range(10)), [5])
+
+    def test_json_value_reads_a_value_nested_to_the_limit_and_refuses_one_deeper(self):
+        levels = source_encoding.JSON_DEPTH_LIMIT - 2  # below the innermost list and its set
+        value: object = [{"b", "a"}, float("inf")]
+        for _ in range(levels):
+            value = [value]
+        converted, types = source_encoding.json_value(value, [10 * levels])
+        assert json.loads(json.dumps(converted, indent=2)) == converted
+        depth = 0
+        while isinstance(converted, list) and len(converted) == 1:
+            converted, depth = converted[0], depth + 1
+        assert depth == levels and converted == [["a", "b"], ".inf"] and types == ["float", "set"]
+        with pytest.raises(source_encoding.ValueBudgetExceeded, match="nested more than"):
+            source_encoding.json_value([value], [10 * levels])
+
+    @pytest.mark.no_cover
+    def test_json_value_refuses_a_value_nested_past_the_recursion_limit_where_the_limit_is(self):
+        # Walked with a stack of its own, the value is refused once it passes the
+        # limit, not after every level is visited and not by a RecursionError.
+        value: object = 1
+        for _ in range(3 * sys.getrecursionlimit()):
+            value = [value]
+        budget = [10 ** 6]
+        used = cpu_clock()
+        with pytest.raises(source_encoding.ValueBudgetExceeded, match="nested more than"):
+            source_encoding.json_value(value, budget)
+        assert used() < 1.0
+        assert 10 ** 6 - budget[0] == source_encoding.JSON_DEPTH_LIMIT + 1
+
+    def test_policy_value_nested_through_aliases_past_the_limit_is_refused(self):
+        pytest.importorskip("yaml")
+        with pytest.raises(qos_audit.YamlUnread, match="nested more than"):
+            qos_audit.find_yaml_candidates("config/qos.yaml", deep_alias_overrides())
+
+    def test_it_starts_and_reports_a_missing_pyyaml(self):
+        spec = importlib.util.find_spec("source_encoding")
+        code = ("import sys; sys.modules['yaml'] = None; sys.path.insert(0, sys.argv[1]); "
+                "import source_encoding; print(source_encoding.load_yaml('a: 1'))")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(spec.origin).parent)],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == "(None, 'PyYAML is not installed')"
 
 
 # --- workspaces of one tree ---------------------------------------------------------------------------------------
@@ -1040,3 +1183,446 @@ def test_what_a_manifest_tells_of_its_kind(tmp_path, manifest, shape):
     sys.path.pop(0)
     (tmp_path / "package.xml").write_text(manifest)
     assert hook_contract.ros_manifest_shape(str(tmp_path / "package.xml")) is shape
+
+
+# ---------------------------------------------------------------------------
+# The name binder (workspace_checks._scope_bindings)
+# ---------------------------------------------------------------------------
+
+# Syntax the standard library may not use, by the Python that parses it.
+GRAMMAR_FIXTURES = [
+    ((3, 10), "async def f(xs):\n    async for x in xs:\n        pass\n    async with xs as y:\n        await y\n"),
+    ((3, 10), "match v:\n    case [1, *rest] | {'k': 2, **others}:\n        pass\n"
+              "    case Point(x=0) as p if p:\n        pass\n    case None | True:\n        pass\n"),
+    ((3, 10), "f(*a, **k)\nx = [y async for y in z]\nlambda *a, b=1, **k: (a, b, k)\ndef g(a, /, b, *, c): pass\n"),
+    ((3, 10), "def g():\n    value = 1\n    def h():\n        nonlocal value\n        yield from x\n"),
+    ((3, 11), "try:\n    pass\nexcept* ValueError as error:\n    pass\n"),
+    ((3, 12), "type Alias[T: int, *Ts, **P] = list[T]\ndef f[T](x: T) -> T: return x\nclass C[T]: pass\n"),
+    ((3, 13), "def f[T = int, *Ts = (), **P = []](x: T) -> T: return x\n"),
+    ((3, 14), "name = 'x'\ntext = t'{name!r:>{width}}'\n"),
+]
+
+
+def _corpus():
+    import sysconfig
+    stdlib = Path(sysconfig.get_paths()["stdlib"])
+    for path in sorted(stdlib.rglob("*.py")):
+        if "site-packages" in path.parts:
+            continue
+        try:
+            yield ast.parse(path.read_bytes())
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue  # test data written to fail, or for another Python
+    for version, source in GRAMMAR_FIXTURES:
+        if sys.version_info >= version:
+            yield ast.parse(source)
+
+
+def test_binder_grammar_covers_what_the_parser_makes():
+    """Every node class this Python's parser produces is in the binder's table, with every field it fills."""
+    unread_fields = {}
+    missing = set()
+    for tree in _corpus():
+        for node in ast.walk(tree):
+            name = type(node).__name__
+            if name not in checks._BINDER_GRAMMAR:
+                missing.add(name)
+                continue
+            extra = unread_fields.setdefault(name, set(node._fields) - set(checks._BINDER_GRAMMAR[name]))
+            if extra and not checks._known_syntax(node):
+                missing.add(f"{name}.{sorted(extra)}")
+    assert missing == set()
+
+
+def bindings(source):
+    tree = ast.parse(source)
+    records = checks._scope_bindings(tree)
+    named = {getattr(record.node, "name", type(record.node).__name__): record for record in records.values()}
+    return tree, named
+
+
+class Unparsed(ast.expr):
+    """Syntax the binder has no row for, as a later Python might add."""
+    _fields = ()
+
+
+def with_unknown(tree, function):
+    """*tree* with an expression statement of unknown syntax put at the top of *function*'s body."""
+    target = next(node for node in ast.walk(tree) if getattr(node, "name", None) == function)
+    target.body.insert(0, ast.Expr(Unparsed()))
+    checks._scope_bindings.cache_clear()
+    return checks._scope_bindings(tree)
+
+
+class TestBinder:
+    def test_scopes_bind_what_the_language_reference_says(self):
+        tree, named = bindings(
+            "import os.path\nfrom x import y as z\na, *b = 1, 2\nc: int\nd: int = 1\n"
+            "def f(p, /, q, *r, s=(w := 1), **t):\n    global g\n    g = 1\n    u = [v for v in r]\n"
+            "    def inner():\n        nonlocal u\n        u = 2\n    return lambda m: m\n"
+            "class K:\n    attr = 1\nwith open('x') as h:\n    pass\nfor i in range(2):\n    pass\n"
+            "try:\n    pass\nexcept ValueError as e:\n    pass\ndel a\n")
+        module, f = named["Module"], named["f"]
+        assert module.value_bound == {"os", "z", "a", "b", "d", "f", "g", "w", "K", "h", "i", "e"}
+        assert module.local - module.value_bound == {"c"}
+        assert f.params == {"p", "q", "r", "s", "t"} and f.local == {"p", "q", "r", "s", "t", "u", "inner"}
+        assert named["K"].local == {"attr"} and named["inner"].local == set()
+        assert module.single_value("d") is None and module.single_value("z") is None  # not `name = value`
+        assert not module.star_import and not module.dynamic_namespace
+
+    def test_single_value_is_the_one_plain_assignment(self):
+        tree, named = bindings("x = 1\ny = 1\ny = 2\nz = 1\nz += 1\nfor w in []:\n    pass\nw = 3\n")
+        module = named["Module"]
+        assert isinstance(module.single_value("x"), ast.Constant)
+        assert [module.single_value(name) for name in ("y", "z", "w")] == [None, None, None]
+
+    def test_lookup_follows_legb_and_skips_class_scopes(self):
+        tree, named = bindings("x = 1\nclass K:\n    x = 2\n    def m(self):\n        return x\n"
+                               "def f():\n    y = 1\n    def g():\n        return y\n")
+        assert checks._resolve(named["m"], "x") is named["Module"]
+        assert checks._resolve(named["K"], "x") is named["K"]
+        assert checks._resolve(named["g"], "y") is named["f"]
+        assert checks._resolve(named["g"], "print") is None
+
+    def test_unknown_syntax_stops_only_its_own_scope(self):
+        tree = ast.parse("def f(msg):\n    return msg.txt\n\ndef g(msg):\n    return msg\n")
+        records = with_unknown(tree, "g")
+        by_name = {getattr(record.node, "name", None): record for record in records.values()}
+        assert by_name["g"].unknown and not by_name["f"].unknown and not by_name[None].unknown
+        assert checks._bindings(tree, by_name["g"].node) is None
+
+    def test_unknown_scope_declaring_a_global_leaves_that_global_open(self):
+        tree = ast.parse("X = 1\nY = 1\n\ndef g():\n    global X\n    X = 2\n")
+        records = with_unknown(tree, "g")
+        module = records[id(tree)]
+        assert not module.unknown and "X" in module.unresolvable
+        assert checks._resolve(module, "X") is None and checks._resolve(module, "Y") is module
+        assert module.single_value("Y") is not None
+
+    def test_unknown_syntax_in_a_default_stops_the_outer_scope(self):
+        tree = ast.parse("def f(a=1):\n    return a\n\ndef h(b):\n    return b\n")
+        function = tree.body[0]
+        function.args.defaults[0] = Unparsed()
+        checks._scope_bindings.cache_clear()
+        records = checks._scope_bindings(tree)
+        assert records[id(tree)].unknown and not records[id(function)].unknown
+        assert not records[id(tree.body[1])].unknown
+
+    def test_unknown_syntax_in_a_comprehension_stops_the_function_around_it(self):
+        tree = ast.parse("def f(xs):\n    return [x for x in xs]\n\ndef h(b):\n    return b\n")
+        comprehension = next(node for node in ast.walk(tree) if isinstance(node, ast.ListComp))
+        comprehension.elt = Unparsed()
+        checks._scope_bindings.cache_clear()
+        records = checks._scope_bindings(tree)
+        assert records[id(comprehension)].unknown and records[id(tree.body[0])].unknown
+        assert not records[id(tree)].unknown and not records[id(tree.body[1])].unknown
+
+    def test_a_field_the_binder_does_not_read_makes_the_node_unknown(self):
+        later = type("Name", (ast.Name,), {"_fields": ("id", "ctx", "binds")})
+        node = later(id="x", ctx=ast.Load(), binds=["y"])
+        assert not checks._known_syntax(node)
+        assert checks._known_syntax(later(id="x", ctx=ast.Load(), binds=[]))
+
+    @pytest.mark.parametrize("source,dynamic", [
+        ("exec('x = 1')\n", True), ("def f():\n    globals()['x'] = 1\n", True),
+        ("globals().update(x=1)\n", True), ("locals()['x'] = 1\n", True), ("vars()['x'] = 1\n", True),
+        ("import sys\nsys.modules[__name__].x = 1\n", True),
+        ("import sys\nsetattr(sys.modules[__name__], 'x', 1)\n", True),
+        ("import sys\nthis = sys.modules[__name__]\nsetattr(this, 'x', 1)\n", True),
+        ("def __getattr__(name):\n    return name\n", True),
+        ("def f():\n    locals()['x'] = 1\n", False),
+        ("class A:\n    def m(self):\n        setattr(self, 'x', 1)\n", False),
+        ("# globals()['x'] = 1\n", False), ("exec = print\nexec('x')\n", False), ("text = 'globals()'\n", False),
+        # exec() writes into the dictionary it is given: here one the file makes.
+        ("exec('x = 1', {})\n", False), ("names = {'y': 1}\nexec('x = 1', names)\n", False),
+        ("def f(code):\n    names = dict(globals())\n    exec(code, names)\n", False),
+        ("def f(code):\n    names = {}\n    exec(code, {}, names)\n", False),
+        ("exec('x = 1', globals={}, locals={})\n", False),
+        ("exec('x = 1', None)\n", True), ("exec('x = 1', globals())\n", True), ("exec('x = 1', vars())\n", True),
+        ("exec('x = 1', {}, locals())\n", True), ("names = vars()\nexec('x = 1', names)\n", True),
+        ("names = {}\nnames = globals()\nexec('x = 1', names)\n", True),
+        ("exec('x = 1', main.__globals__)\n", True), ("def f(code, names=None):\n    exec(code, names)\n", True),
+        ("exec(*job)\n", True), ("exec('x = 1', {}, *spaces)\n", True),
+        ("exec('x = 1', **spaces)\n", True), ("dict = vars\nexec('x = 1', dict())\n", True),
+    ])
+    def test_code_that_writes_the_module_namespace(self, source, dynamic):
+        _tree, named = bindings(source)
+        assert named["Module"].dynamic_namespace is dynamic
+
+    # The namespace reached through a name bound to it, or handed to a call, is written as well.
+    @pytest.mark.parametrize("source", [
+        "import sys\nthis = sys.modules[__name__]\nthis.x = 1\n",
+        "import sys\nthis = sys.modules[__name__]\nthis.x += 1\n",
+        "import sys\nthis = sys.modules[__name__]\nthis.x: int = 1\n",
+        "import sys\nthis = sys.modules[__name__]\ndel this.x\n",
+        "import sys\nthis = sys.modules[__name__]\n\n\ndef setup():\n    this.x = 1\n",
+        "import sys\nthis = sys.modules.get(__name__)\nthis.x = 1\n",
+        "def export(namespace):\n    namespace['x'] = 1\n\n\nexport(globals())\n",
+        "def export(namespace):\n    namespace['x'] = 1\n\n\nexport(namespace=globals())\n",
+        "import sys\n\n\ndef export(module):\n    module.x = 1\n\n\nexport(sys.modules[__name__])\n",
+        "import sys\nthis = sys.modules[__name__]\nregister(this)\n",
+        "import sys\nvars(sys.modules[__name__]).update(x=1)\n",
+        "import sys\nvars(sys.modules[__name__])['x'] = 1\n",
+        "names = globals()\nnames['x'] = 1\n",
+        "names = globals()\nfor key in ('x',):\n    names[key] = 1\n",
+        "names = globals()\nfor key in ('x',):\n    names['P_' + key] = 1\ndel key, names\n",
+        "names = globals()\nnames.update(x=1)\n",
+        "names = globals()\n\n\ndef setup():\n    names['x'] = 1\n",
+        "names = globals()\nexport(names)\n",
+        "x0 = globals()\n" + "".join(f"x{index} = x{index - 1}\n" for index in range(1, 3000)) + "x2999['a'] = 1\n",
+        "import sys\n\n\ndef export():\n    module = sys.modules[__name__]\n    setattr(module, 'x', 1)\n",
+        "def export():\n    names = globals()\n    names['x'] = 1\n",
+        "import sys\n\n\ndef export():\n    names = vars(sys.modules[__name__])\n    names.setdefault('x', 1)\n",
+        "import sys\n\n\nclass Export:\n    this = sys.modules[__name__]\n\n    def run(self):\n"
+        "        self.this.x = 1\n\n\nsetattr(Export.this, 'x', 1)\n",
+        "import sys as system\nsetattr(system.modules[__name__], 'x', 1)\n",
+        "import sys as system\nsystem.modules[__name__].x = 1\n",
+        "from sys import modules\nmodules[__name__].x = 1\n",
+        "from sys import modules as loaded\nsetattr(loaded.get(__name__), 'x', 1)\n",
+        "update = globals().update\nupdate(x=1)\n",
+        "put = globals().__setitem__\nput('x', 1)\n",
+        "def export(names=globals()):\n    names['x'] = 1\n",
+        "import sys\n\n\ndef export(*, module=sys.modules[__name__]):\n    module.x = 1\n",
+        "export = lambda names=globals(): names.update(x=1)\n",
+        # Stored, returned or handed on, the value counts as written: no binding is followed.
+        "import sys\nthis = sys.modules[__name__]\nprint(this.x, hasattr(this, 'y'))\n",
+        "names = globals()\nvalue = names.get('x')\n",
+        "import sys\nnames = vars(sys.modules[__name__])\nvalue = names.get('x')\n",
+        "import sys\n\n\ndef copy(cls):\n    found = {}\n    found.update(sys.modules[cls.__module__].__dict__)\n",
+        "import sys\n\n\ndef origin(name):\n    return describe(sys.modules[name])\n",
+        "def f():\n    names = globals()\n    return names.get('x')\n",
+        "names = {}\n\n\ndef f():\n    names = globals()\n    return names\n\n\nnames['x'] = 1\n",
+        "a = b = globals()\na['x'] = 1\n", "names, other = globals(), None\nnames['x'] = 1\n",
+        "[names] = [globals()]\nnames['x'] = 1\n", "(names := globals())['x'] = 1\n",
+        "if (names := globals()) is not None:\n    names['x'] = 1\n", "names = globals() or {}\nnames['x'] = 1\n",
+        "for names in (globals(),):\n    names['x'] = 1\n", "REGISTRY = {'ns': globals()}\n",
+        "def namespace():\n    return globals()\n", "namespace = lambda: globals()\n",
+        "class Holder:\n    def __init__(self):\n        self.names = globals()\n",
+        "dict.update(globals(), x=1)\n", "dict.__setitem__(globals(), 'x', 1)\n", "globals().__ior__({'x': 1})\n",
+        "import sys\nsys.modules[__name__].__setattr__('x', 1)\n",
+        "import sys\ngetattr(sys.modules[__name__], '__dict__')['x'] = 1\n",
+        "import sys\nsys._getframe().f_globals['x'] = 1\n",
+        "import importlib\nthis = importlib.import_module(__name__)\n",
+        "from importlib import import_module as load\nload(__name__).x = 1\n",
+        "this = __import__(__name__)\n",
+        # A module imported by a computed name: written on the spot, or the file writes one by some name.
+        "import importlib\nimportlib.import_module(NAME).x = 1\n",
+        "vars(__import__(NAME))['x'] = 1\n",
+        "import importlib\nthis = importlib.import_module(NAME)\nsetattr(this, 'x', 1)\n",
+        "import importlib\nthis = importlib.import_module(NAME)\nthis.__dict__['x'] = 1\n",
+        "import importlib\nsetattr(importlib.import_module(NAME), 'x', 1)\n",
+        "import importlib\nimportlib.import_module(NAME).__dict__['x'] = 1\n",
+        "import importlib\nthis = importlib.import_module(NAME)\nvars(this).update(x=1)\n",
+        # setattr() or a write to __dict__ on what holds a module: imported by any name, or inspect.getmodule().
+        "import importlib\nthis = importlib.import_module('demo.mod')\nsetattr(this, 'x', 1)\n",
+        "me = __import__('demo.mod', fromlist=['x'])\nme.__dict__.update(x=1)\n",
+        "import inspect\n\n\ndef export(f):\n    module = inspect.getmodule(f)\n    setattr(module, 'x', f)\n",
+        "from inspect import getmodule as owner\n\n\ndef export(f):\n    setattr(owner(f), 'x', f)\n",
+        "import inspect as i\n\n\ndef export(f):\n    i.getmodule(f).x = f\n",
+        "import importlib\na = b = importlib.import_module(NAME)\nsetattr(b, 'x', 1)\n",
+        "import importlib\na, b = importlib.import_module(NAME), 1\nsetattr(a, 'x', 1)\n",
+        "import importlib\nif (this := importlib.import_module(NAME)):\n    setattr(this, 'x', 1)\n",
+        "import importlib\nthis: object = importlib.import_module(NAME)\nsetattr(this, 'x', 1)\n",
+        "import importlib\nthat = importlib.import_module(NAME)\nthis = that\nsetattr(this, 'x', 1)\n",
+        "import importlib\nthis = importlib.import_module(NAME) if NAME else None\nsetattr(this, 'x', 1)\n",
+        "import importlib\nLOADED = [importlib.import_module(name) for name in NAMES]\nfor module in LOADED:\n"
+        "    setattr(module, 'x', 1)\n",
+        "import importlib\nLOADED = {}\nLOADED[NAME] = importlib.import_module(NAME)\nsetattr(LOADED[NAME], 'x', 1)\n",
+        "import importlib\n\n\nclass Host:\n    def load(self):\n        self.module = importlib.import_module(NAME)\n"
+        "        setattr(self.module, 'x', 1)\n",
+        "import importlib\n\n\ndef load():\n    return importlib.import_module(NAME)\n\n\nsetattr(load(), 'x', 1)\n",
+        "import inspect\n\n\ndef put(module, name, value):\n    setattr(module, name, value)\n\n\n"
+        "def export(f):\n    put(inspect.getmodule(f), 'x', f)\n",
+        "import inspect\n\n\nclass Export:\n    def put(self, name, into=None):\n        into.__dict__[name] = self\n\n"
+        "    def run(self, f):\n        self.put('x', into=inspect.getmodule(f))\n",
+        "import importlib\nLOADED = {name: importlib.import_module(name) for name in NAMES}\n"
+        "for name, module in LOADED.items():\n    setattr(module, 'x', 1)\n",
+        "import importlib\nLOADED = []\nLOADED.append(importlib.import_module(NAME))\n"
+        "for index, module in enumerate(LOADED):\n    setattr(module, 'x', index)\n",
+        "import importlib\n\n\ndef load(name):\n    return name, importlib.import_module(name)\n\n\n"
+        "name, module = load(NAME)\nsetattr(module, 'x', 1)\n",
+        "import importlib\n\n\ndef load(name):\n    return name, importlib.import_module(name)\n\n\n"
+        "setattr(load(NAME)[1], 'x', 1)\n",
+        "import inspect\n\n\nclass Target:\n    def __init__(self, module):\n        self.module = module\n\n"
+        "    def put(self, name, value):\n        setattr(self.module, name, value)\n\n\n"
+        "def export(f):\n    Target(inspect.getmodule(f)).put('x', f)\n",
+        "import contextlib\nimport importlib\n\n\n@contextlib.contextmanager\ndef loaded(name):\n"
+        "    yield importlib.import_module(name)\n\n\nwith loaded(NAME) as module:\n    setattr(module, 'x', 1)\n",
+        "import importlib\nLOADED = []\nLOADED.extend([importlib.import_module(NAME)])\nsetattr(LOADED[-1], 'x', 1)\n",
+        "import importlib\nLOADED = {}\nmodule = LOADED.setdefault(NAME, importlib.import_module(NAME))\n"
+        "setattr(module, 'x', 1)\n",
+        "import importlib\n\n\nclass Host:\n    module = importlib.import_module(NAME)\n\n"
+        "    def put(self, name, value):\n        setattr(self.module, name, value)\n",
+        # The __dict__ of such a module, or a function's __globals__, written through what holds it.
+        "import importlib\nnames = importlib.import_module(NAME).__dict__\nnames['x'] = 1\n",
+        "import inspect\n\n\ndef export(f):\n    names = vars(inspect.getmodule(f))\n    names.update(x=f)\n",
+        "import importlib\nthis = importlib.import_module(NAME)\nnames = this.__dict__\nnames |= {'x': 1}\n",
+        "import importlib\n\n\nclass Table:\n    def __init__(self):\n"
+        "        self.names = importlib.import_module(NAME).__dict__\n\n"
+        "    def put(self, name, value):\n        self.names[name] = value\n",
+        "import importlib\n\n\ndef names():\n    return vars(importlib.import_module(NAME))\n\n\nnames()['x'] = 1\n",
+        "import importlib\nTABLES = {}\nTABLES[NAME] = vars(importlib.import_module(NAME))\nTABLES[NAME]['x'] = 1\n",
+        "from demo import mod\nnames = vars(mod)\nnames['x'] = 1\n",
+        "import builtins\nbuiltins.exec('x = 1')\n", "import builtins as b\nb.globals()['x'] = 1\n",
+        "import sys\nsys.modules[__name__] = Wrapper()\n", "import sys\nlookup = sys.modules.get\n",
+        "import sys\nfor module in list(sys.modules.values()):\n    pass\n",
+        "with globals() as names:\n    pass\n",
+        "def register(value):\n    from demo import helpers\n    setattr(helpers, 'x', value)\n",
+    ], ids=["alias-attribute", "alias-augmented", "alias-annotated", "alias-delete", "alias-in-function",
+            "modules-get", "globals-argument", "globals-keyword", "module-argument", "alias-argument", "vars-update",
+            "vars-item", "globals-alias-item", "globals-alias-loop", "globals-alias-deleted", "globals-alias-update",
+            "globals-alias-in-function", "globals-alias-argument", "long-alias-chain", "function-alias-setattr",
+            "function-alias-item", "function-vars-alias-setdefault", "class-attribute-alias",
+            "sys-as-setattr", "sys-as-attribute", "from-sys-modules", "from-sys-modules-get", "bound-update",
+            "bound-setitem", "default-argument", "keyword-default-argument", "lambda-default-argument",
+            "stored-then-read", "alias-get", "vars-alias-get", "handed-to-a-method", "handed-to-a-function",
+            "function-alias-get", "local-alias-elsewhere", "chained", "tuple", "list-target", "walrus",
+            "walrus-test", "boolop", "for-target", "container", "returned", "lambda-returned", "self-attribute",
+            "unbound-dict-update", "unbound-dict-setitem", "ior", "dunder-setattr", "getattr-dict", "frame-globals",
+            "import-module-self", "import-module-by-another-name", "dunder-import-self", "computed-attribute",
+            "computed-vars-item", "computed-alias-setattr", "computed-alias-dict", "computed-setattr",
+            "computed-dict-item", "computed-alias-vars", "literal-alias-setattr", "literal-dunder-import-dict",
+            "getmodule-alias-setattr", "getmodule-setattr", "getmodule-attribute", "computed-chained",
+            "computed-tuple", "computed-walrus", "computed-annotated", "computed-alias-of-alias",
+            "computed-conditional", "computed-looped", "computed-container-item", "computed-self-attribute",
+            "computed-returned-by-a-def", "getmodule-passed-to-a-def", "getmodule-passed-to-a-method",
+            "computed-items-looped", "computed-appended", "computed-pair-unpacked", "computed-pair-item",
+            "getmodule-passed-to-a-class", "computed-with", "computed-extended", "computed-setdefault",
+            "computed-class-attribute", "dict-alias-item", "vars-alias-update", "dict-alias-ior",
+            "dict-attribute-item", "vars-returned", "vars-container-item", "vars-alias-imported",
+            "builtins-exec", "builtins-globals",
+            "modules-item-stored", "modules-get-taken", "modules-values", "with-item",
+            "own-dotted-name-in-function"])
+    def test_module_namespace_written_through_a_name_or_a_call(self, source):
+        _tree, named = bindings(source)
+        assert named["Module"].dynamic_namespace is True
+
+    # Reading the namespace where it stands writes nothing: the names stay known.
+    @pytest.mark.parametrize("source", [
+        "import sys\nrun = getattr(sys.modules[__name__], 'main', None)\n",
+        "print(len(globals()), sorted(dir()))\n",
+        "text = '{x}'.format(**globals())\n",
+        "def f():\n    helper(vars())\n",
+        "class A:\n    pass\n\n\nA.x = 1\n",
+        "import os\nos.environ['X'] = '1'\n",
+        "config = load()\nconfig.x = 1\n",
+        "this = that\nthat = this\nsetattr(this, 'x', 1)\nthis.y = 1\n",
+        "names = names\nnames['x'] = 1\n",
+        "json = __import__('json', globals(), locals(), [])\n",
+        "names = list(globals())\n",
+        "import logging\nvalue = eval('1', vars(logging))\n",
+        "import logging\nlogger = logging.getLogger(__name__)\n", "print(globals())\n",
+        "import argparse\nimport json\nargs = argparse.Namespace(a=1)\ntext = json.dumps(vars(args))\n",
+        "class C:\n    pass\n\n\nobj = C()\nsetattr(obj, 'x', 1)\n",
+        "def f():\n    names = vars()\n    names['x'] = 1\n",
+        "def f():\n    names = locals()\n    names.update(x=1)\n",
+        "def f(names=None):\n    names['x'] = 1\n",
+        "def f(names=dict(globals())):\n    names['x'] = 1\n",
+        "get = globals().get\nvalue = get('x')\n",
+        "from os import modules\nmodules[__name__].x = 1\n",
+        "value = globals()['__name__']\n", "if 'x' in globals():\n    pass\n", "if not globals():\n    pass\n",
+        "for name in globals():\n    pass\n", "names = [name for name in globals()]\n", "print(*globals())\n",
+        "names = {**globals()}\n", "text = f'{globals()}'\n", "globals()\n", "assert globals(), globals()\n",
+        "text = 'usage: %(__name__)s' % globals()\n",
+        "import sys\nLOADED = __name__ in sys.modules\n", "import sys\nfor name in list(sys.modules):\n    pass\n",
+        "import sys\nnames = sorted(sys.modules.keys())\n", "import sys\nHERE = sys.modules[__name__].__file__\n",
+        "import sys\nvalue = sys.modules[__name__].__dict__.get('x')\n",
+        "import sys\nflag = hasattr(sys.modules[__name__], 'x')\n",
+        "import sys\nif sys.modules.get(__name__):\n    pass\n",
+        "import importlib\njson = importlib.import_module('json')\n",
+        "json = __import__('json')\n",
+        # A module imported by a computed name and only stored, returned or handed on is another module.
+        "import importlib\n\n\ndef load(name):\n    return importlib.import_module(name)\n",
+        "import importlib\nplugin = importlib.import_module(NAME)\nplugin.run()\n",
+        "import importlib\nPLUGINS = [importlib.import_module(name) for name in NAMES]\n",
+        "import importlib\nimportlib.import_module(NAME).update(x=1)\n",
+        # setattr() or __dict__ of an object that is not a module, in a file that imports one by a computed name.
+        "import importlib\nmodule = importlib.import_module(NAME)\nmsg = getattr(module, 'Msg')()\n"
+        "setattr(msg, 'x', 1)\n",
+        "import importlib\n\n\nclass Host:\n    def __init__(self):\n"
+        "        self.module = importlib.import_module(NAME)\n        setattr(self, 'x', 1)\n",
+        "import importlib\nmodule = importlib.import_module(NAME)\nfields = module.Msg().__dict__\n",
+        "import importlib\n\n\ndef load():\n    return importlib.import_module(NAME)\n\n\n"
+        "def fill(msg, value):\n    setattr(msg, 'x', value)\n\n\nfill(load().Msg(), load())\n",
+        "import importlib\n\n\ndef resolve(path):\n    obj = importlib.import_module(path[0])\n"
+        "    return getattr(obj, path[1])\n\n\ndef configure(obj, value):\n    setattr(obj, 'x', value)\n",
+        "import importlib\n\n\ndef load(name):\n    msg = importlib.import_module(name)\n    return msg.Msg\n\n\n"
+        "def fill(name, value):\n    msg = load(name)()\n    setattr(msg, 'x', value)\n",
+        "import importlib\n\n\ndef load(name):\n    module = importlib.import_module(name)\n"
+        "    return module.Msg, module\n\n\n"
+        "def fill(name, value):\n    kind, _module = load(name)\n    msg = kind()\n"
+        "    setattr(msg, 'x', value)\n    setattr(load(name)[0](), 'x', value)\n",
+        "import importlib\nmsg, module = Msg(), importlib.import_module(NAME)\nsetattr(msg, 'x', 1)\n",
+        "import importlib\nnames = importlib.import_module(NAME).__dict__\nvalue = names.get('x') or names['y']\n",
+        "import importlib\nnames = dict(vars(importlib.import_module(NAME)))\nnames['x'] = 1\n",
+        "import importlib\nnames = vars(importlib.import_module(NAME)).copy()\nnames.update(x=1)\n",
+        "import importlib\nTABLES = {}\nTABLES[NAME] = vars(importlib.import_module(NAME))\nTABLES.pop(NAME)\n",
+        "import importlib\nnames = vars(importlib.import_module(NAME))\nnames['x']['y'] = 1\n",
+        "import builtins\n\n\ndef words(text):\n    for names in [{}, builtins.__dict__]:\n"
+        "        for word, value in names.items():\n            word += '('\n            setattr(value, 'x', text)\n",
+        "import importlib\nvalue = importlib.import_module(NAME).__dict__.get('x')\n",
+        "import inspect\n\n\ndef path(f):\n    module = inspect.getmodule(f)\n    return module.__file__\n",
+        "class A:\n    x = 1\n\n\nFIELDS = list(A.__dict__)\n",
+        "class Bag:\n    def put(self, key, value):\n        self.__dict__[key] = value\n",
+        "import json\ntext = json.dumps(vars(), default=str)\n", "import logging\nlogging.debug('%s', locals())\n",
+        "names = vars()\nvalue = names.get('x')\n", "names = vars()\n\n\ndef setup():\n    names['x'] = 1\n",
+        "def export(namespace):\n    namespace['x'] = 1\n\n\nexport(namespace=vars())\n",
+        "def show(names=vars()):\n    return names\n", "class A:\n    locals()['x'] = 1\n",
+    ], ids=["getattr", "len-dir", "unpacked-copy", "function-locals", "class-attribute", "environ", "object-attribute",
+            "alias-cycle", "self-alias", "import-reads-globals", "copied", "another-module", "logger", "print-globals",
+            "json-vars", "setattr-object", "function-vars-item", "function-locals-update", "parameter-default-none",
+            "parameter-default-copy", "bound-get", "modules-of-another-module", "item", "in", "not", "iterated",
+            "comprehension-iterated", "starred", "dict-unpacked", "f-string", "statement", "assert", "percent-format",
+            "modules-in", "modules-listed", "modules-keys", "module-attribute", "module-dict-get", "module-hasattr",
+            "modules-get-tested", "import-module-literal", "dunder-import-literal", "computed-returned",
+            "computed-stored", "computed-listed", "computed-update", "computed-class-setattr",
+            "computed-self-setattr", "computed-class-dict", "computed-class-passed", "same-name-parameter",
+            "same-name-in-another-def", "pair-other-item", "tuple-other-item", "dict-alias-read", "vars-copied",
+            "vars-copy-method", "vars-listed", "vars-item-written", "dict-items-changed", "computed-dict-get",
+            "getmodule-stored", "class-dict", "object-dict-item",
+            "module-vars-json", "module-locals-logged", "module-vars-alias-get", "module-vars-alias-in-function",
+            "module-vars-keyword", "module-vars-default", "class-locals-item"])
+    def test_module_namespace_that_is_only_read_keeps_its_names(self, source):
+        _tree, named = bindings(source)
+        assert named["Module"].dynamic_namespace is False
+
+    @pytest.mark.parametrize("expression,module", [
+        ("cast(Any, MODULE)", True), ("(lambda: MODULE)()", True), ("[*[MODULE]][0]", True),
+        ("[msg, MODULE][1:][0]", True), ("next(iter({'a': MODULE}.values()))", True),
+        ("list(zip([msg], [MODULE]))[0][1]", True), ("list(zip([msg], [MODULE]))[0][0]", False),
+        ("list({'a': MODULE}.items())[0][1]", True), ("list({'a': MODULE}.items())[0][0]", False),
+        ("(await load(MODULE))[0]", True), ("(await load(MODULE))[1]", False),
+    ])
+    def test_module_is_followed_through_an_expression(self, expression, module):
+        _tree, named = bindings(
+            "import importlib\nfrom typing import Any, cast\n\n\nasync def load(value):\n    return value, 1\n\n\n"
+            "async def run(msg):\n    setattr(" + expression.replace("MODULE", "importlib.import_module(NAME)")
+            + ", 'x', 1)\n")
+        assert named["Module"].dynamic_namespace is module
+
+    def test_deeply_nested_source_does_not_hit_the_recursion_limit(self):
+        tree = ast.parse("x = " + " + ".join(["1"] * 2 * sys.getrecursionlimit()) + "\n")
+        assert checks._bindings(tree, tree).value_bound == {"x"}
+
+
+@pytest.mark.parametrize("command", [
+    ["workspace_checks.py", "."], ["qos_audit.py", "."], ["launch_validator.py", "."],
+    ["skill_validate_hook.py", "--file", "src/demo/demo/driver.py"],
+    ["skill_workspace_hook.py"], ["skill_stop_hook.py"],
+], ids=lambda command: command[0])
+def test_what_python_says_about_a_checked_file_stays_off_stderr(tmp_path, command):
+    """ast.parse warns about "\\d" from Python 3.12 on, and about a return in finally from 3.14 on."""
+    package = tmp_path / "src" / "demo"
+    source = "PATTERN = '\\d'\n\n\ndef f():\n    try:\n        return 1\n    finally:\n        return 2\n"
+    for relative, text in {
+        "package.xml": "<package format='3'><name>demo</name></package>\n", "demo/__init__.py": "",
+        "demo/driver.py": "import rclpy\n" + source,
+        "launch/demo.launch.py": "from launch import LaunchDescription\n" + source
+                                 + "\n\ndef generate_launch_description():\n    return LaunchDescription([])\n",
+    }.items():
+        (package / relative).parent.mkdir(parents=True, exist_ok=True)
+        (package / relative).write_text(text)
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / command[0]), *command[1:]], cwd=tmp_path, input="{}",
+        env={**os.environ, "SKILL_WORKSPACE": str(tmp_path)}, capture_output=True, text=True, timeout=60)
+    assert result.stderr == ""

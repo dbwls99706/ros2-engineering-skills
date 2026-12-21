@@ -46,12 +46,31 @@ Scope and limits — read before relying on this:
 * In event mode the anti-pattern checks run only for a file with confirmed
   ROS context (see ``_has_ros_context``); manual ``--file`` checks whatever
   it is given.
-* The anti-pattern checks scan source for common ROS 2 mistakes. They skip
-  single-line comments (``#`` in Python, ``//`` in C/C++, both for unknown
-  extensions) but do *not* skip Python triple-quoted strings, so a
-  docstring mentioning ``time.sleep()`` will produce a warning.
-  This is intentional: the hook errs on the side of false positives over
-  false negatives.
+* The anti-pattern checks scan source for common ROS 2 mistakes. The
+  ``global`` statement and the deprecated launch_ros keywords (``node_name=``
+  and the like, launch files only) are read from the Python syntax tree,
+  which leaves out docstrings, comments, strings, C/C++ files (``global`` is
+  not a C or C++ keyword) and keywords passed to anything other than
+  launch_ros's Node, LifecycleNode or ComposableNodeContainer (and, for
+  ``node_name=`` and ``node_namespace=``, ComposableNode). For an Edit
+  the file is rebuilt with the edit applied and only the lines the edit
+  wrote are reported. Where no syntax tree can be had, a narrower
+  one-line pattern decides; a judgement that cannot be made is not made.
+  An edit fragment checked on its own shows no call around keywords it
+  cuts out of one: ``node_name='x',`` parses as an assignment, and
+  ``output=out, node_name=name`` as a chained one. A fragment whose tree is
+  only such assignments, a comma after each but the last, is read as
+  keywords of a call outside it. The calls a fragment does show are
+  resolved with the imports of the file it goes into. Where that file has
+  no syntax tree (it does not parse, is missing, too large or cannot be
+  decoded), only what the fragment shows decides: the names it binds and
+  launch spellings such as ``Node`` and ``launch_ros.actions.Node``. A call
+  through an alias such as ``RosNode`` that such a file imports is then
+  not reported.
+  The other patterns are matched as text. They skip single-line comments
+  (``#`` in Python, ``//`` in C/C++, both for unknown extensions) but do
+  *not* skip Python triple-quoted strings, so a docstring mentioning
+  ``time.sleep()`` will produce a warning.
 
 Exit codes differ by mode, because the two modes answer to different
 contracts:
@@ -76,17 +95,28 @@ contracts:
 """
 
 import argparse
+import ast
+import bisect
+import functools
 import json
 import os
 import re
 import shlex
 import sys
+import textwrap
 import time
+import warnings
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import source_encoding
+    try:
+        # Resolves a call's callee through the file's imports, so that only
+        # launch_ros's Node family counts for the deprecated keywords.
+        import launch_validator
+    except ImportError:  # pragma: no cover - ships next to this file
+        launch_validator = None  # type: ignore[assignment]
 finally:
     sys.path.pop(0)
 
@@ -104,6 +134,17 @@ finally:
 #                    unset); if present, regex only runs when the filter
 #                    returns True. Use for advice that is wrong on older
 #                    distributions.
+#   ast_check      - callable(Python syntax tree, context=None) -> [(first
+#                    line, last line)] of the findings, or None when it
+#                    cannot decide. Where the text parses as Python this
+#                    decides instead of `pattern`, which then serves only
+#                    text that does not. For an edit fragment, `context` is a
+#                    callable that gives the import names of the file the
+#                    fragment goes into, or None when that has no syntax tree.
+#   ast_cut        - callable(Python syntax tree) -> [(first line, last
+#                    line)] of the findings in an edit fragment that is only
+#                    keyword arguments cut out of a call (_ast_cut_keyword),
+#                    added to those of ast_check for a fragment.
 #
 # `message` is a string, or a callable(ros_distro) -> str for advice whose
 # wording depends on whether the distribution is known.
@@ -136,14 +177,18 @@ ANTIPATTERN_CHECKS = [
         'severity': 'warning',
     },
     {
-        # Python `global` is a statement, only valid at the start of a line
-        # inside a function body. Anchoring at line-start eliminates false
-        # positives from identifiers/strings/class attrs containing "global"
-        # (e.g. `dict["global_state"]`, `global_var = 1`).
-        'pattern': r'^[ \t]*global\s+\w+',
+        # `global` is a Python statement (Python reference, "The global
+        # statement"); it is not a C or C++ keyword. The syntax tree finds it;
+        # text that does not parse falls back to a whole line in statement
+        # form, so a docstring sentence ("global frame is map"), a block
+        # comment or `global` followed by a line break is not taken for one.
+        'pattern': (r'^[ \t]*global[ \t]+[^\W\d]\w*(?:[ \t]*,[ \t]*[^\W\d]\w*)*'
+                    r'[ \t]*(?:[;#][^\n]*)?$'),
         'pattern_flags': re.MULTILINE,
+        'ast_check': lambda tree, context=None: _ast_globals(tree),
         'message': 'Global variables break composition — store state as class members',
         'severity': 'warning',
+        'file_filter': lambda fp: not _is_cpp_file(fp),
     },
     {
         'pattern': r'ROS_LOCALHOST_ONLY',
@@ -162,27 +207,135 @@ ANTIPATTERN_CHECKS = [
         'distro_filter': lambda distro: distro not in _DISTROS_WITHOUT_DISCOVERY_RANGE,
     },
     {
-        'pattern': r'node_executable\s*=',
+        'pattern': r'(?<![\w.])node_executable[ \t]*=(?!=)',
+        'ast_check': lambda tree, context=None: _ast_node_keyword(tree, 'node_executable', _NODE_KINDS, context),
+        'ast_cut': lambda tree: _ast_cut_keyword(tree, 'node_executable'),
         'message': 'node_executable is deprecated — use executable instead',
         'severity': 'warning',
         # Deprecated launch_ros kwarg — only meaningful inside a launch file.
         # Other Python code may legitimately have an attribute/kwarg of the
-        # same name (e.g. a dataclass `node_executable: str = ...`).
+        # same name (e.g. a dataclass `node_executable: str = ...`). In the
+        # syntax tree only a keyword of a call that resolves to launch_ros's
+        # Node, LifecycleNode or ComposableNodeContainer counts.
         'file_filter': lambda fp: _is_launch_file(fp),
     },
     {
-        'pattern': r'node_name\s*=',
+        'pattern': r'(?<![\w.])node_name[ \t]*=(?!=)',
+        'ast_check': lambda tree, context=None: _ast_node_keyword(tree, 'node_name', _NAMED_KINDS, context),
+        'ast_cut': lambda tree: _ast_cut_keyword(tree, 'node_name'),
         'message': 'node_name is deprecated — use name instead',
         'severity': 'warning',
         'file_filter': lambda fp: _is_launch_file(fp),
     },
     {
-        'pattern': r'node_namespace\s*=',
+        'pattern': r'(?<![\w.])node_namespace[ \t]*=(?!=)',
+        'ast_check': lambda tree, context=None: _ast_node_keyword(tree, 'node_namespace', _NAMED_KINDS, context),
+        'ast_cut': lambda tree: _ast_cut_keyword(tree, 'node_namespace'),
         'message': 'node_namespace is deprecated — use namespace instead',
         'severity': 'warning',
         'file_filter': lambda fp: _is_launch_file(fp),
     },
 ]
+# The launch_ros actions that are Node or derive from it
+# (docs/sources.json: launch-ros-actions-exports).
+_NODE_KINDS: tuple[str, ...] = ('node', 'lifecycle_node', 'composable_node_container')
+# ComposableNode takes name= and namespace= keyword-only with no **kwargs, so
+# node_name= and node_namespace= raise TypeError there as well
+# (docs/sources.json: launch-ros-composable-node-keywords-*).
+_NAMED_KINDS: tuple[str, ...] = _NODE_KINDS + ('composable_node',)
+_PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
+
+
+def _ast_globals(tree):
+    """(first, last line) of every `global` statement."""
+    return [(node.lineno, getattr(node, 'end_lineno', None) or node.lineno)
+            for node in ast.walk(tree) if isinstance(node, ast.Global)]
+
+
+@functools.lru_cache(maxsize=1)
+def _call_names(tree, context):
+    """The import names that resolve the calls of *tree* (_ast_node_keyword), built once for all its keywords."""
+    return launch_validator.import_names(tree, context() if context is not None else None)
+
+
+def _ast_node_keyword(tree, keyword, kinds, context=None):
+    """(first, last line) of *keyword*= passed to a launch_ros action of *kinds*; None without the resolver.
+
+    *context* is given when *tree* is an edit fragment: a callable that gives
+    the import names of the file the fragment goes into (_names_on_disk). With
+    the fragment's own they resolve the fragment's calls; where it gives
+    None, the fragment's own names and the launch spellings decide alone.
+    """
+    if launch_validator is None:
+        return None
+    calls = [(node, item) for node in ast.walk(tree) if isinstance(node, ast.Call)
+             for item in node.keywords if item.arg == keyword]
+    if not calls:
+        return []
+    names = _call_names(tree, context)
+    found = []
+    for node, item in calls:
+        if launch_validator.action_kind(node, names) in kinds:
+            line = getattr(item, 'lineno', None) or node.lineno
+            found.append((line, getattr(item, 'end_lineno', None) or line))
+    return found
+
+
+def _cut_keywords(node):
+    """The keyword names (ast.Name) of a line of keyword arguments as Python parses it; None for any other statement.
+
+    ``k1=v1`` parses as an assignment to the name k1. ``k1=v1, k2=v2`` parses
+    as the chained assignment ``k1 = (v1, k2) = v2`` when v1 is a name, an
+    attribute or a subscript: each target after the first is a pair, not
+    starred and not in parentheses, that ends in the next keyword's name.
+    """
+    if not isinstance(node, ast.Assign) or not isinstance(node.targets[0], ast.Name):
+        return None
+    keywords = [node.targets[0]]
+    for target in node.targets[1:]:
+        if not (isinstance(target, ast.Tuple) and len(target.elts) == 2 and isinstance(target.elts[1], ast.Name)
+                and not isinstance(target.elts[0], ast.Starred) and _ends_at(target, target.elts[1])):
+            return None
+        keywords.append(target.elts[1])
+    return keywords
+
+
+def _ends_at(outer, inner):
+    """*outer* ends where *inner* does: a tuple that ends at its last name has no closing parenthesis."""
+    return (getattr(outer, 'end_lineno', None), getattr(outer, 'end_col_offset', None)) == (
+        getattr(inner, 'end_lineno', None), getattr(inner, 'end_col_offset', None))
+
+
+def _ast_cut_keyword(tree, keyword):
+    """(first, last line) of *keyword*= in a fragment that is only keyword arguments cut out of a call.
+
+    Cut out of a call, lines such as ``package='x',`` and ``node_name=n,
+    output=o`` parse as assignments (_cut_keywords), every one but the last
+    of a one-element tuple (the comma between arguments). Any other statement
+    makes the fragment code of its own, which ast_check has read: a function
+    default, a lambda, a variable that the next statement uses.
+    """
+    body = tree.body
+    found = []
+    for index, node in enumerate(body):
+        keywords = _cut_keywords(node)
+        if keywords is None:
+            return []
+        if index < len(body) - 1 and not (isinstance(node.value, ast.Tuple) and len(node.value.elts) == 1):
+            return []
+        found.extend((name.lineno, getattr(name, 'end_lineno', None) or name.lineno)
+                     for name in keywords if name.id == keyword)
+    return found
+
+
+def _python_tree(text, dedent=True):
+    """The syntax tree of *text* (or of *text* dedented, for an indented fragment); None if neither parses."""
+    for candidate in ((text, textwrap.dedent(text)) if dedent else (text,)):
+        try:
+            return ast.parse(candidate)
+        except _PARSE_ERRORS:
+            continue
+    return None
 
 
 def _is_launch_file(filepath):
@@ -195,6 +348,10 @@ CHECKABLE_EXTENSIONS = {'.py', '.cpp', '.hpp', '.h', '.cc', '.cxx'}
 
 
 _CPP_EXTENSIONS = ('.cpp', '.hpp', '.h', '.cc', '.cxx')
+
+
+def _is_cpp_file(filename):
+    return filename.endswith(_CPP_EXTENSIONS)
 
 
 def _comment_markers(filename):
@@ -429,20 +586,39 @@ def message_conventions(text, filename='<input>'):
     return issues
 
 
-def check_content(content, filename='<input>'):
+def _report(check, filename, line, distro):
+    message = check['message']
+    return {'file': filename, 'line': line, 'severity': check['severity'],
+            'message': message(distro) if callable(message) else message}
+
+
+def check_content(content, filename='<input>', ast_entries=True, fragment=False, context=None):
     """Check content for ROS 2 anti-patterns.
 
-    Matches inside single-line ``#``/``//`` comments are skipped to reduce
-    false positives (e.g. a docstring mentioning ``time.sleep()``). Patterns
-    with a ``file_filter`` entry only run for files the filter approves —
-    used to scope deprecated-launch-kwarg checks to ``*.launch.py`` only,
-    so that a regular Python module with an attribute named ``node_name``
-    is not falsely flagged.
+    Entries with an ``ast_check`` (``global``, the deprecated launch_ros
+    keywords) read the Python syntax tree of *content*, or of *content*
+    dedented when it is an indented fragment; a C/C++ file is not parsed.
+    When neither parses, or the check cannot decide, their narrower
+    ``pattern`` is matched as text. *ast_entries* False leaves those entries
+    out: the caller has checked the whole edited file (edit_antipatterns).
+    *fragment* True says *content* is an edit's new text, not a whole file,
+    which may be keyword arguments cut out of a call around it (``ast_cut``).
+    *context*, for a fragment, is a callable that gives the import names of
+    the file it goes into, or None (``ast_check``); without one only the
+    fragment's own names decide.
+    Text matches inside single-line ``#``/``//`` comments are skipped.
+    Patterns with a ``file_filter`` entry only run for files the filter
+    approves — used to scope deprecated-launch-kwarg checks to launch files
+    only, so that a regular Python module with an attribute named
+    ``node_name`` is not flagged.
     """
     issues = []
     content = source_encoding.strip_bom(content)
     markers = _comment_markers(filename)
     distro = _ros_distro()
+    tree = None
+    if ast_entries and not _is_cpp_file(filename):
+        tree = _python_tree(content)
     for check in ANTIPATTERN_CHECKS:
         file_filter = check.get('file_filter')
         if file_filter and not file_filter(filename):
@@ -450,20 +626,61 @@ def check_content(content, filename='<input>'):
         distro_filter = check.get('distro_filter')
         if distro_filter and not distro_filter(distro):
             continue
+        ast_check = check.get('ast_check')
+        if ast_check is not None:
+            if not ast_entries:
+                continue
+            scope = (context or (lambda: None)) if fragment else None
+            found = ast_check(tree, scope) if tree is not None else None
+            if found is not None:
+                cut = check.get('ast_cut')
+                if fragment and cut is not None:
+                    found = found + cut(tree)
+                issues.extend(_report(check, filename, first, distro) for first, _last in found)
+                continue
         flags = check.get('pattern_flags', 0)
         matches = list(re.finditer(check['pattern'], content, flags))
         for match in matches:
             if _is_in_comment(content, match.start(), markers):
                 continue
             line_num = content[:match.start()].count('\n') + 1
-            message = check['message']
-            issues.append({
-                'file': filename,
-                'line': line_num,
-                'severity': check['severity'],
-                'message': message(distro) if callable(message) else message,
-            })
+            issues.append(_report(check, filename, line_num, distro))
     return issues
+
+
+def edit_antipatterns(path, applied, filename=None):
+    """(issues, done): the syntax-tree anti-patterns an Edit or MultiEdit writes into *path*.
+
+    The file with the edits applied (*applied*, of _apply_edits) is parsed whole,
+    so a fragment that is not complete Python on its own is still read. Only
+    findings on the lines the edits wrote are reported, with the edited
+    file's line numbers: a `global` the file already had is not reported
+    again by an edit elsewhere in it, and replace_all is reported at each
+    place it wrote. *done* is False when the file is not Python, cannot be
+    rebuilt, does not parse, or a check cannot decide; check_content then
+    checks the fragment instead.
+    """
+    if applied is None or os.path.splitext(path)[1] != '.py':
+        return [], False
+    text, _places, written = applied
+    tree = _python_tree(source_encoding.strip_bom(text), dedent=False)
+    if tree is None:
+        return [], False
+    lines = {line for first, last in _line_spans(text, written) for line in range(first, last + 1)}
+    shown = filename or path
+    distro = _ros_distro()
+    issues = []
+    for check in ANTIPATTERN_CHECKS:
+        ast_check = check.get('ast_check')
+        file_filter = check.get('file_filter')
+        if ast_check is None or (file_filter and not file_filter(shown)):
+            continue
+        found = ast_check(tree)
+        if found is None:
+            return [], False
+        issues.extend(_report(check, shown, first, distro) for first, last in found
+                      if not lines.isdisjoint(range(first, last + 1)))
+    return issues, True
 
 
 def check_file(filepath):
@@ -3496,8 +3713,16 @@ def _manual_check_files(paths):
 _EDIT_READ_MAX = 1024 * 1024
 
 
-def _reconstruct_edit(path, edits):
-    """(new text, spans) of the file at *path* after *edits*, applied in order as the Edit tool applies them.
+def _with_line_feeds(edit):
+    """*edit* with the line ends of its strings as the file is read here: \\r\\n is \\n."""
+    if not isinstance(edit, dict):
+        return edit
+    return {**edit, **{key: edit[key].replace('\r\n', '\n') for key in ('old_string', 'new_string')
+                       if isinstance(edit.get(key), str)}}
+
+
+def _apply_edits(path, edits):
+    """(new text, places, written) of the file at *path* after *edits*, applied in order as the Edit tool applies them.
 
     Each edit is a dict with old_string, new_string and replace_all. As the
     client does (code.claude.com/docs/en/tools-reference, Edit tool
@@ -3505,11 +3730,12 @@ def _reconstruct_edit(path, edits):
     replace_all replaces every occurrence. The client also takes an empty
     old_string for a missing, empty or blank file: new_string is then its
     whole text. The file is read as check_file reads it, up to _EDIT_READ_MAX
-    bytes. spans[k] is the (first, last) line, 1-based and inclusive, that
-    edit k's new text takes in the new text, or None when it has no one
-    place: replace_all, or a later edit changed text within or across it.
-    None for the whole when the file cannot be read or decoded, is larger
-    than the limit, or an edit would not apply.
+    bytes. places[k] is the [start, end) that edit k's new text takes in the
+    new text, or None when it has no one place: replace_all replaced several
+    occurrences, or a later edit changed text within or across it. written
+    lists every place the edits wrote (_written_places), those of replace_all
+    included. None for the whole when the file cannot be read or decoded, is
+    larger than the limit or would be after an edit, or an edit would not apply.
     """
     try:
         if not isinstance(path, str) or not path or os.path.getsize(path) > _EDIT_READ_MAX:
@@ -3522,7 +3748,7 @@ def _reconstruct_edit(path, edits):
         text = ''  # an edit may create the file
     except (OSError, ValueError) + source_encoding.DECODE_ERRORS:
         return None
-    places = []  # [start, end) of each edit's new text in the current text, or None
+    places, written = [], []
     for edit in edits:
         if not isinstance(edit, dict):
             return None
@@ -3533,7 +3759,8 @@ def _reconstruct_edit(path, edits):
             text = ''  # white space is replaced as a whole
         everywhere = bool(old) and edit.get('replace_all') is True
         count = text.count(old)
-        if count == 0 or (count > 1 and not everywhere):
+        if (count == 0 or (count > 1 and not everywhere)
+                or len(text) + count * (len(new) - len(old)) > _EDIT_READ_MAX):
             return None
         if everywhere:
             starts, index = [], text.find(old)
@@ -3558,39 +3785,113 @@ def _reconstruct_edit(path, edits):
                 places[number] = (start + moved, end + moved)
         first = starts[0]
         text = text[:first] + new + text[first + len(old):] if len(starts) == 1 else text.replace(old, new)
-        places.append((first, first + len(new)) if len(starts) == 1 and not everywhere else None)
-    spans = []
-    for place in places:
-        if place is None:
-            spans.append(None)
-            continue
-        start, end = place
-        first_line = text.count('\n', 0, start) + 1
-        spans.append((first_line, first_line + text.count('\n', start, max(start, end - 1))))
-    return text, spans
+        places.append((first, first + len(new)) if len(starts) == 1 else None)
+        written = _written_places(text, written, starts, len(old), len(new))
+    return text, places, written
 
 
-def _fragment_offsets(path, edits):
+def _written_places(text, written, starts, old_length, new_length):
+    """Every [start, end) of *text* that the edits so far wrote, in order.
+
+    *text* is the text after the latest edit, which put new_length characters
+    for the old_length at each of *starts*; *written* are the places before
+    it. A place it cuts keeps what lies outside the replaced text and takes in
+    the new text; text that was only removed counts as the character after
+    it. Places on one line are joined, since only their lines count; one that
+    ends with its line break stays apart from the next line's.
+    """
+    delta = new_length - old_length
+
+    def moved(position, within):
+        before = bisect.bisect_right(starts, position - old_length)  # replaced texts that end by *position*
+        if before < len(starts) and starts[before] < position:
+            return starts[before] + before * delta + within
+        return position + before * delta
+
+    joined = []
+    for start, end in sorted([(moved(start, 0), moved(end, new_length)) for start, end in written]
+                             + [(at + count * delta, at + count * delta + max(new_length, 1))
+                                for count, at in enumerate(starts)]):
+        if joined and text.find('\n', joined[-1][1] - 1, start) < 0:
+            joined[-1] = (joined[-1][0], max(end, joined[-1][1]))
+        else:
+            joined.append((start, end))
+    return joined
+
+
+def _line_spans(text, places):
+    """The (first, last) line, 1-based and inclusive, of each [start, end) of *places*; None for None."""
+    breaks = [match.start() for match in re.finditer('\n', text)]
+    return [place and tuple(bisect.bisect_left(breaks, at) + 1 for at in (place[0], max(place[0], place[1] - 1)))
+            for place in places]
+
+
+def _fragment_offsets(edits, applied):
     """[offset or None] per edit: what to add to a line of edit k's new_string to give its line in the file.
 
-    None where the place cannot be told (_reconstruct_edit); then a finding
-    in that fragment names line 0, the line of a finding about the file.
+    None where the place cannot be told (*applied*, of _apply_edits); then a
+    finding in that fragment names line 0, the line of a finding about the file.
     """
-    reconstructed = _reconstruct_edit(path, edits)
-    if reconstructed is None:
+    if applied is None:
         return [None] * len(edits)
-    return [span[0] - 1 if span is not None else None for span in reconstructed[1]]
+    return [span[0] - 1 if span is not None else None for span in _line_spans(applied[0], applied[1])]
 
 
-def _edit_issues(path, edits, filename):
+def _names_on_disk(path):
+    """The import names of the Python file at *path* as it is on disk; None without a syntax tree or the resolver.
+
+    They resolve the calls of a fragment that is read on its own: the file as
+    edited has no syntax tree (edit_antipatterns), but the file the edit goes
+    into may have one.
+    """
+    if launch_validator is None or os.path.splitext(path)[1] != '.py':
+        return None
+    on_disk = _apply_edits(path, [])
+    tree = _python_tree(source_encoding.strip_bom(on_disk[0]), dedent=False) if on_disk is not None else None
+    return launch_validator.import_names(tree) if tree is not None else None
+
+
+def _edit_issues(path, edits, applied, filename, ast_entries=True):
     """check_content for each fragment of an Edit or MultiEdit, with the lines of the file it changes."""
     issues = []
-    for edit, offset in zip(edits, _fragment_offsets(path, edits)):
+    # The file is parsed and its names built once, and only when a fragment
+    # has a call to resolve; each fragment adds its own small set to them.
+    context = functools.lru_cache(maxsize=None)(lambda: _names_on_disk(path))
+    for edit, offset in zip(edits, _fragment_offsets(edits, applied)):
         if not isinstance(edit, dict) or not isinstance(edit.get('new_string'), str) or not edit['new_string']:
             continue
-        for issue in check_content(edit['new_string'], filename):
+        for issue in check_content(edit['new_string'], filename, ast_entries=ast_entries, fragment=True,
+                                   context=context):
             issues.append(dict(issue, line=issue['line'] + offset if offset is not None else 0))
     return issues
+
+
+def _edit_conventions(path, edits, applied, filename):
+    """message_conventions for an Edit or MultiEdit, each named by the line it takes in the edited file.
+
+    A type a fragment imports is named at its line in the fragment plus the
+    fragment's offset (_fragment_offsets). A fragment rarely repeats the
+    imports, so the head of the file also says which message types the code
+    is about: the head of the file as edited when the edits can be applied
+    (_apply_edits), read with its own lines; otherwise the head of the
+    file on disk, whose lines the edits may move. Where the line cannot be
+    told, it is 0.
+    """
+    found = {}
+
+    def add(issue):
+        known = found.get(issue['key'])
+        if known is None or (known['line'] == 0 and issue['line']):
+            found[issue['key']] = issue
+
+    for edit, offset in zip(edits, _fragment_offsets(edits, applied)):
+        if isinstance(edit, dict) and isinstance(edit.get('new_string'), str):
+            for issue in message_conventions(edit['new_string'], filename):
+                add(dict(issue, line=issue['line'] + offset if offset is not None else 0))
+    for issue in message_conventions(applied[0][:_CONTEXT_HEAD_BYTES] if applied is not None
+                                     else _read_head(path), filename):
+        add(issue if applied is not None else dict(issue, line=0))
+    return list(found.values())
 
 
 def _event_mode_issues():
@@ -3638,17 +3939,22 @@ def _event_mode_issues():
         ext = os.path.splitext(filepath)[1]
         if (content and (not filepath or ext in CHECKABLE_EXTENSIONS)
                 and _has_ros_context(filepath, content, cwd)):
-            # An Edit fragment rarely repeats the imports: the head of the
-            # file on disk says which message types the code is about.
             path = filepath if os.path.isabs(filepath) or not cwd else os.path.join(cwd, filepath)
             if tool_name_lower in ('edit', 'multiedit') and filepath:
                 # Each fragment is checked by itself and its findings named by
-                # the lines they take in the file once edited.
+                # the lines they take in the file once edited; the syntax-tree
+                # checks read the whole edited file when it can be rebuilt.
                 edits = (tool_input.get('edits') or []) if tool_name_lower == 'multiedit' else [tool_input]
-                issues = _edit_issues(path, edits if isinstance(edits, list) else [], filepath)
+                edits = [_with_line_feeds(edit) for edit in edits] if isinstance(edits, list) else []
+                # Its findings come last: replace_all can give more of them than
+                # the adapter passes on, which would cut off the conventions.
+                applied = _apply_edits(path, edits)
+                edited, done = edit_antipatterns(path, applied, filepath)
+                issues = (_edit_issues(path, edits, applied, filepath, ast_entries=not done)
+                          + _edit_conventions(path, edits, applied, filepath) + edited)
             else:
                 issues = check_content(content, filepath)
-            issues.extend(message_conventions(content + '\n' + _read_head(path), filepath))
+                issues.extend(message_conventions(content + '\n' + _read_head(path), filepath))
 
     # For shell-style tools, check for dangerous patterns. Includes PowerShell
     # variants so the same regex set protects Windows hosts where the agent's
@@ -3682,6 +3988,7 @@ def _report_versions():
 def main(argv=None):
     """Entry point. *argv* defaults to sys.argv[1:]; tests that call main()
     in-process pass an explicit list so the host runner's argv is ignored."""
+    warnings.filterwarnings('ignore', category=SyntaxWarning)  # what Python says about the files under check
     parser = argparse.ArgumentParser(
         description=('ROS 2 skill PreToolUse hook. Without arguments it '
                      'consumes a Claude Code hook payload (event mode); '

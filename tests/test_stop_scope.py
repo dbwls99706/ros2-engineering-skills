@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.timing import cpu_clock
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import skill_stop_hook as hook
 
@@ -153,8 +155,14 @@ def test_large_point_list_yaml_is_not_parsed(tmp_path, monkeypatch):
 
     def no_parse(*args, **kwargs):
         pytest.fail('a YAML file without any Nav2 marker must not be parsed')
+    import source_encoding
+    monkeypatch.setattr(source_encoding, 'load_yaml', no_parse)
     monkeypatch.setattr(yaml, 'safe_load_all', no_parse)
     assert hook.validate_nav2_yaml(str(big)) == []
+    # the same file with a Nav2 marker is parsed, through the shared loader
+    big.write_text('amcl:\n  ros__parameters: {}\n')
+    with pytest.raises(pytest.fail.Exception):
+        hook.validate_nav2_yaml(str(big))
 
 
 def test_oversized_nav2_yaml_is_reported_as_skipped(tmp_path, monkeypatch, capsys):
@@ -702,6 +710,22 @@ def _unreadable(root, count):
     return [os.path.join('src', name) for name in next(os.walk(root / 'src'))[1]]
 
 
+@pytest.mark.parametrize('count,named', [(2, 2), (20, 20), (43, 40)])
+def test_the_repositories_git_cannot_read_share_one_note(tmp_path, monkeypatch, capsys, count, named):
+    # The adapter reads the first 12 notes: one for each clone would hide the note on the file that was not checked.
+    pytest.importorskip('yaml')
+    names = _unreadable(tmp_path, count)
+    params = tmp_path / names[0] / 'nav2_params.yaml'
+    params.write_text('amcl:\n  ros__parameters:\n    use_x: !!bool maybe\n')
+    skipped = _run_main(tmp_path, monkeypatch, capsys)[1]['checks_skipped']
+    assert len(skipped) == 2
+    first, second = skipped
+    more = [] if count == named else ['%d more' % (count - named)]
+    assert first == ('changed files: git could not list the changes in repositories below %s (%s); their files were '
+                     'checked whether changed or not' % (tmp_path, ', '.join(names[:named] + more)))
+    assert second.startswith('nav2_yaml: %s: ' % params)
+
+
 def test_the_names_of_the_repositories_git_cannot_read_leave_room_in_a_note(tmp_path, monkeypatch, capsys):
     (tmp_path / 'src').mkdir()
     for n in range(20):
@@ -890,3 +914,83 @@ def test_a_syntax_error_names_its_line(tmp_path):
     launch.write_text('from launch import LaunchDescription\n\ndef generate_launch_description(:\n')
     issue, = hook.validate_launch_file_syntax(str(launch))
     assert issue['line'] == 3 and issue['severity'] == 'error'
+
+
+# --- Nav2 YAML read as rcl reads a parameter file ------------------------------------------------
+
+LEGACY = 'recoveries_server:\n  ros__parameters:\n    plugins: ["spin"]\n'
+
+
+def _nav2(tmp_path, monkeypatch, capsys, text, distro=None):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'nav2_params.yaml').write_text(text)
+    if distro is None:
+        monkeypatch.delenv('ROS_DISTRO', raising=False)
+    else:
+        monkeypatch.setenv('ROS_DISTRO', distro)
+    return _run_main(tmp_path, monkeypatch, capsys)
+
+
+def _legacy_warning(report):
+    return [i for i in report['issues'] if i['severity'] == 'warning' and 'recoveries_server' in i['message']]
+
+
+def test_nav2_yaml_invalid_date_lints_normally(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, 'amcl:\n  ros__parameters:\n    stamp: 2026-02-30\n')
+    assert code == 0 and report['issues'] == [] and report['checks_skipped'] == []
+
+
+def test_nav2_legacy_key_still_reported_next_to_unquoted_date(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, LEGACY + '    stamp: 2026-02-30\n', 'humble')
+    assert len(_legacy_warning(report)) == 1 and report['checks_skipped'] == []
+    assert report['status'] == 'pass'
+
+
+@pytest.mark.parametrize('value,distro', [
+    pytest.param('!!bool maybe', None, id='bool-maybe'),
+    pytest.param('!custom 3', 'humble', id='custom-tag'),
+    pytest.param('[' * 1500 + ']' * 1500, None, id='deep'),
+])
+def test_nav2_yaml_value_that_cannot_build_is_skipped(tmp_path, monkeypatch, capsys, value, distro):
+    # rcl of Humble reads a scalar without looking at its tag (parse.c get_value); the hook does not
+    # guess what the value is and says that the file was not linted.
+    pytest.importorskip('yaml')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, LEGACY + f'    value: {value}\n', distro)
+    assert report['issues'] == [] and report['status'] == 'pass'
+    skipped, = report['checks_skipped']
+    assert skipped.startswith('nav2_yaml: ') and 'YAML value that cannot be read' in skipped
+
+
+def test_nav2_yaml_syntax_error_is_still_an_error(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, LEGACY + '    value: [unclosed\n')
+    assert code == 1 and report['status'] == 'fail'
+    assert any('YAML syntax error' in i['message'] for i in report['issues'])
+
+
+def test_nav2_yaml_recursive_alias_is_linted(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, LEGACY + '    loop: &x [1, *x]\n')
+    assert len(_legacy_warning(report)) == 1 and report['checks_skipped'] == []
+
+
+@pytest.mark.no_cover
+def test_nav2_yaml_alias_expansion_within_budget(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    levels = ['    l0: &l0 ["nav2_x", "nav2_x", "nav2_x", "nav2_x", "nav2_x", "nav2_x", "nav2_x", "nav2_x"]']
+    for level in range(1, 10):
+        levels.append(f'    l{level}: &l{level} [' + ', '.join([f'*l{level - 1}'] * 8) + ']')
+    used = cpu_clock()
+    code, report = _nav2(tmp_path, monkeypatch, capsys, LEGACY + '\n'.join(levels) + '\n')
+    assert used() < 2
+    assert len(_legacy_warning(report)) == 1 and report['checks_skipped'] == []
+
+
+def test_nav2_yaml_merge_key_alias_still_linted(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    text = ('base: &base\n  plugin: "nav2_recoveries/Spin"\n'
+            'behavior_server:\n  ros__parameters:\n    spin:\n      <<: *base\n')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, text, 'jazzy')
+    assert len(_legacy_warning(report)) == 1 and report['checks_skipped'] == []

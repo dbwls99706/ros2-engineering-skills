@@ -1,7 +1,10 @@
 """Tests for the portable checkout installers."""
 
+import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -246,3 +249,30 @@ def test_missing_target_argument_is_rejected():
     result = _run('--target')
     assert result.returncode == 2
     assert 'requires a path' in result.stderr
+
+
+def test_source_frontmatter_value_that_cannot_build_is_rejected_without_traceback(tmp_path):
+    # A SKILL.md value PyYAML fails to build (KeyError for `!!bool maybe`) is a
+    # validation failure of the source bundle, reported as JSON, not a traceback.
+    source = tmp_path / 'source'
+    for name in ('LICENSE', 'README.md', 'requirements.txt', 'CONTRIBUTING.md', 'SECURITY.md',
+                 'ROADMAP.md', 'CHANGELOG.md'):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text('# fixture\n', encoding='utf-8')
+    for name in ('references', 'agents', 'docs', 'evals', 'examples'):
+        (source / name).mkdir()
+        (source / name / 'fixture.md').write_text('# fixture\n', encoding='utf-8')
+    (source / 'scripts').mkdir()
+    for name in ('install_skill.py', 'validate_skill.py'):
+        shutil.copy(ROOT / 'scripts' / name, source / 'scripts' / name)
+    (source / 'SKILL.md').write_text(
+        '---\nname: ros2-engineering-skills\nmetadata:\n  version: !!bool maybe\n---\nbody\n', encoding='utf-8')
+    done = subprocess.run(
+        [sys.executable, '-B', str(source / 'scripts' / 'install_skill.py'),
+         '--target', str(tmp_path / 'out' / 'ros2-engineering-skills')],
+        capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1 and 'Traceback' not in done.stderr
+    assert done.stdout.strip().startswith('{')
+    assert json.loads(done.stdout) == {
+        'status': 'error',
+        'error': 'Source bundle failed validation: YAML value that cannot be read: KeyError'}

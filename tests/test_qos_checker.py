@@ -551,7 +551,8 @@ class TestVersion:
     def test_version_flag(self):
         result = run_script("--version")
         assert result.returncode == 0
-        assert "0.2.0" in result.stdout
+        import qos_checker
+        assert result.stdout.split() == ["qos_checker.py", qos_checker.__version__]
 
 
 class TestQoSProfileDisplay:
@@ -568,3 +569,65 @@ class TestQoSProfileDisplay:
         assert d["reliability"] == "reliable"
         assert d["durability"] == "volatile"
         assert d["depth"] == 10
+
+
+class TestPolicyPairWording:
+    """A note about one pair of policies never says that the whole pair connects."""
+
+    CONNECTS = ("connection is made", "This is compatible")
+
+    def test_incompatible_pair_warnings_do_not_assert_a_connection(self):
+        pub = QoSProfile(Reliability.BEST_EFFORT, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1)
+        result = check_compatibility(pub, sub)
+        assert result.compatible is False
+        assert not any(phrase in w for w in result.warnings for phrase in self.CONNECTS)
+        assert any("late-joining subscriber receives no retained history" in w for w in result.warnings)
+
+    @pytest.mark.parametrize("pub,sub", [
+        (QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 5),
+         QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_LAST, 5, deadline_ms=100)),
+        (QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 5),
+         QoSProfile(Reliability.BEST_EFFORT, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 5,
+                    liveliness_lease_ms=500)),
+        (QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 5),
+         QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 5,
+                    liveliness=Liveliness.MANUAL_BY_TOPIC)),
+    ])
+    def test_three_incompatible_pairs_carry_no_connection_claim(self, pub, sub):
+        result = check_compatibility(pub, sub)
+        assert result.compatible is False and result.warnings
+        assert not any(phrase in w for w in result.warnings for phrase in self.CONNECTS)
+
+    @pytest.mark.parametrize("changed", [{"deadline_ms": 100}, {}])
+    def test_the_wording_does_not_depend_on_the_verdict(self, changed):
+        # compatible and incompatible variants of one pair say the same words (rosbag2 and
+        # qos_audit intersect the warnings of several comparisons)
+        base = check_compatibility(
+            QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 5),
+            QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_LAST, 5))
+        other = check_compatibility(
+            QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 5),
+            QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_LAST, 5, **changed))
+        assert base.warnings == other.warnings
+
+    def test_qos_audit_evaluation_carries_no_connection_claim(self):
+        import qos_audit
+        pub = qos_audit.AuditProfile(reliability=qos_audit.BEST_EFFORT, durability=qos_audit.TRANSIENT_LOCAL,
+                                     history=qos_audit.KEEP_LAST, depth=1, liveliness=qos_audit.AUTOMATIC)
+        sub = qos_audit.AuditProfile(reliability=qos_audit.RELIABLE, durability=qos_audit.VOLATILE,
+                                     history=qos_audit.KEEP_LAST, depth=1, liveliness=qos_audit.AUTOMATIC)
+        evaluation = qos_audit.evaluate(pub, sub)
+        assert evaluation.status == qos_audit.INCOMPATIBLE
+        assert evaluation.warnings
+        assert not any(phrase in w for w in evaluation.warnings for phrase in self.CONNECTS)
+
+    def test_rosbag2_without_recorded_reliability_keeps_the_note(self):
+        import rosbag2_qos_checker
+        results = rosbag2_qos_checker.check_playback_compatibility(
+            [{"topic": "/sample", "type": "x/msg/Y", "qos_error": "",
+              "qos_profiles": [{"durability": "transient_local"}]}],
+            parse_qos_string("best_effort,volatile,keep_last,10", "Subscriber"))
+        warnings = results["topics"][0]["warnings"]
+        assert any("late-joining subscriber receives no retained history" in w for w in warnings)
+        assert not any(phrase in w for w in warnings for phrase in self.CONNECTS)

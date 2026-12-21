@@ -40,13 +40,21 @@ printf 'synthetic Docker %s\\n' "$*"
            'DOCKER_CALLS': str(tmp_path / 'calls.jsonl'), 'ROS_TEST_LOG_DIR': str(tmp_path / 'logs')}
 
     def run(*distros, failure='', code=23):
+        suite = {'ROS_TEST_SUITE': os.environ['ROS_TEST_SUITE']} if 'ROS_TEST_SUITE' in os.environ else {}
         result = subprocess.run(['bash', str(ROOT / 'tests/run_ros2_tests.sh'), *distros],
-                                env={**env, 'DOCKER_FAIL': failure, 'DOCKER_CODE': str(code)},
+                                env={**env, **suite, 'DOCKER_FAIL': failure, 'DOCKER_CODE': str(code)},
                                 capture_output=True, text=True, timeout=15)
         path = Path(env['DOCKER_CALLS'])
         calls = [line.rstrip('\t').split('\t') for line in path.read_text().splitlines()] if path.exists() else []
         return result, calls, tmp_path / 'logs'
     return run
+
+
+def test_unknown_suite_is_rejected_before_docker(docker_runner, monkeypatch):
+    monkeypatch.setenv('ROS_TEST_SUITE', 'everything')
+    result, calls, _ = docker_runner('humble')
+    assert result.returncode == 2
+    assert not calls
 
 
 def test_success_requires_build_load_inspect_and_runtime(docker_runner):
@@ -207,17 +215,180 @@ def _seconds(value):
     return int(value[:-1]) * {'s': 1, 'm': 60}[value[-1]]
 
 
+def _suite_budgets(text):
+    """(limit, grace) of the build, the docker run and the in-container suite, per suite."""
+    timed = re.findall(r'timeout --signal=TERM --kill-after=(\d+[sm]) (\d+[sm]) '
+                       r'(docker \w+|bash tests/run_ros2_\w+\.sh)', text)
+    budget = {}
+    for grace, limit, cmd in timed:
+        budget.setdefault(cmd, []).append((_seconds(limit), _seconds(grace)))
+    return budget
+
+
 def test_runtime_budgets_nest_inside_the_job_limit():
     # Under runner load the Humble suite needs ~1.7x its idle time; the runtime
     # budget must cover that, and image build plus runtime (with each kill
     # grace) must end before GitHub kills the job, so evidence still uploads.
     text = (ROOT / 'tests/run_ros2_tests.sh').read_text()
-    timed = re.findall(r'timeout --signal=TERM --kill-after=(\d+[sm]) (\d+[sm]) (docker \w+|bash tests/)', text)
-    budget = {cmd: (_seconds(limit), _seconds(grace)) for grace, limit, cmd in timed}
-    build, run, suite = budget['docker buildx'], budget['docker run'], budget['bash tests/']
-    assert suite[0] >= 600
-    assert suite[0] + suite[1] < run[0]
+    budget = _suite_budgets(text)
+    build = budget['docker buildx'][0]
+    # Pair each docker run with the suite script it starts.
+    runs = {suite: ((_seconds(run_limit), _seconds(run_grace)), (_seconds(limit), _seconds(grace)))
+            for run_grace, run_limit, grace, limit, suite in re.findall(
+                r'timeout --signal=TERM --kill-after=(\d+[sm]) (\d+[sm]) docker run.*?'
+                r'timeout --signal=TERM --kill-after=(\d+[sm]) (\d+[sm]) bash tests/(run_ros2_\w+)\.sh',
+                text, re.S)}
+    core_run, core = runs['run_ros2_container_tests']
+    reference_run, reference = runs['run_ros2_reference_tests']
+    assert core == budget['bash tests/run_ros2_container_tests.sh'][0]
+    assert core[0] >= 600
+    assert core[0] + core[1] < core_run[0]
+    assert reference[0] + reference[1] < reference_run[0]
     workflow = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())
-    job_limit = workflow['jobs']['ros2-integration']['timeout-minutes'] * 60
     setup_and_upload = 180
-    assert sum(build) + sum(run) + setup_and_upload <= job_limit
+    for job, run in (('ros2-integration', core_run), ('ros2-reference', reference_run)):
+        job_limit = workflow['jobs'][job]['timeout-minutes'] * 60
+        assert sum(build) + sum(run) + setup_and_upload <= job_limit, job
+
+
+def _gate_declarations():
+    declared = []
+    for path in sorted((ROOT / 'tests/reference_gates').glob('*.sh')):
+        for match in re.finditer(r'^\s*gate_or_skip\s+(\S+)\s+(node|tool)\s+(\d+)\b',
+                                 path.read_text(), re.M):
+            declared.append((path.name, match.group(1), match.group(2), int(match.group(3))))
+    return declared
+
+
+def test_reference_gate_limits_fit_the_reference_suite_budget():
+    """Every gate has a literal limit; their sum, each with the 10 s kill grace and
+    process start/teardown allowance, stays inside the in-container suite limit."""
+    text = (ROOT / 'tests/run_ros2_tests.sh').read_text()
+    suite_limit = _suite_budgets(text)['bash tests/run_ros2_reference_tests.sh'][0][0]
+    for path in (ROOT / 'tests/reference_gates').glob('*.sh'):
+        for line in path.read_text().splitlines():
+            if line.strip().startswith('gate_or_skip'):
+                assert re.match(r'^\s*gate_or_skip\s+\S+\s+(node|tool)\s+\d+\s', line), (path.name, line)
+    declared = _gate_declarations()
+    names = [name for _, name, _, _ in declared]
+    assert len(names) == len(set(names)), 'gate names must be unique'
+    startup_and_teardown = 15
+    assert sum(limit + 10 + startup_and_teardown for *_, limit in declared) <= suite_limit
+
+
+def _gate_lib(tmp_path, script, distro='humble', unreleased=''):
+    (tmp_path / 'unreleased.txt').write_text(unreleased)
+    results = tmp_path / 'results.tsv'
+    body = f"""set -eo pipefail
+export ROS_DISTRO={distro} GATE_RESULTS={results} GATE_UNRELEASED={tmp_path / 'unreleased.txt'}
+: > "$GATE_RESULTS"
+source {ROOT / 'tests/ros2_gate_lib.sh'}
+{script}
+gate_summary
+"""
+    result = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30)
+    rows = [line.split('\t') for line in results.read_text().splitlines()] if results.exists() else []
+    return result, rows
+
+
+@pytest.mark.parametrize('distro,kind,command,expected', [
+    ('humble', 'tool', 'true', 'EXECUTED'),
+    ('humble', 'node', 'false', 'FAILED'),
+    ('rolling', 'node', 'false', 'EXCLUDED'),
+    ('rolling', 'tool', 'true', 'EXECUTED'),
+    ('rolling', 'tool', 'bash -c "echo SKIP: import nav2_msgs; exit 77"', 'SKIPPED'),
+    ('humble', 'tool', 'bash -c "echo SKIP: import nav2_msgs; exit 77"', 'FAILED'),
+    ('rolling', 'node', 'bash -c "echo SKIP: import nav2_msgs; exit 77"', 'EXCLUDED'),
+    ('jazzy', 'tool', 'bash -c "echo SKIP: unreleased ros-jazzy-x; exit 77"', 'SKIPPED'),
+    ('jazzy', 'tool', 'bash -c "echo SKIP: unreleased ros-jazzy-y; exit 77"', 'FAILED'),
+    ('jazzy', 'tool', 'bash -c "exit 77"', 'FAILED'),
+    ('jazzy', 'tool', 'sleep 5', 'FAILED'),
+])
+def test_gate_classification_never_turns_failure_into_a_pass(tmp_path, distro, kind, command, expected):
+    result, rows = _gate_lib(tmp_path, f"gate_or_skip g {kind} 2 {command}", distro, 'ros-jazzy-x\n')
+    assert [row[0] for row in rows] == [expected]
+    assert f'[{expected}] g {distro}' in result.stdout
+    # A lone SKIPPED or EXCLUDED gate is not a pass either: the summary needs an executed gate.
+    assert (result.returncode == 0) == (expected == 'EXECUTED')
+
+
+def test_gate_summary_needs_an_executed_gate(tmp_path):
+    result, rows = _gate_lib(tmp_path, 'gate_or_skip g tool 2 bash -c "echo SKIP: import m; exit 77"', 'rolling')
+    assert [row[0] for row in rows] == ['SKIPPED']
+    assert result.returncode != 0
+    # Excluded and skipped gates together are no pass: nothing was executed.
+    result, rows = _gate_lib(tmp_path, 'gate_or_skip a node 2 true\n'
+                             'gate_or_skip b tool 2 bash -c "echo SKIP: import m; exit 77"', 'rolling')
+    assert [row[0] for row in rows] == ['EXCLUDED', 'SKIPPED']
+    assert result.returncode != 0 and 'No gate executed.' in result.stderr
+    result, rows = _gate_lib(tmp_path, 'gate_or_skip a node 2 true\ngate_or_skip b tool 2 true', 'rolling')
+    assert [row[0] for row in rows] == ['EXCLUDED', 'EXECUTED']
+    assert result.returncode == 0
+    result, _ = _gate_lib(tmp_path, 'gate_or_skip a tool 2 false\ngate_or_skip b tool 2 true')
+    assert result.returncode != 0 and 'FAILED a' in result.stdout and '[EXECUTED] b humble' in result.stdout
+
+
+def test_reference_deps_unreleased_is_recorded_but_an_install_failure_fails(tmp_path):
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    for name, body in {
+        'apt-get': 'if [[ "$1" == install && -n "$APT_FAIL" ]]; then exit 100; fi; echo "$@" >> "$CALLS"',
+        'apt-cache': 'case "$2" in ros-humble-present) echo "  Candidate: 1.0";; *) echo "  Candidate: (none)";; esac',
+        'dpkg-query': ('if [[ "$2" == *Status-Abbrev* ]]; then echo "ii  ros-humble-base"; '
+                       'else echo "install ok installed"; fi'),
+        'sleep': 'true',
+        'rm': 'true',
+    }.items():
+        tool = binary / name
+        tool.write_text('#!/usr/bin/env bash\n' + body + '\n')
+        tool.chmod(0o755)
+    listing = tmp_path / 'packages.txt'
+    listing.write_text('# comment\nros-{distro}-present\nros-{distro}-absent  # unreleased\n')
+    script = (ROOT / 'tests/install_reference_deps.sh').read_text().replace(
+        '/opt/ros2-test-unreleased.txt', str(tmp_path / 'unreleased.txt'))
+    (tmp_path / 'install.sh').write_text(script)
+    env = {**os.environ, 'PATH': f'{binary}{os.pathsep}{os.environ["PATH"]}', 'ROS_DISTRO': 'humble',
+           'CALLS': str(tmp_path / 'calls')}
+    ok = subprocess.run(['bash', str(tmp_path / 'install.sh'), str(listing)], env=env,
+                        capture_output=True, text=True, timeout=30)
+    assert ok.returncode == 0, ok.stderr
+    assert (tmp_path / 'unreleased.txt').read_text().split() == ['ros-humble-absent']
+    calls = (tmp_path / 'calls').read_text()
+    assert 'install -y --no-install-recommends ros-humble-present' in calls
+    # The image's own ROS packages are brought to the same sync first.
+    upgrade = 'install -y --no-install-recommends --only-upgrade ros-humble-base'
+    assert upgrade in calls and calls.index(upgrade) < calls.index('ros-humble-present')
+    bad = subprocess.run(['bash', str(tmp_path / 'install.sh'), str(listing)],
+                         env={**env, 'APT_FAIL': '1'}, capture_output=True, text=True, timeout=30)
+    assert bad.returncode != 0
+
+
+def test_reference_suite_runs_in_its_own_image_and_required_job(docker_runner, monkeypatch):
+    monkeypatch.setenv('ROS_TEST_SUITE', 'reference')
+    result, calls, logs = docker_runner('humble')
+    assert result.returncode == 0, result.stderr
+    build = next(call for call in calls if call[:2] == ['buildx', 'build'])
+    assert 'ROS_TEST_SUITE=reference' in build
+    run = next(call for call in calls if call[0] == 'run')
+    assert run[-2:] == ['bash', 'tests/run_ros2_reference_tests.sh']
+    assert run[run.index('--network') + 1] == 'none'
+    for flag in ('--privileged', '--device', '--cap-add'):
+        assert flag not in run
+    workflow = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())
+    job = workflow['jobs']['ros2-reference']
+    assert job['strategy']['matrix']['ros_distro'] == ['humble', 'jazzy', 'kilted', 'lyrical', 'rolling']
+    assert job['steps'][1]['env']['ROS_TEST_SUITE'] == 'reference'
+    assert 'ros2-reference' in workflow['jobs']['ci-gate']['needs']
+    assert "'ros2-reference'" in workflow['jobs']['ci-gate']['steps'][0]['run']
+    text = (ROOT / 'tests/run_ros2_reference_tests.sh').read_text()
+    assert 'source "$ROOT/tests/ros2_gate_lib.sh"' in text and 'gate_summary' in text
+
+
+def test_no_runner_grants_device_or_privileges():
+    for name in ('run_ros2_tests.sh', 'run_ros2_container_tests.sh', 'run_ros2_reference_tests.sh'):
+        text = (ROOT / 'tests' / name).read_text()
+        for flag in ('--privileged', '--device', '--cap-add', '/dev/tty', '--network host'):
+            assert flag not in text, (name, flag)
+    for path in (ROOT / 'tests/reference_gates').glob('*.sh'):
+        for flag in ('--privileged', '--device', '--cap-add', 'sudo '):
+            assert flag not in path.read_text(), (path.name, flag)

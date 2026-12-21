@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Linux + Docker + GNU timeout. CI and local runs use this same full-suite runner.
 # Usage: bash tests/run_ros2_tests.sh [humble jazzy kilted lyrical rolling]
+# ROS_TEST_SUITE=core (default) runs run_ros2_container_tests.sh; =reference runs
+# the reference and generator runtime gates (run_ros2_reference_tests.sh) in a
+# separately built image with their extra apt dependencies.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -12,6 +15,11 @@ for distro in "${DISTROS[@]}"; do
         *) printf 'Unsupported ROS distro: %s\n' "$distro" >&2; exit 2 ;;
     esac
 done
+SUITE="${ROS_TEST_SUITE:-core}"
+case "$SUITE" in
+    core|reference) ;;
+    *) printf 'Unsupported ROS_TEST_SUITE: %s\n' "$SUITE" >&2; exit 2 ;;
+esac
 for tool in docker timeout; do
     command -v "$tool" >/dev/null || { echo "Required tool missing: $tool" >&2; exit 2; }
 done
@@ -26,7 +34,7 @@ run_distro() (
     distro="$1"
     out="$LOG_ROOT/$distro"
     mkdir -p "$out" || exit 1
-    token="ros2-skills-${distro}-$$"
+    token="ros2-skills-${SUITE}-${distro}-$$"
     builder="$token-builder"
     container="$token-tests"
     tag="$token:local"
@@ -39,6 +47,8 @@ run_distro() (
         timeout -k 2s 10s docker cp "$container:/ws/ros-environment.txt" "$out/environment.txt" \
             >> "$out/diagnostics.log" 2>&1 || true
         timeout -k 2s 15s docker cp "$container:/ws/test_ws/log" "$out/colcon-log" \
+            >> "$out/diagnostics.log" 2>&1 || true
+        timeout -k 2s 10s docker cp "$container:/ws/gate-results.tsv" "$out/gate-results.tsv" \
             >> "$out/diagnostics.log" 2>&1 || true
         if [[ $rc -ne 0 ]]; then
             timeout -k 2s 10s docker logs "buildx_buildkit_${builder}0" \
@@ -65,14 +75,26 @@ run_distro() (
     if timeout --signal=TERM --kill-after=10s 20m docker buildx build \
         --builder "$builder" --load --progress=plain \
         -f "$SCRIPT_DIR/Dockerfile.ros2-test" --build-arg "ROS_DISTRO=$distro" \
+        --build-arg "ROS_TEST_SUITE=$SUITE" \
         -t "$tag" "$PROJECT_DIR" 2>&1 | tee "$out/build.log"; then
         :
     else
         rc=$?; printf 'Image build failed or timed out (%s)\n' "$rc" >&2; exit "$rc"
     fi
     timeout -k 2s 15s docker image inspect "$tag" > "$out/image.json" 2>&1 || exit $?
-    printf '=== %s: fresh isolated container / all applicable ROS gates ===\n' "$distro"
-    if timeout --signal=TERM --kill-after=10s 630s docker run \
+    printf '=== %s: fresh isolated container / %s ROS gates ===\n' "$distro" "$SUITE"
+    if [[ "$SUITE" == reference ]]; then
+        # Reference gates have their own budget; see test_ros2_ci.py for the nesting.
+        if timeout --signal=TERM --kill-after=10s 1530s docker run \
+            --name "$container" --init --network none \
+            -e ROS_DOMAIN_ID=84 -e ROS_LOCALHOST_ONLY=1 "$tag" \
+            timeout --signal=TERM --kill-after=10s 1500s bash tests/run_ros2_reference_tests.sh \
+            2>&1 | tee "$out/runtime.log"; then
+            printf '[PASS] ROS 2 %s: build AND every reference gate executed, skipped or excluded as classified\n' "$distro"
+        else
+            rc=$?; printf 'Reference suite failed or timed out (%s)\n' "$rc" >&2; exit "$rc"
+        fi
+    elif timeout --signal=TERM --kill-after=10s 630s docker run \
         --name "$container" --init --network none \
         -e ROS_DOMAIN_ID=83 -e ROS_LOCALHOST_ONLY=1 "$tag" \
         timeout --signal=TERM --kill-after=10s 600s bash tests/run_ros2_container_tests.sh \

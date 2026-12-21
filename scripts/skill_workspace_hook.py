@@ -20,6 +20,7 @@ Nothing is built, imported or run. A workspace without a package.xml, a home
 directory and the filesystem root produce an empty report.
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ import re
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 
 HOOK = 'ros2-engineering-skills:workspace'
@@ -104,12 +106,39 @@ def _too_broad(workspace):
     return real in (os.path.realpath(os.path.expanduser('~')), os.path.abspath(os.sep))
 
 
-def _is_launch_description(path):
-    """A file named *.launch.py, or one that mentions generate_launch_description.
+ENTRY_POINT = 'generate_launch_description'
+
+
+def _identifiers(tree):
+    """Every name the syntax tree spells: defs, classes, names, attributes, imports, parameters."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield node.name
+        elif isinstance(node, ast.Name):
+            yield node.id
+        elif isinstance(node, ast.Attribute):
+            yield node.attr
+        elif isinstance(node, ast.alias):
+            yield node.name
+            if node.asname:
+                yield node.asname
+        elif isinstance(node, ast.arg):
+            yield node.arg
+
+
+def _is_launch_description(path, rel=None):
+    """A file named *.launch.py, or Python the launch check is meant for.
 
     A directory called launch also holds helper modules, node scripts and
     Python packages of that name. Those are not launch descriptions, and
     "generate_launch_description is missing" would be a guess about them.
+    The syntax tree decides, as the launch loader looks the name up once the
+    module has run: a module-level binding of generate_launch_description
+    counts; so does, in a `*_launch.py` file that imports launch and is not a
+    test (*rel*, the path relative to the package, decides; the file name
+    when not given), the name spelt in code, such as a nested or misspelt
+    def. A mention in a comment, string or docstring does not. Only a file
+    that cannot be decoded or parsed is judged by its text.
     """
     if path.name.endswith('.launch.py'):
         return True
@@ -117,12 +146,24 @@ def _is_launch_description(path):
         raw = path.read_bytes()
     except OSError:
         return False
+    encoding = _encoding()
     try:
-        return 'generate_launch_description' in _encoding().decode(raw, True)
-    except _encoding().DECODE_ERRORS:
+        source = encoding.decode(raw, True)
+    except encoding.DECODE_ERRORS:
         # A coding line Python rejects: the launch check says so, as it did
         # before files were decoded the way Python decodes them.
-        return 'generate_launch_description' in raw.decode('utf-8-sig', 'replace')
+        return ENTRY_POINT in raw.decode('utf-8-sig', 'replace')
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ENTRY_POINT in source  # broken launch code is reported, as before
+    workspace_checks, launch_validator, _contract = _modules()
+    if launch_validator.binds_entry_point(tree):
+        return True
+    if not path.name.endswith('_launch.py') or workspace_checks._is_test(
+            Path(rel) if rel is not None else Path(path.name)):
+        return False
+    return launch_validator.imports_launch(tree) and any(ENTRY_POINT in name for name in _identifiers(tree))
 
 
 def _encoding():
@@ -163,7 +204,11 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
     """
     issues = []
     for package in packages:
-        for path in workspace_checks.launch_files(package):
+        # The deadline is passed on: check_workspace has ended, and with it
+        # the limit the selection would otherwise read. No file is read for
+        # the selection once it has passed (complete is then False).
+        paths, complete = workspace_checks.launch_selection(package, deadline)
+        for path in paths:
             if deadline is not None and time.monotonic() >= deadline:
                 return issues, False
             try:
@@ -171,7 +216,7 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
             except OSError:
                 continue
             # The per-file limit holds here too; the report already names the file as not read.
-            if too_large or not _is_launch_description(path):
+            if too_large or not _is_launch_description(path, path.relative_to(package.root)):
                 continue
             for issue in launch_validator.validate_file(str(path)):
                 if issue.severity not in LAUNCH_SEVERITIES:
@@ -181,6 +226,8 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
                     'severity': issue.severity, 'check': 'launch', 'message': issue.message})
             if progress is not None:
                 progress(issues)
+        if not complete:
+            return issues, False
     return issues, True
 
 
@@ -353,7 +400,7 @@ def _collect(workspace, deadline, record):
     """The work of main(), published into *record* step by step."""
     workspace_checks = _modules()[0]
     scope = workspace_checks.Scope(defer_count=True)
-    root = Path(workspace).resolve()
+    root = Path(os.path.realpath(workspace))  # Path.resolve() raises on a link loop up to Python 3.12
     real = str(root)
     record.publish(root=real)
 
@@ -462,6 +509,7 @@ def _kept(issues, ranked, scope, states, contract):
 
 def main():
     """Print the report. True when a step had stalled and was left running (see run)."""
+    warnings.filterwarnings('ignore', category=SyntaxWarning)  # what Python says about the files under check
     scoped = os.environ.get(SCOPE_ENV) == 'stdin'
     payload = _read_input() if scoped or not os.environ.get('SKILL_WORKSPACE') else None
     workspace = _resolve_workspace(payload)

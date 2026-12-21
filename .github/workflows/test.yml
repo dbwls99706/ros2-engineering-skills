@@ -305,6 +305,31 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  ros2-reference:
+    # Reference and generator runtime gates run in their own image and budget so
+    # the core suite keeps its 600 s limit. Same isolation, same five distros.
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        ros_distro: [humble, jazzy, kilted, lyrical, rolling]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and execute isolated ROS 2 ${{ matrix.ros_distro }} reference gates
+        env:
+          ROS_TEST_SUITE: reference
+          ROS_TEST_LOG_DIR: ${{ runner.temp }}/ros2-reference-evidence
+        run: bash tests/run_ros2_tests.sh "${{ matrix.ros_distro }}"
+      - name: Retain reference gate results and runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ros2-reference-evidence-${{ matrix.ros_distro }}
+          path: ${{ runner.temp }}/ros2-reference-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
   markdown-lint:
     runs-on: ubuntu-latest
     steps:
@@ -329,7 +354,7 @@ jobs:
         run: |
           python -m py_compile scripts/*.py examples/*.py
           bash -n install.sh
-          for script in tests/*.sh; do bash -n "$script"; done
+          for script in tests/*.sh tests/reference_gates/*.sh; do [ -e "$script" ] && bash -n "$script"; done
       - name: Verify user-facing versions
         run: |
           python scripts/create_package.py --version
@@ -385,7 +410,7 @@ jobs:
   ci-gate:
     name: Required test gates
     if: always()
-    needs: [lint, plugin-validation, unit-tests, windows-installer, ros2-integration, markdown-lint, lint-scripts]
+    needs: [lint, plugin-validation, unit-tests, windows-installer, ros2-integration, ros2-reference, markdown-lint, lint-scripts]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -400,7 +425,7 @@ jobs:
 
           results = json.loads(os.environ['JOB_RESULTS'])
           required = {'lint', 'plugin-validation', 'unit-tests', 'windows-installer',
-                      'ros2-integration', 'markdown-lint', 'lint-scripts'}
+                      'ros2-integration', 'ros2-reference', 'markdown-lint', 'lint-scripts'}
           bad = {name: results.get(name, {}).get('result', 'missing')
                  for name in required
                  if results.get(name, {}).get('result') != 'success'}

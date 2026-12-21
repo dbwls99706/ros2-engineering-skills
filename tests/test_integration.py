@@ -244,6 +244,24 @@ class TestDDSVendorSpecificWarnings:
         warnings = check_vendor_specific(pub, sub, DDSVendor.FASTDDS)
         assert any("FastDDS" in w and "depth" in w for w in warnings)
 
+    def test_fastdds_large_depth_says_how_much_is_reserved_up_front(self):
+        deep = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 6000)
+        note, = [w for w in check_vendor_specific(deep, deep, DDSVendor.FASTDDS) if "depth (6000)" in w]
+        # DataWriterHistory.cpp takes the smaller of allocated_samples and the depth; allocated_samples is 100
+        # by default (ResourceLimitsQosPolicy) and rmw_fastrtps does not set it.
+        assert "reserves about allocated_samples samples up front (100 by default), not the full depth" in note
+        assert "allocates more as the history fills" in note
+        assert "the full depth is allocated up front" not in note
+
+    def test_fastdds_large_depth_does_not_tie_the_amount_to_the_memory_policy(self):
+        deep = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 6000)
+        note, = [w for w in check_vendor_specific(deep, deep, DDSVendor.FASTDDS) if "depth (6000)" in w]
+        # CacheChangePool reserves the same number for PREALLOCATED and PREALLOCATED_WITH_REALLOC. Only the
+        # shared memory of a data-sharing writer is sized by the depth, and rmw_fastrtps turns that off.
+        assert "PREALLOCATED and PREALLOCATED_WITH_REALLOC alike" in note
+        assert "historyMemoryPolicy" not in note and "Humble" not in note
+        assert "data sharing" in note
+
     def test_fastdds_reliable_depth1_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1)
@@ -261,6 +279,8 @@ class TestDDSVendorSpecificWarnings:
         assert any("TRANSIENT_LOCAL" in w for w in warnings)
 
     def test_fastdds_low_lease_warning(self):
+        # No Fast DDS source or document states a lower bound for a liveliness lease
+        # (searched: Fast-DDS-docs standardQosPolicies.rst, LivelinessManager.cpp, WLP.cpp).
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1,
                          liveliness=Liveliness.MANUAL_BY_TOPIC,
@@ -268,7 +288,7 @@ class TestDDSVendorSpecificWarnings:
         sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1)
         warnings = check_vendor_specific(pub, sub, DDSVendor.FASTDDS)
-        assert any("MANUAL_BY_TOPIC" in w and "50ms" in w for w in warnings)
+        assert not any("MANUAL_BY_TOPIC" in w or "lease" in w for w in warnings)
 
     def test_cyclonedds_keep_all_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
@@ -279,20 +299,46 @@ class TestDDSVendorSpecificWarnings:
         assert any("CycloneDDS" in w and "KEEP_ALL" in w for w in warnings)
 
     def test_cyclonedds_reliable_reliable_warning(self):
+        # A KEEP_LAST writer has no watermarks: ddsi_endpoint.c sets whc_low = whc_high =
+        # INT32_MAX for it, so it is never suspended for a slow reader.
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 10)
         sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 10)
-        warnings = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
-        assert any("CycloneDDS" in w and "RELIABLE" in w for w in warnings)
+        assert check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS) == []
+
+    def test_cyclonedds_keep_last_reliable_has_no_watermark_warning(self):
+        for depth in (1, 10, 1000):
+            pub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, depth)
+            sub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, depth)
+            warnings = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
+            assert not any("Whc" in w or "watermark" in w.lower() for w in warnings)
+
+    def test_cyclonedds_reliable_keep_all_names_the_watermarks(self):
+        pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_ALL, 0)
+        sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 10)
+        warning, = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
+        for name in ("WhcHighInit (30 kB)", "WhcHigh (500 kB)", "WhcAdaptive", "WhcLow (1 kB)",
+                     "resource_limits unlimited"):
+            assert name in warning
+        for wrong in ("high_watermark", "synchronous delivery", "256", "MaxSamples"):
+            assert wrong not in warning
+
+    def test_cyclonedds_best_effort_keep_all_has_no_watermark_note(self):
+        pub = QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_ALL, 0)
+        sub = QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_LAST, 10)
+        warning, = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
+        assert "KEEP_ALL" in warning and "Whc" not in warning
 
     def test_cyclonedds_low_deadline_warning(self):
+        # No Cyclone DDS source states a resolution limit for deadline checks: ddsi_deadline.c
+        # schedules a timed event at the instance's deadline.
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1, deadline_ms=5)
         sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1, deadline_ms=10)
         warnings = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
-        assert any("CycloneDDS" in w and "5ms" in w for w in warnings)
+        assert not any("5ms" in w or "eadline" in w for w in warnings)
 
     def test_connext_large_depth_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
@@ -309,6 +355,37 @@ class TestDDSVendorSpecificWarnings:
                          History.KEEP_LAST, 1)
         warnings = check_vendor_specific(pub, sub, DDSVendor.CONNEXT)
         assert any("Connext" in w and "TRANSIENT_LOCAL" in w for w in warnings)
+
+    def test_connext_transient_local_is_writer_held(self):
+        pub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        sub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        warning, = check_vendor_specific(pub, sub, DDSVendor.CONNEXT)
+        assert "DataWriter itself keeps" in warning and "TRANSIENT/PERSISTENT" in warning
+        assert "built-in persistence service" not in warning.lower()
+        assert "DurabilityService" not in warning
+        volatile = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1)
+        assert check_vendor_specific(pub, volatile, DDSVendor.CONNEXT) == []
+
+    def test_vendor_notes_state_what_the_rmw_does(self):
+        def notes(vendor, pub, sub=None):
+            return " ".join(check_vendor_specific(pub, sub or pub, vendor))
+        reliable_one = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1)
+        assert "block" not in notes(DDSVendor.FASTDDS, reliable_one)
+        assert "a new sample replaces the previous one" in notes(DDSVendor.FASTDDS, reliable_one)
+        latched = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        assert "fastdds shm" not in notes(DDSVendor.FASTDDS, latched)
+        deep = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 6000)
+        assert "RMW_FASTRTPS_USE_QOS_FROM_XML=1" in notes(DDSVendor.FASTDDS, deep)
+        deeper = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 15000)
+        assert "Default is 32" not in notes(DDSVendor.CONNEXT, deeper)
+        keep_all = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_ALL, 0)
+        said = notes(DDSVendor.CONNEXT, keep_all)
+        assert "(max_samples)" not in said and "RMW_CONNEXT_ENDPOINT_QOS_OVERRIDE_POLICY" in said
+        manual = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1,
+                            liveliness=Liveliness.MANUAL_BY_TOPIC)
+        said = notes(DDSVendor.ZENOH, manual)
+        assert "not supported" not in said and "only AUTOMATIC" not in said
+        assert "no liveliness-lost or liveliness-changed event" in said
 
     def test_connext_reliable_keep_all_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
@@ -357,8 +434,12 @@ def generate_launch_description():
 """
         path = self._write_launch(tmp_path, "grp.launch.py", content)
         issues = validate_file(path)
-        warnings = [i for i in issues if i.severity == "warning"]
-        assert any("GroupAction" in i.message for i in warnings)
+        # actions has no default at the Humble to Rolling release tags, so
+        # building this launch description raises TypeError.
+        errors = [i.message for i in issues if i.severity == "error"]
+        assert errors == ["GroupAction() has no 'actions' argument; GroupAction requires it, "
+                          "so building the launch description raises TypeError."]
+        assert not [i for i in issues if i.severity == "warning"]
 
     def test_group_action_scoped_false_info(self, tmp_path):
         content = """from launch import LaunchDescription

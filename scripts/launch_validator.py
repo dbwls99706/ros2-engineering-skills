@@ -24,15 +24,23 @@ Checks performed:
 import argparse
 import ast
 import functools
-import importlib.util
 import os
 import re
 import sys
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-__version__ = "0.1.0"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from source_encoding import decode_source
+except ImportError:  # pragma: no cover - ships next to this file
+    from importlib.util import decode_source  # type: ignore[assignment]
+finally:
+    sys.path.pop(0)
+
+__version__ = "0.2.0"
 
 
 @dataclass
@@ -75,12 +83,241 @@ def _line_has_suppression(source: str, lineno: int) -> bool:
     return "# noqa" in line or "# launch-validator: disable" in line
 
 
+# ------------------------------------------------------------- launch names
+
+# The launch and launch_ros constructors this checker models, keyed by
+# (top-level package, exported name). Read from launch_ros
+# actions/__init__.py and descriptions/__init__.py and from launch
+# actions/__init__.py and conditions/__init__.py at the Humble to Rolling
+# release tags (docs/sources.json). Humble exports PushRosNamespace only;
+# Jazzy and later export PushROSNamespace and keep PushRosNamespace as an
+# alias of it, so both spellings are one kind.
+_LAUNCH_API = {
+    ("launch_ros", "Node"): "node",
+    ("launch_ros", "LifecycleNode"): "lifecycle_node",
+    ("launch_ros", "ComposableNodeContainer"): "composable_node_container",
+    ("launch_ros", "ComposableNode"): "composable_node",
+    ("launch_ros", "PushRosNamespace"): "push_ros_namespace",
+    ("launch_ros", "PushROSNamespace"): "push_ros_namespace",
+    ("launch", "ExecuteProcess"): "execute_process",
+    ("launch", "DeclareLaunchArgument"): "declare_launch_argument",
+    ("launch", "GroupAction"): "group_action",
+    ("launch", "IncludeLaunchDescription"): "include",
+    ("launch", "IfCondition"): "if_condition",
+    ("launch", "UnlessCondition"): "unless_condition",
+    ("launch", "OpaqueFunction"): "opaque_function",
+}
+# A name the file never binds (a snippet, a star import) is taken for the
+# launch export of that name, as it was before names were resolved.
+_BARE_KINDS = {name: kind for (_package, name), kind in _LAUNCH_API.items()}
+_LAUNCH_ROOTS = frozenset(("launch", "launch_ros"))
+_NAMED_PATTERNS = tuple(getattr(ast, name) for name in ("MatchAs", "MatchStar") if hasattr(ast, name))
+
+
+def _dotted(expr: ast.AST) -> Optional[list]:
+    """['a', 'b', 'c'] for the expression a.b.c; None for anything else."""
+    parts = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    if not isinstance(expr, ast.Name):
+        return None
+    parts.append(expr.id)
+    parts.reverse()
+    return parts
+
+
+class ImportNames:
+    """What each name of a module is bound to, file-wide, to resolve the callee of a call.
+
+    Imports anywhere in the file count, function bodies included. Any other
+    binding of a name (a def or class, an assignment, a parameter, a loop,
+    `with`, `except` or `match` target) is something this checker does not
+    model, except that `x = a.b.c` is followed as an alias. A relative import
+    is not launch. A name bound in several ways is decided only when every
+    binding agrees; a function may rebind a name only in ways listed here.
+    With *base*, the table of the file a code fragment goes into, the
+    fragment's bindings are added to the file's.
+    """
+
+    _ALIAS_DEPTH = 4
+
+    def __init__(self, tree: Optional[ast.AST] = None, base: Optional["ImportNames"] = None):
+        self._bindings: dict = {name: list(found) for name, found in base._bindings.items()} if base else {}
+        if tree is None:
+            return
+        aliased: set = set()
+        methods: set = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        self._bind(alias.asname, ("module", alias.name))
+                    else:
+                        top = alias.name.partition(".")[0]
+                        self._bind(top, ("module", top))
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue  # the names stay unbound and are matched by name
+                    if node.level or not node.module:
+                        self._bind(alias.asname or alias.name, ("other",))
+                    else:
+                        self._bind(alias.asname or alias.name, ("module", f"{node.module}.{alias.name}"))
+            elif isinstance(node, ast.ClassDef):
+                self._bind(node.name, ("other",))
+                methods.update(id(item) for item in node.body)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._bind(node.name, ("other",) if id(node) in methods else ("def", node))
+            elif isinstance(node, ast.Assign) and _dotted(node.value) is not None:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        aliased.add(id(target))
+                        self._bind(target.id, ("alias", node.value))
+            elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                if id(node) not in aliased:
+                    self._bind(node.id, ("other",))
+            elif isinstance(node, ast.arg):
+                self._bind(node.arg, ("other",))
+            elif isinstance(node, (ast.ExceptHandler,) + _NAMED_PATTERNS) and node.name:
+                self._bind(node.name, ("other",))
+            elif isinstance(getattr(node, "rest", None), str):  # MatchMapping **rest
+                self._bind(getattr(node, "rest"), ("other",))
+
+    def _bind(self, name: str, binding: tuple) -> None:
+        self._bindings.setdefault(name, []).append(binding)
+
+    def _outcomes(self, expr: ast.AST, depth: int = 0) -> set:
+        """{(origin, path)} for what *expr* names.
+
+        origin is 'launch' (path is a dotted name under launch or
+        launch_ros), 'unbound' (path is a bare name nothing in the file
+        binds), 'other' (bound to something else) or 'unknown' (not a dotted
+        name, or an attribute of an unbound name that is not a launch package).
+        """
+        parts = _dotted(expr)
+        if parts is None or depth > self._ALIAS_DEPTH:
+            return {("unknown", "")}
+        root, rest = parts[0], parts[1:]
+        bindings = self._bindings.get(root)
+        if not bindings:
+            if not rest:
+                return {("unbound", root)}
+            return {("launch", ".".join(parts))} if root in _LAUNCH_ROOTS else {("unknown", "")}
+        found = set()
+        for binding in bindings:
+            if binding[0] == "module":
+                path = ".".join([binding[1]] + rest)
+                found.add(("launch" if path.partition(".")[0] in _LAUNCH_ROOTS else "other", path))
+            elif binding[0] == "alias":
+                for origin, path in self._outcomes(binding[1], depth + 1):
+                    if not rest:
+                        found.add((origin, path))
+                    elif origin == "launch":
+                        found.add((origin, ".".join([path] + rest)))
+                    else:
+                        found.add((origin if origin == "other" else "unknown", ""))
+            else:
+                found.add(("other", ""))
+        return found
+
+    def kind(self, call: ast.Call) -> Optional[str]:
+        """The launch constructor *call* resolves to, or None when it is not one or not decided."""
+        kinds = set()
+        for origin, path in self._outcomes(call.func):
+            if origin == "launch":
+                kinds.add(_LAUNCH_API.get((path.partition(".")[0], path.rpartition(".")[2])))
+            elif origin == "unbound":
+                kinds.add(_BARE_KINDS.get(path))
+            else:
+                kinds.add(None)
+        return kinds.pop() if len(kinds) == 1 else None
+
+    def foreign(self, call: ast.Call) -> bool:
+        """The callee is bound in this file, and not (only) to launch or launch_ros."""
+        return any(origin == "other" for origin, _ in self._outcomes(call.func))
+
+    def unique_def(self, name: str) -> Optional[ast.AST]:
+        """The def that is the only binding of *name* in the file (methods excluded)."""
+        bindings = self._bindings.get(name, ())
+        if len(bindings) == 1 and bindings[0][0] == "def":
+            return bindings[0][1]
+        return None
+
+
+def import_names(tree: ast.AST, base: Optional[ImportNames] = None) -> ImportNames:
+    """The name table that action_kind() resolves calls with; *base* is that of the file a fragment goes into."""
+    return ImportNames(tree, base)
+
+
+def action_kind(call: ast.Call, names: Optional[ImportNames]) -> Optional[str]:
+    """The launch or launch_ros constructor *call* makes, as a kind ('node', 'group_action', ...).
+
+    A kind is given only when the callee resolves to an export of launch or
+    launch_ros (any spelling or alias the file imports), or is a bare name the
+    file never binds. A callee bound to anything else (rclpy's Node, a local
+    class, a wrapper from another module, a relative import) has no kind, and
+    neither has one whose bindings disagree. *names* None resolves every bare
+    name by its spelling.
+    """
+    return (names if names is not None else ImportNames()).kind(call)
+
+
+# Constructor signatures, the same at the Humble to Rolling release tags
+# (docs/sources.json): kind -> (parameters that may be given positionally,
+# parameters without a default). Node and its subclasses, ExecuteProcess and
+# ComposableNode take keywords only; LifecycleNode and ComposableNodeContainer
+# add keyword-only name and namespace to Node's executable; package is
+# Optional and without it launch runs the executable through PATH.
+_SIGNATURES = {
+    "node": ((), ("executable",)),
+    "lifecycle_node": ((), ("executable", "name", "namespace")),
+    "composable_node_container": ((), ("executable", "name", "namespace")),
+    "execute_process": ((), ("cmd",)),
+    "composable_node": ((), ("plugin", "package")),
+    "declare_launch_argument": (("name",), ("name",)),
+    "group_action": (("actions",), ("actions",)),
+}
+# Wording kept from before the signatures were tabled; every other missing
+# argument reads "<spelling>() missing required '<argument>' argument".
+_MISSING_WORDING = {
+    ("execute_process", "cmd"): "{0}() missing 'cmd' argument",
+    ("composable_node", "plugin"): "{0}() missing required 'plugin' argument.",
+    ("composable_node", "package"): "{0}() missing required 'package' argument.",
+    ("group_action", "actions"): ("{0}() has no 'actions' argument; GroupAction requires it, "
+                                  "so building the launch description raises TypeError."),
+}
+_NODE_KINDS = ("node", "lifecycle_node", "composable_node_container")
+_STRUCTURAL = ("flow", "reach")
+
+
+def _absent(call: ast.Call, name: str, positional: tuple = ()) -> bool:
+    """*name* is provably not passed to *call*.
+
+    `**kwargs` may pass any argument, and `*args` any one that can be given
+    positionally; a keyword-only argument cannot come from `*args`.
+    """
+    if any(kw.arg == name or kw.arg is None for kw in call.keywords):
+        return False
+    if name in positional:
+        if any(isinstance(arg, ast.Starred) for arg in call.args):
+            return False
+        return positional.index(name) >= len(call.args)
+    return True
+
+
 class LaunchFileVisitor(ast.NodeVisitor):
     """AST visitor that checks launch file patterns."""
 
-    def __init__(self, filepath: str, source: str):
+    def __init__(self, filepath: str, source: str, names: Optional[ImportNames] = None,
+                 reach: Optional[dict] = None):
         self.filepath = filepath
         self.source = source
+        self.names = names if names is not None else ImportNames()
+        # id(def) -> ('reach', key) for functions that are not shown to run
+        # together with the entry point (see _reach_markers).
+        self._reach = reach or {}
+        self._reach_stack: list = []
         self.issues: list[Issue] = []
         # (name, namespace, line, condition fingerprints)
         self.node_names: list[tuple[str, str, int, tuple]] = []
@@ -105,15 +342,29 @@ class LaunchFileVisitor(ast.NodeVisitor):
             return
         self.issues.append(Issue(self.filepath, lineno, severity, message))
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._function_stack.append(f"{node.name}@{node.lineno}")
+    def _kind(self, node: ast.Call) -> Optional[str]:
+        return self.names.kind(node)
+
+    def _visit_function(self, node: ast.AST) -> None:
+        self._function_stack.append(f"{node.name}@{node.lineno}")  # type: ignore[attr-defined]
+        self._reach_stack.append(self._reach.get(id(node)))
         self.generic_visit(node)
+        self._reach_stack.pop()
         self._function_stack.pop()
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._function_stack.append(f"{node.name}@{node.lineno}")
-        self.generic_visit(node)
-        self._function_stack.pop()
+        self._visit_function(node)
+
+    def _conditions(self) -> tuple:
+        """The markers a node built here carries: enclosing conditions and
+        control flow, and the reach marker of the innermost function."""
+        conds = tuple(self._condition_stack)
+        if self._reach_stack and self._reach_stack[-1] is not None:
+            conds += (self._reach_stack[-1],)
+        return conds
 
     def _visit_flow(self, marker: tuple, statements: list) -> None:
         # Python control flow scopes like a launch condition: actions built
@@ -140,38 +391,69 @@ class LaunchFileVisitor(ast.NodeVisitor):
         self._visit_flow(marker, [node.value])
 
     def visit_Call(self, node: ast.Call) -> None:
-        func_name = self._get_call_name(node)
+        # The kind says what the callee is (import-resolved); messages name
+        # it as the file spells it.
+        kind = self._kind(node)
+        spelling = self._get_call_name(node)
 
-        if func_name == "Node" or func_name == "LifecycleNode":
-            self._check_node_call(node, func_name)
+        if kind in ("node", "lifecycle_node"):
+            self._check_node_call(node, spelling, kind)
 
-        elif func_name == "ExecuteProcess":
-            self._check_execute_process(node)
+        elif kind == "execute_process":
+            self._check_signature(node, kind, spelling)
 
-        elif func_name == "DeclareLaunchArgument":
-            self._check_declare_argument(node)
+        elif kind == "declare_launch_argument":
+            self._check_declare_argument(node, spelling)
 
-        elif func_name == "ComposableNodeContainer":
-            self._check_composable_node_container(node)
+        elif kind == "composable_node_container":
+            self._check_composable_node_container(node, spelling)
 
-        elif func_name == "ComposableNode":
-            self._check_composable_node(node)
+        elif kind == "composable_node":
+            self._check_composable_node(node, spelling)
 
-        elif func_name == "IncludeLaunchDescription":
+        elif kind == "include":
             self._check_include_launch_description(node)
 
-        elif func_name == "GroupAction":
-            self._check_group_action(node)
+        elif kind == "group_action":
+            self._check_group_action(node, spelling)
             self._visit_group_scope(node)
             return  # children already visited with scope applied
 
-        elif func_name in ("IfCondition", "UnlessCondition"):
-            self._check_condition(node, func_name)
+        elif kind in ("if_condition", "unless_condition"):
+            self._check_condition(node, spelling)
 
-        elif func_name == "PushRosNamespace":
-            self._check_push_ros_namespace(node)
+        elif kind == "push_ros_namespace":
+            self._check_push_ros_namespace(node, spelling)
 
         self.generic_visit(node)
+
+    def _check_signature(self, node: ast.Call, kind: str, spelling: str) -> bool:
+        """Report the arguments the constructor's signature makes a TypeError.
+
+        A positional argument beyond what the signature takes positionally
+        raises TypeError whatever `*args` and `**kwargs` hold: one error, and
+        no finding about absent arguments for this call (False is returned).
+        Otherwise each required argument that is provably not passed is an
+        error; one that `**kwargs`, or `*args` where it may be positional,
+        could pass is not decided.
+        """
+        positional, required = _SIGNATURES[kind]
+        given = [arg for arg in node.args if not isinstance(arg, ast.Starred)]
+        if len(given) > len(positional):
+            if positional:
+                message = (f"{spelling}() takes only '{positional[0]}' positionally; the extra "
+                           f"positional argument(s) raise TypeError when the launch description is built.")
+            else:
+                message = (f"{spelling}() takes keyword arguments only; the positional argument(s) "
+                           f"raise TypeError when the launch description is built. "
+                           f"Name them (e.g. {required[0]}=...).")
+            self._add(node, "error", message)
+            return False
+        for name in required:
+            if _absent(node, name, positional):
+                wording = _MISSING_WORDING.get((kind, name), "{0}() missing required '{1}' argument")
+                self._add(node, "error", wording.format(spelling, name))
+        return True
 
     def _visit_group_scope(self, node: ast.Call) -> None:
         """Visit a GroupAction's children tracking condition scope.
@@ -198,9 +480,9 @@ class LaunchFileVisitor(ast.NodeVisitor):
         ('x')) calls evaluate identically at runtime.
         """
         if isinstance(cond, ast.Call):
-            call_name = self._get_call_name(cond)
-            if call_name in ("IfCondition", "UnlessCondition"):
-                kind = "if" if call_name == "IfCondition" else "unless"
+            call_kind = self._kind(cond)
+            if call_kind in ("if_condition", "unless_condition"):
+                kind = "if" if call_kind == "if_condition" else "unless"
                 arg: Optional[ast.AST] = cond.args[0] if cond.args else None
                 if arg is None and cond.keywords:
                     arg = cond.keywords[0].value
@@ -212,20 +494,34 @@ class LaunchFileVisitor(ast.NodeVisitor):
 
         Mirrors launch runtime semantics: a PushRosNamespace action applies
         to the actions that follow it in the same list. The pushed namespace
-        is popped when the list ends, so it never leaks to siblings.
+        is popped when the list ends, so it never leaks to siblings. Either
+        spelling (PushRosNamespace, PushROSNamespace) and any alias counts.
         """
         pushes = 0
         for elt in node.elts:
             if (isinstance(elt, ast.Call)
-                    and self._get_call_name(elt) == "PushRosNamespace"):
+                    and self._kind(elt) == "push_ros_namespace"):
                 self.visit(elt)
                 ns_arg = elt.args[0] if elt.args else self._get_keyword_value(
                     elt, "namespace")
-                if ns_arg is not None:
+                if ns_arg is None and not _absent(elt, "namespace", ("namespace",)):
+                    # PushROSNamespace(**k): the namespace comes from where
+                    # the file does not show; dynamic, like a substitution.
+                    self._group_namespace_stack.append(None)
+                    pushes += 1
+                elif ns_arg is not None:
                     # None entry = dynamic namespace, unresolvable statically
                     self._group_namespace_stack.append(
                         self._get_string_value(ns_arg))
                     pushes += 1
+            elif (isinstance(elt, ast.Call)
+                  and self._get_call_name(elt) in ("PushRosNamespace", "PushROSNamespace")):
+                # A push spelling that is not launch_ros's (a wrapper from
+                # another module): what it pushes is unknown, so the nodes
+                # after it are not compared.
+                self.visit(elt)
+                self._group_namespace_stack.append(None)
+                pushes += 1
             else:
                 self.visit(elt)
         for _ in range(pushes):
@@ -249,41 +545,55 @@ class LaunchFileVisitor(ast.NodeVisitor):
             return node.value
         return None
 
-    def _check_node_call(self, node: ast.Call, func_name: str) -> None:
-        # Check for missing 'package' keyword
-        pkg_node = self._get_keyword_value(node, "package")
+    def _check_package(self, node: ast.Call, spelling: str, exec_node: Optional[ast.AST]) -> None:
+        """No package=: launch runs the executable by name through PATH (an info).
+
+        Node's package is Optional; without it the command is [executable]
+        and the operating system looks the name up on PATH, where
+        lib/<package> is not. Not reported when the executable is missing
+        (that is an error already) or is a path (see the absolute-path
+        warning), or when **kwargs may pass a package.
+        """
+        if exec_node is None or not _absent(node, "package"):
+            return
+        exe = self._get_string_value(exec_node)
+        if exe is not None and ("/" in exe or os.sep in exe):
+            return
+        shown = f"'{exe}'" if exe is not None else "the executable"
+        self._add(node, "info",
+                  f"{spelling}() has no 'package': launch runs {shown} through PATH; "
+                  f"executables installed to lib/<package> are found only with package=.")
+
+    def _check_node_call(self, node: ast.Call, spelling: str, kind: str) -> None:
         exec_node = self._get_keyword_value(node, "executable")
         name_node = self._get_keyword_value(node, "name")
         ns_node = self._get_keyword_value(node, "namespace")
-        output_node = self._get_keyword_value(node, "output")
 
         # PushRosNamespace affects execution context; it does not supply this
         # constructor's required keyword. **kwargs prevents a static conclusion.
-        if (func_name == "LifecycleNode" and ns_node is None
-                and not any(kw.arg is None for kw in node.keywords)):
-            self._add(node, "error", "LifecycleNode() missing required 'namespace' argument")
-
-        if pkg_node is None:
-            self._add(node, "error", f"{func_name}() missing required 'package' argument")
-
-        if exec_node is None:
-            self._add(node, "error", f"{func_name}() missing required 'executable' argument")
-
-        # Check for missing output='screen' (common oversight)
-        if output_node is None:
-            self._add(node, "info",
-                      f"{func_name}() has no 'output' argument. "
-                      f"Add output='screen' to see node logs in terminal.")
+        if self._check_signature(node, kind, spelling):
+            # Check for missing output='screen' (common oversight)
+            if _absent(node, "output"):
+                self._add(node, "info",
+                          f"{spelling}() has no 'output' argument. "
+                          f"Add output='screen' to see node logs in terminal.")
+            self._check_package(node, spelling, exec_node)
 
         # Check for hardcoded absolute path in executable (anchored at the
         # executable= line so the regex pass can recognise it as a duplicate)
         if exec_node is not None:
             exec_str = self._get_string_value(exec_node)
             if exec_str is not None and os.path.isabs(exec_str):
-                self._add(exec_node, "warning",
-                          f"Hardcoded absolute path '{exec_str}' in 'executable'. "
-                          f"Use just the executable name and let the package "
-                          f"resolve the path.")
+                if _absent(node, "package"):
+                    self._add(exec_node, "warning",
+                              f"Hardcoded absolute path '{exec_str}' in 'executable' and no "
+                              f"'package': launch runs this path as written. For an installed "
+                              f"executable give package= and the bare executable name.")
+                else:
+                    self._add(exec_node, "warning",
+                              f"Hardcoded absolute path '{exec_str}' in 'executable'. "
+                              f"Use just the executable name and let the package "
+                              f"resolve the path.")
 
         # Track node names for duplicate detection
         # Also consider deprecated 'node_name' for duplicate tracking
@@ -300,11 +610,14 @@ class LaunchFileVisitor(ast.NodeVisitor):
         ns_str = self._get_string_value(effective_ns_node) if effective_ns_node else ""
         ns_is_dynamic = effective_ns_node is not None and ns_str is None
         effective_ns = self._effective_namespace(ns_str or "")
-        conds = tuple(self._condition_stack)
+        conds = self._conditions()
         own_cond = self._get_keyword_value(node, "condition")
         if own_cond is not None:
             conds = conds + (self._condition_fingerprint(own_cond),)
-        if name_str and not ns_is_dynamic and effective_ns is not None:
+        # **kwargs can pass namespace= or condition=, both keyword-only: such a
+        # node is compared only when the call names both itself.
+        unread = any(kw.arg is None for kw in node.keywords) and (ns_node is None or own_cond is None)
+        if name_str and not ns_is_dynamic and effective_ns is not None and not unread:
             self.node_names.append(
                 (name_str, effective_ns, node.lineno, conds))
 
@@ -323,17 +636,10 @@ class LaunchFileVisitor(ast.NodeVisitor):
             self._add(node, "warning",
                       "'node_namespace' is deprecated. Use 'namespace' instead.")
 
-    def _check_execute_process(self, node: ast.Call) -> None:
-        cmd_node = self._get_keyword_value(node, "cmd")
-        if cmd_node is None:
-            # Check positional args
-            if not node.args:
-                self._add(node, "error",
-                          "ExecuteProcess() missing 'cmd' argument")
-
-    def _check_declare_argument(self, node: ast.Call) -> None:
-        desc_node = self._get_keyword_value(node, "description")
-        if desc_node is None:
+    def _check_declare_argument(self, node: ast.Call, spelling: str) -> None:
+        if not self._check_signature(node, "declare_launch_argument", spelling):
+            return
+        if _absent(node, "description"):
             # Get argument name for better error message
             name = ""
             if node.args:
@@ -341,25 +647,24 @@ class LaunchFileVisitor(ast.NodeVisitor):
                 if name_val:
                     name = f" '{name_val}'"
             self._add(node, "warning",
-                      f"DeclareLaunchArgument{name} has no 'description'. "
+                      f"{spelling}{name} has no 'description'. "
                       f"Add description for --show-args output.")
 
-    def _check_composable_node_container(self, node: ast.Call) -> None:
+    def _check_composable_node_container(self, node: ast.Call, spelling: str) -> None:
         """Check ComposableNodeContainer for required arguments."""
-        pkg_node = self._get_keyword_value(node, "package")
-        output_node = self._get_keyword_value(node, "output")
         name_node = self._get_keyword_value(node, "name")
         comp_descs = self._get_keyword_value(node, "composable_node_descriptions")
 
-        if pkg_node is None:
-            self._add(node, "error",
-                      "ComposableNodeContainer() missing required 'package' argument "
-                      "(usually 'rclcpp_components').")
-
-        if output_node is None:
-            self._add(node, "warning",
-                      "ComposableNodeContainer() has no 'output' argument. "
-                      "Add output='screen' to see component logs in terminal.")
+        if self._check_signature(node, "composable_node_container", spelling):
+            self._check_package(node, spelling, self._get_keyword_value(node, "executable"))
+            if _absent(node, "output"):
+                self._add(node, "warning",
+                          f"{spelling}() has no 'output' argument. "
+                          "Add output='screen' to see component logs in terminal.")
+            if comp_descs is None and _absent(node, "composable_node_descriptions"):
+                self._add(node, "info",
+                          f"{spelling}() has no 'composable_node_descriptions'. "
+                          "Components can be loaded dynamically via LoadComposableNodes.")
 
         # Track container name
         name_str = self._get_string_value(name_node) if name_node else None
@@ -367,25 +672,16 @@ class LaunchFileVisitor(ast.NodeVisitor):
             self._composable_containers.append((name_str, node.lineno))
 
         # Check for empty composable_node_descriptions
-        if comp_descs is not None:
-            if isinstance(comp_descs, ast.List) and len(comp_descs.elts) == 0:
-                self._add(node, "warning",
-                          "ComposableNodeContainer() has empty "
-                          "'composable_node_descriptions'. No components will be loaded.")
-        elif comp_descs is None:
-            self._add(node, "info",
-                      "ComposableNodeContainer() has no 'composable_node_descriptions'. "
-                      "Components can be loaded dynamically via LoadComposableNodes.")
+        if isinstance(comp_descs, ast.List) and len(comp_descs.elts) == 0:
+            self._add(node, "warning",
+                      f"{spelling}() has empty "
+                      "'composable_node_descriptions'. No components will be loaded.")
 
-    def _check_composable_node(self, node: ast.Call) -> None:
+    def _check_composable_node(self, node: ast.Call, spelling: str) -> None:
         """Check ComposableNode for required arguments."""
         plugin_node = self._get_keyword_value(node, "plugin")
-        pkg_node = self._get_keyword_value(node, "package")
 
-        if plugin_node is None:
-            self._add(node, "error",
-                      "ComposableNode() missing required 'plugin' argument.")
-        else:
+        if plugin_node is not None:
             # Validate plugin string format (should be 'namespace::ClassName')
             plugin_str = self._get_string_value(plugin_node)
             if plugin_str is not None:
@@ -395,10 +691,7 @@ class LaunchFileVisitor(ast.NodeVisitor):
                               f"ComposableNode plugin '{plugin_str}' does not contain "
                               f"'::'. Expected format: 'namespace::ClassName' "
                               f"(e.g., 'my_pkg::MyNode').")
-
-        if pkg_node is None:
-            self._add(node, "error",
-                      "ComposableNode() missing required 'package' argument.")
+        self._check_signature(node, "composable_node", spelling)
 
     def _check_include_launch_description(self, node: ast.Call) -> None:
         """Check IncludeLaunchDescription for file existence."""
@@ -423,7 +716,11 @@ class LaunchFileVisitor(ast.NodeVisitor):
             # Track for circular include detection
             self._included_files.append(launch_path)
 
-        if launch_path is not None and not os.path.isabs(launch_path):
+        if launch_path is not None and _never_a_file(launch_path):
+            self._add(node, "warning",
+                      f"IncludeLaunchDescription references {ascii(launch_path)}, which holds a "
+                      f"character no file name can have; the include fails.")
+        elif launch_path is not None and not os.path.isabs(launch_path):
             base_dir = os.path.dirname(self.filepath)
             resolved = os.path.normpath(os.path.join(base_dir, launch_path))
             base_real = os.path.realpath(base_dir)
@@ -457,13 +754,11 @@ class LaunchFileVisitor(ast.NodeVisitor):
                           f"Circular include detected: '{launch_path}' "
                           f"includes itself.")
 
-    def _check_group_action(self, node: ast.Call) -> None:
+    def _check_group_action(self, node: ast.Call, spelling: str) -> None:
         """Check GroupAction for common issues."""
-        actions_node = self._get_keyword_value(node, "actions")
-        if actions_node is None and not node.args:
-            self._add(node, "warning",
-                      "GroupAction() has no 'actions' argument. "
-                      "An empty group has no effect.")
+        if not self._check_signature(node, "group_action", spelling):
+            return
+        if _absent(node, "actions", ("actions",)):
             return
 
         # Check for scoped=False with PushRosNamespace (common mistake)
@@ -474,12 +769,12 @@ class LaunchFileVisitor(ast.NodeVisitor):
                 # an isolated namespace scope — this is sometimes intentional
                 # but often a mistake
                 self._add(node, "info",
-                          "GroupAction(scoped=False): namespace push inside this "
+                          f"{spelling}(scoped=False): namespace push inside this "
                           "group will affect the parent scope. Use scoped=True "
                           "(default) for namespace isolation.")
 
     def _check_condition(self, node: ast.Call, func_name: str) -> None:
-        """Check IfCondition/UnlessCondition for proper usage."""
+        """Check IfCondition/UnlessCondition (as the file spells them) for proper usage."""
         if not node.args and not node.keywords:
             self._add(node, "error",
                       f"{func_name}() called without a condition argument.")
@@ -507,11 +802,11 @@ class LaunchFileVisitor(ast.NodeVisitor):
                           f"'false', so launch fails when the condition is evaluated. "
                           f"Use {func_name}(LaunchConfiguration('{cond.value}')).")
 
-    def _check_push_ros_namespace(self, node: ast.Call) -> None:
-        """Check PushRosNamespace for common issues."""
+    def _check_push_ros_namespace(self, node: ast.Call, spelling: str) -> None:
+        """Check PushRosNamespace (either spelling) for common issues."""
         if not node.args and not node.keywords:
             self._add(node, "error",
-                      "PushRosNamespace() called without a namespace argument.")
+                      f"{spelling}() called without a namespace argument.")
             return
 
         ns_arg = node.args[0] if node.args else self._get_keyword_value(
@@ -520,7 +815,7 @@ class LaunchFileVisitor(ast.NodeVisitor):
             ns_str = self._get_string_value(ns_arg)
             if ns_str is not None and ns_str == "":
                 self._add(node, "warning",
-                          "PushRosNamespace(''): empty namespace has no effect.")
+                          f"{spelling}(''): empty namespace has no effect.")
 
     def _effective_namespace(self, node_ns: str) -> Optional[str]:
         """Combine group-pushed namespaces with the node's own namespace.
@@ -567,12 +862,18 @@ class LaunchFileVisitor(ast.NodeVisitor):
     def check_duplicates(self) -> None:
         """Check for duplicate node names in the same effective namespace.
 
-        Severity depends on what can be proven statically:
+        launch_ros starts both processes and logs a warning when two nodes
+        share a fully qualified name; this checker reports an error because
+        two nodes then answer to one name. Severity depends on what can be
+        proven statically:
         - both unconditional, or both guarded by structurally identical
-          conditions and the same control flow -> error (they always
+          conditions and the same control flow, in one function or in
+          functions the entry point runs together -> error (they always
           coexist when launched)
         - If/Unless pair over the same expression -> provably exclusive,
           no issue
+        - in functions the file does not show running in one launch (helpers
+          called under a condition, through a table or a method) -> warning
         - in different branches of one `if` or in different `return`
           statements of one function -> warning: only one side is built
           per evaluation, but the file does not prove which
@@ -608,12 +909,16 @@ class LaunchFileVisitor(ast.NodeVisitor):
                 first_line = same[0]
                 severity = "error"
                 extra = (" (both guarded by the same condition)"
-                         if any(kind != "flow" for kind, _ in conds) else "")
+                         if any(kind not in _STRUCTURAL for kind, _ in conds) else "")
             else:
                 first_line = candidates[0][0]
                 severity = "warning"
-                if all(self._flows_mutually_exclusive(first_conds, conds)
+                if all(_without_reach(first_conds) == _without_reach(conds)
                        for _, first_conds in candidates):
+                    extra = (" (in different functions; the file does not show "
+                             "that both are used in one launch)")
+                elif all(self._flows_mutually_exclusive(first_conds, conds)
+                         for _, first_conds in candidates):
                     extra = (" (in different branches or return statements; "
                              "only one of them is built per evaluation)")
                 else:
@@ -623,6 +928,166 @@ class LaunchFileVisitor(ast.NodeVisitor):
                 self.filepath, line, severity,
                 f"Duplicate node name '{name}' in namespace '{ns}' "
                 f"(first defined at line {first_line}){extra}"))
+
+
+def _without_reach(conds: tuple) -> tuple:
+    return tuple(marker for marker in conds if marker[0] != "reach")
+
+
+# Statements and expressions that may skip what they contain: a call inside
+# one is not shown to run whenever the enclosing function runs.
+_BRANCHING = tuple(getattr(ast, name) for name in (
+    "If", "IfExp", "BoolOp", "For", "AsyncFor", "While", "Try", "TryStar", "Match",
+    "ListComp", "SetComp", "DictComp", "GeneratorExp") if hasattr(ast, name))
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_ENTRY_NAMES = ("generate_launch_description", "generate_test_description")
+
+
+def _module_level_statements(body: list) -> list:
+    """Statements that run in module scope: compound statement bodies, not defs or classes."""
+    found, stack = [], list(reversed(body))
+    while stack:
+        statement = stack.pop()
+        found.append(statement)
+        if isinstance(statement, _SCOPES):
+            continue
+        nested: list = []
+        for attribute in ("body", "orelse", "finalbody"):
+            nested.extend(getattr(statement, attribute, None) or ())
+        for handler in getattr(statement, "handlers", None) or ():
+            nested.extend(handler.body)
+        for case in getattr(statement, "cases", None) or ():
+            nested.extend(case.body)
+        stack.extend(reversed([n for n in nested if isinstance(n, ast.stmt)]))
+    return found
+
+
+def _call_edges(body: list, names: ImportNames) -> list:
+    """(callee def, unconditional) for the calls a function body makes to defs of this file.
+
+    An edge is a direct call of a name bound only to one def, or
+    OpaqueFunction(function=<such a name>) (launch calls it once when the
+    action runs; function is keyword-only). It is unconditional when it sits
+    in a top-level statement of the body (`with` blocks count as top level),
+    after no statement that may return or raise, with no branch, loop, try,
+    match, comprehension, lambda, conditional expression, `and`/`or` or
+    chained comparison around it; for OpaqueFunction, also with no condition=
+    on it or on any call that encloses it.
+    """
+    units: list = []
+    stack = list(reversed(body))
+    while stack:
+        statement = stack.pop()
+        units.append(statement)
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            units[-1] = ast.Tuple(elts=[item.context_expr for item in statement.items], ctx=ast.Load())
+            stack.extend(reversed(statement.body))
+    edges = []
+    left = False  # an earlier statement may have returned or raised
+    for unit in units:
+        if isinstance(unit, _SCOPES):
+            continue  # a def or class statement does not run the body it defines
+        exits = False
+        walk = [(unit, left, False)]
+        while walk:
+            node, conditional, guarded = walk.pop()
+            if isinstance(node, (ast.Return, ast.Raise)):
+                exits = True
+            if isinstance(node, ast.Call):
+                target = None
+                if isinstance(node.func, ast.Name):
+                    target = names.unique_def(node.func.id)
+                    if target is not None:
+                        edges.append((target, not conditional))
+                if names.kind(node) == "opaque_function":
+                    function = next((kw.value for kw in node.keywords if kw.arg == "function"), None)
+                    if isinstance(function, ast.Name):
+                        target = names.unique_def(function.id)
+                        own = any(kw.arg in ("condition", None) for kw in node.keywords)
+                        if target is not None:
+                            edges.append((target, not (conditional or guarded or own)))
+                guarded = guarded or any(kw.arg in ("condition", None) for kw in node.keywords)
+            branching = isinstance(node, _BRANCHING) or (
+                isinstance(node, ast.Compare) and len(node.ops) > 1)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, _SCOPES):
+                    continue
+                walk.append((child, conditional or branching, guarded))
+        left = left or exits
+    return edges
+
+
+def _reach_markers(tree: ast.Module, names: ImportNames) -> dict:
+    """id(def) -> ('reach', key) for each def the entry point is not shown to run.
+
+    The entry point is the module-level generate_launch_description or
+    generate_test_description def (or a def such a name is assigned from),
+    together with the module body. A def is run with it when an unconditional
+    edge (see _call_edges) leads to it from there. Every other def gets the
+    marker of the one root its unconditional callers all come from, or its
+    own marker when they come from several roots or it has none, so nodes
+    built by a helper and by the one function that always calls it compare
+    as one function. A file that does not bind an entry point gets no
+    markers, as before.
+    """
+    symbols = _module_symbols(tree.body)
+    if all(symbols.get(name, _MISSING) == _MISSING for name in _ENTRY_NAMES):
+        return {}
+    module_statements = _module_level_statements(tree.body)
+    entries: list = []
+    for statement in module_statements:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name in _ENTRY_NAMES:
+            entries.append(statement)
+        elif (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name)
+              and any(isinstance(t, ast.Name) and t.id in _ENTRY_NAMES for t in statement.targets)):
+            target = names.unique_def(statement.value.id)
+            if target is not None:
+                entries.append(target)
+    functions = {id(node): node for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    # 0 stands for the module body, which runs whenever the file is loaded.
+    callees: dict = {0: []}
+    incoming: dict = {key: 0 for key in functions}
+    for key, body in [(0, tree.body)] + [(key, fn.body) for key, fn in functions.items()]:
+        targets = callees.setdefault(key, [])
+        for target, unconditional in _call_edges(body, names):
+            if unconditional and id(target) in functions:
+                targets.append(id(target))
+                incoming[id(target)] += 1
+    reached: set = set()
+    stack = [0] + [id(fn) for fn in entries]
+    while stack:
+        current = stack.pop()
+        if current not in reached:
+            reached.add(current)
+            stack.extend(callees.get(current, ()))
+    # Every unconditional caller of a def that is not reached is itself not
+    # reached. Roots spread along those edges; two kept means "several", so
+    # each def changes at most twice and the walk is linear.
+    roots: dict = {}
+    work = []
+    for key in functions:
+        if key not in reached and not incoming[key]:
+            roots[key] = {key}
+            work.append(key)
+    while work:
+        current = work.pop()
+        for target in callees.get(current, ()):
+            merged = roots.setdefault(target, set())
+            before = len(merged)
+            for root in roots[current]:
+                if len(merged) < 2:
+                    merged.add(root)
+            if len(merged) != before:
+                work.append(target)
+    markers = {}
+    for key, fn in functions.items():
+        if key in reached:
+            continue
+        found = roots.get(key, ())
+        root = functions[next(iter(found))] if len(found) == 1 else fn
+        markers[key] = ("reach", f"{root.name}@{root.lineno}:{root.col_offset}")
+    return markers
 
 
 def check_raw_patterns(filepath: str, source: str) -> list[Issue]:
@@ -646,8 +1111,8 @@ def check_raw_patterns(filepath: str, source: str) -> list[Issue]:
         if re.search(r'executable\s*=\s*["\']\/[\w/\-\.]+["\']', line):
             issues.append(Issue(
                 filepath, i, "warning",
-                "Hardcoded absolute executable path detected. "
-                "Use just the executable name and let the package resolve it."))
+                "Hardcoded absolute executable path detected. Give package= and the "
+                "bare executable name so launch finds it under lib/<package>."))
 
         # Check for sleep/time.sleep in launch files
         if re.search(r'\btime\.sleep\b', line):
@@ -793,7 +1258,7 @@ _LAUNCH_PACKAGES = frozenset(("launch", "launch_ros", "launch_testing",
                               "launch_xml", "launch_yaml"))
 
 
-def _imports_launch(tree: ast.AST) -> bool:
+def imports_launch(tree: ast.AST) -> bool:
     """True when the module imports a launch package anywhere, functions included."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -805,6 +1270,17 @@ def _imports_launch(tree: ast.AST) -> bool:
     return False
 
 
+def binds_entry_point(tree: ast.Module) -> bool:
+    """The module binds generate_launch_description at module scope (on some path at least).
+
+    What the launch loader looks up after it has run the module
+    (python_launch_file_utilities.py, docs/sources.json): a def, an alias,
+    a re-export or a conditional binding counts; a nested def, a method, or
+    a mention in a comment, string or docstring does not.
+    """
+    return _module_symbols(tree.body).get("generate_launch_description", _MISSING) != _MISSING
+
+
 def validate_file(filepath: str) -> list[Issue]:
     """Validate a single launch file."""
     issues = []
@@ -813,7 +1289,7 @@ def validate_file(filepath: str) -> list[Issue]:
         # Decode as Python's import does (UTF-8 or a PEP 263 coding line),
         # not with the locale encoding: a cp949/cp1252 host misreads the
         # UTF-8 that every ROS 2 package ships.
-        source = importlib.util.decode_source(Path(filepath).read_bytes())
+        source = decode_source(Path(filepath).read_bytes())
     except (OSError, UnicodeError, LookupError) as e:
         return [Issue(filepath, 0, "error", f"Cannot read file: {e}")]
     except SyntaxError as e:
@@ -830,8 +1306,9 @@ def validate_file(filepath: str) -> list[Issue]:
         return [Issue(filepath, 0, "error", "Syntax error: too deeply nested for Python to parse")]
 
     # AST-based checks
-    visitor = LaunchFileVisitor(filepath, source)
     try:
+        names = import_names(tree)
+        visitor = LaunchFileVisitor(filepath, source, names, _reach_markers(tree, names))
         visitor.visit(tree)
         visitor.check_duplicates()
     except RecursionError:
@@ -890,6 +1367,14 @@ _LAUNCH_SOURCE_HINT = re.compile(
     r"|generate_launch_description", re.MULTILINE)
 
 
+def _never_a_file(path: str) -> bool:
+    """*path* holds a NUL ("launch\\0_base" as Windows would write it) or half a character."""
+    try:
+        return b"\0" in os.fsencode(path)
+    except UnicodeEncodeError:
+        return True
+
+
 def _is_test_module(filepath: str) -> bool:
     """pytest-style module: `test_*.py`, or anything under test/ or tests/."""
     path = Path(filepath)
@@ -917,12 +1402,12 @@ def _is_launch_candidate(filepath: str, name: str) -> bool:
     except OSError:
         return True  # let validate_file report the read error
     try:
-        tree = ast.parse(importlib.util.decode_source(raw), filename=filepath)
+        tree = ast.parse(decode_source(raw), filename=filepath)
     except (SyntaxError, UnicodeError, LookupError, ValueError, RecursionError, MemoryError):
         return bool(_LAUNCH_SOURCE_HINT.search(raw.decode("utf-8-sig", "replace")))
-    if _module_symbols(tree.body).get("generate_launch_description", _MISSING) != _MISSING:
+    if binds_entry_point(tree):
         return True
-    return not _is_test_module(filepath) and _imports_launch(tree)
+    return not _is_test_module(filepath) and imports_launch(tree)
 
 
 def validate_directory(dirpath: str) -> ValidationResult:
@@ -943,6 +1428,7 @@ def validate_directory(dirpath: str) -> ValidationResult:
 
 
 def main():
+    warnings.filterwarnings("ignore", category=SyntaxWarning)  # what Python says about the files under check
     parser = argparse.ArgumentParser(
         description="Static analysis for ROS 2 Python launch files "
                     "(*.launch.py and *_launch.py; XML/YAML launch files "
@@ -967,8 +1453,11 @@ Note: Only Python launch files (*.launch.py, *_launch.py) are validated.
     severity_order = {"error": 2, "warning": 1, "info": 0}
     min_severity = severity_order[args.severity]
 
+    if hasattr(sys.stdout, "reconfigure"):  # a string of a launch file may hold what the terminal cannot show
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     path = Path(args.path)
-    if not path.exists():
+    if not os.path.exists(path):  # Path.exists() raises up to Python 3.13 when it cannot be told
         print(f"Error: Path does not exist: {args.path}", file=sys.stderr)
         sys.exit(1)
 

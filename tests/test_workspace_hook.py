@@ -296,6 +296,23 @@ class TestGeneratedPackages:
         assert hook.collect(str(tmp_path)) == ([], [], 1)
 
 
+class TestParameterYaml:
+    def test_unquoted_invalid_date_keeps_hook_json(self, tmp_path):
+        # An unquoted 2026-02-30 is text to rcl; PyYAML's default loader fails to build it as a date.
+        launch = ("import os\nfrom launch import LaunchDescription\nfrom launch_ros.actions import Node\n"
+                  "share = '/opt/demo/share/demo'\n\ndef generate_launch_description():\n"
+                  "    return LaunchDescription([Node(package='demo', executable='driver', name='driver', "
+                  "parameters=[os.path.join(share, 'config', 'params.yaml')])])\n")
+        make_package(tmp_path / 'src', files={
+            'launch/demo.launch.py': launch,
+            'config/params.yaml': 'driver:\n  ros__parameters:\n    stamp: 2026-02-30\n'})
+        report, done = run_hook(SKILL_WORKSPACE=str(tmp_path))
+        assert done.returncode == 0 and 'Traceback' not in done.stderr
+        issue, = report['issues']
+        assert issue['check'] == 'parameter-name' and "sets 'stamp'" in issue['message'] and issue['line'] == 3
+        assert report['checks_skipped'] == [] and report['notes'] == []
+
+
 class TestPackageStates:
     def test_fingerprint_follows_the_files_and_reads_nothing_else(self, workspace):
         before, = hook.package_states(str(workspace))

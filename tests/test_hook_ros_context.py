@@ -121,11 +121,13 @@ def test_an_unambiguous_ros_import_or_include_is_enough(path, content):
 
 def test_launch_import_counts_only_in_a_launch_named_file():
     content = ('from launch import LaunchDescription\n'
-               'from other import Node\n'
                'x = Node(node_executable="talker")\n')
     assert _event({'file_path': '/w/tool.py', 'content': content})['issues'] == []
     issues = _event({'file_path': '/w/bringup.launch.py', 'content': content})['issues']
     assert any('node_executable' in issue['message'] for issue in issues)
+    # A Node from another library is not launch_ros's: no judgement is made.
+    shim = content.replace('x = Node', 'from other import Node\nx = Node')
+    assert _event({'file_path': '/w/bringup.launch.py', 'content': shim})['issues'] == []
 
 
 def test_valid_package_above_the_file_is_enough_for_a_fragment(tmp_path):

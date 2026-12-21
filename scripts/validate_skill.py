@@ -62,6 +62,12 @@ def yaml_object(text):
         value = yaml.load(text, Loader=UniqueLoader)
     except yaml.YAMLError as exc:
         raise ValueError('Invalid YAML: ' + str(exc)) from exc
+    except ValueError:
+        raise  # this loader's own words ('YAML keys must be unique strings')
+    except Exception as exc:  # noqa: BLE001 - PyYAML building a value (!!bool maybe: KeyError)
+        # The words source_encoding.load_yaml uses (tests/test_workspace_units.py):
+        # this module does not import it, the installers import this module.
+        raise ValueError('YAML value that cannot be read: ' + type(exc).__name__) from exc
     if not isinstance(value, dict):
         raise ValueError('Expected a YAML object')
     return value

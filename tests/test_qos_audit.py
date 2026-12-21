@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.timing import cpu_clock
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "qos_audit.py"
 
@@ -648,8 +650,9 @@ camera:
         code, data = audit(path)
         assert code == 1 and pairs(data)[0]["publisher"].startswith("node.py:")
 
-    def test_missing_path_exit_2(self, tmp_path):
-        proc = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path / "nope")],
+    @pytest.mark.parametrize("name", ["nope", "a" * 300], ids=["missing", "longer-than-a-file-name"])
+    def test_missing_path_exit_2(self, tmp_path, name):
+        proc = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path / name)],
                               capture_output=True, text=True)
         assert proc.returncode == 2 and "not found" in proc.stderr
 
@@ -1756,3 +1759,284 @@ def publish(node, options):
         code, data, summary = shared_case(tmp_path, publisher)
         assert not publisher_reasons(data)
         assert summary["confirmed_incompatible"] == 0 and summary["not_evaluated_pairs"] == 0
+
+
+# ---------------------------------------------------------------------------
+# qos_overrides files read as rcl reads a parameter file; strict JSON output
+# ---------------------------------------------------------------------------
+
+def strict_json(text: str):
+    """json.loads that rejects the non-standard constants Infinity, -Infinity and NaN."""
+    def reject(constant):
+        raise ValueError(f"not strict JSON: {constant}")
+    return json.loads(text, parse_constant=reject)
+
+
+def cli_json(path: Path, *args: str) -> tuple:
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        code = qos_audit.main([str(path), "--json", *args])
+    return code, strict_json(buffer.getvalue())
+
+
+def override(value: str, topic: str = "/a", node: str = "n") -> str:
+    return (f"{node}:\n  ros__parameters:\n    qos_overrides:\n      {topic}:\n        publisher:\n"
+            f"          deadline: {value}\n")
+
+
+class TestOverrideYaml:
+    def test_override_value_unquoted_date_is_string(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("2026-12-19"))
+        code, data = cli_json(tmp_path)
+        candidate, = data["yaml_override_candidates"]
+        assert candidate["policies"] == {"deadline": "2026-12-19"} and "converted" not in candidate
+        assert code == 0 and data["skipped_files"] == []
+
+    def test_override_invalid_date_reads_as_string(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("2026-02-30"))
+        code, data = cli_json(tmp_path)
+        candidate, = data["yaml_override_candidates"]
+        assert candidate["policies"] == {"deadline": "2026-02-30"} and code == 0
+
+    @pytest.mark.parametrize("value,expected,yaml_type", [
+        ("!!timestamp 2026-12-19", "2026-12-19", "timestamp"),
+        ("!!binary aGk=", "aGk=", "binary"),
+        ("!!set {b: null, a: null}", ["a", "b"], "set"),
+        (".inf", ".inf", "float"),
+        (".nan", ".nan", "float"),
+    ])
+    def test_override_values_not_json_are_converted(self, tmp_path, value, expected, yaml_type):
+        write(tmp_path, "qos.yaml", override(value))
+        code, data = cli_json(tmp_path)
+        candidate, = data["yaml_override_candidates"]
+        assert candidate["policies"] == {"deadline": expected}
+        assert candidate["converted"] == {"deadline": yaml_type} and code == 0
+
+    def test_quoted_and_integer_values_are_unchanged(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("'2026-12-19'") + "          depth: 100\n")
+        code, data = cli_json(tmp_path)
+        candidate, = data["yaml_override_candidates"]
+        assert candidate == {"file": "qos.yaml", "node": "n.ros__parameters", "topic": "/a",
+                             "entity": "publisher", "policies": {"deadline": "2026-12-19", "depth": 100}}
+
+    @pytest.mark.parametrize("value,error", [("!!bool maybe", "KeyError"), ("!!int abc", "ValueError")])
+    def test_override_value_cannot_build_is_skipped(self, tmp_path, value, error):
+        write(tmp_path, "qos.yaml", override(value))
+        write(tmp_path, "good.yaml", override("100", topic="/b"))
+        code, data = cli_json(tmp_path)
+        skipped, = data["skipped_files"]
+        assert skipped == {"file": "qos.yaml", "reason": f"YAML value that cannot be read (line 6): {error}"}
+        assert [c["topic"] for c in data["yaml_override_candidates"]] == ["/b"]
+        assert code == 0 and cli_json(tmp_path, "--strict")[0] == 1
+
+    def test_override_recursive_alias_is_skipped_not_crash(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("100") + "    loop: &x [1, *x]\n")
+        code, data = cli_json(tmp_path)
+        skipped, = data["skipped_files"]
+        assert skipped["reason"] == "YAML value that cannot be read: a value refers to itself (a recursive alias)"
+        assert data["yaml_override_candidates"] == [] and code == 0
+
+    def test_override_recursive_alias_in_a_policy_is_skipped(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("&x [1, *x]"))
+        code, data = cli_json(tmp_path)
+        assert "recursive alias" in data["skipped_files"][0]["reason"] and code == 0
+
+    @pytest.mark.no_cover
+    def test_override_alias_expansion_is_skipped_quickly(self, tmp_path):
+        levels = ["    l0: &l0 [a, a, a, a, a, a, a, a, a, a]"]
+        for level in range(1, 9):
+            levels.append(f"    l{level}: &l{level} [" + ", ".join([f"*l{level - 1}"] * 10) + "]")
+        write(tmp_path, "qos.yaml", override("100") + "\n".join(levels) + "\n")
+        used = cpu_clock()
+        code, data = cli_json(tmp_path)
+        assert used() < 5
+        skipped, = data["skipped_files"]
+        assert skipped["reason"].startswith("YAML value that cannot be read: it has more than")
+        assert code == 0
+
+    def test_override_nested_deeper_than_json_output_holds_is_skipped(self, tmp_path):
+        # Aliases nest the value far deeper than json.dumps can write out. The anchors sit under a
+        # topic that is a list, which the audit does not walk, so the budget is not what stops it.
+        anchors = ["        - &d0 " + "[" * 150 + "1" + "]" * 150]
+        anchors += [f"        - &d{index} " + "[" * 150 + f"*d{index - 1}" + "]" * 150 for index in range(1, 100)]
+        write(tmp_path, "qos.yaml", "n:\n  ros__parameters:\n    qos_overrides:\n      /defs:\n" + "\n".join(anchors)
+              + "\n      /a:\n        publisher:\n          deadline: *d99\n")
+        code, data = cli_json(tmp_path)
+        limit = qos_audit.source_encoding.JSON_DEPTH_LIMIT
+        assert data["skipped_files"] == [{"file": "qos.yaml", "reason": (
+            f"YAML value that cannot be read: value is nested more than {limit} containers deep")}]
+        assert data["yaml_override_candidates"] == [] and code == 0
+
+    def test_override_nonrecursive_alias_keeps_candidates(self, tmp_path):
+        text = ("common: &common\n  publisher:\n    depth: 5\n"
+                "n:\n  ros__parameters:\n    qos_overrides:\n      /a: *common\n      /b: *common\n")
+        write(tmp_path, "qos.yaml", text)
+        code, data = cli_json(tmp_path)
+        assert [(c["topic"], c["policies"]) for c in data["yaml_override_candidates"]] == [
+            ("/a", {"depth": 5}), ("/b", {"depth": 5})]
+        assert data["skipped_files"] == [] and code == 0
+
+    def test_yaml_bool_and_null_keys_are_text(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("100", topic="yes", node="on"))
+        _code, data = cli_json(tmp_path)
+        candidate, = data["yaml_override_candidates"]
+        assert (candidate["node"], candidate["topic"]) == ("on.ros__parameters", "yes")
+
+    def test_quoted_keys_are_unchanged(self, tmp_path):
+        write(tmp_path, "qos.yaml", override("100", topic="'/scan'", node="'on'"))
+        _code, data = cli_json(tmp_path)
+        candidate, = data["yaml_override_candidates"]
+        assert (candidate["node"], candidate["topic"]) == ("on.ros__parameters", "/scan")
+
+
+# ---------------------------------------------------------------------------
+# Standard profiles, presets, QoSProfile and policy classes come from rclpy
+# ---------------------------------------------------------------------------
+
+RCLPY_PAIR = """
+from std_msgs.msg import String
+{imports}
+
+
+def publish(node):
+    node.create_publisher(String, '/data', {publisher})
+
+
+def subscribe(node):
+    node.create_subscription(String, '/data', print, {subscription})
+"""
+OWN_PROFILES = ("from rclpy.qos import QoSProfile as RclpyProfile, ReliabilityPolicy as RclpyReliability\n"
+                "from rclpy.qos import HistoryPolicy, DurabilityPolicy\n"
+                "qos_profile_sensor_data = RclpyProfile(depth=5, reliability=RclpyReliability.RELIABLE)\n"
+                "class QoSPresetProfiles:\n    pass\n"
+                "class QoSProfile:\n    def __init__(self, **kw):\n        pass\n"
+                "class ReliabilityPolicy:\n    RELIABLE = 2\n    BEST_EFFORT = 1\n")
+RELIABLE_SUB = "QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)"
+
+
+def rclpy_pair(tmp_path: Path, imports: str, publisher: str, subscription: str = RELIABLE_SUB,
+               extra: str = "") -> tuple:
+    write(tmp_path, "demo/__init__.py", "")
+    write(tmp_path, "demo/profiles.py", OWN_PROFILES)
+    write(tmp_path, "demo/node.py", RCLPY_PAIR.format(imports=imports, publisher=publisher,
+                                                      subscription=subscription) + extra)
+    report = scan(tmp_path)
+    publisher_endpoint, = [e for e in report.endpoints if e.kind == "publisher"]
+    return report, publisher_endpoint
+
+
+SUB_IMPORTS = "from rclpy.qos import QoSProfile, ReliabilityPolicy\n"
+BEST_EFFORT_STATE = qos_audit.BEST_EFFORT
+
+
+def test_user_module_profile_named_like_rclpy_is_unresolved(tmp_path):
+    report, pub = rclpy_pair(tmp_path, SUB_IMPORTS + "from demo.profiles import qos_profile_sensor_data",
+                             "qos_profile_sensor_data")
+    assert pub.qos is None
+    assert pub.reasons == ["QoS: demo.profiles.qos_profile_sensor_data is not imported from rclpy"]
+    assert [p for p in report.pairs if p["compatibility"] == INCOMPATIBLE] == []
+
+
+class TestRclpyOrigin:
+    @pytest.mark.parametrize("imports,publisher", [
+        ("import demo.profiles as profiles", "profiles.qos_profile_sensor_data"),
+        ("from demo.profiles import QoSPresetProfiles", "QoSPresetProfiles.SENSOR_DATA.value"),
+        ("from demo import profiles", "profiles.QoSProfile(depth=1)"),
+        ("from demo.profiles import ReliabilityPolicy as Mine\nfrom rclpy.qos import QoSProfile as Q",
+         "Q(depth=1, reliability=Mine.BEST_EFFORT)"),
+    ])
+    def test_own_module_names_are_unresolved(self, tmp_path, imports, publisher):
+        _report, pub = rclpy_pair(tmp_path, SUB_IMPORTS + imports, publisher)
+        assert pub.qos is None and any("not imported from rclpy" in r for r in pub.reasons)
+
+    def test_changing_an_own_profile_leaves_rclpys_profile_resolved(self, tmp_path):
+        imports = (SUB_IMPORTS + "from rclpy.qos import qos_profile_sensor_data\n"
+                   "from demo.profiles import qos_profile_sensor_data as mine")
+        extra = "\n\ndef tune():\n    mine.depth = 1\n"
+        report, pub = rclpy_pair(tmp_path, imports, "qos_profile_sensor_data", extra=extra)
+        assert pub.reasons == [] and pub.qos.reliability == BEST_EFFORT_STATE
+        assert [p["compatibility"] for p in report.pairs] == [INCOMPATIBLE]
+
+    @pytest.mark.parametrize("imports,publisher", [
+        ("from rclpy.qos import qos_profile_sensor_data as SD", "SD"),
+        ("import rclpy.qos as q", "q.qos_profile_sensor_data"),
+        ("import rclpy.qos", "rclpy.qos.qos_profile_sensor_data"),
+        ("from rclpy import qos", "qos.qos_profile_sensor_data"),
+        ("from rclpy.qos import QoSPresetProfiles", "QoSPresetProfiles.SENSOR_DATA.value"),
+        ("import rclpy", "rclpy.QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)"),
+        ("from rclpy import QoSProfile as P", "P(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)"),
+        ("from rclpy.node import QoSProfile as P", "P(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)"),
+    ])
+    def test_rclpy_spellings_still_resolve(self, tmp_path, imports, publisher):
+        report, pub = rclpy_pair(tmp_path, SUB_IMPORTS + imports, publisher)
+        assert pub.reasons == [] and pub.qos.reliability == BEST_EFFORT_STATE
+        assert [p["compatibility"] for p in report.pairs] == [INCOMPATIBLE]
+
+    def test_services_default_reexported_by_rclpy_node_resolves(self, tmp_path):
+        imports = SUB_IMPORTS + "from rclpy.node import qos_profile_services_default"
+        _report, pub = rclpy_pair(tmp_path, imports, "qos_profile_services_default")
+        assert pub.reasons == [] and pub.qos.reliability == qos_audit.RELIABLE
+
+    @pytest.mark.parametrize("imports", ["from rclpy.qos import *", "from demo.profiles import *"])
+    def test_names_a_star_import_brings_are_not_followed(self, tmp_path, imports):
+        report, pub = rclpy_pair(tmp_path, imports, "QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)",
+                                 subscription="qos_profile_sensor_data")
+        assert pub.reasons == ["QoS: QoSProfile is not imported by name from rclpy"]
+        assert [p["compatibility"] for p in report.pairs] == [None]
+
+
+# ---------------------------------------------------------------------------
+# The policy kinds runtime overrides may replace, when the call states them
+# ---------------------------------------------------------------------------
+
+OVERRIDE_KINDS = """
+from rclpy.qos import QoSPolicyKind
+from rclpy.qos import QoSPolicyKind as Kind
+from rclpy.qos_overriding_options import QoSOverridingOptions
+from rclpy.node import QoSOverridingOptions as NodeOptions
+from demo.options import QoSOverridingOptions as OwnOptions
+from demo.options import QoSPolicyKind as OwnKind
+from std_msgs.msg import String
+
+
+def setup(node, options, check):
+    node.create_publisher(String, '/data', 10, qos_overriding_options={options})
+"""
+
+
+@pytest.mark.parametrize("options,kinds", [
+    ("QoSOverridingOptions.with_default_policies()", {"HISTORY", "DEPTH", "RELIABILITY"}),
+    ("NodeOptions.with_default_policies()", {"HISTORY", "DEPTH", "RELIABILITY"}),
+    ("QoSOverridingOptions(policy_kinds=[QoSPolicyKind.DURABILITY])", {"DURABILITY"}),
+    ("QoSOverridingOptions((Kind.HISTORY, QoSPolicyKind.DEPTH))", {"HISTORY", "DEPTH"}),
+    ("QoSOverridingOptions({QoSPolicyKind.LIFESPAN})", {"LIFESPAN"}),
+    ("QoSOverridingOptions([])", set()),
+    ("QoSOverridingOptions.with_default_policies(callback=check)", None),
+    ("QoSOverridingOptions.with_default_policies(entity_id='a')", None),
+    ("QoSOverridingOptions([QoSPolicyKind.HISTORY], callback=check)", None),
+    ("QoSOverridingOptions(policy_kinds=[QoSPolicyKind.HISTORY], entity_id='a')", None),
+    ("QoSOverridingOptions(**check)", None),
+    ("QoSOverridingOptions(*check)", None),
+    ("QoSOverridingOptions(check)", None),
+    ("QoSOverridingOptions([*check])", None),
+    ("QoSOverridingOptions([check])", None),
+    ("QoSOverridingOptions([OwnKind.HISTORY])", None),
+    ("QoSOverridingOptions([QoSPolicyKind.HISTORY.value])", None),
+    ("OwnOptions.with_default_policies()", None),
+    ("OwnOptions([QoSPolicyKind.HISTORY])", None),
+    ("options", None),
+    ("options.copy()", None),
+    ("make()()", None),
+])
+def test_override_kinds_are_read_only_from_rclpy_options_written_in_the_call(tmp_path, options, kinds):
+    write(tmp_path, "demo/node.py", OVERRIDE_KINDS.format(options=options))
+    endpoint, = scan(tmp_path).endpoints
+    assert endpoint.override_reason == "runtime QoS override enabled on publisher demo/node.py:12"
+    assert endpoint.override_kinds == (None if kinds is None else frozenset(kinds))
+    assert "override_kinds" not in endpoint.to_dict() and "override_kinds" not in repr(endpoint)
+
+
+def test_options_none_sets_no_override(tmp_path):
+    write(tmp_path, "demo/node.py", OVERRIDE_KINDS.format(options="None"))
+    endpoint, = scan(tmp_path).endpoints
+    assert (endpoint.override_reason, endpoint.override_kinds) == (None, None)
