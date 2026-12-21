@@ -236,7 +236,9 @@ class TestAmentTargetDependencies:
         assert checked
 
     def test_cmake_fences_do_not_call_it(self):
-        for fence in fences('cmake', files=BUILD_FILES):
+        # Every reference, not only the build guides: an example that calls it fails to
+        # configure on Lyrical and Rolling.
+        for fence in fences('cmake'):
             code = '\n'.join(line.split('#', 1)[0] for line in fence.code.splitlines())
             assert 'ament_target_dependencies(' not in code, fence.where
 

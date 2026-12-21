@@ -437,7 +437,8 @@ class TestShebangOnFirstLine:
     """T17: a kernel reads `#!` only from the first two bytes of a file."""
 
     def test_shebangs_are_first(self):
-        assert shebang_violations([MIGRATION]) == []
+        # Every reference: the deployment OTA and entrypoint scripts are files too.
+        assert shebang_violations([path.name for path in sorted(REFERENCES.glob('*.md'))]) == []
 
     def test_rule_flags_a_late_shebang(self, tmp_path):
         (tmp_path / 'x.md').write_text('```bash\n# entrypoint.sh\n#!/bin/bash\n```\n')

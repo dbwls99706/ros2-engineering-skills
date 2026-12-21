@@ -26,19 +26,25 @@ ros2 doctor --report
 # Summary only (fast)
 ros2 doctor
 
-# Include network analysis
-ros2 doctor --report --include-network
+# Count warnings (for example a topic without subscribers) as failures
+ros2 doctor --include-warnings
+
+# Print the reports of failed checks only
+ros2 doctor --report-failed
 ```
 
 `ros2 wtf` is an alias for `ros2 doctor` -- both commands are equivalent.
 
 ### What ros2 doctor checks
 
-- ROS 2 distribution and middleware configuration
-- Network interfaces and multicast capability
-- DDS discovery health
-- Topic/service/action availability
-- Node connectivity
+`ros2 doctor` runs five checks on every distro from Humble to Rolling: platform
+(distribution and its support status), network interfaces, topics that have a
+publisher but no subscriber or the reverse, QoS compatibility of every
+publisher/subscriber pair, and installed package versions (Jazzy and later can
+skip this one with `--exclude-packages`). The topic check only warns, and
+warnings count as failed checks only with `--include-warnings`. `ros2 doctor`
+exits 0 whether or not a check fails, so read its output instead of using the
+exit code as a gate.
 
 ### Expected output examples
 
@@ -48,30 +54,37 @@ ros2 doctor --report --include-network
 All 5 checks passed
 ```
 
-**`ros2 doctor` (problem detected):**
+**`ros2 doctor` (problem detected):** each finding is printed as a Python
+warning on stderr, then the summary names the failed check categories
+(`platform`, `network`, `topic`, `middleware`, `package`):
 
 ```text
-1/5 checks failed
+.../ros2doctor/api/qos_compatibility.py: <line>: UserWarning: ERROR: QoS compatibility error found on topic '/scan': ...
 
-Failed modules:
-  TopicCheck: node /camera_driver is publishing on /image_raw but no subscribers found
+1/5 check(s) failed
+
+Failed modules: middleware
 ```
 
-**`ros2 doctor --report` (excerpt):**
+**`ros2 doctor --report` (abridged; Lyrical and later also print SERVICE LIST,
+ACTION LIST and ROS ENVIRONMENT):**
 
 ```text
-NETWORK CONFIGURATION
-  inet addr: 192.168.1.100
-  multicast: enabled
+   ROS 2 INFORMATION
+distribution name      : jazzy
+distribution type      : ros2
+distribution status    : active
 
-DISTRIBUTION INFO
-  distro: jazzy
-  rmw_implementation: rmw_cyclonedds_cpp
+   RMW MIDDLEWARE
+middleware name    : rmw_cyclonedds_cpp
 
-TOPIC LIST
-  /cmd_vel [geometry_msgs/msg/Twist] 1 pub(s), 1 sub(s)
-  /scan [sensor_msgs/msg/LaserScan] 1 pub(s), 2 sub(s)
-  /joint_states [sensor_msgs/msg/JointState] 1 pub(s), 1 sub(s)
+   TOPIC LIST
+topic               : /cmd_vel
+publisher count     : 1
+subscriber count    : 1
+topic               : /scan
+publisher count     : 1
+subscriber count    : 2
 ```
 
 **`ros2 topic info /cmd_vel -v` (QoS mismatch diagnosis):**
@@ -449,25 +462,30 @@ Common rclpy leak: storing `self` references in lambda callbacks that are stored
 
 ### Recording
 
+Humble takes topic names only as positional arguments and has no `--topics`;
+Jazzy and Kilted accept both (positional is deprecated); Lyrical and Rolling
+accept only `--topics`. The examples use `--topics`; on Humble drop the flag
+and list the topics last.
+
 ```bash
 # Record all topics
 ros2 bag record -a -o my_bag
 
 # Record specific topics
 ros2 bag record -o sensor_data \
-  /joint_states /scan /imu/data /tf /tf_static
+  --topics /joint_states /scan /imu/data /tf /tf_static
 
 # Record with compression
 ros2 bag record -o compressed_bag \
   --compression-mode message \
   --compression-format zstd \
-  /camera/image_raw /scan
+  --topics /camera/image_raw /scan
 
 # Record with max size and duration
 ros2 bag record -o bounded_bag \
   --max-bag-size 1000000000 \
   --max-bag-duration 300 \
-  /scan
+  --topics /scan
 ```
 
 ### Finalize the recording before you copy or judge it
@@ -510,16 +528,20 @@ ros2 bag play my_bag --start-offset 10.5
 ```bash
 # Bag metadata
 ros2 bag info my_bag
+```
 
-# Output:
-# Files:             my_bag_0.db3
-# Bag size:          150.2 MiB
-# Duration:          30.5s
-# Messages:          15234
-# Topic information:
-#   /scan          5000 msgs  : sensor_msgs/msg/LaserScan
-#   /joint_states  15000 msgs : sensor_msgs/msg/JointState
-#   /tf            5000 msgs  : tf2_msgs/msg/TFMessage
+```text
+# Output (Jazzy-style; Humble has no ROS Distro line and defaults to sqlite3 .db3;
+# Start/End, service and action lines omitted):
+Files:             my_bag_0.mcap
+Bag size:          150.2 MiB
+Storage id:        mcap
+ROS Distro:        jazzy
+Duration:          30.500000000s
+Messages:          25000
+Topic information: Topic: /joint_states | Type: sensor_msgs/msg/JointState | Count: 15000 | Serialization Format: cdr
+                   Topic: /scan | Type: sensor_msgs/msg/LaserScan | Count: 5000 | Serialization Format: cdr
+                   Topic: /tf | Type: tf2_msgs/msg/TFMessage | Count: 5000 | Serialization Format: cdr
 ```
 
 ### Programmatic bag processing (Python)
@@ -538,8 +560,14 @@ converter_options = ConverterOptions(
     output_serialization_format='cdr')
 reader.open(storage_options, converter_options)
 
+# Lyrical deprecates read_next() and Rolling removes it; read_next_ext() also
+# returns the send timestamp. Both report the recorder's receive time.
+read_ext = getattr(reader, 'read_next_ext', None)
 while reader.has_next():
-    topic, data, timestamp = reader.read_next()
+    if read_ext is not None:
+        topic, data, timestamp, _send_timestamp = read_ext()
+    else:
+        topic, data, timestamp = reader.read_next()
     if topic == '/scan':
         msg = deserialize_message(data, LaserScan)
         print(f't={timestamp/1e9:.3f}s, ranges={len(msg.ranges)} points')

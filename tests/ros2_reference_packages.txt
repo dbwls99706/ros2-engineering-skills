@@ -28,3 +28,24 @@ ros-{distro}-apriltag-msgs
 ros-{distro}-rclc
 ros-{distro}-moveit-core
 ros-{distro}-moveit-ros-planning-interface
+# 5d
+ros-{distro}-rosbag2-storage-mcap
+ros-{distro}-joint-state-broadcaster
+ros-{distro}-xacro
+# ros2 bag record --node-name on Humble needs rosbag2 0.15.17; installing these
+# upgrades an older base image to the released version.
+ros-{distro}-ros2bag
+ros-{distro}-rosbag2-py
+# The ros2_control binaries were rebuilt on 2026-12-11 against message
+# libraries with a newer typesupport ABI (has_buffer_fields_*); a base image
+# baked before that leaves ros2_control_node failing with "undefined symbol".
+# Installing the messages it links against brings them to the released build.
+ros-{distro}-builtin-interfaces
+ros-{distro}-diagnostic-msgs
+ros-{distro}-geometry-msgs
+ros-{distro}-lifecycle-msgs
+ros-{distro}-sensor-msgs
+ros-{distro}-service-msgs
+ros-{distro}-std-msgs
+ros-{distro}-trajectory-msgs
+ros-{distro}-unique-identifier-msgs

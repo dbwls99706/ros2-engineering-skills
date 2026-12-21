@@ -71,9 +71,13 @@ tr '\0' '\n' < /proc/$pid/environ |
 ls -l /proc/$pid/fd | grep -v socket  # config/log/device files it holds open
 ```
 
-`AMENT_PREFIX_PATH` is the resolution order: the **first** prefix containing a
-package wins, so a forgotten workspace early in that list shadows the one you
-are editing.
+For ament index lookups made by a process (`get_package_share_directory`,
+`ros2 launch <package> <file>`, a `Node` action's executable), its
+`AMENT_PREFIX_PATH` is the resolution order: the **first** prefix containing
+the package wins, so a forgotten workspace early in that list shadows the one
+you are editing. `/proc/<pid>/environ` holds the environment the process was
+started with; changes the process made to its own environment later are not
+shown there.
 
 Limits to state alongside any finding from this section:
 
@@ -100,7 +104,8 @@ Limits to state alongside any finding from this section:
 ## 3. Comparing the two
 
 The finding is the **difference** between §1 and §2. Resolve the same package in
-both, and treat any divergence as the explanation for "my change had no effect":
+both, and treat any divergence as a candidate explanation for "my change had no
+effect", then confirm which file the process actually loaded:
 
 ```bash
 # What this shell would use
@@ -110,9 +115,21 @@ ros2 pkg prefix --share my_robot_bringup
 tr '\0' '\n' < /proc/$pid/environ | grep '^AMENT_PREFIX_PATH='
 ```
 
-If the prefix you inspected is not the first entry in the *process's* path that
-contains the package, you have been reading a different copy of every launch
-file, YAML, and plugin XML than the one that ran.
+Nodes started by `ros2 launch` inherit the launch process's environment unless
+the action sets `env` (a replacement) or `additional_env`, so for a typical
+launch the launch process's `AMENT_PREFIX_PATH` decides. Not every file goes
+through the ament index, though:
+
+| File | How it is located | Whose environment decides |
+|---|---|---|
+| Launch file | `ros2 launch <package> <file>`: ament index; a path argument is opened as given | the `ros2 launch` process; none for a path |
+| Node executable | `Node(package=..., executable=...)`: ament index (`lib/<package>`) | the launch process |
+| Parameter YAML | the path the launch file builds; an absolute path is opened as given | whoever built the path (often `get_package_share_directory` in the launch file) |
+| Plugin XML, component libraries, other share files looked up at runtime | ament index of the process that loads them | that process; for a component, the container's environment |
+
+If the prefix you inspected is not the first entry in the deciding process's
+path that contains the package, the file that ran may be a different copy than
+the one you read.
 
 ## 4. Source tree vs installed copy
 
@@ -429,7 +446,7 @@ commands motion.
 | Symptom | Why it happens | Fix |
 |---|---|---|
 | Config edit has no effect | Node loaded the installed copy, not `src/` | `diff` source against `ros2 pkg prefix --share`; rebuild, or use `--symlink-install` |
-| Rebuilt, still the old behavior | Another overlay earlier in `AMENT_PREFIX_PATH` shadows the package | Read `AMENT_PREFIX_PATH` from `/proc/<pid>/environ`; re-source in the right order |
+| Rebuilt, still the old behavior | Another overlay earlier in `AMENT_PREFIX_PATH` can shadow the package (one candidate) | Read `AMENT_PREFIX_PATH` from `/proc/<pid>/environ` of the deciding process (§3 table), including the launch process; re-source in the right order |
 | Deleted file still loads | `install/` keeps artifacts of removed sources | Delete `build/`, `install/`, `log/` for that package and rebuild |
 | YAML values ignored, defaults in force | Node-name key or namespace in the YAML does not match the running node | Compare `ros2 param dump` against the file; fix the key or pass `--params-file` correctly |
 | Stop command "sent" but robot moves | A second publisher on the command topic overwrites it | `ros2 topic info <topic> -v` — enforce a single arbiter (`references/safety-estop.md` §3) |

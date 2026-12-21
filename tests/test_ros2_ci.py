@@ -570,3 +570,30 @@ def test_5c_compile_flags_never_shadow_a_system_header(tmp_path, monkeypatch):
     assert {str(include / 'tf2_ros'), str(include / 'moveit_core'), str(include)} <= set(dirs)
     assert checker._system_include_dirs is not None and checker._shadows_a_system_header(
         str(include / 'idl'), [str(system)])
+
+
+def test_5d_gates_fit_their_budget_and_steps_fit_the_node_gate():
+    """5d: sum(limit + 25) of its two gates stays within 270 s, and the node gate's
+    step limits plus each step's stop grace plus process start-up fit inside the
+    gate limit (the outer timeout must never be what ends a healthy run)."""
+    import ast
+    declared = {name: (kind, limit) for path, name, kind, limit in _gate_declarations()
+                if path == '5d-deploy-testing.sh'}
+    assert set(declared) == {'5d-reference-runtime', '5d-reference-tools'}
+    assert declared['5d-reference-runtime'][0] == 'node' and declared['5d-reference-tools'][0] == 'tool'
+    assert sum(limit + 25 for _, limit in declared.values()) <= 270
+    tree = ast.parse((ROOT / 'tests/check_reference_runtime_5d.py').read_text())
+    consts = {target.id: ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+              for target in node.targets if isinstance(target, ast.Name)
+              and target.id in ('STEPS', 'STEP_GRACE_S')}
+    steps, grace = consts['STEPS'], consts['STEP_GRACE_S']
+    assert len({name for name, _ in steps}) == len(steps)
+    # Bag files load the middleware (not loadable on Rolling here): a node-gate step,
+    # never part of the tool gate that Rolling runs.
+    assert 'bag_files_offline' in {name for name, _ in steps}
+    tools = ast.parse((ROOT / 'tests/check_reference_tools_5d.py').read_text())
+    main = next(node for node in tools.body if isinstance(node, ast.FunctionDef) and node.name == 'main')
+    assert 'check_bags' not in {call.func.id for call in ast.walk(main)
+                                if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)}
+    startup_margin = 10  # interpreter, rclpy import and the joint_state_broadcaster probe
+    assert sum(limit + grace for _, limit in steps) + startup_margin <= declared['5d-reference-runtime'][1]

@@ -83,8 +83,7 @@ if(BUILD_TESTING)
 
   # Unit test with ROS deps
   ament_add_gtest(test_node_logic test/test_node_logic.cpp)
-  target_link_libraries(test_node_logic ${PROJECT_NAME}_lib)
-  ament_target_dependencies(test_node_logic rclcpp sensor_msgs)
+  target_link_libraries(test_node_logic ${PROJECT_NAME}_lib rclcpp::rclcpp ${sensor_msgs_TARGETS})
 endif()
 ```
 
@@ -379,7 +378,8 @@ comes from the checklist, not from the lifecycle state alone.
 ### Isolation checklist (before touching lifecycle states)
 
 - No pre-existing active controllers or lifecycle nodes:
-  `ros2 lifecycle list` each managed node, check controller states.
+  `ros2 lifecycle get` (no argument: every lifecycle node with its current
+  state) and `ros2 control list_controllers` for controller states.
 - Identify every consumer of `cmd_vel`-family topics and the actual actuator
   command topic: `ros2 topic info /cmd_vel -v` (and the vendor topic).
 - Block independent output paths: cmd_vel mux priorities, teleop sources,
@@ -451,41 +451,88 @@ deliberate, separate step with its own sign-off.
 
 ### Controller integration test
 
+`robot_state_publisher` publishes the URDF on the relative topic
+`robot_description`. Jazzy and later `controller_manager` subscribe to that
+relative topic; Humble's subscribes to `~/robot_description` (and still accepts
+a deprecated `robot_description` parameter). The remap below makes both resolve
+to the same topic and keeps every name relative, so the test also works under a
+namespace. `ros2 control list_controllers` runs outside the launch namespace, so
+pass the controller manager's full name with `-c`.
+
 ```python
 # test/test_controller_loading.launch.py
+# Run only with mock_components hardware or in simulation; never point this
+# test at a controller manager that drives real hardware.
+import os
+import re
+import subprocess
+import unittest
+
+import launch
+import launch_testing.actions
+from launch.substitutions import Command
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+TEST_DIR = os.path.dirname(__file__)
+TEST_URDF = os.path.join(TEST_DIR, 'mock_robot.urdf.xacro')  # mock_components/GenericSystem
+TEST_CONTROLLERS = os.path.join(TEST_DIR, 'test_controllers.yaml')
+NAMESPACE = ''  # for example 'robot_1'
+CONTROLLER_MANAGER = '/' + '/'.join(p for p in (NAMESPACE, 'controller_manager') if p)
+
+
 def generate_test_description():
-    robot_description = Command(['xacro ', test_urdf_path])
+    robot_description = ParameterValue(
+        Command(['xacro ', TEST_URDF]), value_type=str)
+
+    rsp = Node(
+        package='robot_state_publisher',
+        executable='robot_state_publisher',
+        namespace=NAMESPACE,
+        parameters=[{'robot_description': robot_description}],
+    )
 
     control_node = Node(
         package='controller_manager',
         executable='ros2_control_node',
-        parameters=[
-            {'robot_description': robot_description},
-            test_controllers_yaml,
-        ],
+        namespace=NAMESPACE,
+        parameters=[TEST_CONTROLLERS],
+        # Humble subscribes to ~/robot_description; Jazzy and later already
+        # use the relative robot_description, where this rule matches nothing.
+        remappings=[('~/robot_description', 'robot_description')],
     )
 
     spawn_jsb = Node(
         package='controller_manager',
         executable='spawner',
+        namespace=NAMESPACE,
         arguments=['joint_state_broadcaster'],
     )
 
     return launch.LaunchDescription([
+        rsp,
         control_node,
         spawn_jsb,
         launch_testing.actions.ReadyToTest(),
-    ])
+    ]), {'spawn_jsb': spawn_jsb}
+
 
 class TestControllerLoading(unittest.TestCase):
-    def test_joint_state_broadcaster_active(self):
+    def test_joint_state_broadcaster_active(self, proc_info, spawn_jsb):
         """Verify joint_state_broadcaster loads and activates."""
-        import subprocess
+        proc_info.assertWaitForShutdown(process=spawn_jsb, timeout=60)
+        self.assertEqual(proc_info[spawn_jsb].returncode, 0)
+
         result = subprocess.run(
-            ['ros2', 'control', 'list_controllers'],
-            capture_output=True, text=True, timeout=10)
-        self.assertIn('joint_state_broadcaster', result.stdout)
-        self.assertIn('active', result.stdout)
+            ['ros2', 'control', 'list_controllers', '-c', CONTROLLER_MANAGER],
+            capture_output=True, text=True, timeout=30, check=True)
+        # Compare the state column as a token: 'inactive' contains 'active'.
+        states = {}
+        for line in re.sub(r'\x1b\[[0-9;]*m', '', result.stdout).splitlines():
+            fields = line.split()
+            if len(fields) >= 3:
+                states[fields[0]] = fields[-1]
+        self.assertEqual(states.get('joint_state_broadcaster'), 'active')
 ```
 
 ## 6. Test fixtures and helpers
@@ -689,24 +736,111 @@ Run Gazebo headless in CI for physics-based integration tests:
 
 ### Rosbag regression testing
 
-Record expected outputs as MCAP bags, then replay inputs and diff outputs:
+Record expected outputs as MCAP bags, then replay inputs and diff outputs.
+Humble takes topic names only as positional arguments and has no `--topics`;
+Jazzy and Kilted accept both (positional is deprecated); Lyrical and Rolling
+accept only `--topics`. `-e/--regex` works on all of them; `--node-name`, which
+the CI script below relies on, needs rosbag2 0.15.17 or later on Humble.
 
 ```bash
-# Record baseline
-ros2 bag record /output_topic -o baseline_bag --compression-mode file --compression-format zstd
-
-# In CI: replay input, record output, compare
-ros2 bag play input_bag --clock &
-ros2 bag record /output_topic -o test_output --max-duration 30 &
-# Compare with baseline using custom diff tool
+# Record baseline (Jazzy and later; on Humble pass /output_topic positionally)
+ros2 bag record --topics /output_topic -o baseline_bag --compression-mode file --compression-format zstd
 ```
+
+In CI, start the system under test first: the recorder subscribes only after it
+has discovered a publisher of the topic. Then start the recorder, wait until
+*this* recorder subscribes, replay the input, and stop exactly the recorder the
+script started. The recorder is stopped with TERM, not INT: a non-interactive
+shell starts background jobs with SIGINT ignored. Humble and Kilted handle TERM
+in the C++ recorder binding; Jazzy, Lyrical and Rolling install a Python TERM
+handler in `ros2 bag record`.
+
+`--wait-for-all-acked 5000` makes play wait up to 5 s after the last message
+until every matching subscription has acknowledged it, but only when the
+publisher that play creates is RELIABLE (it follows the QoS recorded in the bag
+unless `--qos-profile-overrides-path` overrides it); a BEST_EFFORT publisher
+returns at once. A timeout is only logged and play still exits 0. Play creates
+its publishers when it starts, and a message sent before the system under test
+has matched one is not delivered to it (unless that publisher is
+TRANSIENT_LOCAL), so the script delays the first message. Neither the
+delay, the wait nor the drain sleep below proves that the system under test
+processed the input or that the recorder wrote the output; the comparison with
+the baseline does.
+
+```bash
+#!/bin/bash
+# Replay only recorded or simulated data into an isolated test graph (own
+# ROS_DOMAIN_ID, no hardware drivers); never into a graph with real actuators.
+set -euo pipefail
+OUT_TOPIC=/output_topic
+OUT_TYPE=std_msgs/msg/String   # type the system under test publishes
+REC_NODE="regression_recorder_$$_${RANDOM}"
+REC_RC=''
+
+ros2 bag record -e "^${OUT_TOPIC}\$" -o test_output --node-name "$REC_NODE" < /dev/null &
+REC_PID=$!
+
+# Stop and reap only the recorder started above, at most once, within a bounded
+# time; return its exit status (0 after a clean TERM shutdown).
+stop_recorder() {
+  if [ -z "$REC_RC" ]; then
+    kill -TERM "$REC_PID" 2>/dev/null || true
+    for _ in $(seq 1 "$(( ${REC_STOP_S:-10} * 10 ))"); do
+      kill -0 "$REC_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$REC_PID" 2>/dev/null || true
+    REC_RC=0
+    wait "$REC_PID" || REC_RC=$?
+  fi
+  return "$REC_RC"
+}
+trap 'stop_recorder || true' EXIT
+
+# Ready only when this recorder (exact node name, root namespace) subscribes to
+# the topic with the expected type.
+ready() {
+  kill -0 "$REC_PID" 2>/dev/null || return 1
+  ros2 topic info -v "$OUT_TOPIC" 2>/dev/null | awk -v RS= -F '\n' \
+    -v n="$REC_NODE" -v t="$OUT_TYPE" '
+    { name = ns = type = kind = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^Node name: /) name = substr($i, 12)
+        else if ($i ~ /^Node namespace: /) ns = substr($i, 17)
+        else if ($i ~ /^Topic type: /) type = substr($i, 13)
+        else if ($i ~ /^Endpoint type: /) kind = substr($i, 16)
+      }
+      if (name == n && ns == "/" && type == t && kind == "SUBSCRIPTION") found = 1 }
+    END { exit !found }'
+}
+REC_READY=0   # decided once: a second graph query can disagree with the first
+for _ in $(seq 1 50); do
+  if ready; then REC_READY=1; break; fi
+  sleep 0.2
+done
+[ "$REC_READY" = 1 ] || { echo "recorder $REC_NODE is not subscribed to $OUT_TOPIC" >&2; exit 1; }
+
+# --delay: fixed grace for the system under test to discover the publishers
+# play creates before the first message is sent, not a bound
+ros2 bag play input_bag --clock --delay "${PLAY_DELAY_S:-2}" --wait-for-all-acked 5000
+sleep "${OUTPUT_DRAIN_S:-1}"   # fixed grace for in-flight output, not a bound
+stop_recorder || { echo "recorder exited with status $REC_RC" >&2; exit "$REC_RC"; }
+test -f test_output/metadata.yaml
+ros2 bag info test_output
+# Compare /output_topic message count and order with baseline_bag (custom diff tool)
+```
+
+If play fails, the script exits with play's status and the EXIT trap still
+stops the recorder. If the recorder exits non-zero, or has to be killed after
+`REC_STOP_S` seconds, the script fails with the recorder's status.
 
 ### Recording test data
 
 ```bash
-# Record specific topics for regression testing
+# Record specific topics for regression testing (Jazzy and later; on Humble
+# list the topics positionally without --topics)
 ros2 bag record -o test_data \
-  /joint_states \
+  --topics /joint_states \
   /scan \
   /camera/image_raw/compressed \
   /tf /tf_static \
@@ -715,36 +849,93 @@ ros2 bag record -o test_data \
 
 ### Playback-based test
 
+Start the player paused and resume it from the test only after the detector,
+the player and the test's own subscription are all visible. Otherwise a short
+bag can finish before anyone subscribed. Visible in the graph is a readiness
+gate, not proof of delivery; the assertion on received data is the proof.
+
 ```python
 # test/test_perception_regression.launch.py
-def generate_test_description():
-    bag_play = ExecuteProcess(
-        cmd=['ros2', 'bag', 'play', test_bag_path,
-             '--clock', '--rate', '1.0'],
-    )
+# Replay only recorded data into an isolated test graph (own ROS_DOMAIN_ID, no
+# hardware drivers); never into a graph with real actuators.
+import os
+import time
+import unittest
 
+import launch
+import launch_testing.actions
+import launch_testing.markers
+import rclpy
+from launch.actions import ExecuteProcess
+from launch_ros.actions import Node
+from rosbag2_interfaces.srv import Resume
+from vision_msgs.msg import Detection2DArray
+
+TEST_BAG = os.path.join(os.path.dirname(__file__), 'data', 'known_objects_bag')
+INPUT_TOPIC = '/camera/image_raw'  # topic stored in TEST_BAG
+READY_TIMEOUT_S = 20.0
+RESULT_TIMEOUT_S = 30.0
+
+
+@launch_testing.markers.keep_alive
+def generate_test_description():
+    # --start-paused: nothing is published before the test resumes the player.
+    bag_play = ExecuteProcess(
+        cmd=['ros2', 'bag', 'play', TEST_BAG, '--clock', '--start-paused'],
+        output='screen',
+    )
     detector_node = Node(
         package='my_robot_perception',
         executable='detector_node',
         parameters=[{'use_sim_time': True}],
     )
-
     return launch.LaunchDescription([
         bag_play,
         detector_node,
         launch_testing.actions.ReadyToTest(),
     ])
 
+
 class TestPerceptionRegression(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rclpy.init()
+        cls.node = rclpy.create_node('perception_regression_test')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.node.destroy_node()
+        rclpy.shutdown()
+
+    def spin_until(self, condition, timeout_s):
+        deadline = time.monotonic() + timeout_s
+        while not condition():
+            if time.monotonic() >= deadline:
+                return False
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+        return True
+
     def test_detects_known_objects(self):
         """Verify detector finds objects that were present in recorded bag."""
         detections = []
         sub = self.node.create_subscription(
             Detection2DArray, 'detections',
             lambda msg: detections.extend(msg.detections), 10)
-
-        wait_for_condition(self.node, lambda: len(detections) > 0, timeout_sec=10)
-        self.assertGreater(len(detections), 0, 'No detections from known test data')
+        resume = self.node.create_client(Resume, '/rosbag2_player/resume')
+        try:
+            ready = self.spin_until(
+                lambda: (self.node.count_publishers('detections') > 0
+                         and self.node.count_subscribers(INPUT_TOPIC) > 0
+                         and resume.service_is_ready()),
+                READY_TIMEOUT_S)
+            self.assertTrue(ready, 'detector or bag player not ready')
+            future = resume.call_async(Resume.Request())
+            self.assertTrue(self.spin_until(future.done, 5.0), 'resume timed out')
+            self.spin_until(lambda: len(detections) > 0, RESULT_TIMEOUT_S)
+            self.assertGreater(len(detections), 0, 'No detections from known test data')
+        finally:
+            self.node.destroy_client(resume)
+            self.node.destroy_subscription(sub)
 ```
 
 ## 10. Common failures and fixes

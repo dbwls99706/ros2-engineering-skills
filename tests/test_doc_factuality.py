@@ -2210,3 +2210,208 @@ class TestSensorDistroCoverage5C:
                     checked += 1
                     assert _distros_in_clause(part) == rejected, clause
         assert checked >= 3
+
+
+# 5d: Gazebo pairings, plugin-name distro lists and environment defaults
+# (sources: tests/reference_models_5d.py comments and tests/distro_status.py)
+# ---------------------------------------------------------------------------
+
+_GAZEBO_CODENAMES = ('fortress', 'garden', 'harmonic', 'ionic', 'jetty', 'rotary')
+
+
+def _md_table_after(path, heading):
+    """Rows of the first table in a section, as lists of stripped cells (header first)."""
+    rows = []
+    for line in _md_section(path, heading).splitlines():
+        if line.startswith('|'):
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if not all(set(c) <= set('-: ') for c in cells):
+                rows.append(cells)
+        elif rows:
+            break
+    return rows
+
+
+def _distro_of(cell):
+    from tests import distro_status
+    word = cell.split()[0].lower() if cell.split() else ''
+    return word if word in distro_status.DISTROS else None
+
+
+def _gazebo_matrix(path=SIMULATION_MD):
+    rows = _md_table_after(path, 'Gazebo version matrix')
+    header, body = rows[0], rows[1:]
+    out = {}
+    for cells in body:
+        row = dict(zip(header, cells))
+        distro = _distro_of(cells[0])
+        gazebo = [c for c in _GAZEBO_CODENAMES if c in cells[1].lower()]
+        notes = row.get('Notes', '').lower()
+        negated = re.search(r'\bnot (?:recommended|for new projects)', notes)
+        out[distro] = {'gazebo': gazebo,
+                       'recommended': ('recommended' in notes or 'new projects' in notes) and not negated,
+                       'eol': 'end-of-life' in notes or 'end of life' in notes or '(eol)' in cells[0].lower()}
+    return out
+
+
+def _greenfield_distro():
+    m = re.search(r'greenfield project with no constraint, the latest LTS is \*\*(\w+)', _read(PRINCIPLES_MD))
+    return m.group(1).lower()
+
+
+class TestGazeboMatrix5d:
+    """simulation.md §1 against the Gazebo installation guide and rosdistro status."""
+
+    def test_gazebo_matrix_matches_released_pairing(self):
+        from tests import reference_models_5d as models
+        matrix = _gazebo_matrix()
+        assert set(matrix) == set(models.DISTROS)
+        for distro, row in matrix.items():
+            assert row['gazebo'] == [models.GAZEBO_DEFAULT[distro]], (distro, row)
+
+    def test_gazebo_matrix_status_consistent_with_rosdistro_and_greenfield(self):
+        from tests import distro_status, reference_models_5d as models
+        matrix = _gazebo_matrix()
+        assert _greenfield_distro() == models.GAZEBO_RECOMMENDED_NEW
+        assert [d for d, row in matrix.items() if row['recommended']] == [models.GAZEBO_RECOMMENDED_NEW]
+        for distro in distro_status.END_OF_LIFE:
+            assert matrix[distro]['eol'] and not matrix[distro]['recommended'], distro
+        assert not any(matrix[d]['eol'] for d in distro_status.SUPPORTED)
+
+    def test_matrix_parser_control(self, tmp_path):
+        doc = tmp_path / 'sim.md'
+        doc.write_text('## 1. Gazebo version matrix\n\n| ROS 2 Distro | Gazebo Version | Notes |\n|---|---|---|\n'
+                       '| Jazzy | Harmonic (LTS) | Recommended for new projects |\n'
+                       '| Kilted | Ionic | end-of-life; not for new projects |\n'
+                       '| Rolling | Jetty / latest | Tracks latest Gazebo |\n')
+        assert _gazebo_matrix(str(doc)) == {
+            'jazzy': {'gazebo': ['harmonic'], 'recommended': True, 'eol': False},
+            'kilted': {'gazebo': ['ionic'], 'recommended': False, 'eol': True},
+            'rolling': {'gazebo': ['jetty'], 'recommended': False, 'eol': False}}
+
+
+def _install_claims(path):
+    """(distro or None, package targets, forbidden) per apt install line in simulation.md §1."""
+    from tests import reference_models_5d as models
+    section = _md_section(path, 'Gazebo version matrix')
+    claims = []
+    for block in re.findall(r'```bash\n(.*?)```', section, re.S):
+        for line in block.splitlines():
+            targets = models.apt_install_targets(line)
+            if not targets:
+                continue
+            comment = line.split('#', 1)[1] if '#' in line else ''
+            forbidden = bool(re.search(r'\bDO NOT\b|\bWRONG\b|\bnever\b', comment, re.I))
+            distro = next((d for d in models.DISTROS if re.search(rf'\b{d}\b', comment, re.I)), None)
+            claims.append((distro, targets, forbidden))
+    return claims
+
+
+def _pairing_problems(claims):
+    from tests import reference_models_5d as models
+    problems = []
+    for distro, targets, forbidden in claims:
+        for target in targets:
+            gz = re.fullmatch(r'gz-(\w+)', target)
+            ros = re.fullmatch(r'ros-(\w+)-ros-gz(\w*)', target)
+            if gz and forbidden and distro:
+                status = models.gazebo_pairing_status(distro, gz.group(1))
+                if status != 'incompatible':
+                    problems.append(f'{distro}+{gz.group(1)} is "{status}", not forbidden')
+            elif ros and not forbidden:
+                d, suffix = ros.group(1), ros.group(2)
+                if suffix and suffix in models.GAZEBO_NAMES:
+                    if models.GAZEBO_OSRF_BINARIES.get((d, suffix)) != target:
+                        problems.append(f'{target}: no such binary for {d}+{suffix}')
+                elif suffix:
+                    problems.append(f'{target}: unknown ros_gz package')
+    return problems
+
+
+class TestGazeboNonDefaultPairings5d:
+    """Humble + Harmonic is a caution pairing with non-official binaries, not a forbidden one."""
+
+    def test_gazebo_caution_pairings_are_not_forbidden(self):
+        claims = _install_claims(SIMULATION_MD)
+        assert claims
+        assert _pairing_problems(claims) == []
+
+    def test_gazebo_nondefault_pairing_names_replacement(self):
+        from tests import reference_models_5d as models
+        section = _md_section(SIMULATION_MD, 'Gazebo version matrix')
+        flat = ' '.join(section.split())
+        named = {(d, g) for d, g in models.GAZEBO_CAUTION
+                 if re.search(rf'\b{d}\b \+ \b{g}\b', flat, re.I)}
+        assert named, 'the section names no caution pairing'
+        for pairing in named:
+            binary = models.GAZEBO_OSRF_BINARIES.get(pairing)
+            # A pairing with OSRF binaries names them; any other one names the source build.
+            assert (binary and binary in section) or 'from source' in flat, pairing
+        installed = {t for _, targets, forbidden in _install_claims(SIMULATION_MD) if not forbidden for t in targets}
+        assert set(models.GAZEBO_OSRF_BINARIES.values()) <= installed | set(re.findall(r'ros-\w+-ros-gz\w+', section))
+
+    def test_pairing_rule_controls(self):
+        assert _pairing_problems([('humble', ['gz-harmonic'], True)]) == ['humble+harmonic is "caution", not forbidden']
+        assert _pairing_problems([('jazzy', ['gz-fortress'], True)]) == []       # an incompatible pairing
+        assert _pairing_problems([(None, ['ros-humble-ros-gzharmonic'], False)]) == []
+        assert _pairing_problems([(None, ['ros-jazzy-ros-gzionic'], False)]) == [
+            'ros-jazzy-ros-gzionic: no such binary for jazzy+ionic']
+
+
+_DISTRO_WORD = re.compile(r'\b(Humble|Jazzy|Kilted|Lyrical|Rolling)\b(\s*\((?:end-of-life|EOL)\))?')
+
+
+def _plugin_name_lists(path=SIMULATION_MD):
+    """Distro lists attached to the gz_ros2_control plugin names (prose and SDF comment)."""
+    text = _read(path)
+    lists = []
+    m = re.search(r'\*\*Distro-specific plugin names\*\*:(.*?)`gz_ros2_control/GazeboSimSystem`', text, re.S)
+    if m:
+        lists.append(m.group(1))
+    lists += re.findall(r'<!--([^>]*)-->\s*\n<plugin filename="gz_ros2_control-system"', text)
+    return lists
+
+
+def _distro_list_problems(segment):
+    from tests import distro_status, reference_models_5d as models
+    mentioned = {w.lower(): bool(eol) for w, eol in _DISTRO_WORD.findall(segment)}
+    problems = [f'{d}: unverified plugin name' for d in mentioned if d not in models.GZ_ROS2_CONTROL_DISTROS]
+    problems += [f'{d} is end-of-life but listed without a mark' for d, marked in mentioned.items()
+                 if d in distro_status.END_OF_LIFE and not marked]
+    if re.search(r'\bcurrent\b', segment, re.I):
+        current = {d for d, marked in mentioned.items() if not marked}
+        problems += [f'"current" list omits {d}' for d in sorted(distro_status.SUPPORTED - current)]
+    return problems
+
+
+class TestPluginNameDistroLists5d:
+    def test_plugin_name_distro_lists_follow_rosdistro_status(self):
+        lists = _plugin_name_lists()
+        assert len(lists) == 2
+        assert [p for seg in lists for p in _distro_list_problems(seg)] == []
+
+    def test_controls(self):
+        assert _distro_list_problems('All current distros (Humble, Jazzy, Kilted) now use') == [
+            'kilted is end-of-life but listed without a mark',
+            '"current" list omits lyrical', '"current" list omits rolling']
+        assert _distro_list_problems(' Humble / Jazzy / Kilted (end-of-life) / Lyrical / Rolling ') == []
+
+
+class TestEnvironmentDefaults5d:
+    """deployment.md environment table: the Default column describes the unset behaviour."""
+
+    def test_env_table_rcutils_color_default_matches_rcutils(self):
+        from tests import reference_models_5d as models
+        rows = _md_table_after(DEPLOYMENT_MD, 'Essential ROS 2 environment variables')
+        header, body = rows[0], rows[1:]
+        assert header == ['Variable', 'Purpose', 'Default']
+        table = {cells[0].strip('`'): cells[2] for cells in body}
+        assert table['ROS_DOMAIN_ID'] == '0'  # parser control on another row
+        for var, behaviour in models.ENV_DEFAULT_BEHAVIOUR.items():
+            assert models.normalise_env_default(table[var]) == behaviour, (var, table[var])
+
+    def test_normaliser_controls(self):
+        from tests import reference_models_5d as models
+        assert models.normalise_env_default('`1` (enabled)') != 'auto-tty'
+        assert models.normalise_env_default('1') == 'on'
+        assert models.normalise_env_default('unset: auto, color only on a terminal') == 'auto-tty'

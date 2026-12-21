@@ -967,7 +967,7 @@ your own smoother or wrap one in open-loop mode, keep that ordering.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Robot doesn't move after sending goal | Nav2 nodes not in Active state | Check lifecycle states with `ros2 lifecycle list`; use `nav2_lifecycle_manager` |
+| Robot doesn't move after sending goal | Nav2 nodes not in Active state | Check lifecycle states with `ros2 lifecycle get`; use `nav2_lifecycle_manager` |
 | "No valid pose received" | TF chain broken (map → odom → base_link) | Verify transforms with `ros2 run tf2_tools view_frames` |
 | Robot oscillates near goal | Controller gains too aggressive | Reduce `max_vel_theta`, increase `xy_goal_tolerance` |
 | Robot gets stuck at narrow passage | Inflation radius too large for gap | Reduce `inflation_radius` or use `cost_scaling_factor` to soften falloff |
