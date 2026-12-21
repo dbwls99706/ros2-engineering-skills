@@ -1001,3 +1001,42 @@ class TestAPackageCheckedByItself:
         test = checks.external_test(packages)
         assert not test("src/vendor/launch/a.launch.py") and not test("src/vendor/camera/x.py")
         assert test("src/vendor/vendor/x.py") and test("src/vendor/third_party/x.py")
+
+
+# --- a package.xml of another kind (A2-7) --------------------------------------------------------------------------
+
+# PECL and PEAR write package.xml too (pear.php.net/dtd/package-2.0, package-1.0).
+PECL_2 = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+          '<package packagerversion="1.10.13" version="2.0" xmlns="http://pear.php.net/dtd/package-2.0">\n'
+          ' <name>apcu</name>\n <channel>pecl.php.net</channel>\n <summary>APCu</summary>\n</package>\n')
+PEAR_1 = ('<?xml version="1.0" encoding="UTF-8"?>\n<package version="1.0">\n <name>Foo</name>\n'
+          ' <summary>Foo</summary>\n <release><version>1.0</version></release>\n</package>\n')
+
+
+@pytest.mark.parametrize("manifest", [PECL_2, PEAR_1], ids=["PECL 2.0", "PEAR 1.0"])
+def test_a_php_package_manifest_is_neither_a_package_nor_left_unread(tmp_path, manifest):
+    make_package(tmp_path / "src")
+    (tmp_path / "php" / "ext").mkdir(parents=True)
+    (tmp_path / "php" / "ext" / "package.xml").write_text(manifest)
+    issues, skipped, scope = unread(tmp_path)
+    assert [package.name for package in checks.find_packages(tmp_path)] == ["demo"]
+    assert skipped == [] and not any("php" in issue["file"] for issue in issues)
+
+
+@pytest.mark.parametrize("manifest,shape", [
+    (PECL_2, False), (PEAR_1, False),
+    ('<package format="3"><name>a</name></package>', True),
+    ('<package format="2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><name>a</name></package>', True),
+    ('<package format="4"><name>a</name></package>', None),
+    ('<package><name>a</name><buildtool_depend>ament_cmake</buildtool_depend></package>', True),
+    ('<package><name>a</name><buildtool_depend>catkin</buildtool_depend></package>', True),
+    ('<package><name>a</name></package>', None),
+    ('<manifest><name>a</name></manifest>', False),
+    ('<package format="3"><name>a</name>', None),
+])
+def test_what_a_manifest_tells_of_its_kind(tmp_path, manifest, shape):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import hook_contract
+    sys.path.pop(0)
+    (tmp_path / "package.xml").write_text(manifest)
+    assert hook_contract.ros_manifest_shape(str(tmp_path / "package.xml")) is shape

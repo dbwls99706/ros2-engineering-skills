@@ -3,12 +3,17 @@
 import io
 import json
 import os
+import shlex
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from scripts import claude_hook as hook
+from scripts import hook_contract
+from tests.timing import cpu_clock
 
 
 def payload(event='PreToolUse', **extra):
@@ -126,6 +131,22 @@ def test_feedback_bounded():
                            'checks_skipped': ['yaml'] * 14})
     assert 'Additional findings omitted' in text and 'Skipped: yaml' in text
     assert len(hook.notice('x' * 8000)['systemMessage']) <= hook.MAX_FEEDBACK + 20
+
+
+@pytest.mark.parametrize('mode', ['advise', 'ask'])
+def test_pretooluse_fields_stay_within_the_feedback_bound(monkeypatch, mode):
+    # A full summary must not push a field past MAX_FEEDBACK once its fixed head is added.
+    issues = [{'file': 'n.py', 'line': i, 'severity': 'warning', 'message': 'm' * 600} for i in range(12)]
+    monkeypatch.setattr(hook.subprocess, 'run', Mock(return_value=completed(issues=issues)))
+    monkeypatch.setattr(hook, 'actuation_mode', lambda: mode)
+    monkeypatch.setattr(hook, 'needs_confirmation', lambda report: True)
+    result, error, status = hook.run_hook('PreToolUse', payload())
+    assert status == 0 and not error
+    fields = result['hookSpecificOutput']
+    assert ('permissionDecisionReason' in fields) == (mode == 'ask')
+    assert fields['additionalContext'].startswith('Static ROS 2 findings, not execution evidence.')
+    for name in ('additionalContext', 'permissionDecisionReason'):
+        assert len(fields.get(name, '')) <= hook.MAX_FEEDBACK, name
 
 
 @pytest.mark.parametrize('raw', ['', '[]', '{', 'x' * (hook.MAX_INPUT + 1)],
@@ -428,20 +449,29 @@ def changed_files(*issues):
 
 def test_handover_and_changed_file_check_are_returned_at_the_same_stop(state):
     # A repeated Stop is skipped, so the first one has to carry both checks.
+    broken = dict(BROKEN_MANIFEST, file='/workspace/src/demo/package.xml')  # in the package the session changed
     state('SessionStart', start_payload(), workspace([ISSUE]))
     (output, error, status), calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED),
-                                           changed_files(BROKEN_MANIFEST))
-    assert status == 0 and not error and set(output) == {'decision', 'reason', 'systemMessage'}
+                                           changed_files(broken))
+    # A finding in a package the session changed is given to the model with the handover, in one field only.
+    assert status == 0 and not error and set(output) == {'decision', 'reason'}
     assert output['decision'] == 'block'
-    # the user is told as before, and the model is given the same text with the handover
-    assert output['systemMessage'].startswith('ROS 2 validation: [error] /workspace/src/second/package.xml:0: ')
     assert "executable 'other' is not a console script" in output['reason']
-    assert 'The check of the files this session changed also reports the following' in output['reason']
+    assert hook.CHANGED_FILES_PREFACE in output['reason']
     assert output['reason'].endswith(
-        '[error] /workspace/src/second/package.xml:0: Failed to parse package.xml: no element found')
+        '[error] /workspace/src/demo/package.xml:0: Failed to parse package.xml: no element found')
     assert 'ROS 2 validation: ' not in output['reason']
     assert calls.call_count == 2
     assert 'decision' not in state('Stop', stop_payload(stop_hook_active=True))[0][0]
+
+
+def test_a_changed_file_finding_outside_the_changed_packages_is_for_the_user(state):
+    # src/second is not a package this session changed: its finding does not continue the turn.
+    state('SessionStart', start_payload(), workspace([ISSUE]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE], package_state=CHANGED),
+                                              changed_files(BROKEN_MANIFEST))
+    assert output['decision'] == 'block' and 'Failed to parse package.xml' not in output['reason']
+    assert output['systemMessage'].startswith('ROS 2 validation: [error] /workspace/src/second/package.xml:0: ')
 
 
 def test_handover_alone_is_unchanged_when_the_changed_files_are_clean(state):
@@ -561,7 +591,7 @@ def test_a_finding_shown_to_the_user_is_handed_over_once_its_package_changes(sta
 
 def test_existing_new_and_changed_file_findings_at_one_stop(state):
     # Already there in an untouched package: to the user. New since the start:
-    # to the model. The changed-file check: as without a handover.
+    # to the model. The changed-file check: to the user, as src/second was not changed.
     other = {'package': 'other', 'path': 'src/other', 'fingerprint': 'x', 'tests': None}
     old = dict(ISSUE, file='src/other/launch/demo.launch.py')
     state('SessionStart', start_payload(), workspace([old], packages=2, package_state=[DEMO, other]))
@@ -571,7 +601,7 @@ def test_existing_new_and_changed_file_findings_at_one_stop(state):
     assert output['decision'] == 'block'
     assert 'src/demo/setup.py:1: launch/ is not installed (not reported' in output['reason']
     assert 'src/other/launch' not in output['reason']
-    assert 'Failed to parse package.xml' in output['reason']
+    assert 'Failed to parse package.xml' not in output['reason']  # src/second was not changed
     message = output['systemMessage']
     assert "src/other/launch/demo.launch.py:7: executable 'other'" in message
     assert 'Failed to parse package.xml' in message and 'src/demo/setup.py' not in message
@@ -1015,8 +1045,6 @@ def test_without_the_record_from_the_start_nothing_is_claimed(state):
 @pytest.mark.parametrize('entry', [
     'demo', {'package': 'demo'},
     {'package': 'demo; rm -rf /', 'path': 'src/demo', 'fingerprint': 'b', 'tests': 'src/demo/test'},
-    {'package': 'demo', 'path': '../outside', 'fingerprint': 'b', 'tests': 'src/demo/test'},
-    {'package': 'demo', 'path': 'src/demo', 'fingerprint': 'b', 'tests': 'src/demo/test`; reboot`'},
     {'package': 'demo', 'path': 'src/demo', 'fingerprint': 'b', 'tests': '../../etc'},
     {'package': 'demo', 'path': 'src/demo', 'fingerprint': 7, 'tests': 'src/demo/test'},
 ])
@@ -1024,6 +1052,24 @@ def test_malformed_package_states_never_reach_the_model(state, entry):
     state('SessionStart', start_payload(), workspace(package_state=states()))
     (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=[entry]), completed())
     assert output == {}
+
+
+def test_a_package_outside_the_workspace_is_said_without_its_path(state):
+    state('SessionStart', start_payload(), workspace(package_state=states()))
+    entry = {'package': 'demo', 'path': '../outside', 'fingerprint': 'b', 'tests': 'src/demo/test'}
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=[entry]), completed())
+    assert set(output) == {'systemMessage'} and 'outside' not in output['systemMessage']
+    assert '1 packages are not followed because their path is not a plain relative path' in output['systemMessage']
+
+
+def test_a_test_path_a_command_is_not_built_from_never_reaches_the_model(state):
+    state('SessionStart', start_payload(), workspace(package_state=states()))
+    entry = {'package': 'demo', 'path': 'src/demo', 'fingerprint': 'b', 'tests': 'src/demo/test`; reboot`'}
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=[entry]), completed())
+    assert output['decision'] == 'block'
+    assert ('demo: no test command is shown, because its path holds characters this message does not show; run '
+            '`python3 -m pytest -q` in the package directory') in output['reason'].split('\n')
+    assert all(word not in json.dumps(output) for word in ('reboot', 'src/demo/test', 'test directory'))
 
 
 def test_only_a_few_packages_are_named(state):
@@ -1091,7 +1137,6 @@ def stored(payload=None):
     'time limit reached: 1 of 2 packages were checked',
     'more than 200 packages: only the first 200 were checked; not checked: 309 in artifacts/',
     'big: more than 300 files, not all were read',
-    '3 further findings are not listed',
     '1 file could not be read or parsed, so what it declares was not checked: src/x/package.xml (not valid UTF-8)',
 ])
 def test_a_partial_start_calls_nothing_new(state, note):
@@ -1253,6 +1298,9 @@ def test_a_finding_belongs_to_the_package_with_the_longest_path(file, paths, exp
     ({'packages': 1, 'checks_skipped': ["package name 'demo' is used by 2 directories"], 'package_state': [DEMO]},
      False),
     ({'packages': 1, 'checks_skipped': ['qos: PyYAML is not installed'], 'package_state': [DEMO]}, False),
+    # every package is listed, whatever its path
+    ({'packages': 2, 'checks_skipped': [],
+      'package_state': [dict(DEMO, path='src/' + 'd' * 221), dict(DEMO, path='src/demo (copy)')]}, False),
 ])
 def test_what_makes_a_report_partial(report, partial):
     assert hook.report_is_partial(report) is partial
@@ -1290,17 +1338,25 @@ def test_a_note_too_long_for_the_room_is_shortened_and_the_next_comes_later(stat
     assert output['systemMessage'].endswith('Skipped: ' + short) and long[:100] not in output['systemMessage']
 
 
+def packages_with_tests(size):
+    """Changed packages whose test lines take about *size* characters: (state at the start, state at the stop)."""
+    count = max(1, -(-size // 850))
+    paths = ['src/p%d/' % number + 'q' * (size // count - 110) for number in range(count)]
+    before = [dict(DEMO, package='p%d' % number, path=path, tests=path + '/test') for number, path in enumerate(paths)]
+    return before, [dict(package, fingerprint='bbbb') for package in before]
+
+
 def test_advice_holds_the_notes_after_long_tests_whole(state, monkeypatch):
     monkeypatch.setenv('ROS2_SKILL_WORKSPACE', 'advise')
-    monkeypatch.setattr(hook, '_tests_text', lambda untested, report, root=None: hook.HANDOVER_TESTS + 'x' * 2500)
-    monkeypatch.setattr(hook, 'untested_packages', lambda *args: [('src/demo', 'demo', 'test')])
+    before, after = packages_with_tests(2500)
     notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
              + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
-    state('SessionStart', start_payload(), workspace([]))
-    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([], checks_skipped=notes),
-                                              completed())
+    state('SessionStart', start_payload(), workspace([], packages=len(before), package_state=before))
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([], packages=len(after), package_state=after, checks_skipped=notes),
+        completed())
     message = output['systemMessage']
-    assert len(message) < len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    assert len(message) <= len('ROS 2 validation: ') + hook.MAX_FEEDBACK and after[0]['path'] in message
     given = [note for note in notes if note in message]
     assert 0 < len(given) < len(notes) and len(stored()['skipped_shown']) == len(given)
     assert all(('Skipped: ' + note) in message for note in given)
@@ -1309,21 +1365,21 @@ def test_advice_holds_the_notes_after_long_tests_whole(state, monkeypatch):
 @pytest.mark.parametrize('tests', [0, 2000, 2600, 3000])
 def test_one_message_holds_its_notes_whole_beside_findings_and_tests(state, monkeypatch, tests):
     monkeypatch.setenv('ROS2_SKILL_WORKSPACE', 'advise')
-    if tests:
-        monkeypatch.setattr(hook, '_tests_text', lambda untested, report, root=None: hook.HANDOVER_TESTS + 'x' * tests)
-        monkeypatch.setattr(hook, 'untested_packages', lambda *args: [('src/demo', 'demo', 'test')])
+    before, after = packages_with_tests(tests) if tests else ([DEMO], [DEMO])
     notes = ['1 file could not be read or parsed, so what it declares was not checked: src/p%02d/' % n
              + 'z' * 200 + '.py (not valid UTF-8)' for n in range(7)]
     many = [dict(ISSUE, message='finding %03d ' % number + 'x' * 250) for number in range(24)]
-    state('SessionStart', start_payload(), workspace([]))
-    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(many, checks_skipped=notes),
-                                              completed())
+    state('SessionStart', start_payload(), workspace([], packages=len(before), package_state=before))
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace(many, packages=len(after), package_state=after, checks_skipped=notes),
+        completed())
     message = output['systemMessage']
-    assert len(message) < len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+    assert len(message) <= len('ROS 2 validation: ') + hook.MAX_FEEDBACK
     given = [note for note in notes if ('Skipped: ' + note) in message]
     shortened = [note for note in notes if ('Skipped: ' + note[:85]) in message and note not in given]
     assert len(shortened) <= 1 and not (given and shortened)  # only a lone first note is shortened
     assert len(stored()['skipped_shown']) == len(given + shortened) > 0
+    assert 'finding 000' in message  # a finding is always given beside the notes and tests
 
 
 def test_a_finding_too_long_for_the_handover_leaves_the_notes_whole(state, monkeypatch):
@@ -1730,3 +1786,873 @@ def test_a_package_reached_through_a_link_is_covered_from_inside_it(tmp_path):
         assert hook._covers(json.dumps(run), str(tmp_path), 'src/demo', 'demo', 'src/demo/test'), command
     run, = hook.test_runs('cd src/demo && pytest --ignore test', str(tmp_path))
     assert not hook._covers(json.dumps(run), str(tmp_path), 'src/demo', 'demo', 'src/demo/test')
+
+
+# --- the session's own tests: how a shell line is read (A2-3, H03, H04) -----------------------------------------
+
+def demo_asked(state, command, tool='Bash', **changes):
+    """Stop after *command* was issued in a session that changed src/demo: True when demo's tests are asked for."""
+    state('SessionStart', start_payload(), workspace(package_state=states(**changes)))
+    state('PreToolUse', tool_payload(tool, command=command), completed())
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(package_state=states('bbbb', **changes)))
+    return 'demo: `cd src/demo && python3 -m pytest test -q`' in output.get('reason', '')
+
+
+@pytest.mark.parametrize('command,kind,args', [
+    ('colcon test \\\n --packages-select demo', 'colcon', ['--packages-select', 'demo']),
+    ('python3 -m pytest \\\n src/demo/test -q', 'pytest', ['src/demo/test', '-q']),
+    ('colcon build # x \\\ncolcon test --packages-select demo', 'colcon', ['--packages-select', 'demo']),
+    ('echo hi # note\npytest src/demo', 'pytest', ['src/demo']),
+])
+def test_a_continued_or_commented_line_is_read_as_the_shell_reads_it(state, command, kind, args):
+    # POSIX.1-2024 XCU 2.2.1 (a backslash before a newline joins the lines) and 2.3 (a comment runs to the newline)
+    assert [(run['kind'], run['args']) for run in hook.test_runs(command, '/workspace')] == [(kind, args)]
+    assert not demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'cd src/other || cd ..; pytest',
+    'if true; then cd src/other; fi; pytest src/demo/test',
+    'cd src/other; if false; then cd ..; fi; pytest',
+    'while false; do cd ..; done; cd src/other && pytest',
+])
+def test_a_cd_that_may_not_run_leaves_the_directory_unknown(state, command):
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', ['{ cd src/demo; pytest; }', 'cd src/demo && pytest', 'cd src/demo; pytest',
+                                     '! cd src/demo; pytest'])
+def test_a_cd_in_a_brace_group_or_at_the_head_of_a_list_still_places_the_run(state, command):
+    assert not demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', ['{ cd src/demo; } | cat; pytest test', 'cat | { cd src/demo; }; pytest test',
+                                     '{ cd src/demo; } & pytest test', '{ cd src/demo; } || true; pytest test'])
+def test_a_cd_in_a_piped_backgrounded_or_alternative_brace_group_does_not_place_the_run(state, command):
+    # XCU 2.9.2, 2.9.3: a group in a pipeline or in the background runs in a subshell; after `||` the cd may have failed
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('cd src/other; { cd ../demo; } | cat; pytest', None),
+    ('cd src/other; { cd ../demo; } & pytest', '/ws/src/other'),
+    ('cd src/other; { cd ../demo; } || true; pytest', None),
+    ('cd src/other; { cd ../demo; } && pytest', '/ws/src/demo'),
+    ('cd src/other; { cd ../demo; }\npytest', '/ws/src/demo'),
+    ('cd src/other; { { cd ../demo; } }; pytest', '/ws/src/demo'),
+    ('cd src/other; { (cd ../demo) }; pytest', '/ws/src/other'),
+    ('cd src/other; for d in a; do { cd ../demo; } done; pytest', None),
+    ('if { true; } then :; fi; cd src/demo && pytest', '/ws/src/demo'),
+])
+def test_a_cd_in_a_brace_group_lasts_only_where_the_group_runs_in_this_shell(command, cwd):
+    # XCU 2.9.4: `{ list; }` runs in the current environment
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+
+
+@pytest.mark.parametrize('command', ['{ cd src/demo; } pytest', '{ cd src/demo; } { pytest; }',
+                                     '{ cd src/demo; } if true; then pytest; fi'])
+def test_a_word_after_the_end_of_a_brace_group_is_not_read(command):
+    # the shell refuses the line: nothing in it runs
+    assert hook.test_runs(command, '/ws') == []
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('cd src/other && { true; }\ntrue &\npytest', '/ws/src/other'),
+    ('cd src/other && true\ntrue &\npytest', '/ws/src/other'),
+    ('cd src/other && { echo in other; }\nsleep 0 &\npytest', '/ws/src/other'),
+    ('cd src/other && ( true )\ntrue &\npytest', '/ws/src/other'),
+    ('cd src/other || { echo no; exit 1; }\ntrue &\npytest', '/ws/src/other'),
+    ('true && cd src/other\ntrue &\npytest', None),
+    ('cd src/other &&\ntrue &\npytest', '/ws'),  # the newline right after `&&` goes on: the list runs in the background
+    ('cd src/other && ( true ) &&\npytest', '/ws/src/other'),
+    ('cd src/other && ls |\ntail -3 &\npytest', '/ws'),  # so does the one after `|`
+    ('ls |\ncd src/demo && pytest', None),  # the cd is in the pipeline
+])
+def test_only_a_newline_right_after_an_operator_continues_the_list(command, cwd):
+    # XCU 2.9.3: an and-or list ends at a newline; after `&&`, `||` or `|` the line goes on (linebreak)
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+
+
+@pytest.mark.parametrize('command', ['cd src/other || { echo no; exit 1; }\ntrue &\npytest',
+                                     'cd src/other && { echo in other; }\nsleep 0 &\npytest'])
+def test_a_list_that_ends_after_a_brace_group_does_not_credit_another_package(state, command):
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('true || { cd src/demo; pytest; }', None),
+    ('false || { true; cd src/demo; pytest; }', None),
+    ('cat | { cd src/demo; pytest; }', None),
+    ('while false; do { cd src/demo; pytest; }; done', None),
+    ('{ cd src/demo; pytest; } | cat', '/ws/src/demo'),
+    ('true && { cd src/demo; pytest; }', '/ws/src/demo'),
+    ('true || ( cd src/demo; pytest )', '/ws/src/demo'),  # a subshell: unchanged
+])
+def test_a_cd_in_a_brace_group_is_unknown_where_a_cd_in_its_place_would_be(command, cwd):
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+
+
+@pytest.mark.parametrize('command', [
+    'cd src/demo && if true\nthen :\nfi & pytest',
+    'cd src/demo && while false\ndo :\ndone &\npytest',
+    'cd src/demo && for i in 1\ndo :\ndone & pytest',
+    'cd src/demo && if true; then :; fi & pytest',
+    'cd src/demo && for i in 1 2; do :; done & pytest',
+    'cd src/demo && case x in\nx) true;;\nesac & pytest',
+])
+def test_a_compound_command_is_one_command_of_the_list_around_it(command):
+    # XCU 2.9.3, 2.9.4: a newline inside an open compound command ends a list inside it, not the and-or list
+    # around it, and `&` after the command runs that whole list in the background
+    assert hook.test_runs(command, '/ws') == [{'cwd': '/ws', 'kind': 'pytest', 'args': []}]
+
+
+@pytest.mark.parametrize('command', ['cd src/demo && while sleep 0 & false; do :; done\npytest',
+                                     'cd src/demo && if true & true; then :; fi; pytest'])
+def test_a_command_in_the_background_inside_a_compound_command_leaves_the_list_around_it(command):
+    assert hook.test_runs(command, '/ws') == [{'cwd': '/ws/src/demo', 'kind': 'pytest', 'args': []}]
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('if false; then for i in 1; do :; done; cd src/demo; fi; pytest', None),
+    ('if false; then for i in 1; do :; done | cat\ncd src/demo\nfi\npytest', None),
+    ('case x in a) true;; done) true;; esac; cd src/demo && pytest', '/ws/src/demo'),
+    ('case x in x) (cd src/other); pytest;; esac', '/ws'),
+])
+def test_a_reserved_word_is_read_wherever_a_command_starts(command, cwd):
+    # XCU 2.4, 2.10.2: a reserved word opens or closes a compound command as the first word of any command, also
+    # after `then`, `do`, `{` or `!`; a pattern of case is no command, and only `esac` ends the case there
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+
+
+@pytest.mark.parametrize('command', ['case x in a) true;; pytest) true;; esac', '{ cd src/demo; pytest',
+                                     'if true; then\npytest'])
+def test_a_case_pattern_or_a_line_the_shell_refuses_is_no_test_run(command):
+    assert hook.test_runs(command, '/ws') == []
+
+
+@pytest.mark.parametrize('command', ['time { cd src/demo; pytest; }', 'time -p { cd src/demo; }; pytest',
+                                     '! time { cd src/demo; }; pytest', 'time ! { cd src/demo; }; pytest'])
+def test_time_in_front_of_a_group_is_passed_over_like_a_negation(command):
+    # bash: `time [-p]` is a reserved word in front of a pipeline, which still runs in this shell
+    assert hook.test_runs(command, '/ws') == [{'cwd': '/ws/src/demo', 'kind': 'pytest', 'args': []}]
+
+
+@pytest.mark.parametrize('command', ["eval '{ cd src/demo; }'; pytest", "eval 'cd src/demo' && pytest",
+                                     "command eval 'cd ..'; pytest"])
+def test_code_run_by_eval_leaves_the_directory_unknown(command):
+    # the code it runs in this shell is not read here: it may change the directory
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] is None and run['lost']
+
+
+@pytest.mark.parametrize('command,kind,cwd', [
+    ('cd /ws && source install/setup.bash && colcon test --packages-select demo', 'colcon', '/ws'),
+    ('. install/setup.bash; colcon test --packages-select demo', 'colcon', '/ws'),
+    ('source /opt/ros/jazzy/setup.bash && cd src/demo && pytest', 'pytest', '/ws/src/demo'),
+    ('builtin source install/setup.bash && command . install/local_setup.bash && pytest', 'pytest', '/ws'),
+])
+def test_a_sourced_setup_file_leaves_the_directory_as_it_was(command, kind, cwd):
+    # the setup files colcon and ament generate change the directory only inside $(...)
+    run, = hook.test_runs(command, '/ws')
+    assert (run['kind'], run['cwd']) == (kind, cwd) and 'lost' not in run
+
+
+# --- the other shells of the matcher: PowerShell (PowerShell, pwsh) and cmd ----------------------------------------
+
+@pytest.mark.parametrize('command', [
+    'colcon test --packages-select demo; if ($LASTEXITCODE -ne 0) { exit 1 }',
+    'cd src/demo; python -m pytest test -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+    'if (Test-Path install) { . ./install/setup.ps1 }; colcon test --packages-select demo',
+    'colcon test --packages-select demo; if ($?) { Write-Host ok } else { Write-Host failed }',
+    'foreach ($p in "a","b") { echo $p }; colcon test --packages-select demo',
+    '$at = (Get-Date).ToString(); pytest src/demo',  # `()` calls a method: no function is defined
+    'colcon test `\n  --packages-select demo',  # the backtick joins the lines
+    'pytest src/demo; Write-Host "`nexit code: $LASTEXITCODE"',
+])
+def test_a_run_in_a_powershell_line_with_a_block_is_recorded(state, command):
+    assert not demo_asked(state, command, 'PowerShell')
+
+
+@pytest.mark.parametrize('command,runs', [
+    # a block that may not run
+    ('if ($x) { pytest src/demo }', []),
+    ('if ($x) {cd src/demo;pytest}', []),
+    ('if ($x)\n{\n  colcon list\n  pytest src/demo\n}\nelse\n{\n  pytest src/demo\n}\npytest src/other',
+     [('src/other', '/ws')]),
+    ('if ($a) { if ($b) { ls; pytest src/demo; }; pytest src/demo; }', []),
+    ('if (pytest src/other) { ls } elseif (pytest src/demo) { ls }', [('src/other', '/ws')]),
+    ('foreach ($p in $list) { ls; pytest src/demo; }; pytest src/other', [('src/other', '/ws')]),
+    ('function f { ls; pytest src/demo; }; ls', []),
+    ('1..3 | ForEach-Object { ls; pytest src/demo; }', []),
+    ('Invoke-Step do { ls; pytest src/demo; }', []),
+    ('try { pytest src/other } catch { ls; pytest src/demo; }', [('src/other', '/ws')]),
+    # one that runs where it stands
+    ('try { cd src/demo; pytest } finally { cd ../.. }', [('', '/ws/src/demo')]),
+    ('try\n{\n  pytest src/demo\n}\nfinally\n{\n  ls\n}', [('src/demo', '/ws')]),
+    ('& { cd src/demo; pytest }', [('', '/ws/src/demo')]),
+    ('do { pytest src/demo } while ($LASTEXITCODE -ne 0)', [('src/demo', '/ws')]),
+    # a cd that may not have run, or that parentheses do not end
+    ('cd src/demo; if ($x) { cd ../other }; pytest', [('', None)]),
+    ('if ($x) { cd src/other } else { cd src/demo }\npytest', [('', None)]),
+    ('(cd src/other); pytest', [('', None)]),
+    # what PowerShell reads as text, and lines it refuses
+    ('Write-Host "if {"; pytest src/demo; Write-Host \'}\'', [('src/demo', '/ws')]),
+    ("$s = @'\npytest src/demo\nit's\n'@; if ($x) { ls }", []),
+    ('<#\npytest src/demo\n#>\nif ($x) { ls }', []),
+    ('pytest src/demo; if ($x) { ls', []),
+    ('pytest src/demo }', []),
+    ("pytest src/demo; $s = @'\nls", []),
+    ('pytest src/demo; <# ls', []),
+    # words that are no command, and a command whose arguments the line computes
+    ("if ((ls) -eq 'pytest') { exit 0 }; Write-Host test", []),
+    ('pytest (Join-Path src other)', []),
+    # `*>` redirects every stream, outside quotes and at the start of a word
+    ('pytest src/demo *> log.txt; Write-Host "*> x"; pytest "*>" src/oth*> x',
+     [('src/demo', '/ws'), ('*> src/oth*', '/ws')]),
+])
+def test_a_powershell_line_is_not_read_with_the_words_of_a_posix_shell(command, runs):
+    # about_If, about_Foreach, about_Functions, about_Try_Catch_Finally, about_Script_Blocks
+    found = hook.test_runs(command, '/ws', 'pwsh')
+    assert [(' '.join(run['args']), run['cwd']) for run in found] == runs
+    assert all(bool(run.get('lost')) == (run['cwd'] is None) for run in found)
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('Set-Location src/other; pytest; if ($?) { exit 0 }', '/ws/src/other'),
+    ('sl -Path src/other; pytest', '/ws/src/other'), ('CD src/other; & pytest', '/ws/src/other'),
+    ('cd src/other && & pytest', '/ws/src/other'),  # `&` calls the command after it
+    ('Push-Location src/other; Pop-Location; pytest', None),
+    # -PassThru and -ErrorAction, a common parameter with the alias -EA, leave the target as it is
+    ('Set-Location src/other -PassThru; pytest', '/ws/src/other'),
+    ('cd src/other -ErrorAction Stop; pytest', '/ws/src/other'),
+    ('cd src/other -ErrorAction:Stop; pytest', '/ws/src/other'),
+    ('Set-Location -Path src/other -EA "Stop" -PassThru; pytest', '/ws/src/other'),
+    ('Push-Location -ea 0 src/other `\n  -PassThru\npytest', '/ws/src/other'),
+    ('if ($x) { cd src/other -ErrorAction Stop }; pytest', None),
+    # `*>` redirects every stream (about_Redirection)
+    ('cd src/other *> $null; pytest', '/ws/src/other'), ('cd src/other -EA Stop *>&1; pytest', '/ws/src/other'),
+    ('Push-Location src/other *>> log.txt; pytest', '/ws/src/other'),
+    ('cd src/other "*"> $null; pytest', None), ('cd src/other * > $null; pytest', None),
+    # no directory, or a line PowerShell refuses, which leaves the directory as it was
+    ('cd -ErrorAction Stop; pytest', None), ('cd -Path; pytest', None), ('cd src/other -ErrorAction; pytest', None),
+    ('cd src/other -ErrorAction -PassThru; pytest', None), ('cd src/other -ErrorAction Never; pytest', None),
+    ('cd src/other src/demo -ErrorAction Stop; pytest', None), ('cd src/other "-ErrorAction" Stop; pytest', None),
+    ('cd src/other src/demo; pytest', None), ('cd -Path -ErrorAction Stop src/other; pytest', None),
+    ('cd src/other -PassThru -passthru; pytest', None), ('cd src/other -EA Stop -ErrorAction:Stop; pytest', None),
+    ('cd src/other -EA Suspend; pytest', None), ('cd src/other -EA 6; pytest', None),
+])
+def test_a_powershell_cmdlet_that_changes_the_directory_is_a_cd(state, command, cwd):
+    # Set-Location: aliases cd, chdir and sl, one positional parameter; Push-Location: pushd; Pop-Location: popd
+    run, = hook.test_runs(command, '/ws', 'PowerShell')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+    assert demo_asked(state, command, 'PowerShell')
+
+
+@pytest.mark.parametrize('command,runs', [
+    ('pytest src/demo & if errorlevel 1 exit /b 1', [('src/demo', '/ws')]),
+    ('if exist x (cd src/other & pytest)', []),
+    ('if exist x cd src/other & pytest src/demo', []),
+    ('for %i in (a b) do ls & pytest src/demo', []),
+    ('cd src/other & pytest', [('', '/ws/src/other')]),  # `&` runs one after the other
+    ('(cd src/other) & pytest', [('', None)]),
+])
+def test_a_cmd_line_is_read_up_to_its_first_condition(command, runs):
+    assert [(' '.join(run['args']), run['cwd']) for run in hook.test_runs(command, '/ws', 'cmd')] == runs
+
+
+def test_a_package_tested_after_sourcing_its_workspace_is_not_asked_for_again(state):
+    assert not demo_asked(state, 'cd /workspace && source install/setup.bash && colcon test --packages-select demo')
+
+
+def test_a_cd_run_as_a_builtin_moves_the_directory():
+    assert hook.test_runs('builtin cd src/demo && pytest', '/ws') == [
+        {'cwd': '/ws/src/demo', 'kind': 'pytest', 'args': []}]
+
+
+@pytest.mark.parametrize('command', ['for i in 1 2; do if test $i = 2; then\npytest\nfi; cd src/demo; done',
+                                     'for i in 1 2; do\npytest\ncd src/demo\ndone'])
+def test_a_test_run_in_a_loop_that_moves_the_directory_is_unknown(command):
+    # its next pass starts where the last one left the shell
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] is None and run['lost']
+    assert hook.test_runs('for i in 1 2; do (pytest; cd src/demo); done', '/ws') == [
+        {'cwd': '/ws', 'kind': 'pytest', 'args': []}]
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('cd src/demo || exit 1\npytest', '/ws/src/demo'),
+    ('cd src/demo || exit; pytest', '/ws/src/demo'),
+    ('cd src/demo && colcon build || exit 1; pytest', '/ws/src/demo'),
+    ('cd src && ls && cd demo || exit 2\npytest', '/ws/src/demo'),
+    ('cd src/demo || { echo no; exit 1; }; pytest', '/ws/src/demo'),
+    ('cd src/demo ||\n  exit 1\npytest', '/ws/src/demo'),
+    ('cd src/demo || exit 1 && pytest', '/ws/src/demo'),
+    ('cd src || exit 1 && cd demo; pytest', '/ws/src/demo'),
+    ('cd src/demo || return; pytest', None),  # at top level `return` fails and the shell goes on
+    ('cd src/demo || exit 1 | cat; pytest', None),  # in a pipeline `exit` ends a subshell
+    ('cd src/demo || (exit 1); pytest', None),
+    ('cd src/demo || exit 1 2; pytest', None),
+    ('cd src/demo || { echo no && exit 1; }; pytest', None),
+    ('cd src/demo || cd src/other || exit 1; pytest', None),
+    ('cd src/demo && [ -d build ] || colcon build; pytest', None),
+    ('! cd src/demo || exit 1; pytest', None),  # the negation succeeds only when the cd failed
+])
+def test_the_shell_goes_past_or_exit_only_when_the_list_before_it_succeeded(command, cwd):
+    # `L || exit`: what follows runs only when L did, every cd in it included
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('source /opt/ros/humble/setup.bash && cd src/demo\npytest', '/ws/src/demo'),
+    ('cd src && cd demo\npytest', '/ws/src/demo'),
+    ('cd src && . install/setup.sh && pushd demo; pytest', '/ws/src/demo'),
+    ('[ -d src ] && cd src/demo\npytest', None),
+    ('true && cd src/demo; pytest', None),
+    ('cd src && ls && cd demo; pytest', None),
+    ('source setup.bash | cat && cd src/demo; pytest', None),
+    ('! cd src && cd demo; pytest', None),  # cd demo runs only when cd src failed
+    ('! { cd src; } && cd demo; pytest', None),
+])
+def test_a_cd_after_commands_taken_to_succeed_moves_the_directory_after_the_list(command, cwd):
+    # a cd and a sourced file are taken to succeed; any other command before the cd may fail and skip it
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == cwd and bool(run.get('lost')) == (cwd is None)
+
+
+@pytest.mark.parametrize('command', ['cd /workspace || exit 1\ncolcon test --packages-select demo',
+                                     'source /opt/ros/humble/setup.bash && cd /workspace/src\ncd demo && pytest test'])
+def test_a_package_tested_after_a_cd_that_did_run_is_not_asked_for_again(state, command):
+    assert not demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command,cwd,args', [
+    ('ROS_DOMAIN_ID=$RANDOM colcon test --packages-select demo', '/ws', ['--packages-select', 'demo']),
+    ('LD_LIBRARY_PATH=install/lib:$LD_LIBRARY_PATH pytest -q', '/ws', ['-q']),
+    ('env PYTHONPATH=$PWD/src pytest', '/ws', []),
+    ('DIR=$HOME cd src/demo && pytest', '/ws/src/demo', []),
+])
+def test_an_assignment_in_front_of_a_command_is_no_argument(command, cwd, args):
+    # what the shell expands in it does not change which tests run
+    run, = hook.test_runs(command, '/ws')
+    assert (run['cwd'], run['args']) == (cwd, args) and 'lost' not in run
+    assert hook.test_runs('ROS_DOMAIN_ID=1 pytest $TESTS', '/ws') == []
+
+
+@pytest.mark.parametrize('command,runs', [
+    ('status=(done failed); cd src/demo; pytest', [('/ws/src/demo', [])]),
+    ('cmd=(pytest t2); cd src/demo; pytest t1', [('/ws/src/demo', ['t1'])]),
+    ('cmd=(cd src/other); pytest', [('/ws', [])]),
+    ('local -a dirs=(in out) n=1; pytest', [('/ws', [])]),
+    ('declare -a x=(\n  done\n  esac\n); pytest', [('/ws', [])]),
+    ('x+=(fi); pytest', [('/ws', [])]),
+    ('x=(); pytest', [('/ws', [])]),
+    ('x=(a) pytest', [('/ws', [])]),
+    ('x=(a $(cd src/demo; pytest t3) b); pytest t1', [('/ws/src/demo', ['t3']), ('/ws', ['t1'])]),
+    ('"done"; pytest', [('/ws', [])]),
+    ("'fi' 2>/dev/null; pytest", [('/ws', [])]),
+    ('\\esac; pytest', [('/ws', [])]),
+])
+def test_an_array_literal_holds_words_and_a_quoted_word_is_no_reserved_word(command, runs):
+    # bash, Arrays: name=(...) assigns words; a $(...) in them still runs. XCU 2.4: a reserved word is unquoted
+    found = hook.test_runs(command, '/ws')
+    assert [(run['cwd'], run['args']) for run in found] == runs and not any('lost' in run for run in found)
+
+
+@pytest.mark.parametrize('command', ['cd src/other && echo $(cd ..;) && pytest',
+                                     'cd src/other && echo `cd ..` && pytest',
+                                     'cd src/other && cat <(cd ..) && pytest',
+                                     'cd src/other && echo $(cd ..;)\npytest'])
+def test_a_cd_in_a_substitution_ends_with_it(command):
+    run, = hook.test_runs(command, '/ws')
+    assert run['cwd'] == '/ws/src/other' and 'lost' not in run
+
+
+@pytest.mark.parametrize('command', ['cd a && ls && cd b; pytest', 'f() { cd src/demo; }; pytest', 'cd $DIR && pytest'])
+def test_a_cd_that_is_not_followed_reaches_nothing(command):
+    assert all(run.get('lost') for run in hook.test_runs(command, '/ws'))
+
+
+HEREDOCS = [
+    'cat <<EOF\ncolcon test --packages-select demo\nEOF',
+    'cat <<-EOF\n\tcolcon test --packages-select demo\n\tEOF',
+    "cat <<'EOF'\ncolcon test --packages-select demo\nEOF",
+    'cat <<"EOF"\ncolcon test --packages-select demo\nEOF',
+    'cat <<\\EOF\ncolcon test --packages-select demo\nEOF',
+    'cat <<A <<B\nfirst\nA\ncolcon test --packages-select demo\nB',
+    'cat <<EOF\ncolcon test --packages-select demo',
+    'true;<<EOF cat\ncolcon test --packages-select demo\nEOF',
+    'a|<<EOF cat\ncolcon test --packages-select demo\nEOF',
+    'x=$(<<EOF cat\ncolcon test --packages-select demo\nEOF\n)',
+    # a backslash ends a body line: the shell joins it with the terminator line (XCU 2.7.4); not read
+    'cat <<EOF\nfoo\\\nEOF\ncolcon test --packages-select demo\nEOF',
+]
+
+
+@pytest.mark.parametrize('command', HEREDOCS)
+def test_a_here_document_body_is_not_a_test_run(state, command):
+    # POSIX.1-2024 XCU 2.7.4: the lines after the one with the operator are the document, input to the command
+    assert hook.test_runs(command, '/workspace') == []
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'cat <<EOF; colcon test --packages-select demo\nbody\nEOF',
+    'cat <<EOF\nbody\nEOF\ncolcon test --packages-select demo',
+    'echo "a<<b"; colcon test --packages-select demo',
+])
+def test_a_test_run_beside_a_here_document_still_counts(state, command):
+    assert not demo_asked(state, command)
+
+
+def test_a_here_string_is_not_a_test_run():
+    assert hook.test_runs('cat <<<"colcon test --packages-select demo"', '/ws') == []
+
+
+NOT_READ_WHOLE = [
+    'colcon test --packages-skip ' + ' '.join('p%02d' % n for n in range(59)) + ' demo',
+    'pytest ' + ' '.join('src/demo/t%02d.py' % n for n in range(60)) + ' --ignore=src/demo',
+    'pytest ' + './' * 150 + 'src/other/test',
+    'pytest src/demo/test ' + ' ' * 20000 + '--ignore=src/demo',
+    'colcon test --packages-skip $SKIP',
+    'colcon test --packages-skip "$(cat skip.txt)"',
+    'pytest --ignore="$D" src',
+    'cd src/demo && pytest -q $EXTRA',
+]
+
+
+@pytest.mark.parametrize('command', NOT_READ_WHOLE, ids=[
+    '61 args', '60 targets', '310 characters', '20001 characters', '$SKIP', '$(cat)', '--ignore=$D', '$EXTRA'])
+def test_a_test_command_not_read_whole_is_not_a_test_run(state, command):
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'colcon test --packages-skip ' + ' '.join('p%02d' % n for n in range(58)),
+    'pytest ' + './' * 140 + 'src/demo/test',
+    'pytest src/demo/test' + ' ' * (20000 - len('pytest src/demo/test')),
+])
+def test_a_test_command_read_whole_still_counts(state, command):
+    assert len(command) <= 20000 and not demo_asked(state, command)
+
+
+def test_the_limits_on_a_test_command_are_where_1_12_1_cut_it():
+    assert hook._read_whole(['x'] * 59) and not hook._read_whole(['x'] * 60)
+    assert hook._read_whole(['x' * 299]) and not hook._read_whole(['x' * 300])
+
+
+def test_a_cut_record_of_1_12_1_does_not_count(state):
+    state('SessionStart', start_payload(), workspace(package_state=states()))
+    cut = {'cwd': '/workspace', 'kind': 'colcon', 'args': ['--packages-skip'] + ['p%02d' % n for n in range(59)]}
+    hook._log_append(hook._session_log(stop_payload(), '.tests'), [json.dumps(cut)])
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=states('bbbb')))
+    assert 'demo: `cd src/demo' in output['reason']
+
+
+def test_a_cut_test_path_reaches_no_sibling_package(state):
+    # The path names src/demoX; its first 300 characters name src/demo, a package beside it.
+    word = './' * 146 + 'src/demoX/test'
+    assert word[:300].endswith('/src/demo')
+    assert demo_asked(state, 'pytest ' + word)
+
+
+@pytest.mark.no_cover
+def test_a_command_scan_stays_fast():
+    command = ('cd src/a && pytest x; ' * 900)[:20000]
+    used = cpu_clock()
+    hook.test_runs(command, '/ws')
+    assert used() < 0.5
+
+
+# --- hooks_disabled (I03h) ---------------------------------------------------------------------------------------
+
+def test_deeply_nested_manifest_does_not_disable_or_crash_hooks(tmp_path, monkeypatch):
+    monkeypatch.delenv(hook.DISABLE_ENV, raising=False)
+    (tmp_path / 'INSTALL_PROVENANCE.json').write_text('[' * 100000)
+    assert hook.hooks_disabled('PreToolUse', root=tmp_path) is False
+    skill = tmp_path / 'skill'
+    (skill / 'scripts').mkdir(parents=True)
+    for script in Path(hook.__file__).parent.glob('*.py'):
+        (skill / 'scripts' / script.name).write_bytes(script.read_bytes())
+    (skill / 'INSTALL_PROVENANCE.json').write_text('[' * 100000)
+    result = subprocess.run([sys.executable, '-B', str(skill / 'scripts' / 'claude_hook.py'), 'Stop'],
+                            input=json.dumps({'hook_event_name': 'Stop', 'cwd': str(tmp_path / 'empty'),
+                                              'session_id': 's1', 'stop_hook_active': True}),
+                            capture_output=True, text=True, timeout=60,
+                            env={**os.environ, 'XDG_CACHE_HOME': str(tmp_path / 'cache')})
+    assert result.returncode == 0 and 'Traceback' not in result.stderr
+    assert isinstance(json.loads(result.stdout), dict)
+
+
+# --- a start with no package is recorded (H01, S3) ---------------------------------------------------------------
+
+def test_empty_workspace_start_is_recorded_whole(state):
+    state('SessionStart', start_payload(), workspace(packages=0))
+    record = stored()
+    assert record['packages'] == {} and record['packages_complete'] is True and record['baseline_complete'] is True
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=states()))
+    assert 'demo: `cd src/demo && python3 -m pytest test -q`' in output['reason']
+
+
+def test_empty_start_then_empty_stop_keeps_the_start(state):
+    state('SessionStart', start_payload(), workspace(packages=0))
+    before = stored()
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(packages=0))
+    assert output == {} and stored() == before
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=states()))
+    assert 'demo: `cd src/demo' in output['reason']
+
+
+def test_partial_empty_start_claims_no_new_package(state):
+    state('SessionStart', start_payload(), workspace(packages=0, checks_skipped=['time limit reached: x']))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=states()))
+    assert 'demo:' not in output.get('reason', '')
+
+
+def test_a_start_record_from_another_root_claims_nothing(state, tmp_path):
+    first, second = tmp_path / 'x', tmp_path / 'y'
+    first.mkdir()
+    second.mkdir()
+    state('SessionStart', start_payload(cwd=str(first)), workspace(packages=0, root=str(first)))
+    (output, _error, _status), _calls = state('Stop', stop_payload(cwd=str(second)),
+                                              workspace(package_state=states(), root=str(second)))
+    assert 'demo:' not in output.get('reason', '')
+
+
+def test_a_refused_scan_is_not_recorded(state, monkeypatch, tmp_path):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    state('SessionStart', start_payload(cwd=str(tmp_path)), workspace(packages=0, root=str(tmp_path)))
+    assert not hook._workspace_state_path('session-1').exists()
+
+
+def test_a_start_cut_only_by_the_findings_limit_still_knows_every_package(state):
+    state('SessionStart', start_payload(), workspace([ISSUE], checks_skipped=['3 further findings are not listed']))
+    record = stored()
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([ISSUE], packages=2, package_state=[DEMO, OTHER]))
+    assert 'other: `cd src/other && python3 -m pytest test -q`' in output.get('reason', '')
+    assert record['baseline_complete'] is False and record['packages_complete'] is True
+
+
+# --- a package is followed whatever its path (H05) -------------------------------------------------------------
+
+def long_path(length, word='pkg'):
+    head = 'src/' + word + '/'
+    return head + 'd' * (length - len(head))
+
+
+@pytest.mark.parametrize('path', [long_path(199), long_path(200), long_path(201), long_path(225),
+                                  long_path(199, '로봇 ws'), long_path(225, '로봇 ws')],
+                         ids=['199', '200', '201', '225', 'ko 199', 'ko 225'])
+def test_a_changed_package_is_followed_and_its_tests_named_whatever_its_path_length(state, path):
+    package = dict(DEMO, path=path, tests=path + '/test')
+    state('SessionStart', start_payload(), workspace(package_state=[package]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(package_state=[dict(package, fingerprint='b')]))
+    line = 'demo: `cd {} && python3 -m pytest test -q` (in a built workspace: `colcon test --packages-select demo`)'
+    assert line.format(shlex.quote(path)) in output['reason'].split('\n')
+    assert stored()['tests_shown'] == [hook_contract.record_key(path)]
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(package_state=[dict(package, fingerprint='c')]))
+    assert output == {}
+
+
+def test_two_long_packages_with_a_long_common_prefix_stay_apart(state):
+    common = 'src/' + 'c' * 210
+    one, two = dict(DEMO, path=common + 'a' * 5, tests=common + 'a' * 5 + '/test'), dict(
+        DEMO, package='other', path=common + 'b' * 15, tests=common + 'b' * 15 + '/test')
+    state('SessionStart', start_payload(), workspace(packages=2, package_state=[one, two]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(packages=2, package_state=[dict(one, fingerprint='b'), two]))
+    assert 'demo: `cd ' + one['path'] in output['reason'] and 'other:' not in output['reason']
+
+
+def test_a_finding_made_in_a_long_path_package_is_handed_over(state):
+    package = dict(DEMO, path=long_path(225))
+    state('SessionStart', start_payload(), workspace(package_state=[package]))
+    found = dict(SECOND, file=package['path'] + '/setup.py')
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace([found], package_state=[dict(package, fingerprint='b')]))
+    assert output['decision'] == 'block' and package['path'] + '/setup.py:1' in output['reason']
+
+
+def test_a_package_made_beside_a_long_path_package_counts_as_changed(state):
+    package = dict(DEMO, path=long_path(225))
+    state('SessionStart', start_payload(), workspace(package_state=[package]))
+    record = stored()
+    made = dict(OTHER, path='src/made', tests='src/made/test')
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(packages=2, package_state=[package, made]))
+    assert 'other: `cd src/made && python3 -m pytest test -q`' in output.get('reason', '')
+    assert record['packages_complete'] is True
+
+
+def test_a_line_too_long_to_show_names_the_package_and_why(state):
+    path = long_path(1500)
+    package = dict(DEMO, path=path, tests=path + '/test')
+    state('SessionStart', start_payload(), workspace(package_state=[package]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(package_state=[dict(package, fingerprint='b')]))
+    assert ('demo: no test command is shown, because the package path is 1500 characters long, more than one line '
+            'here holds; run `python3 -m pytest -q` in the package directory') in output['reason'].split('\n')
+    assert path not in output['reason'] and stored()['tests_shown'] == [hook_contract.record_key(path)]
+
+
+@pytest.mark.parametrize('path', ['src/demo (copy)', "src/it's", 'src/a`b', 'src/$(x)', 'src/caf\udce9'])
+def test_a_path_a_command_is_not_built_from_is_followed_and_named_without_it(state, path):
+    package = dict(DEMO, path=path, tests=path + '/test')
+    state('SessionStart', start_payload(), workspace(package_state=[package]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(package_state=[dict(package, fingerprint='b')]))
+    assert ('demo: no test command is shown, because its path holds characters this message does not show; run '
+            '`python3 -m pytest -q` in the package directory') in output['reason'].split('\n')
+    assert path not in json.dumps(output, ensure_ascii=False) and '\\udc' not in json.dumps(output)
+
+
+def test_two_packages_of_one_name_say_so_when_no_command_is_shown(state):
+    one, two = dict(DEMO, path='src/a (1)', tests='src/a (1)/test'), dict(DEMO, path='src/b', tests='src/b/test')
+    state('SessionStart', start_payload(), workspace(packages=2, package_state=[one, two]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(packages=2, package_state=[dict(one, fingerprint='b'), two]))
+    assert '(one of 2 packages of that name)' in output['reason']
+
+
+@pytest.mark.parametrize('path', ['/abs', 'a/../b', '../x', 'C:/x', 'src\\demo', 'src/a\nb', '', '\ud800',
+                                  'src//a', 'src/./a'])
+def test_a_path_that_is_not_one_plain_relative_path_is_not_followed(path):
+    assert not hook_contract.package_path(path)
+    assert hook._package_states({'package_state': [dict(DEMO, path=path)]}) == {}
+
+
+def test_packages_not_followed_are_said_once_without_their_path(state):
+    refused = [dict(DEMO, path='../outside'), dict(DEMO, path='/abs/demo')]
+    state('SessionStart', start_payload(), workspace(package_state=states()))
+    for _ in range(2):
+        (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                                  workspace(packages=3, package_state=states() + refused))
+        if _ == 0:
+            message = output['systemMessage']
+            assert ('Note: 2 packages are not followed because their path is not a plain relative path' in message
+                    and 'outside' not in message and '/abs' not in message)
+        else:
+            assert output == {}
+
+
+def test_a_record_holds_long_paths_under_a_bounded_key(state):
+    paths = ['src/' + '\U0001F916' * 150 + '%03d' % n for n in range(200)]
+    many = [dict(DEMO, package='p%d' % n, path=path, tests=None) for n, path in enumerate(paths)]
+    state('SessionStart', start_payload(), workspace(packages=200, package_state=many))
+    record = stored()
+    assert len(record['packages']) == 200 and all(len(json.dumps(key)) <= 210 for key in record['packages'])
+    assert len(hook._workspace_state_path('session-1').read_bytes()) <= 200 * 120 + 4096
+
+
+def test_a_record_of_1_12_1_does_not_call_a_package_it_could_not_hold_new(state):
+    # 1.12.1 left out every package whose path its pattern refused, and still called the start whole.
+    long = dict(DEMO, package='far', path=long_path(225), tests=long_path(225) + '/test')
+    copy = dict(DEMO, package='copy', path='src/demo (copy)', tests='src/demo (copy)/test')
+    path = hook._workspace_state_path('session-1')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'key_version': 2, 'baseline': [], 'baseline_complete': True,
+                                'packages': {'src/demo': 'aaaa'}, 'root': '/workspace', 'shown': [], 'advised': []}))
+    (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                              workspace(packages=3, package_state=states() + [long, copy]))
+    assert output == {}
+
+
+# --- the Stop output is composed once, every field bounded (S6: H02, H06, N07) -----------------------------------
+
+REASON_MAX = len(hook.HANDOVER_PREFACE) + hook.HANDOVER_FEEDBACK
+MESSAGE_MAX = len('ROS 2 validation: ') + hook.MAX_FEEDBACK
+
+
+def bounded(output):
+    """The Stop output keeps every field within its bound, with one prefix and one heading in the message."""
+    assert len(output.get('reason', '')) <= REASON_MAX
+    message = output.get('systemMessage', '')
+    assert len(message) <= MESSAGE_MAX
+    assert message.count('ROS 2 validation: ') <= 1 and message.count(hook.NOTICE_HEAD) <= 1
+    return output.get('reason', '') + '\n' + message
+
+
+@pytest.mark.parametrize('mode', ['handover', 'advise'])
+def test_h02_a_finding_longer_than_the_room_is_shortened_and_the_next_is_given(state, monkeypatch, mode):
+    monkeypatch.setenv(hook.WORKSPACE_ENV, mode)
+    long = dict(ISSUE, message='first `quoted` ' + 'x' * 9000 + ' end of the first')
+    short = dict(SECOND, message='the second finding')
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([long, short], package_state=CHANGED))
+    text = bounded(output)
+    assert 'first `quoted` xxx' in text and 'characters omitted; scripts/workspace_checks.py gives the whole' in text
+    assert 'end of the first' in text and 'the second finding' in text
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([long, short], package_state=CHANGED))
+    assert output == {}
+
+
+@pytest.mark.parametrize('mode', ['handover', 'advise'])
+def test_h02_consecutive_stops_always_make_progress(state, monkeypatch, mode):
+    monkeypatch.setenv(hook.WORKSPACE_ENV, mode)
+    sizes = [9000, 50, 3000, 7000, 400, 1200, 6900, 20, 4000, 2500] * 4
+    issues = [dict(ISSUE, line=number + 1, message='finding %02d ' % number + 'x' * size)
+              for number, size in enumerate(sizes)]
+    state('SessionStart', start_payload(), workspace([]))
+    seen = set()
+    for _stop in range(40):
+        (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(issues, package_state=CHANGED))
+        if not output:
+            break
+        text = bounded(output)
+        given = {number for number in range(len(issues)) if 'finding %02d ' % number in text} - seen
+        assert given  # every Stop gives something new
+        seen |= given
+    assert output == {} and seen == set(range(len(issues)))
+
+
+def test_h02_a_finding_in_many_places_is_one_bounded_line(state):
+    issues = [dict(ISSUE, line=number) for number in range(1, 2001)]
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(issues))
+    line, = [line for line in bounded(output).split('\n') if "executable 'other'" in line]
+    assert line.endswith('(2000 places: lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 and 1988 more)')
+    assert len(line) <= hook.ITEM_ROOM
+
+
+@pytest.mark.parametrize('room', range(150, 1101, 50))
+def test_h02_a_shortened_line_keeps_its_quotes_paired(room):
+    message = ' '.join('`ros2 run demo node_%d`' % number for number in range(300))
+    line = hook._compact('[error] src/demo/x.py:1: ', message, '', 'launch', room)
+    assert len(line) <= max(room, len('[error] src/demo/x.py:1: (launch) ') + len(hook.COMPACT_MARK) + 4)
+    assert line.count('`') % 2 == 0
+
+
+def told_in(text, packages):
+    """The paths of *packages* whose tests *text* asks for: by command, or by name with why no command is shown."""
+    lines = text.split('\n')
+    return [package['path'] for package in packages
+            if any('`cd {} && python3 -m pytest test -q`'.format(package['path']) in line
+                   or line.startswith(package['package'] + ': no test command is shown') for line in lines)]
+
+
+@pytest.mark.parametrize('mode,size,count', [('handover', 150, 6), ('handover', 600, 24), ('advise', 150, 2),
+                                             ('advise', 250, 24)])
+def test_h06_tests_are_named_within_the_budget_and_only_those_named_are_recorded(
+        state, monkeypatch, mode, size, count):
+    monkeypatch.setenv(hook.WORKSPACE_ENV, mode)
+    before, after = packages_with_tests(4500)
+    issues = [dict(ISSUE, file=after[0]['path'] + '/launch/x.launch.py', message='finding %03d ' % number + 'x' * size)
+              for number in range(count)]
+    state('SessionStart', start_payload(), workspace([], packages=len(before), package_state=before))
+    told = []
+    for _stop in range(len(after) + 1):
+        (output, _error, _status), _calls = state('Stop', stop_payload(),
+                                                  workspace(issues, packages=len(after), package_state=after))
+        text = bounded(output)
+        assert ('decision' in output) == (mode == 'handover' and bool(output))
+        now = told_in(text, after)
+        assert not set(now) & set(told)  # a package is asked for once
+        told += now
+        assert stored()['tests_shown'] == [hook_contract.record_key(path) for path in told]
+        if size == 150 and _stop == 0:  # a few findings
+            # beside a few findings the tests are named by whole commands, as many as fit
+            assert 0 < len(now) < len(after)
+            assert all('`cd {} && python3 -m pytest test -q`'.format(path) in text for path in now)
+    assert sorted(told) == sorted(package['path'] for package in after)
+
+
+def test_n07_every_field_is_bounded_under_pressure(state):
+    before, after = packages_with_tests(4500)
+    issues = [dict(ISSUE, file=after[0]['path'] + '/launch/x.launch.py', message='finding %03d ' % number + 'x' * 600)
+              for number in range(40)]
+    old = [dict(SECOND, file='src/old/setup.py', message='old %03d ' % number + 'y' * 600) for number in range(40)]
+    notes = ['note %02d ' % number + 'z' * 290 for number in range(12)]
+    changed = [{'file': '/workspace/' + after[0]['path'] + '/f%02d.py' % number, 'line': 1, 'severity': 'error',
+                'message': 'changed %02d ' % number + 'w' * 1500} for number in range(20)]
+    state('SessionStart', start_payload(), workspace(old, packages=len(before), package_state=before))
+    for mode in ('handover', 'advise'):
+        os.environ[hook.WORKSPACE_ENV] = mode
+        try:
+            (output, _error, _status), _calls = state(
+                'Stop', stop_payload(session_id='session-1'),
+                workspace(issues + old, packages=len(after), package_state=after, checks_skipped=notes),
+                changed_files(*changed))
+        finally:
+            del os.environ[hook.WORKSPACE_ENV]
+        bounded(output)
+        assert ('decision' in output) == (mode == 'handover')
+
+
+def test_n07_the_safety_cut_of_a_message_is_never_needed(state, monkeypatch):
+    texts = []
+    real = hook.notice
+    monkeypatch.setattr(hook, 'notice', lambda message: texts.append(message) or real(message))
+    monkeypatch.setenv(hook.WORKSPACE_ENV, 'advise')
+    issues = [dict(ISSUE, message='finding %03d ' % number + 'x' * 900) for number in range(40)]
+    changed = [{'file': '/elsewhere/f%02d.py' % number, 'line': 1, 'severity': 'error',
+                'message': 'w' * 1500} for number in range(20)]
+    notes = ['note %02d ' % number + 'z' * 290 for number in range(12)]
+    state('Stop', stop_payload(), workspace(issues, checks_skipped=notes), changed_files(*changed))
+    assert texts and all(len(text) <= hook.MAX_FEEDBACK for text in texts)
+
+
+def test_n07_twenty_changed_file_findings_are_given_over_two_stops(state):
+    changed = [{'file': '/elsewhere/f%02d.py' % number, 'line': 1, 'severity': 'error',
+                'message': 'changed finding %02d' % number} for number in range(20)]
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([]), changed_files(*changed))
+    first = bounded(output)
+    assert [n for n in range(20) if 'finding %02d' % n in first] == list(range(hook.STOP_ITEMS))
+    assert hook.STOP_OMITTED in first
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([]), changed_files(*changed))
+    assert [n for n in range(20) if 'finding %02d' % n in bounded(output)] == list(range(hook.STOP_ITEMS, 20))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([]), changed_files(*changed))
+    assert output == {}
+
+
+def test_n07_the_same_launch_error_from_both_checks_is_given_once(state):
+    launch = {'file': 'src/demo/launch/demo.launch.py', 'line': 3, 'severity': 'error', 'check': 'launch',
+              'message': 'Python syntax error: invalid syntax'}
+    same = dict(launch, file='/workspace/src/demo/launch/demo.launch.py')
+    del same['check']
+    state('SessionStart', start_payload(), workspace([]))
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([launch], package_state=CHANGED),
+                                              changed_files(same))
+    assert bounded(output).count('Python syntax error: invalid syntax') == 1 and output['decision'] == 'block'
+
+
+def test_n07_a_partial_check_that_found_no_package_is_said_beside_a_long_advisory(state):
+    long = [{'file': '/elsewhere/f%02d.py' % number, 'line': 1, 'severity': 'warning', 'message': 'v' * 900}
+            for number in range(5)]
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([], packages=0, checks_skipped=['time limit reached: no package found']),
+        changed_files(*long))
+    message = bounded(output)
+    assert 'workspace check was partial and found no package. Skipped: time limit reached: no package found' in message
+    assert '/elsewhere/f00.py:1' in message
+
+
+# --- one definition of what a record holds, shared by the adapter and the workspace hook (S1) ----------------------
+
+def test_the_adapter_and_the_workspace_hook_share_one_record_form(tmp_path, monkeypatch):
+    from scripts import skill_workspace_hook as workspace_hook
+    long = 'src/' + 'd' * 230
+    scope = {'version': 1, 'root': str(tmp_path), 'packages': {
+        hook_contract.record_key('src/demo'): 'a', hook_contract.record_key(long): 'b'},
+        'packages_complete': True, 'baseline': None, 'shown': []}
+    assert hook_contract.record_key(long).startswith('/sha256/') and hook_contract.record_key('src/demo') == 'src/demo'
+    assert workspace_hook._session_scope({hook.SCOPE_KEY: scope}, str(tmp_path), workspace_hook._modules()[2]) == scope
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for path in (str(tmp_path), os.sep, str(tmp_path / 'ws')):
+        assert workspace_hook._too_broad(path) == hook_contract.too_broad(path)
+    assert hook.SCOPE_KEY == workspace_hook.SCOPE_KEY and hook.SCOPE_ENV == workspace_hook.SCOPE_ENV
+
+
+def test_a_repeated_stop_leaves_the_record_as_it_was(state):
+    state('SessionStart', start_payload(), workspace([ISSUE]))
+    state('Stop', stop_payload(), workspace([ISSUE, SECOND], package_state=CHANGED))
+    before = hook._workspace_state_path('session-1').read_bytes()
+    now = workspace([ISSUE, SECOND, dict(SECOND, line=9, message='new')], package_state=CHANGED)
+    (output, _error, _status), _calls = state('Stop', stop_payload(stop_hook_active=True), now)
+    assert 'decision' not in output and hook._workspace_state_path('session-1').read_bytes() == before

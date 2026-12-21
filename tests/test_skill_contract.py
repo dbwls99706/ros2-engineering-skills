@@ -457,7 +457,10 @@ def test_every_required_tool_reaches_a_check_through_the_adapter():
         else:
             assert result.returncode == 0, tool
             context = json.loads(result.stdout)['hookSpecificOutput']['additionalContext']
-            assert any(line.startswith('[') and ':2: ' in line for line in context.splitlines()), tool
+            # An Edit of a file that cannot be read has no file line to point at,
+            # so it is reported at line 0 (the file-level convention).
+            line = ':0: ' if tool == 'Edit' else ':2: '
+            assert any(row.startswith('[') and line in row for row in context.splitlines()), tool
 
 
 def _backticked(sentence):

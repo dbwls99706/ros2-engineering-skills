@@ -1547,6 +1547,11 @@ class _Analysis:
         # redirects its output to a file, the separator that ended it, and
         # `fed` and `last` as below.
         self.commands = []
+        # (number of commands before it, mark, depth): where a subshell opens
+        # `(` and closes `)`, where the commands of a substitution begin `$(`
+        # and end `$)`, and the separator (`&&`, `||`, `;`, ...) that follows
+        # a subshell or an empty command. Read by claude_hook.test_runs only.
+        self.marks = []
         self.executed = []  # (program, arguments) of every command that would run
         self.grouped = False  # a subshell or brace group appears at the top level
         self.issues = []
@@ -1670,6 +1675,8 @@ def _scan_commands(text, depth, out):
             if depth == 0 and any(text in ('{', '}') and not dynamic
                                   for text, dynamic in words):
                 out.grouped = True
+        elif separator not in ('end', '(', ')'):
+            out.marks.append((len(out.commands), separator, depth))
         words, heredocs, spans = [], [], []
         state.update(skip=False, delimiter=None, to_file=False)
         if separator == '|':
@@ -1680,7 +1687,9 @@ def _scan_commands(text, depth, out):
     def substitution(start, placeholder):
         """`$(`, `<(` or `>(` at *start*: its commands run; return the next index."""
         end = _balanced(text, start + 1)
+        out.marks.append((len(out.commands), '$(', depth + 1))
         _scan_commands(text[start + 2:end - 1], depth + 1, out)
+        out.marks.append((len(out.commands), '$)', depth + 1))
         literal(placeholder)
         state['dynamic'] = True
         return end
@@ -1731,7 +1740,9 @@ def _scan_commands(text, depth, out):
             j += 1
         if j >= n:
             raise _Unparsed('unbalanced backtick')
+        out.marks.append((len(out.commands), '$(', depth + 1))
         _scan_commands(''.join(inner), depth + 1, out)
+        out.marks.append((len(out.commands), '$)', depth + 1))
         literal('$()')
         state['dynamic'] = True
         return j + 1
@@ -1830,6 +1841,7 @@ def _scan_commands(text, depth, out):
             i += 2 if text[i + 1:i + 2] in ('|', '&') else 1
         elif char in '()':
             end_command(char)
+            out.marks.append((len(out.commands), char, depth))
             if depth == 0:
                 out.grouped = True
             i += 1
@@ -3479,6 +3491,108 @@ def _manual_check_files(paths):
     return issues, skipped
 
 
+# The file an Edit or MultiEdit changes is read up to this size to place the
+# findings of its fragments on the lines of the file.
+_EDIT_READ_MAX = 1024 * 1024
+
+
+def _reconstruct_edit(path, edits):
+    """(new text, spans) of the file at *path* after *edits*, applied in order as the Edit tool applies them.
+
+    Each edit is a dict with old_string, new_string and replace_all. As the
+    client does (code.claude.com/docs/en/tools-reference, Edit tool
+    behavior), old_string must occur exactly once in the text so far unless
+    replace_all replaces every occurrence. The client also takes an empty
+    old_string for a missing, empty or blank file: new_string is then its
+    whole text. The file is read as check_file reads it, up to _EDIT_READ_MAX
+    bytes. spans[k] is the (first, last) line, 1-based and inclusive, that
+    edit k's new text takes in the new text, or None when it has no one
+    place: replace_all, or a later edit changed text within or across it.
+    None for the whole when the file cannot be read or decoded, is larger
+    than the limit, or an edit would not apply.
+    """
+    try:
+        if not isinstance(path, str) or not path or os.path.getsize(path) > _EDIT_READ_MAX:
+            return None
+        with open(path, 'rb') as fh:
+            text = source_encoding.decode_path(path, fh.read(_EDIT_READ_MAX + 1))
+    except FileNotFoundError:
+        if not edits:
+            return None
+        text = ''  # an edit may create the file
+    except (OSError, ValueError) + source_encoding.DECODE_ERRORS:
+        return None
+    places = []  # [start, end) of each edit's new text in the current text, or None
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return None
+        old, new = edit.get('old_string'), edit.get('new_string', '')
+        if not isinstance(old, str) or not isinstance(new, str) or (not old and text.strip()):
+            return None
+        if not old:
+            text = ''  # white space is replaced as a whole
+        everywhere = bool(old) and edit.get('replace_all') is True
+        count = text.count(old)
+        if count == 0 or (count > 1 and not everywhere):
+            return None
+        if everywhere:
+            starts, index = [], text.find(old)
+            while index >= 0:
+                starts.append(index)
+                index = text.find(old, index + len(old))
+        else:
+            starts = [text.find(old)]
+        delta = len(new) - len(old)
+        for number, place in enumerate(places):
+            if place is None:
+                continue
+            start, end = place
+            moved = 0
+            for at in starts:
+                if at + len(old) <= start:
+                    moved += delta
+                elif at < end or (at == start == end):
+                    places[number] = None  # an edit changed text inside it
+                    break
+            else:
+                places[number] = (start + moved, end + moved)
+        first = starts[0]
+        text = text[:first] + new + text[first + len(old):] if len(starts) == 1 else text.replace(old, new)
+        places.append((first, first + len(new)) if len(starts) == 1 and not everywhere else None)
+    spans = []
+    for place in places:
+        if place is None:
+            spans.append(None)
+            continue
+        start, end = place
+        first_line = text.count('\n', 0, start) + 1
+        spans.append((first_line, first_line + text.count('\n', start, max(start, end - 1))))
+    return text, spans
+
+
+def _fragment_offsets(path, edits):
+    """[offset or None] per edit: what to add to a line of edit k's new_string to give its line in the file.
+
+    None where the place cannot be told (_reconstruct_edit); then a finding
+    in that fragment names line 0, the line of a finding about the file.
+    """
+    reconstructed = _reconstruct_edit(path, edits)
+    if reconstructed is None:
+        return [None] * len(edits)
+    return [span[0] - 1 if span is not None else None for span in reconstructed[1]]
+
+
+def _edit_issues(path, edits, filename):
+    """check_content for each fragment of an Edit or MultiEdit, with the lines of the file it changes."""
+    issues = []
+    for edit, offset in zip(edits, _fragment_offsets(path, edits)):
+        if not isinstance(edit, dict) or not isinstance(edit.get('new_string'), str) or not edit['new_string']:
+            continue
+        for issue in check_content(edit['new_string'], filename):
+            issues.append(dict(issue, line=issue['line'] + offset if offset is not None else 0))
+    return issues
+
+
 def _event_mode_issues():
     """Event-mode checks; returns (issues, tool_name, tool_input, debug,
     actuation analysis)."""
@@ -3524,10 +3638,16 @@ def _event_mode_issues():
         ext = os.path.splitext(filepath)[1]
         if (content and (not filepath or ext in CHECKABLE_EXTENSIONS)
                 and _has_ros_context(filepath, content, cwd)):
-            issues = check_content(content, filepath)
             # An Edit fragment rarely repeats the imports: the head of the
             # file on disk says which message types the code is about.
             path = filepath if os.path.isabs(filepath) or not cwd else os.path.join(cwd, filepath)
+            if tool_name_lower in ('edit', 'multiedit') and filepath:
+                # Each fragment is checked by itself and its findings named by
+                # the lines they take in the file once edited.
+                edits = (tool_input.get('edits') or []) if tool_name_lower == 'multiedit' else [tool_input]
+                issues = _edit_issues(path, edits if isinstance(edits, list) else [], filepath)
+            else:
+                issues = check_content(content, filepath)
             issues.extend(message_conventions(content + '\n' + _read_head(path), filepath))
 
     # For shell-style tools, check for dangerous patterns. Includes PowerShell

@@ -768,6 +768,13 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
     except ElementTree.ParseError:
         _unread(root / "package.xml", "XML that does not parse")
         return None
+    if tree.tag.rsplit("}", 1)[-1] != "package" or any(
+            not key.startswith("{") and key != "format" for key in tree.attrib):
+        # Another kind of package.xml (PEAR and PECL write version= and
+        # packagerversion= on <package>; catkin_pkg 1.1.1 package.py L587-594,
+        # L730 refuses any root attribute but format): not a ROS package, and
+        # nothing was left unread.
+        return None
     name = (tree.findtext("name") or "").strip()
     if not name:
         _unread(root / "package.xml", "package.xml without a name")

@@ -47,8 +47,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 import ast
 import importlib.util
+from itertools import chain
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -430,11 +432,14 @@ def validate_launch_file_syntax(filepath):
     except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
         # ValueError: a NUL byte, on Python before 3.12; the other two: too deeply nested
         if strict or _looks_like_launch_source(raw):
-            issues.append({
+            issue = {
                 'file': filepath,
                 'severity': 'error',
                 'message': f'Syntax error: {e}',
-            })
+            }
+            if isinstance(getattr(e, 'lineno', None), int):
+                issue['line'] = e.lineno
+            issues.append(issue)
         return issues
     symbols = _module_symbols(tree.body)
     state = symbols.get(entry, _MISSING)
@@ -483,20 +488,28 @@ def validate_package_xml(filepath):
         import xml.etree.ElementTree as ET
         tree = ET.parse(filepath)
         root = tree.getroot()
-        fmt = root.attrib.get('format', '')
-        if fmt != '3':
+        # Elements by their local name: a manifest may declare a default namespace.
+        tags = {child.tag.rsplit('}', 1)[-1] for child in root if isinstance(child.tag, str)}
+        fmt = root.attrib.get('format')
+        if fmt is None:
+            issues.append({
+                'file': filepath,
+                'severity': 'warning',
+                'message': 'package.xml uses format 1 (no format attribute), recommend format 3',
+            })
+        elif fmt.strip() != '3':
             issues.append({
                 'file': filepath,
                 'severity': 'warning',
                 'message': f'package.xml uses format {fmt}, recommend format 3',
             })
-        if root.find('name') is None:
+        if 'name' not in tags:
             issues.append({
                 'file': filepath,
                 'severity': 'error',
                 'message': 'package.xml missing <name> element',
             })
-        if root.find('license') is None:
+        if 'license' not in tags:
             issues.append({
                 'file': filepath,
                 'severity': 'warning',
@@ -733,81 +746,412 @@ def _resolve_workspace():
     return os.getcwd()
 
 
-def _git_touched_paths(workspace):
-    """Return absolute paths of git-modified/untracked files, or None.
+# The changed-file set comes from Git (S5). Git output is read as bytes and
+# decoded as the file system names files (os.fsdecode, PEP 383), so a name
+# that is not UTF-8 is still found. A submodule or a repository inside the
+# workspace (vcs import, a clone under src/) is listed by its own status,
+# down to _REPO_DEPTH levels; outside every repository the files are walked.
+# So are the files of a repository whose changes Git cannot list, or not in
+# time. All of it ends at a deadline; what was not listed is said in a note.
+_GIT_SECONDS = 6.0
+_STOP_SECONDS = 9.0
+# What a walk leaves of the Stop time, so that the files it found are checked.
+_CHECK_SECONDS = 1.0
+_MAX_REPOS = 256
+_REPO_DEPTH = 4
+# What a note about Git adds when every file the scan lists is checked instead.
+_UNCHANGED_TOO = '; files were checked whether changed or not'
+_ITS_FILES = '; its files were checked whether changed or not'
+# Why the changes in a repository are not known: no answer in time, or no answer Git could give.
+_LATE = 'time limit reached: the changes in %s were not listed'
+_UNREAD = 'changed files: git could not list the changes in %s'
+# Repositories one note names, and the characters it gives them (a Stop shows whole notes, claude_hook.NOTES_ROOM);
+# it counts the others.
+_NAMED = 40
+_NAMES_ROOM = 1000
 
-    None means the modification set is unknown (not a git repository, git
-    missing, or git failed) — the caller then validates everything found,
-    preserving the pre-git behaviour.
+
+class _Listing:
+    """What one enumeration below *root* shares: its deadlines, the repositories met and the notes it leaves."""
+
+    def __init__(self, root, deadline, notes, walk_deadline=None):
+        self.root = root
+        self.deadline = deadline
+        self.walk_deadline = deadline if walk_deadline is None else walk_deadline  # once Git is done
+        self.notes = notes
+        self.repos = 0
+        # Left for when Git is done: (repository, _LATE or _UNREAD), whose files are then walked, and the
+        # ignored directories no time was left to look for repositories in.
+        self.unlisted, self.unsearched = [], []
+        self.tracked = set()  # the tracked files Git listed: they are checked before the new ones
+
+    def note(self, text):
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def expired(self):
+        return time.monotonic() >= self.deadline
+
+
+def _shown(path):
+    """*path* as a report shows it (hook_contract.display_path)."""
+    contract = _contract()
+    return contract.display_path(path) if contract is not None else path
+
+
+def _names(paths, root):
+    """The repositories *paths*, relative to *root*, as one note names them."""
+    names = [_shown(os.path.relpath(path, root)) for path in paths[:_NAMED]]
+    while len(', '.join(names)) > _NAMES_ROOM:
+        names.pop()
+    return ', '.join(names + ['%d more' % (len(paths) - len(names))] * (len(paths) > len(names)))
+
+
+def _git(args, cwd, listing):
+    """git in *cwd*, its output as bytes, within what is left of the deadline (at most 10 s a call)."""
+    left = listing.deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(['git'] + args, 0)
+    return subprocess.run(['git', '--no-optional-locks', '-C', cwd] + args, capture_output=True,
+                          timeout=min(10.0, left))
+
+
+def _git_above(path):
+    """True when *path* or a directory above it holds .git, or GIT_DIR or GIT_WORK_TREE is set."""
+    if os.environ.get('GIT_DIR') or os.environ.get('GIT_WORK_TREE'):
+        return True
+    current = os.path.abspath(path)
+    while True:
+        if os.path.lexists(os.path.join(current, '.git')):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
+def _repo_changes(cwd, paths, listing, depth):
+    """Add to *paths* the files Git lists as changed or new under *cwd*; None, or why it did not (_LATE, _UNREAD).
+
+    --no-optional-locks: a plain `git status` refreshes and rewrites
+    .git/index under index.lock. Run at every Stop, that made a concurrent
+    `git add`/`git commit` in the same repository fail with "index.lock:
+    File exists" (16 of 890 adds in one measurement), and it writes into a
+    workspace the hook must otherwise leave alone. `-z` leaves every path
+    verbatim and `--no-renames` keeps each record to one path field.
+    `--ignored=matching` names the ignored directories, in which a
+    repository of its own (a clone under an ignored src/) is looked for.
+    `--ignore-submodules=none`: the settings that keep a changed submodule
+    out of the list (submodule.<name>.ignore, diff.ignoreSubmodules) do not
+    apply here.
     """
+    listing.repos += 1
+    if listing.repos > _MAX_REPOS:
+        listing.note('changed files: more than %d repositories, the changes in %s were not listed'
+                     % (_MAX_REPOS, _shown(cwd)))
+        return None
     try:
-        root = subprocess.run(
-            ['git', '-C', workspace, 'rev-parse', '--show-toplevel'],
-            capture_output=True, text=True, timeout=10)
-        if root.returncode != 0:
-            return None
-        # --no-optional-locks: a plain `git status` refreshes and rewrites
-        # .git/index under index.lock. Run at every Stop, that made a
-        # concurrent `git add`/`git commit` in the same repository fail with
-        # "index.lock: File exists" (16 of 890 adds in one measurement), and
-        # it writes into a workspace the hook must otherwise leave alone.
-        proc = subprocess.run(
-            ['git', '--no-optional-locks', '-C', workspace, 'status',
-             '--porcelain', '-z', '--untracked-files=all', '--no-renames',
-             '--', '.'],
-            capture_output=True, text=True, timeout=10)
+        top = _git(['rev-parse', '--show-toplevel'], cwd, listing)
+        status = _git(['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames',
+                       '--ignored=matching', '--ignore-submodules=none', '--', '.'], cwd,
+                      listing) if top.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        return _LATE
+    except (OSError, subprocess.SubprocessError):
+        return _UNREAD
+    if status is None or status.returncode != 0:
+        return _UNREAD
+    root = os.fsdecode(top.stdout.rstrip(b'\n'))
+    deeper = cut = False
+    for record in status.stdout.split(b'\0'):
+        if len(record) < 4:
+            continue
+        path = os.path.abspath(os.path.join(root, os.fsdecode(record[3:])))
+        if record[:2] == b'!!':
+            inner = []
+            if record.endswith(b'/'):
+                # *cwd* may itself be inside the ignored directory: then only *cwd* is looked through
+                folder = cwd if (cwd + os.sep).startswith(path + os.sep) else path
+                if listing.expired():
+                    listing.unsearched.append(folder)
+                else:
+                    inner = _repositories_in(folder, listing)
+        else:
+            # Only a name that can be a directory is looked up on disk: Git ends an untracked one with a slash, and
+            # a tracked one may be a submodule. Past the deadline a tracked name is taken for a file.
+            untracked = record[:2] == b'??'
+            cut = cut or not untracked and listing.expired()
+            if (record.endswith(b'/') if untracked else not cut) and (
+                    os.path.isdir(path) and os.path.lexists(os.path.join(path, '.git'))):
+                # a submodule or a repository of its own, unless no file is checked there
+                inner = [] if _should_skip(path, listing.root) else [path]
+            else:
+                paths.add(path)
+                if not untracked:
+                    listing.tracked.add(path)
+                continue
+        if depth >= _REPO_DEPTH:
+            deeper = deeper or bool(inner)
+            continue
+        for repository in inner:
+            _nested(repository, paths, listing, depth + 1)
+    if cut:
+        listing.note('time limit reached: repositories in %s were not all looked for' % _shown(cwd))
+    if deeper:
+        listing.note('changed files: the repositories in %s were not listed: they are nested more than %d levels '
+                     'deep' % (_shown(cwd), _REPO_DEPTH))
+    return None
+
+
+def _nested(path, paths, listing, depth):
+    """The changes of the repository at *path*; when Git does not tell them, its files are walked later."""
+    why = _repo_changes(path, paths, listing, depth)
+    if why is not None:
+        listing.unlisted.append((path, why))
+
+
+def _walk_unlisted(paths, listing, take):
+    """Add to *paths* every file of the repositories whose changes Git did not list, until the walk deadline.
+
+    This comes after every repository was asked, so that no walk takes time
+    from Git, and after *take* had the files Git did list, so that no file
+    that need not have changed takes the time of one that did; of those, the
+    changed ones come before the new ones. Of the files walked, those of the
+    smallest repository are taken first. Several repositories that did not
+    answer in time share one note (a slow disk makes all of them late), which
+    names those not walked or not taken whole, and several that Git cannot
+    read (a workspace another user owns) share one that names them.
+    """
+    take(sorted(listing.tracked))
+    take(sorted(paths - listing.tracked))
+    listing.deadline = listing.walk_deadline
+    several = [why for _path, why in listing.unlisted].count(_UNREAD) > 1
+    walked = []
+    for path, why in chain(listing.unlisted, ((path, _LATE) for folder in listing.unsearched
+                                              for path in _repositories_in(folder, listing))):
+        files = set()
+        if why == _UNREAD and not several or not walked or not listing.expired():
+            files = set(_walk_files(path, listing)) - paths
+        paths |= files
+        # A walk the deadline ended says so itself: then not all of its files were checked.
+        walked.append((path, why, sorted(files), listing.expired()))
+    left = set(take([file for item in sorted(walked, key=lambda item: len(item[2])) for file in item[2]]))
+    late, cut, unread, whole = [], [], [], True
+    for path, why, files, ended in walked:
+        ended = ended or not left.isdisjoint(files)
+        if why == _UNREAD:
+            unread.append(path)
+            whole = whole and not ended
+        else:
+            late.append(path)
+            cut += [path] if ended else []
+    if several:
+        listing.note(_UNREAD % ('repositories below %s (%s)' % (_shown(listing.root), _names(unread, listing.root)))
+                     + (_ITS_FILES.replace('its', 'their') if whole else '; not all of their files were checked'))
+    elif unread:
+        listing.note(_UNREAD % _shown(unread[0]) + (_ITS_FILES if whole else ''))
+    if len(late) == 1:
+        listing.note(_LATE % _shown(late[0]) + ('' if cut else _ITS_FILES))
+    elif late:
+        checked = _ITS_FILES.replace('its', 'their') + (', but not all of those in ' if cut else '')
+        listing.note(_LATE % ('repositories below ' + _shown(listing.root))
+                     + (checked if len(cut) < len(late) else '; not all files were checked in ')
+                     + _names(cut, listing.root))
+
+
+def _repositories_in(folder, listing):
+    """The repositories below *folder* (an ignored directory), outside the directories no file is checked in."""
+    found = []
+    for root, dirs, files in os.walk(folder):
+        if listing.expired():
+            listing.note('time limit reached: repositories in %s were not all looked for' % _shown(folder))
+            break
+        if 'COLCON_IGNORE' in files or _should_skip(root, listing.root):
+            dirs.clear()
+            continue
+        if '.git' in dirs or '.git' in files:
+            found.append(root)
+            dirs.clear()
+            continue
+        dirs[:] = [d for d in dirs if not d.startswith('.') and d not in _SKIP_DIRS]
+    return found
+
+
+def _walk_files(folder, listing, repositories=None):
+    """The files under *folder* the scan reaches; a repository met on the way is added to *repositories*."""
+    found = []
+    for root, dirs, files in os.walk(folder):
+        if listing.expired():
+            listing.note('time limit reached: files below %s were not all listed' % _shown(root))
+            break
+        if repositories is not None and root != folder and ('.git' in dirs or '.git' in files):
+            repositories.append(root)
+            dirs.clear()
+            continue
+        dirs[:] = [d for d in dirs if not _should_skip(os.path.join(root, d), listing.root)]
+        found.extend(os.path.join(root, name) for name in files)
+    return found
+
+
+def _git_touched_paths(workspace, notes=None, deadline=None, walk_deadline=None, take=lambda files: ()):
+    """Return absolute paths of the files changed or new in the workspace, or None when that is unknown.
+
+    In a Git work tree, what `git status` lists, in every submodule and
+    repository inside it too. Outside any work tree (a colcon workspace whose
+    packages are separate clones), the changes of each repository found, and
+    every file outside them. None means the set is unknown (Git missing, no
+    repository at all, or one whose status Git cannot read, or not in time):
+    the caller then checks every file it finds. The files of a repository
+    further in that Git cannot list are all returned, changed or not:
+    *walk_deadline* (by default *deadline*) ends that walk. What the deadlines
+    leave unlisted is said in *notes*. *take* is called with the files as they
+    become known, first with all that Git listed, and returns those it did not get to.
+    """
+    listing = _Listing(workspace, deadline if deadline is not None else time.monotonic() + _GIT_SECONDS,
+                       notes if notes is not None else [], walk_deadline)
+    paths = set()
+    try:
+        inside = _git(['rev-parse', '--is-inside-work-tree'], workspace, listing)
+    except subprocess.TimeoutExpired:
+        listing.note('time limit reached: the changed files were not listed' + _UNCHANGED_TOO)
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0:
+    if inside.returncode == 0 and inside.stdout.strip() == b'true':
+        why = _repo_changes(workspace, paths, listing, 0)
+        if why is None:
+            _walk_unlisted(paths, listing, take)
+            return paths
+        listing.note(why % _shown(workspace) + _UNCHANGED_TOO)
         return None
-    paths = set()
-    # `-z` gives NUL-terminated records and, crucially, leaves paths
-    # verbatim: the default output quotes and C-escapes any path with a
-    # space, a newline, or a non-ASCII byte. Unquoting that by stripping
-    # the surrounding quotes leaves `\n` and `\303\251` escapes intact, so
-    # the reconstructed path matches nothing on disk and the file silently
-    # drops out of validation. `--no-renames` keeps every record to a
-    # single path field.
-    for record in proc.stdout.split('\0'):
-        # Porcelain v1: two status chars, a space, then the path.
-        p = record[3:]
-        if p:
-            # Porcelain paths are relative to the Git root, even when cwd is
-            # a package subdirectory. Keep the lexical filename for filtering;
-            # resolving a symlink here would lose its extension and location.
-            paths.add(os.path.abspath(os.path.join(root.stdout.rstrip('\n'), p)))
+    if _git_above(workspace):
+        listing.note('changed files: git could not read the repository of %s' % _shown(workspace) + _UNCHANGED_TOO)
+        return None
+    repositories = []
+    paths.update(_walk_files(workspace, listing, repositories))
+    if not repositories:
+        return None  # no repository at all: nothing tells what changed
+    for repository in repositories:
+        _nested(repository, paths, listing, 1)
+    _walk_unlisted(paths, listing, take)
     return paths
 
 
-def _validation_files(workspace):
-    """Select changed candidates without a walk; scan once when Git is unknown."""
+def _validation_files(workspace, notes=None, deadline=None, walk_deadline=None, check=None):
+    """Select changed candidates without a walk; scan once when Git is unknown.
+
+    *deadline* ends the Git listing; *walk_deadline* (by default *deadline*)
+    ends that scan, and the walk of the repositories Git could not list, so a
+    Git that used up its time still leaves them time of their own. *notes*
+    collects what either deadline left unlisted.
+    *check* gets each file as soon as it is selected, with the place of its
+    list in the result, so a slow disk leaves some files checked and not all
+    of them only looked up. It answers False when the time is over: from then
+    on a file is selected by its name alone.
+    When the scan too runs out of time, or its files are not all checked, the
+    note about Git no longer says that files were checked.
+    """
     workspace = os.path.realpath(workspace)
-    touched = _git_touched_paths(workspace)
+    marked = len(notes) if notes is not None else 0
+    selected = ([], [], [])
+
+    def take(paths):
+        """Select from *paths* and check what is selected; return the files the time was over for."""
+        named, left = ([], [], []), []
+        for path in paths:
+            name = os.path.basename(path)
+            kind = (0 if name.endswith(('.launch.py', '_launch.py')) else 1 if name == 'package.xml'
+                    else 2 if name.endswith(('.yaml', '.yml')) else None)
+            # Preserve the scan's directory/depth exclusions for direct Git paths.
+            if kind is not None and not _should_skip(os.path.dirname(path), workspace):
+                named[kind].append(path)  # the file system is not asked yet: a scan may list every file
+        for kind, files in enumerate(named):
+            for path in files:
+                # A deleted file, directory, FIFO, or escaping link is not a candidate.
+                if not left and not (os.path.isfile(path) and Path(os.path.realpath(path)).is_relative_to(workspace)):
+                    continue
+                selected[kind].append(path)
+                if check is not None and not check(kind, path):
+                    left.append(path)
+        return left
+
+    if notes is None and deadline is None:
+        touched = _git_touched_paths(workspace)
+        take(sorted(touched or ()))
+    else:
+        touched = _git_touched_paths(workspace, notes, deadline, walk_deadline, take)
     if touched is None:
-        candidates = []
+        candidates, ended = [], False
+        walk_deadline = deadline if walk_deadline is None else walk_deadline
         for root, dirs, files in os.walk(workspace):
+            ended = walk_deadline is not None and time.monotonic() >= walk_deadline
+            if ended:
+                _Listing(workspace, walk_deadline, notes if notes is not None else []).note(
+                    'time limit reached: files below %s were not all listed' % _shown(root))
+                break
             dirs[:] = [d for d in dirs
                        if not _should_skip(os.path.join(root, d), workspace)]
             candidates.extend(os.path.join(root, name) for name in files)
-    else:
-        candidates = sorted(touched)
+        if (take(candidates) or ended) and notes is not None:
+            notes[marked:] = [note[:-len(_UNCHANGED_TOO)] if note.endswith(_UNCHANGED_TOO) else note
+                              for note in notes[marked:]]
+    return selected
 
-    launch_files, package_xmls, yaml_files = [], [], []
-    for path in candidates:
-        # Preserve the scan's directory/depth exclusions for direct Git paths.
-        # A deleted file, directory, FIFO, or escaping link is not a candidate.
-        if (_should_skip(os.path.dirname(path), workspace)
-                or not os.path.isfile(path)
-                or not Path(os.path.realpath(path)).is_relative_to(workspace)):
+
+def _contract():
+    """hook_contract from this directory, or None when it cannot be loaded."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import hook_contract
+    except ImportError:  # pragma: no cover - ships next to this file
+        return None
+    finally:
+        sys.path.pop(0)
+    return hook_contract
+
+
+def _text(value):
+    """A text a JSON report can carry: a character that stands for a byte that is not UTF-8 is shown escaped."""
+    if not isinstance(value, str) or not any('\ud800' <= char <= '\udfff' for char in value):
+        return value
+    return ''.join('\\x%02x' % (ord(char) - 0xdc00) if '\udc80' <= char <= '\udcff'
+                   else '\\u%04x' % ord(char) if '\ud800' <= char <= '\udfff' else char for char in value)
+
+
+def _ros_evidence(path):
+    """Signs besides the manifest itself that the directory of *path* is a ROS package.
+
+    A ROS package above it, a CMakeLists.txt that calls ament_package() or
+    catkin_package(), or a setup.py that installs the ament index marker.
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    if _ros_package_above(folder):
+        return True
+    for name, marks in (('CMakeLists.txt', ('ament_package(', 'catkin_package(')), ('setup.py', ('ament_index',))):
+        try:
+            with open(os.path.join(folder, name), 'rb') as handle:
+                text = handle.read(_MANIFEST_MAX_BYTES).decode('utf-8', 'replace')
+        except OSError:
             continue
-        name = os.path.basename(path)
-        if name.endswith(('.launch.py', '_launch.py')):
-            launch_files.append(path)
-        elif name == 'package.xml':
-            package_xmls.append(path)
-        elif name.endswith(('.yaml', '.yml')):
-            yaml_files.append(path)
-    return launch_files, package_xmls, yaml_files
+        if any(mark in text for mark in marks):
+            return True
+    return False
+
+
+def _manifest_in_scope(path, notes):
+    """Whether an automatic run checks this package.xml (hook_contract.ros_manifest_shape).
+
+    A package.xml of another kind (PEAR, PECL) is left alone. One whose kind
+    the file does not tell is checked when something else marks a ROS
+    package there, and otherwise named in *notes* as not checked.
+    """
+    contract = _contract()
+    shape = contract.ros_manifest_shape(path) if contract is not None else True
+    if shape is True or (shape is None and _ros_evidence(path)):
+        return True
+    if shape is None:
+        notes.append('package_xml: %s: not checked: nothing marks it as a ROS package manifest' % _shown(path))
+    return False
 
 
 def _report_versions():
@@ -823,34 +1167,48 @@ def _report_versions():
 
 
 def main():
+    start = time.monotonic()
+    deadline = start + _STOP_SECONDS
     workspace = _resolve_workspace()
     all_issues = []
-
-    launch_files, package_xmls, yaml_files = _validation_files(workspace)
-    if not _workspace_is_explicit():
-        scope_root = os.path.realpath(workspace)
-        launch_files = [lf for lf in launch_files
-                        if _launch_file_in_scope(lf, scope_root)]
-
-    for lf in launch_files:
-        all_issues.extend(validate_launch_file_syntax(lf))
-
-    for px in package_xmls:
-        all_issues.extend(validate_package_xml(px))
-
     # Distinguish "no findings" from "check never ran": the key is always
     # present so consumers get a stable schema, and the PyYAML entry is
     # only added when there was actually YAML in scope to check.
     checks_skipped = []
-    for yf in yaml_files:
-        for issue in validate_nav2_yaml(yf):
+    scope_root = None if _workspace_is_explicit() else os.path.realpath(workspace)
+    checked, unchecked = [0, 0, 0], 0
+
+    def check(kind, path):
+        """Check one launch file (0), package.xml (1) or YAML file (2); False when the time is over."""
+        nonlocal unchecked
+        if time.monotonic() >= deadline:
+            unchecked += 1
+            return False
+        if scope_root is not None and (kind == 0 and not _launch_file_in_scope(path, scope_root)
+                                       or kind == 1 and not _manifest_in_scope(path, checks_skipped)):
+            return True
+        checked[kind] += 1
+        for issue in (validate_launch_file_syntax, validate_package_xml, validate_nav2_yaml)[kind](path):
             if issue['severity'] == 'skipped':
-                checks_skipped.append(f"nav2_yaml: {issue['file']}: {issue['message']}")
+                checks_skipped.append(f"nav2_yaml: {_shown(issue['file'])}: {_text(issue['message'])}")
             else:
                 all_issues.append(issue)
+        return True
 
+    notes = []
+    yaml_files = _validation_files(
+        workspace, notes, min(start + _GIT_SECONDS, deadline), deadline - _CHECK_SECONDS, check)[2]
+    checks_skipped = notes + checks_skipped
     if yaml_files and not _HAVE_YAML:
         checks_skipped.append('nav2_yaml: PyYAML is not installed')
+    if unchecked:
+        # Not all of them need have changed when a note says that Git did not tell every change.
+        files = 'files' if notes else 'changed files'
+        checks_skipped.append(f'time limit reached: {unchecked} {files} were not checked')
+    # A name that is not UTF-8, or that holds a backslash, is shown as
+    # hook_contract.display_path shows it; from_display gives the file back.
+    all_issues = [dict(issue, file=_shown(issue['file']), message=_text(issue['message']))
+                  for issue in all_issues]
 
     contract, bundle = _report_versions()
     result = {
@@ -884,9 +1242,9 @@ def main():
                 'timestamp': datetime.now(timezone.utc).isoformat(),
                 'status': result['status'],
                 'issues_count': result['issues_count'],
-                'launch_files_checked': len(launch_files),
-                'package_xmls_checked': len(package_xmls),
-                'yaml_files_checked': len(yaml_files),
+                'launch_files_checked': checked[0],
+                'package_xmls_checked': checked[1],
+                'yaml_files_checked': checked[2],
                 'checks_skipped': checks_skipped,
                 'issue_summaries': [
                     f"[{i['severity']}] {i['file']}: {i['message']}"

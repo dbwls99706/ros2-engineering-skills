@@ -23,6 +23,7 @@ directory and the filesystem root produce an empty report.
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -53,21 +54,41 @@ MAX_PACKAGE_STATES = 200
 SAME_NAME_LIMIT = 20
 
 
-def _resolve_workspace():
-    """SKILL_WORKSPACE, then the payload's cwd, then CLAUDE_PROJECT_DIR, then cwd."""
+# The adapter sends the session's scope in the hook input, and says so with
+# this variable; only then is the input read when SKILL_WORKSPACE is set, so
+# that a manual run with an open terminal or pipe never waits for it.
+SCOPE_ENV = 'ROS2_SKILL_SCOPE'
+SCOPE_KEY = 'ros2_skill_scope'
+MAX_INPUT = 4 * 1024 * 1024
+
+
+def _read_input():
+    """The hook input as an object, read once and bounded in bytes; None when there is none."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return None
+    try:
+        stream = getattr(sys.stdin, 'buffer', None)
+        raw = stream.read(MAX_INPUT + 1) if stream is not None else sys.stdin.read(MAX_INPUT + 1).encode('utf-8')
+        payload = json.loads(raw.decode('utf-8')) if raw.strip() and len(raw) <= MAX_INPUT else None
+    except (OSError, ValueError, RecursionError):
+        payload = None
+    return payload if isinstance(payload, dict) else None
+
+
+def _resolve_workspace(payload=False):
+    """SKILL_WORKSPACE, then the payload's cwd, then CLAUDE_PROJECT_DIR, then cwd.
+
+    *payload* is the hook input when it was read already; by default it is read here.
+    """
     explicit = os.environ.get('SKILL_WORKSPACE')
     if explicit:
         return explicit
-    if not sys.stdin.isatty():
-        try:
-            raw = sys.stdin.read()
-            payload = json.loads(raw) if raw.strip() else None
-        except (OSError, ValueError, RecursionError):
-            payload = None
-        if isinstance(payload, dict):
-            cwd = payload.get('cwd')
-            if isinstance(cwd, str) and os.path.isdir(cwd):
-                return cwd
+    if payload is False:
+        payload = _read_input()
+    if isinstance(payload, dict):
+        cwd = payload.get('cwd')
+        if isinstance(cwd, str) and os.path.isdir(cwd):
+            return cwd
     project_dir = os.environ.get('CLAUDE_PROJECT_DIR')
     if project_dir and os.path.isdir(project_dir):
         return project_dir
@@ -75,8 +96,11 @@ def _resolve_workspace():
 
 
 def _too_broad(workspace):
-    """A home directory or the filesystem root is not a workspace to walk."""
-    real = os.path.realpath(workspace)
+    """A home directory or the filesystem root is not a workspace to walk (hook_contract.too_broad)."""
+    contract = _modules()[2]
+    if contract is not None:
+        return contract.too_broad(workspace)
+    real = os.path.realpath(workspace)  # pragma: no cover - hook_contract ships next to this file
     return real in (os.path.realpath(os.path.expanduser('~')), os.path.abspath(os.sep))
 
 
@@ -372,9 +396,75 @@ def _collect(workspace, deadline, record):
     record.publish(skipped=skipped, stage=None)
 
 
+_HEX_KEY = re.compile(r'[0-9a-f]{24}')
+_DIGEST_KEY = re.compile(r'/sha256/[0-9a-f]{64}')
+
+
+def _session_scope(payload, root, contract):
+    """The session's scope from the adapter (SCOPE_KEY), or None when it is absent, malformed or of another root.
+
+    {version: 1, root, packages: {record key: fingerprint}, packages_complete,
+    baseline: [key] or None, shown: [key]}. The form and the root are
+    checked; who sent it is not: it only changes which findings the limit
+    on listed findings keeps first (_kept).
+    """
+    scope = payload.get(SCOPE_KEY) if isinstance(payload, dict) else None
+    if not isinstance(scope, dict) or contract is None or scope.get('version') != 1:
+        return None
+    packages, baseline, shown = scope.get('packages'), scope.get('baseline'), scope.get('shown')
+    if not (isinstance(scope.get('root'), str) and os.path.realpath(scope['root']) == os.path.realpath(root)
+            and isinstance(packages, dict) and len(packages) <= contract.MAX_RECORDED_PACKAGES
+            and all((contract.package_path(key) or _DIGEST_KEY.fullmatch(key)) and isinstance(value, str)
+                    and len(value) <= 128 for key, value in packages.items())
+            and isinstance(scope.get('packages_complete'), bool)
+            and (baseline is None or (isinstance(baseline, list) and len(baseline) <= 4000
+                                      and all(isinstance(key, str) and _HEX_KEY.fullmatch(key) for key in baseline)))
+            and isinstance(shown, list) and len(shown) <= 4000
+            and all(isinstance(key, str) and _HEX_KEY.fullmatch(key) for key in shown)):
+        return None
+    return scope
+
+
+def _kept(issues, ranked, scope, states, contract):
+    """The numbers of the findings the limit keeps, MAX_ISSUES of them.
+
+    Without a scope, the first of *ranked* (errors first, of one severity the
+    workspace's own first). With one, first the findings the session can be
+    held to and has not been given: in a package it changed since the start
+    (its fingerprint differs, or it is new when the start recorded every
+    package) or not reported at the start. All places of one finding are
+    kept or left together, but the first such finding is kept in part rather
+    than not at all. The rest are filled in the order of *ranked*.
+    """
+    if scope is None:
+        return ranked[:MAX_ISSUES]
+    now = contract.package_states({'package_state': states})
+    changed = contract.changed_packages(scope['packages'], now, scope['packages_complete'])
+    baseline = set(scope['baseline']) if scope['baseline'] is not None else None
+    shown = set(scope['shown'])
+    groups = {}
+    for number in ranked:
+        groups.setdefault(contract.finding_key(issues[number]), []).append(number)
+    kept = []
+    for key, numbers in groups.items():
+        held = contract.package_of(issues[numbers[0]].get('file'), now) in changed or (
+            baseline is not None and key not in baseline)
+        room = MAX_ISSUES - len(kept)
+        if key in shown or not held or room <= 0:
+            continue
+        if len(numbers) <= room:
+            kept.extend(numbers)
+        elif not kept:
+            kept.extend(numbers[:room])
+    taken = set(kept)
+    return kept + [number for number in ranked if number not in taken][:MAX_ISSUES - len(kept)]
+
+
 def main():
     """Print the report. True when a step had stalled and was left running (see run)."""
-    workspace = _resolve_workspace()
+    scoped = os.environ.get(SCOPE_ENV) == 'stdin'
+    payload = _read_input() if scoped or not os.environ.get('SKILL_WORKSPACE') else None
+    workspace = _resolve_workspace(payload)
     deadline = time.monotonic() + TIME_LIMIT
     workspace_checks = _modules()[0]
     record = _Record()
@@ -403,12 +493,20 @@ def main():
     if len(issues) > MAX_ISSUES:
         # What is kept: errors before warnings, wherever their code comes from;
         # of one severity, the workspace's own before code taken from elsewhere
-        # (third_party, vendor, ...). What is kept stays in the order above.
+        # (third_party, vendor, ...). With the session's scope, what it can be
+        # held to and was not given yet goes first (_kept). What is kept stays
+        # in the order above, and an error is always among it when there is one.
         order = workspace_checks.SEVERITY_ORDER
         ranked = sorted(range(len(issues)), key=lambda number: (
             order.get(issues[number]['severity'], 3), bool(external(issues[number].get('file'))), number))
-        kept = set(ranked[:MAX_ISSUES])
-        outside = sum(1 for number in ranked[MAX_ISSUES:] if external(issues[number].get('file')))
+        root = report['root'] or os.path.abspath(workspace)
+        kept = _kept(issues, ranked, _session_scope(payload, root, contract) if scoped else None,
+                     report['states'], contract)
+        if status == 'fail' and not any(issues[number]['severity'] == 'error' for number in kept):
+            kept = sorted(kept, key=ranked.index)[:-1] + [ranked[0]]
+        kept = set(kept)
+        outside = sum(1 for number in range(len(issues)) if number not in kept
+                      and external(issues[number].get('file')))
         skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed'
                              + (f' ({outside} of them in external code)' if outside else '')]
         issues = [issue for number, issue in enumerate(issues) if number in kept]

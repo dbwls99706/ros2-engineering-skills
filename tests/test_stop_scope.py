@@ -3,8 +3,10 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -190,3 +192,701 @@ def test_non_utf8_files_do_not_abort_the_hook(tmp_path, monkeypatch, capsys):
     files = sorted(i['file'] for i in report['issues'])
     assert files == sorted([str(tmp_path / 'robot.launch.py'), str(tmp_path / 'nav2_params.yaml')])
     assert any('encoding' in i['message'] for i in report['issues'])
+
+
+# --- which files changed: every repository, every name (S5: A2-2, A2-4, A2-5) -------------------------------------
+
+MANIFEST = '<?xml version="1.0"?>\n<package format="3">\n  <name>{name}</name>\n</package>\n'
+BROKEN = 'from launch import LaunchDescription\ndef generate_launch_description(:\n'
+GOOD = 'from launch import LaunchDescription\ndef generate_launch_description():\n    return LaunchDescription([])\n'
+
+
+def package(root, name, launch=GOOD):
+    """A package with one launch file; returns that file."""
+    (root / 'launch').mkdir(parents=True)
+    (root / 'package.xml').write_text(MANIFEST.format(name=name))
+    (root / 'launch' / (name + '.launch.py')).write_text(launch)
+    return root / 'launch' / (name + '.launch.py')
+
+
+def committed(root):
+    git(root, 'init', '-q')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'baseline')
+
+
+def test_a_clean_clone_beside_the_edited_one_is_not_checked(tmp_path, monkeypatch, capsys):
+    # A colcon workspace that is no repository, its packages separate clones (vcs import).
+    edited = package(tmp_path / 'src' / 'demo', 'demo')
+    package(tmp_path / 'src' / 'clean', 'clean', launch=BROKEN)
+    committed(tmp_path / 'src' / 'demo')
+    committed(tmp_path / 'src' / 'clean')
+    edited.write_text(BROKEN)
+    assert hook._validation_files(str(tmp_path))[0] == [str(edited)]
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(edited)]
+    assert 'src/clean' not in json.dumps(report)
+
+
+def test_a_workspace_with_no_repository_is_checked_whole(tmp_path):
+    first = package(tmp_path / 'src' / 'demo', 'demo')
+    assert hook._git_touched_paths(str(tmp_path)) is None
+    assert hook._validation_files(str(tmp_path))[0] == [str(first)]
+
+
+def test_a_change_in_a_submodule_is_checked(tmp_path):
+    upstream = tmp_path / 'upstream'
+    package(upstream, 'sub')
+    committed(upstream)
+    root = tmp_path / 'ws'
+    root.mkdir()
+    git(root, 'init', '-q')
+    git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(upstream), 'src/sub')
+    git(root, 'commit', '-qm', 'with a submodule')
+    assert hook._git_touched_paths(str(root)) == set()  # a clean submodule adds nothing
+    launch = root / 'src' / 'sub' / 'launch' / 'sub.launch.py'
+    launch.write_text(BROKEN)
+    assert hook._validation_files(str(root))[0] == [str(launch)]
+
+
+@pytest.mark.parametrize('config,key', [
+    ('.gitmodules', 'submodule.src/sub.ignore'), ('.git/config', 'diff.ignoreSubmodules')])
+@pytest.mark.parametrize('ignored', ['untracked', 'dirty', 'all'])
+def test_a_submodule_whose_changes_the_settings_hide_is_checked(tmp_path, config, key, ignored):
+    # gitmodules(5) submodule.<name>.ignore and git-config(1) diff.ignoreSubmodules: `git status` leaves them out
+    upstream = tmp_path / 'upstream'
+    package(upstream, 'sub')
+    committed(upstream)
+    root = tmp_path / 'ws'
+    root.mkdir()
+    git(root, 'init', '-q')
+    git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(upstream), 'src/sub')
+    git(root, 'config', '-f', config, key, ignored)
+    git(root, 'commit', '-qam', 'with a submodule')
+    assert hook._git_touched_paths(str(root)) == set()
+    new = root / 'src' / 'sub' / 'launch' / 'new.launch.py'
+    new.write_text(BROKEN)
+    assert hook._validation_files(str(root))[0] == [str(new)]
+
+
+def test_a_repository_of_its_own_inside_the_work_tree_is_followed(tmp_path):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'README').write_text('top\n')
+    git(tmp_path, 'add', '-A')
+    git(tmp_path, 'commit', '-qm', 'top')
+    clone = tmp_path / 'src' / 'driver'
+    edited = package(clone, 'driver')
+    (clone / 'launch' / 'other.launch.py').write_text(GOOD)
+    committed(clone)
+    edited.write_text(BROKEN)
+    assert hook._validation_files(str(tmp_path))[0] == [str(edited)]
+
+
+def test_a_clone_under_an_ignored_directory_is_followed(tmp_path):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / '.gitignore').write_text('src/\nbuild/\n')
+    git(tmp_path, 'add', '-A')
+    git(tmp_path, 'commit', '-qm', 'top')
+    clone = tmp_path / 'src' / 'driver'
+    launch = package(clone, 'driver')
+    committed(clone)
+    built = tmp_path / 'build' / 'copy'
+    package(built, 'copy', launch=BROKEN)
+    (tmp_path / 'build' / 'COLCON_IGNORE').write_text('')
+    committed(built)
+    (built / 'launch' / 'copy.launch.py').write_text(BROKEN + '# changed\n')
+    launch.write_text(BROKEN)
+    assert hook._validation_files(str(tmp_path))[0] == [str(launch)]
+
+
+def _record(monkeypatch, root):
+    """(directories below *root* walked, directories git was asked in) by the calls that follow."""
+    walked, asked, walk, ask = [], [], os.walk, hook._git
+
+    def recorded(top):
+        for item in walk(top):
+            walked.append(os.path.relpath(item[0], root))
+            yield item
+    monkeypatch.setattr(hook.os, 'walk', recorded)
+    monkeypatch.setattr(hook, '_git', lambda args, cwd, listing: (asked.append(cwd), ask(args, cwd, listing))[1])
+    return walked, asked
+
+
+def test_no_repository_is_looked_for_where_no_file_is_checked(tmp_path, monkeypatch):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / '.gitignore').write_text('build/\nnode_modules/\nsrc/\n')
+    launch = package(tmp_path / 'src' / 'driver', 'driver', launch=BROKEN)  # a vcs import, ignored too
+    git(tmp_path / 'src' / 'driver', 'init', '-q')
+    for folder in ('build/_deps/lib-src', 'web/node_modules/lib', 'third_party/lib'):
+        package(tmp_path / folder, 'lib', launch=BROKEN)
+        git(tmp_path / folder, 'init', '-q')
+    walked, asked = _record(monkeypatch, tmp_path)
+    assert hook._validation_files(str(tmp_path))[0] == [str(launch)]
+    # an ignored directory itself is opened, and nothing below one that no file is checked in
+    assert sorted(walked) == ['build', 'src', os.path.join('src', 'driver'), os.path.join('web', 'node_modules')]
+    assert set(asked) == {str(tmp_path), str(tmp_path / 'src' / 'driver')}
+
+
+def test_a_workspace_inside_an_ignored_directory_is_looked_through_alone(tmp_path, monkeypatch):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / '.gitignore').write_text('build/\n')
+    for name in ('ws', 'other'):
+        package(tmp_path / 'build' / name / 'src' / 'driver', 'driver', launch=BROKEN)
+        git(tmp_path / 'build' / name / 'src' / 'driver', 'init', '-q')
+    ws = tmp_path / 'build' / 'ws'
+    walked, _asked = _record(monkeypatch, ws)
+    assert hook._validation_files(str(ws))[0] == [str(ws / 'src' / 'driver' / 'launch' / 'driver.launch.py')]
+    assert walked == ['.', 'src', os.path.join('src', 'driver')]
+
+
+def test_git_that_cannot_answer_in_time_leaves_a_note(tmp_path, monkeypatch):
+    package(tmp_path / 'src' / 'demo', 'demo')
+    committed(tmp_path)
+
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs.get('timeout', 0))
+    monkeypatch.setattr(hook.subprocess, 'run', slow)
+    notes = []
+    launches = hook._validation_files(str(tmp_path), notes, hook.time.monotonic() + 1)[0]
+    assert notes == ['time limit reached: the changed files were not listed; files were checked whether changed or not']
+    assert launches == [str(tmp_path / 'src' / 'demo' / 'launch' / 'demo.launch.py')]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a POSIX shell script stands in for git')
+def test_git_that_uses_up_its_time_still_leaves_the_files_checked(tmp_path, monkeypatch, capsys):
+    # subprocess.run raises TimeoutExpired only once the timeout has passed, so the Git listing's time is then over
+    launch = package(tmp_path / 'ws' / 'src' / 'demo', 'demo', launch=BROKEN)
+    (tmp_path / 'bin').mkdir()
+    (tmp_path / 'bin' / 'git').write_text('#!/bin/sh\nexec sleep 30\n')
+    (tmp_path / 'bin' / 'git').chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path / 'bin') + os.pathsep + os.environ.get('PATH', ''))
+    monkeypatch.setattr(hook, '_GIT_SECONDS', 0.5)
+    started = hook.time.monotonic()
+    code, report = _run_main(tmp_path / 'ws', monkeypatch, capsys)
+    assert hook.time.monotonic() - started < hook._STOP_SECONDS
+    assert code == 1 and [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [str(launch)]
+    assert report['checks_skipped'] == [
+        'time limit reached: the changed files were not listed; files were checked whether changed or not']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a POSIX shell script stands in for git')
+@pytest.mark.parametrize('ignore,clones,late', [
+    (None, 1, '{ws}/src/demo0 were not listed; its files were checked whether changed or not'),
+    (None, 40, 'repositories below {ws} were not listed; their files were checked whether changed or not'),
+    ('', 0, '{ws} were not listed; files were checked whether changed or not'),
+    ('*.log\n', 3, 'repositories below {ws} were not listed; their files were checked whether changed or not'),
+    ('src/\n', 3, 'repositories below {ws} were not listed; their files were checked whether changed or not'),
+    ('src/*/\n', 3, 'repositories below {ws} were not listed; their files were checked whether changed or not'),
+], ids=['a clone', 'forty clones', 'the root', 'clones in a repository', 'clones in an ignored src', 'ignored clones'])
+def test_a_git_status_that_does_not_end_in_time_leaves_the_files_checked(
+        tmp_path, monkeypatch, capsys, ignore, clones, late):
+    # A large work tree on a slow disk: `git rev-parse` answers at once, `git status` does not.
+    # *ignore* None: the workspace is no repository. The root answers when there are clones in it.
+    ws = tmp_path / 'ws'
+    broken = [package(ws / 'src' / ('demo%d' % n), 'demo%d' % n, launch=BROKEN) for n in range(clones or 1)]
+    for launch in broken if clones else ():
+        git(launch.parents[1], 'init', '-q')
+    if ignore is not None:
+        (ws / '.gitignore').write_text(ignore)
+        git(ws, 'init', '-q')
+    (tmp_path / 'bin').mkdir()
+    (tmp_path / 'bin' / 'git').write_text(  # called as: git --no-optional-locks -C DIRECTORY COMMAND ...
+        '#!/bin/sh\ncase "$4 $3" in "status %s") ;; "status "*) exec sleep 30;; esac\nexec "%s" "$@"\n'
+        % (ws if clones else '-', shutil.which('git')))
+    (tmp_path / 'bin' / 'git').chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path / 'bin') + os.pathsep + os.environ.get('PATH', ''))
+    monkeypatch.setattr(hook, '_GIT_SECONDS', 1.0)
+    started = hook.time.monotonic()
+    code, report = _run_main(ws, monkeypatch, capsys)
+    assert hook.time.monotonic() - started < hook._STOP_SECONDS
+    errors = [issue['file'] for issue in report['issues'] if issue['severity'] == 'error']
+    assert code == 1 and sorted(errors) == sorted(str(launch) for launch in broken)
+    assert report['checks_skipped'] == ['time limit reached: the changes in ' + late.format(ws=ws)]
+
+
+def test_the_repositories_no_time_was_left_for_are_named(tmp_path, monkeypatch):
+    for name in ('one', 'two', 'three'):
+        package(tmp_path / 'src' / name, name)
+        committed(tmp_path / 'src' / name)
+    run, walk, walked = subprocess.run, hook._walk_files, []
+
+    def no_status(args, **kwargs):
+        if 'status' in args:
+            raise subprocess.TimeoutExpired(args, kwargs.get('timeout', 0))
+        return run(args, **kwargs)
+
+    def walk_two(folder, listing, repositories=None):
+        if repositories is None:
+            walked.append(folder)
+            if len(walked) == 2:
+                listing.deadline = hook.time.monotonic()  # the time runs out as this walk starts
+        return walk(folder, listing, repositories)
+    monkeypatch.setattr(hook.subprocess, 'run', no_status)
+    monkeypatch.setattr(hook, '_walk_files', walk_two)
+    notes = []
+    touched = hook._git_touched_paths(str(tmp_path), notes)
+    first, second = [os.path.relpath(folder, tmp_path) for folder in walked]
+    third, = {os.path.join('src', name) for name in ('one', 'two', 'three')} - {first, second}
+    assert sorted(touched) == sorted(str(path) for path in (tmp_path / first).rglob('*')
+                                     if path.is_file() and '.git' not in path.parts)
+    assert notes == ['time limit reached: files below %s were not all listed' % (tmp_path / second),
+                     'time limit reached: the changes in repositories below %s were not listed; their files were '
+                     'checked whether changed or not, but not all of those in %s, %s' % (tmp_path, second, third)]
+
+
+def _clock(monkeypatch):
+    """The hook's clock, which only the test moves: clock[0]."""
+    clock = [0.0]
+    monkeypatch.setattr(hook, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    return clock
+
+
+def test_a_scan_that_takes_all_its_time_leaves_some_to_check_what_it_found(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'demo.launch.py').write_text(BROKEN)
+    for n in range(12):
+        (tmp_path / ('d%d' % n)).mkdir()
+    clock, walk = _clock(monkeypatch), os.walk
+
+    def slow_walk(top):
+        for item in walk(top):
+            clock[0] += 1.0
+            yield item
+    monkeypatch.setattr(hook, '_git_touched_paths', lambda *args: None)
+    monkeypatch.setattr(hook.os, 'walk', slow_walk)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(tmp_path / 'demo.launch.py')]
+    assert len(report['checks_skipped']) == 1 and 'were not all listed' in report['checks_skipped'][0]
+
+
+def test_only_files_a_check_reads_are_looked_up(tmp_path, monkeypatch):
+    package(tmp_path / 'src' / 'demo', 'demo')
+    for name in ('nav.yaml', 'node.cpp', 'README', 'my_package.xml'):
+        (tmp_path / 'src' / 'demo' / name).write_text('x: 1\n')
+    looked_up, isfile = [], os.path.isfile
+    monkeypatch.setattr(hook.os.path, 'isfile',
+                        lambda path: (looked_up.append(os.path.basename(path)), isfile(path))[1])
+    selected = hook._validation_files(str(tmp_path))
+    monkeypatch.undo()
+    assert [len(files) for files in selected] == [1, 1, 1]
+    assert 'node.cpp' not in looked_up and 'README' not in looked_up  # a scan may list every file of a workspace
+
+
+def _directory_lookups(monkeypatch, clock=None):
+    """The paths asked whether they are a directory; with *clock* each answer takes a second, as on a slow disk."""
+    isdir, asked = os.path.isdir, []
+
+    def ask(path):
+        asked.append(str(path))
+        if clock is not None:
+            clock[0] += 1.0
+        return isdir(path)
+    monkeypatch.setattr(hook.os.path, 'isdir', ask)
+    return asked
+
+
+def test_an_untracked_file_is_not_asked_whether_it_is_a_directory(tmp_path, monkeypatch, capsys):
+    # A build tree nobody ignores is thousands of untracked files. Git ends the name of an untracked directory with
+    # a slash (git-status(1), --untracked-files=all: only a repository of its own is one).
+    launch = package(tmp_path / 'src' / 'demo', 'demo')
+    committed(tmp_path)
+    launch.write_text(BROKEN)
+    clone = package(tmp_path / 'src' / 'driver', 'driver', launch=BROKEN)
+    git(tmp_path / 'src' / 'driver', 'init', '-q')
+    (tmp_path / 'build').mkdir()
+    for n in range(20):
+        (tmp_path / 'build' / ('f%d.o' % n)).write_text('')
+    asked = _directory_lookups(monkeypatch)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    monkeypatch.undo()
+    assert [path for path in asked if os.path.join('build', 'f') in path] == []
+    assert code == 1 and [issue['file'] for issue in report['issues'] if issue['file'].endswith('.py')] == [
+        str(launch), str(clone)]
+
+
+def test_a_record_loop_that_takes_all_its_time_keeps_the_records_it_read(tmp_path, monkeypatch, capsys):
+    # Every tracked file changed (a mode or line-ending change): each may be a submodule, so each is looked up.
+    for n in range(12):
+        (tmp_path / ('data%02d.txt' % n)).write_text('')
+    launch = package(tmp_path / 'src' / 'demo', 'demo')
+    committed(tmp_path)
+    for n in range(12):
+        (tmp_path / ('data%02d.txt' % n)).write_text('changed')
+    launch.write_text(BROKEN)
+    asked = _directory_lookups(monkeypatch, _clock(monkeypatch))
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    monkeypatch.undo()
+    assert len([path for path in asked if 'data' in os.path.basename(path)]) == 6  # the seconds Git has
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(launch)]
+    assert report['checks_skipped'] == ['time limit reached: repositories in %s were not all looked for' % tmp_path]
+
+
+def test_the_tracked_files_are_checked_before_the_untracked_ones(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    params = tmp_path / 'src' / 'nav2_params.yaml'
+    params.parent.mkdir()
+    params.write_text('amcl: {}\n')
+    committed(tmp_path)
+    params.write_text('amcl: [\n')
+    for n in range(12):  # sorted first, and launch files are the first kind to be checked
+        (tmp_path / ('demo%02d.launch.py' % n)).write_text(BROKEN)
+    _slow_lookup(monkeypatch, _clock(monkeypatch), 1.0)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 1 and report['issues'][0]['file'] == str(params) and len(report['issues']) == 8
+    assert report['checks_skipped'] == ['time limit reached: 5 changed files were not checked']
+
+
+def _slow_lookup(monkeypatch, clock, seconds):
+    """The first look at each file takes *seconds*, as on a network file system; the files looked at so far."""
+    isfile, seen = os.path.isfile, []
+
+    def slow(path):
+        if isfile(path) and path not in seen:
+            clock[0] += seconds
+            seen.append(path)
+        return isfile(path)
+    monkeypatch.setattr(hook.os.path, 'isfile', slow)
+    return seen
+
+
+@pytest.mark.parametrize('step,checked', [('lookup', 2), ('scope', 3)])
+def test_no_file_is_read_once_the_time_is_over(tmp_path, monkeypatch, capsys, step, checked):
+    git(tmp_path, 'init', '-q')
+    for n in range(5):
+        (tmp_path / ('demo%d.launch.py' % n)).write_text(BROKEN)
+    clock, read, in_scope = _clock(monkeypatch), [], hook._launch_file_in_scope
+
+    def slow(path, root):
+        clock[0] += 4.0
+        read.append(path)
+        return in_scope(path, root)
+    if step == 'lookup':
+        read = _slow_lookup(monkeypatch, clock, 4.0)
+    else:
+        monkeypatch.setattr(hook, '_launch_file_in_scope', slow)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    read_then = len(read)
+    monkeypatch.undo()
+    assert read_then == 3  # at 0, 4 and 8 seconds of 9
+    assert code == 1 and len(report['issues']) == checked  # each file is checked before the next is read
+    assert report['checks_skipped'] == ['time limit reached: %d changed files were not checked' % (5 - checked)]
+
+
+def _late_git(monkeypatch, clock, *names):
+    """`git status` takes nearly all of the Git time (6 of the 9 seconds) in vain in the repositories called *names*."""
+    run = subprocess.run
+
+    def ask(args, **kwargs):
+        if 'status' in args and os.path.basename(args[args.index('-C') + 1]) in names:
+            clock[0] = 5.9
+            raise subprocess.TimeoutExpired(args, kwargs.get('timeout', 0))
+        return run(args, **dict(kwargs, timeout=None))  # the others answer, also when asked later
+    monkeypatch.setattr(hook.subprocess, 'run', ask)
+
+
+@pytest.mark.parametrize('nested', [False, True], ids=['clones', 'a clone in the repository'])
+@pytest.mark.parametrize('step', ['lookup', 'check'])
+def test_the_files_git_listed_are_checked_before_a_late_repository_is_walked(
+        tmp_path, monkeypatch, capsys, step, nested):
+    # deps has not changed, sorts first and holds more files than the time left is enough for.
+    pytest.importorskip('yaml')
+    ws = tmp_path / 'ws'
+    mine, deps = ws / 'robot', ws / 'deps'
+    launch = package(mine, 'robot')
+    committed(ws if nested else mine)
+    for n in range(30):
+        package(deps / ('lib%d' % n), 'lib%d' % n)
+        (deps / ('lib%d' % n) / 'nav2_params.yaml').write_text('amcl: {}\n')
+    committed(deps)
+    broken = [launch, mine / 'package.xml', mine / 'nav2_params.yaml']
+    launch.write_text(BROKEN)
+    (mine / 'package.xml').write_text('<package format="3">\n  <depend>rclpy</depend>\n</package>\n')  # no name
+    (mine / 'nav2_params.yaml').write_text('amcl: [\n')
+    clock = _clock(monkeypatch)
+    _late_git(monkeypatch, clock, 'deps')
+    if step == 'lookup':
+        _slow_lookup(monkeypatch, clock, 0.6)
+    else:
+        for name in ('validate_launch_file_syntax', 'validate_package_xml', 'validate_nav2_yaml'):
+            monkeypatch.setattr(hook, name, lambda path, real=getattr(hook, name): (
+                clock.__setitem__(0, clock[0] + 0.6), real(path))[1])
+    code, report = _run_main(ws, monkeypatch, capsys)
+    errors = [issue['file'] for issue in report['issues'] if issue['severity'] == 'error']
+    assert code == 1 and errors == [str(path) for path in broken]
+    assert report['checks_skipped'][0] == 'time limit reached: the changes in %s were not listed' % deps  # and no more
+    assert len(report['checks_skipped']) == 2 and report['checks_skipped'][1].endswith(' files were not checked')
+    assert 'changed' not in report['checks_skipped'][1]
+
+
+@pytest.mark.parametrize('seconds,note,unchecked', [
+    (0.1, '; their files were checked whether changed or not', 0),
+    (0.4, '; their files were checked whether changed or not, but not all of those in {0}, {2}', 2),
+    (2.0, '; not all files were checked in {0}, {1}, {2}', 8),
+])
+def test_the_late_repositories_whose_files_were_not_all_checked_are_named(
+        tmp_path, monkeypatch, capsys, seconds, note, unchecked):
+    pytest.importorskip('yaml')
+    for name in ('one', 'two', 'three'):
+        package(tmp_path / 'src' / name, name)
+        (tmp_path / 'src' / name / 'params.yaml').write_text('node: {}\n')
+    order = next(os.walk(tmp_path / 'src'))[1]
+    for n in range(5):  # the files of the largest repository come last
+        (tmp_path / 'src' / order[0] / ('node%d.cpp' % n)).write_text('')
+    for name in order:
+        committed(tmp_path / 'src' / name)
+    clock = _clock(monkeypatch)
+    _late_git(monkeypatch, clock, *order)
+    _slow_lookup(monkeypatch, clock, seconds)
+    skipped = _run_main(tmp_path, monkeypatch, capsys)[1]['checks_skipped']
+    assert skipped[0] == 'time limit reached: the changes in repositories below %s were not listed' % tmp_path + (
+        note.format(*[os.path.join('src', name) for name in order]))
+    assert skipped[1:] == ['time limit reached: %d files were not checked' % unchecked] * bool(unchecked)
+
+
+def test_a_scan_whose_files_were_not_all_checked_does_not_say_that_they_were(tmp_path, monkeypatch, capsys):
+    ws = tmp_path / 'ws'
+    for n in range(5):
+        package(ws / ('demo%d' % n), 'demo%d' % n, launch=BROKEN)
+    git(ws, 'init', '-q')
+    clock = _clock(monkeypatch)
+    _late_git(monkeypatch, clock, 'ws')
+    _slow_lookup(monkeypatch, clock, 0.7)
+    code, report = _run_main(ws, monkeypatch, capsys)
+    assert code == 1 and len([issue for issue in report['issues'] if issue['severity'] == 'error']) == 2
+    assert report['checks_skipped'] == ['time limit reached: the changes in %s were not listed' % ws,
+                                        'time limit reached: 8 files were not checked']
+
+
+def test_a_scan_that_also_runs_out_of_time_does_not_say_that_files_were_checked(tmp_path, monkeypatch):
+    package(tmp_path / 'src' / 'demo', 'demo', launch=BROKEN)
+    committed(tmp_path)
+
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs.get('timeout', 0))
+    monkeypatch.setattr(hook.subprocess, 'run', slow)
+    notes, now = [], hook.time.monotonic()
+    assert hook._validation_files(str(tmp_path), notes, now + 1, now) == ([], [], [])  # no file was listed
+    assert notes == ['time limit reached: the changed files were not listed',
+                     'time limit reached: files below %s were not all listed' % os.path.realpath(tmp_path)]
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_a_nested_repository_whose_files_were_walked_says_whether_they_all_were(tmp_path, monkeypatch, late):
+    clone = tmp_path / 'src' / 'driver'
+    package(clone, 'driver')
+    committed(clone)
+    (clone / '.git' / 'index').write_bytes(b'garbage')  # git cannot list its changes: its files are walked
+    walk = hook._walk_files
+
+    def walked(folder, listing, repositories=None):
+        if late and folder == str(clone):
+            listing.deadline = hook.time.monotonic()  # the time runs out as this walk starts
+        return walk(folder, listing, repositories)
+    monkeypatch.setattr(hook, '_walk_files', walked)
+    notes = []
+    touched = hook._git_touched_paths(str(tmp_path), notes)
+    if late:
+        assert notes == ['time limit reached: files below %s were not all listed' % clone,
+                         'changed files: git could not list the changes in %s' % clone]
+    else:
+        assert str(clone / 'launch' / 'driver.launch.py') in touched
+        assert notes == ['changed files: git could not list the changes in %s; its files were checked whether '
+                         'changed or not' % clone]
+
+
+def _unreadable(root, count):
+    """*count* clones below *root* whose changes Git cannot list, in the order a walk meets them."""
+    for n in range(count):
+        package(root / 'src' / ('demo%02d' % n), 'demo%02d' % n)
+        committed(root / 'src' / ('demo%02d' % n))
+        (root / 'src' / ('demo%02d' % n) / '.git' / 'index').write_bytes(b'garbage')
+    return [os.path.join('src', name) for name in next(os.walk(root / 'src'))[1]]
+
+
+def test_the_names_of_the_repositories_git_cannot_read_leave_room_in_a_note(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'src').mkdir()
+    for n in range(20):
+        name = 'a_vendor_driver_package_with_a_long_name_that_takes_room_%02d' % n
+        package(tmp_path / 'src' / name, name)
+        committed(tmp_path / 'src' / name)
+        (tmp_path / 'src' / name / '.git' / 'index').write_bytes(b'garbage')
+    skipped = _run_main(tmp_path, monkeypatch, capsys)[1]['checks_skipped']
+    assert len(skipped) == 1 and '(' in skipped[0]
+    listed = skipped[0][skipped[0].index('(') + 1:-len('); their files were checked whether changed or not')]
+    assert len(listed) < 1050 and listed.endswith(', %d more' % (20 - listed.count('a_vendor')))
+
+
+@pytest.mark.parametrize('seconds,unchecked', [(0.3, 0), (2.0, 8)])
+def test_the_note_on_unreadable_repositories_says_whether_all_files_were_checked(
+        tmp_path, monkeypatch, capsys, seconds, unchecked):
+    names = _unreadable(tmp_path, 5)
+    _slow_lookup(monkeypatch, _clock(monkeypatch), seconds)
+    skipped = _run_main(tmp_path, monkeypatch, capsys)[1]['checks_skipped']
+    assert skipped[0] == 'changed files: git could not list the changes in repositories below %s (%s); %s' % (
+        tmp_path, ', '.join(names), 'not all of their files were checked' if unchecked else
+        'their files were checked whether changed or not')
+    assert skipped[1:] == ['time limit reached: %d files were not checked' % unchecked] * bool(unchecked)
+
+
+def test_unreadable_repositories_no_time_is_left_for_leave_one_note_on_the_time(tmp_path, monkeypatch):
+    names, walk = _unreadable(tmp_path, 4), hook._walk_files
+
+    def walked(folder, listing, repositories=None):
+        if repositories is None:
+            listing.deadline = hook.time.monotonic()  # the time runs out as the first walk starts
+        return walk(folder, listing, repositories)
+    monkeypatch.setattr(hook, '_walk_files', walked)
+    notes = []
+    hook._git_touched_paths(str(tmp_path), notes)
+    assert notes == ['time limit reached: files below %s were not all listed' % (tmp_path / names[0]),
+                     'changed files: git could not list the changes in repositories below %s (%s); not all of their '
+                     'files were checked' % (tmp_path, ', '.join(names))]
+
+
+def test_a_repository_git_cannot_read_is_said(tmp_path):
+    (tmp_path / '.git').write_text('gitdir: /nowhere/at/all\n')
+    launch = package(tmp_path / 'src' / 'demo', 'demo')
+    notes = []
+    assert hook._git_touched_paths(str(tmp_path), notes) is None
+    assert notes == ['changed files: git could not read the repository of %s; files were checked whether changed '
+                     'or not' % tmp_path.resolve()]
+    assert hook._validation_files(str(tmp_path))[0] == [str(launch)]
+
+
+def test_a_work_tree_whose_changes_git_cannot_list_is_said(tmp_path, monkeypatch, capsys):
+    untouched = package(tmp_path / 'src' / 'demo', 'demo', launch=BROKEN)
+    committed(tmp_path)
+    (tmp_path / '.git' / 'index').write_bytes(b'garbage')  # `git status`: index file smaller than expected
+    notes = []
+    assert hook._git_touched_paths(str(tmp_path), notes) is None
+    assert notes == ['changed files: git could not list the changes in %s; files were checked whether changed '
+                     'or not' % tmp_path.resolve()]
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    errors = [issue['file'] for issue in report['issues'] if issue['severity'] == 'error']
+    assert code == 1 and errors == [str(untouched)]  # committed and unchanged, but nothing told it apart
+    assert report['checks_skipped'] == notes
+
+
+@pytest.mark.parametrize('ignored', [False, True])
+def test_a_repository_nested_deeper_than_the_limit_is_said(tmp_path, ignored):
+    git(tmp_path, 'init', '-q')
+    level = tmp_path
+    for name in 'abcd':
+        level = level / name
+        level.mkdir()
+        git(level, 'init', '-q')
+    listed = package(level / 'four', 'four', launch=BROKEN)
+    if ignored:
+        (level / '.gitignore').write_text('imported/\n')
+    deeper = level / ('imported' if ignored else '') / 'e'
+    deeper.mkdir(parents=True)
+    git(deeper, 'init', '-q')
+    package(deeper / 'five', 'five', launch=BROKEN)
+    notes = []
+    touched = hook._git_touched_paths(str(tmp_path), notes)
+    assert str(listed) in touched and not any(path.startswith(str(deeper)) for path in touched)
+    assert notes == ['changed files: the repositories in %s were not listed: they are nested more than %d levels deep'
+                     % (level.resolve(), hook._REPO_DEPTH)]
+
+
+def test_the_whole_stop_check_ends_within_its_time(tmp_path, monkeypatch, capsys):
+    for name in ('one', 'two'):
+        package(tmp_path / 'src' / name, name)
+    committed(tmp_path)
+    for name in ('one', 'two'):
+        (tmp_path / 'src' / name / 'launch' / (name + '.launch.py')).write_text(BROKEN)
+    real = hook.validate_launch_file_syntax
+
+    def slow(path):
+        hook.time.sleep(3.2)  # past the whole check's time
+        return real(path)
+    monkeypatch.setattr(hook, '_STOP_SECONDS', 3.0)
+    monkeypatch.setattr(hook, 'validate_launch_file_syntax', slow)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 1 and len(report['issues']) == 1
+    assert report['checks_skipped'] == ['time limit reached: 1 changed files were not checked']
+
+
+@pytest.mark.skipif(os.sep != '/', reason='POSIX file names')
+def test_a_name_that_is_not_utf8_is_reported_in_valid_json(tmp_path, monkeypatch, capsys):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'package.xml').write_text(MANIFEST.format(name='demo'))
+    (tmp_path / 'launch').mkdir()
+    name = os.fsdecode(b'caf\xe9.launch.py')
+    (tmp_path / 'launch' / name).write_text(BROKEN)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    issue, = [issue for issue in report['issues'] if issue['file'].endswith('.launch.py')]
+    assert code == 1 and issue['file'] == str(tmp_path / 'launch' / 'caf\\xe9.launch.py')
+    sys.path.insert(0, str(Path(hook.__file__).parent))
+    import hook_contract
+    sys.path.pop(0)
+    assert hook_contract.from_display(issue['file']) == str(tmp_path / 'launch' / name)
+    json.loads(json.dumps(report, ensure_ascii=False).encode('utf-8'))  # no lone surrogate anywhere
+
+
+@pytest.mark.skipif(os.sep != '/', reason='POSIX file names')
+def test_a_byte_and_its_escape_written_out_are_two_files(tmp_path, monkeypatch, capsys):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'package.xml').write_text(MANIFEST.format(name='demo'))
+    (tmp_path / 'launch').mkdir()
+    byte, written = os.fsdecode(b'b\xe9.launch.py'), 'b\\xe9.launch.py'
+    for name in (byte, written):
+        (tmp_path / 'launch' / name).write_text(BROKEN)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    files = sorted(issue['file'] for issue in report['issues'] if issue['file'].endswith('.launch.py'))
+    assert files == sorted(str(tmp_path / 'launch' / name) for name in ('b\\xe9.launch.py', 'b\\\\xe9.launch.py'))
+    sys.path.insert(0, str(Path(hook.__file__).parent))
+    import hook_contract
+    sys.path.pop(0)
+    assert sorted(hook_contract.from_display(file) for file in files) == sorted(
+        str(tmp_path / 'launch' / name) for name in (byte, written))
+
+
+# --- a package.xml is checked when it is a ROS manifest (A2-7) ------------------------------------------------------
+
+PECL_2 = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+          '<package packagerversion="1.10.13" version="2.0" xmlns="http://pear.php.net/dtd/package-2.0">\n'
+          ' <name>apcu</name>\n <channel>pecl.php.net</channel>\n <summary>APCu</summary>\n</package>\n')
+PEAR_1 = ('<?xml version="1.0" encoding="UTF-8"?>\n<package version="1.0">\n <name>Foo</name>\n'
+          ' <summary>Foo</summary>\n <release><version>1.0</version></release>\n</package>\n')
+
+
+@pytest.mark.parametrize('manifest', [PECL_2, PEAR_1], ids=['PECL 2.0', 'PEAR 1.0'])
+def test_a_php_package_manifest_is_not_checked(tmp_path, monkeypatch, capsys, manifest):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'ext').mkdir()
+    (tmp_path / 'ext' / 'package.xml').write_text(manifest)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 0 and report['issues'] == [] and report['checks_skipped'] == []
+
+
+def test_a_manifest_without_a_format_is_named_format_1(tmp_path):
+    (tmp_path / 'package.xml').write_text('<package><name>a</name><license>MIT</license>'
+                                          '<buildtool_depend>ament_cmake</buildtool_depend></package>')
+    assert [issue['message'] for issue in hook.validate_package_xml(str(tmp_path / 'package.xml'))] == [
+        'package.xml uses format 1 (no format attribute), recommend format 3']
+
+
+def test_a_broken_manifest_of_a_ros_package_is_still_reported(tmp_path, monkeypatch, capsys):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'demo').mkdir()
+    (tmp_path / 'demo' / 'CMakeLists.txt').write_text('find_package(ament_cmake REQUIRED)\nament_package()\n')
+    (tmp_path / 'demo' / 'package.xml').write_text('<package format="3"><name>demo</name>')
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 1 and 'Failed to parse package.xml' in report['issues'][0]['message']
+
+
+def test_a_manifest_that_does_not_tell_its_kind_is_said_not_checked(tmp_path, monkeypatch, capsys):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'tool').mkdir()
+    (tmp_path / 'tool' / 'package.xml').write_text('<package><name>tool</name></package>')
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 0 and report['issues'] == []
+    assert report['checks_skipped'] == ['package_xml: %s: not checked: nothing marks it as a ROS package manifest'
+                                        % (tmp_path.resolve() / 'tool' / 'package.xml')]
+
+
+def test_a_syntax_error_names_its_line(tmp_path):
+    launch = tmp_path / 'demo.launch.py'
+    launch.write_text('from launch import LaunchDescription\n\ndef generate_launch_description(:\n')
+    issue, = hook.validate_launch_file_syntax(str(launch))
+    assert issue['line'] == 3 and issue['severity'] == 'error'

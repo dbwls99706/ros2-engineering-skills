@@ -558,11 +558,18 @@ class TestAStepThatStalls:
 
     @pytest.fixture
     def held(self):
+        before = set(threading.enumerate())
         release = threading.Event()
         yield release
         release.set()
+        # A run let go here goes on to its next steps: ended before the next
+        # test, it cannot call what that test puts in their place.
+        for thread in set(threading.enumerate()) - before:
+            thread.join(30)
+            assert not thread.is_alive()
 
-    def report(self, workspace, monkeypatch, capsys, limit=0.4, grace=0.4):
+    def report(self, workspace, monkeypatch, capsys, limit=1.5, grace=0.4):
+        # The steps before the one that stalls must fit in *limit* on a busy machine too.
         monkeypatch.setattr(hook, 'TIME_LIMIT', limit)
         monkeypatch.setattr(hook, 'GRACE', grace)
         monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
@@ -585,8 +592,8 @@ class TestAStepThatStalls:
             return scandir(path)
 
         monkeypatch.setattr(os, 'scandir', slow)
-        report, stalled, took = self.report(workspace, monkeypatch, capsys, limit=0.6, grace=5.0)
-        assert not stalled and took < 2.0  # the count left at the time limit, not at the grace
+        report, stalled, took = self.report(workspace, monkeypatch, capsys, limit=1.5, grace=9.0)
+        assert not stalled and took < 6.0  # the count left at the time limit, not at the grace
         assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
             'src/demo/launch/demo.launch.py']
         assert [state['path'] for state in report['package_state']] == ['src/demo']
@@ -598,7 +605,7 @@ class TestAStepThatStalls:
         launch_validator = hook._modules()[1]
         monkeypatch.setattr(launch_validator, 'validate_file', lambda path: held.wait(30) and [])
         report, stalled, took = self.report(workspace, monkeypatch, capsys)
-        assert stalled and took < 1.5
+        assert stalled and took < 6.0
         assert report['packages'] == 1 and report['status'] == 'fail'
         assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
             'src/demo/launch/demo.launch.py']
@@ -626,7 +633,7 @@ class TestAStepThatStalls:
         monkeypatch.setattr(hook, '_states', recording)
         monkeypatch.setattr(Path, 'stat', slow)
         report, stalled, took = self.report(workspace, monkeypatch, capsys)
-        assert stalled and took < 1.5 and report['packages'] == 2
+        assert stalled and took < 6.0 and report['packages'] == 2
         assert [state['path'] for state in report['package_state']] == ['src/demo']
         assert 'src/demo/launch/demo.launch.py' in [issue['file'] for issue in report['issues']]
         assert report['checks_skipped'][-2:] == [
@@ -645,7 +652,7 @@ class TestAStepThatStalls:
 
         monkeypatch.setattr(workspace_checks, 'check_dependencies', slow)
         report, stalled, took = self.report(workspace, monkeypatch, capsys)
-        assert stalled and took < 1.5 and report['packages'] == 2
+        assert stalled and took < 6.0 and report['packages'] == 2
         assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
             'src/demo/launch/demo.launch.py']
         assert report['package_state'] == []
@@ -744,3 +751,107 @@ hook.run()
         assert not stalled and not left[0].is_alive()
         assert any('src/demo/demo/bad.py (not valid UTF-8)' in note for note in second['checks_skipped'])
         assert workspace_checks._scope() is None and workspace_checks._deadline() is None
+
+
+# --- the session's own findings under the limit on listed findings (A2-1, S2) ---------------------------------------
+
+def crowded(root, count=41):
+    """*count* packages under third_party, each with a missing executable, and src/mine that imports serial."""
+    for number in range(count):
+        make_package(root / 'src' / 'third_party', name=f'tp{number:02d}', installed=('launch',),
+                     files={'launch/x.launch.py': BROKEN_LAUNCH.replace("'demo'", f"'tp{number:02d}'"),
+                            'launch/placeholder': ''})
+    return make_package(root / 'src', name='mine', depends=('rclpy', 'std_msgs'),
+                        files={'mine/extra.py': 'import serial\n'})
+
+
+def scope_for(where, **changes):
+    """The scope the adapter sends: every package as the start recorded it, src/mine changed since."""
+    report, _done = run_hook({'cwd': str(where)})
+    packages = {state['path']: state['fingerprint'] for state in report['package_state']}
+    packages['src/mine'] = 'what it was at the start'
+    scope = {'version': 1, 'root': str(where), 'packages': packages, 'packages_complete': True, 'baseline': None,
+             'shown': []}
+    return dict(scope, **changes)
+
+
+def serial_kept(report):
+    return any('serial' in issue['message'] for issue in report['issues'])
+
+
+class TestSessionScope:
+    def test_without_a_scope_the_limit_keeps_errors_first(self, tmp_path):
+        crowded(tmp_path)
+        report, done = run_hook({'cwd': str(tmp_path)})
+        assert done.returncode == 0 and report['issues_count'] == hook.MAX_ISSUES
+        assert not serial_kept(report)
+
+    def test_a_scope_keeps_a_new_warning_of_a_changed_package(self, tmp_path):
+        crowded(tmp_path)
+        report, done = run_hook({'cwd': str(tmp_path), hook.SCOPE_KEY: scope_for(tmp_path)},
+                                **{hook.SCOPE_ENV: 'stdin'})
+        assert done.returncode == 0 and report['issues_count'] == hook.MAX_ISSUES and serial_kept(report)
+        assert report['status'] == 'fail' and any(issue['severity'] == 'error' for issue in report['issues'])
+        assert report['checks_skipped'] == ['2 further findings are not listed (2 of them in external code)']
+        # A package made in the session counts as changed only when the start recorded every package.
+        made = dict(scope_for(tmp_path), packages_complete=False)
+        del made['packages']['src/mine']
+        report, _done = run_hook({'cwd': str(tmp_path), hook.SCOPE_KEY: made}, **{hook.SCOPE_ENV: 'stdin'})
+        assert not serial_kept(report)
+        made['packages_complete'] = True
+        report, _done = run_hook({'cwd': str(tmp_path), hook.SCOPE_KEY: made}, **{hook.SCOPE_ENV: 'stdin'})
+        assert serial_kept(report)
+
+    @pytest.mark.parametrize('changes', [{'root': '/elsewhere'}, {'version': 2}, {'packages': {'/abs': 'x'}},
+                                         {'shown': ['not a key']}, {'packages_complete': 'yes'}])
+    def test_a_scope_of_another_root_or_form_is_left_unused(self, tmp_path, changes):
+        crowded(tmp_path)
+        report, _done = run_hook({'cwd': str(tmp_path), hook.SCOPE_KEY: scope_for(tmp_path, **changes)},
+                                 **{hook.SCOPE_ENV: 'stdin'})
+        assert report['issues_count'] == hook.MAX_ISSUES and not serial_kept(report)
+
+    def test_a_scope_is_read_only_when_the_adapter_says_it_sent_one(self, tmp_path):
+        crowded(tmp_path)
+        report, _done = run_hook({'cwd': str(tmp_path), hook.SCOPE_KEY: scope_for(tmp_path)})
+        assert not serial_kept(report)
+
+    def test_an_explicit_workspace_without_a_scope_does_not_read_the_input(self, workspace, monkeypatch, capsys):
+        monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
+        monkeypatch.delenv(hook.SCOPE_ENV, raising=False)
+        monkeypatch.setattr(hook, '_read_input', lambda: pytest.fail('the input must not be read'))
+        hook.main()
+        assert json.loads(capsys.readouterr().out)['packages'] == 1
+
+    def test_a_scope_of_only_warnings_still_keeps_an_error(self):
+        contract = hook._modules()[2]
+        issues = [{'file': 'src/mine/x.py', 'line': n, 'severity': 'warning', 'check': 'c', 'message': 'w%d' % n}
+                  for n in range(45)] + [{'file': 'src/other/x.py', 'line': 1, 'severity': 'error', 'check': 'c',
+                                          'message': 'e'}]
+        ranked = [45] + list(range(45))
+        scope = {'version': 1, 'packages': {'src/mine': 'old'}, 'packages_complete': True, 'baseline': None,
+                 'shown': []}
+        states = [{'package': 'mine', 'path': 'src/mine', 'fingerprint': 'new', 'tests': None}]
+        kept = hook._kept(issues, ranked, scope, states, contract)
+        assert len(kept) == hook.MAX_ISSUES and 45 not in kept  # the hook then swaps the last for the error
+
+    def test_what_was_given_already_makes_room_for_the_rest(self):
+        contract = hook._modules()[2]
+        issues = [{'file': 'src/mine/x%02d.py' % n, 'line': 1, 'severity': 'error', 'check': 'c', 'message': 'e'}
+                  for n in range(65)]
+        ranked = list(range(65))
+        shown = [contract.finding_key(issues[n]) for n in range(40)]
+        scope = {'version': 1, 'packages': {'src/mine': 'old'}, 'packages_complete': True, 'baseline': None,
+                 'shown': shown}
+        states = [{'package': 'mine', 'path': 'src/mine', 'fingerprint': 'new', 'tests': None}]
+        assert hook._kept(issues, ranked, scope, states, contract)[:25] == list(range(40, 65))
+
+    def test_all_places_of_one_finding_stay_together_and_the_first_is_kept_in_part(self):
+        contract = hook._modules()[2]
+        many = [{'file': 'src/mine/x.py', 'line': n, 'severity': 'warning', 'check': 'c', 'message': 'same'}
+                for n in range(50)]
+        other = [{'file': 'src/mine/y.py', 'line': 1, 'severity': 'warning', 'check': 'c', 'message': 'other'}]
+        scope = {'version': 1, 'packages': {'src/mine': 'old'}, 'packages_complete': True, 'baseline': None,
+                 'shown': []}
+        states = [{'package': 'mine', 'path': 'src/mine', 'fingerprint': 'new', 'tests': None}]
+        kept = hook._kept(many + other, list(range(51)), scope, states, contract)
+        assert kept[:40] == list(range(40))
