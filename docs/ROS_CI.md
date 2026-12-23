@@ -41,10 +41,11 @@ and decide whether to retire the job; do not edit the tests to keep it green.
 
 The runtime suite executes the repository Python tests (`tests/run_unit_tests.py`
 runs them in two processes at once, each test file in one of them), generates all four
-package types, compiles them with testing enabled, runs CTest and checks its
-results, runs the generated Python tests, validates both launch directories,
-and checks all seven QoS presets. Stable distributions additionally run live
-node discovery and the positive-control QoS mismatch/repair experiment.
+package types, compiles them with testing enabled, runs CTest, checks its
+results and requires one of every generated gtest, runs the generated Python
+tests, validates both launch directories, and checks all seven QoS presets.
+Stable distributions additionally run live node discovery and the
+positive-control QoS mismatch/repair experiment.
 
 Smoke tests launch the installed executables directly, assign unique node names,
 and observe the graph through a separate rclpy node. No `ros2 run` wrapper or

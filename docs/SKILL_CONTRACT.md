@@ -152,29 +152,70 @@ changed, and so does a package that holds a finding handed
 over now: the turn continues only once, so the tests of what is
 about to be fixed are named in the same handover. If such a package has tests
 and no test command of the session reached it, the handover names the tests
-the way colcon runs them, with pytest started in the package directory. A
-test command is `pytest`, `python -m pytest`, `python -m unittest`,
+the way colcon runs them, with pytest started in the package directory.
+
+A test command is `pytest`, `python -m pytest`, `python -m unittest`,
 `launch_test` or `colcon test` as the command of a shell line, not as a word
-in `echo` or `grep`, and not with an option that only collects or lists
-(`--collect-only`, `--help`, `--fixtures` and the like); it reaches a package
-when it is started in the package, given a path in or above it, or selects it
-by name, and not when it leaves the package out (`--packages-skip`,
-`--ignore`) or chooses packages in a way that is not worked out here, such as
-a pattern, two different selections, which colcon combines, or a selection
-option written shortened, which colcon accepts. The directory a command starts
-in follows the `cd` before it on the same line; a `cd` inside parentheses ends
-at the closing one, and a change the hook cannot follow (`cd -`, `cd ~`,
-`cd $DIR`, `popd`, `Pop-Location`) leaves it unknown, as does a `cd` inside
-`if`, `while`, `until`, `for` or `case`, after `||` or in a pipeline, and code
-run by `eval`.
+in `echo` or `grep`, and not with an option that only collects, lists or sets
+up, in any spelling the program has for it (`--collect-only`, `--collectonly`,
+`--co`, `--fixtures`, `--funcargs`, `--markers`, `--cache-show`,
+`--setup-only`, `--setup-plan`, `--version`, `--help`, also inside a group
+such as `-qh` or in one word with colcon's option, `--pytest-args=--co`), nor
+`launch_test --show-args` or `colcon test --ctest-args -N`.
+`command -v pytest` names a command and runs none, and `-m` counts only among
+the options of `python` itself, not behind a script or `-c`. A test command right
+after `do`, `then`, `else`, `if`, `while` or `until` on the same line
+(`for i in 1 2; do pytest; done`) is not counted either; at the start of a line of
+its own it is.
+
+A test command reaches a package when it is started in the package, given a path
+in or above it, or selects it by name, and not when it leaves the package out
+(`--packages-skip`, `--ignore`) or chooses packages in a way that is not worked
+out here, such as a pattern, a `--deselect` without `::`, two different
+selections, which colcon combines, a selection option written shortened, which
+colcon accepts, or `unittest discover` with a second directory to start in. A
+selection option given twice counts with its last names only, as colcon reads
+it, while every name after a `--packages-skip` is taken as left out, and a line
+with a word that belongs to no option, which colcon refuses, reaches nothing. A
+command is no test run when its arguments or test paths come from elsewhere: a
+`PYTEST_ADDOPTS=` (pytest, colcon), `COLCON_DEFAULTS_FILE=` or `COLCON_HOME=`
+(colcon) with a value in front of it, `pytest @file`, `--pyargs`,
+`-o addopts=...` or `-o testpaths=...`. The same holds for `python -m unittest`
+with an option that is not read here (`-c`, `-sDIR` or `--start-directory=DIR`
+in one word, a shortened one, `--`) and with `discover` anywhere but in first
+place.
+
+The directory a command starts in follows the `cd` before it on the same line; a
+`cd` inside parentheses ends at the closing one, and a change the hook cannot
+follow (`cd -`, `cd ~`, `cd $DIR`, `popd`, `Pop-Location`) leaves it unknown, as
+does a `cd` inside `if`, `while`, `until`, `for` or `case`, after `||` or in a
+pipeline, and code run by `eval`. A command that runs another one is read with
+its options (`command`, `exec`, `env`, `nice`, `stdbuf`, `sudo`, `time`,
+`timeout`): a test behind `env -C DIR` or `env --chdir=DIR` starts in that
+directory, the last one given to one `env`, and with an option that is not read
+here (`env -S`, `sudo -i`, `sudo -D DIR`, which sudo refuses unless its policy
+allows it, or a shortened one) it is no run. `command` and `exec` belong to the
+shell: behind another program (`env command pytest`) they are no test run, and
+the directory is unknown after them. In a POSIX shell line a `cd` with an option
+or with two directories leaves the directory unknown, and so does one behind one
+of these commands other than `command` and `time`, one written
+`builtin command cd`, and one relative to a directory the client did not give.
+
 After its and-or list a `cd` keeps the directory only when every command before
 it in the list is a `cd`, `pushd`, `source` or `.` joined by `&&`, none negated
 with `!`, and no `||` follows, or when the first `||` of a list without `!` is
 followed by `exit` (alone or ending a `{ ...; }` group), since the shell goes
 past that only when the `cd` ran; otherwise the directory is unknown there. A
 `cd` and a file run by `source` or `.` are taken to succeed, and the file is
-taken to leave the directory as it was. A list run in the background with `&`
-does not move it. A compound command is one command of the list around it,
+taken to leave the directory as it was; a test placed in a directory that is
+not there at Stop reaches no package, and neither does one given a path that is
+not there, even beside one that is: the run ends with an error, and pytest runs
+nothing. A path here is a word that holds a `/` or ends in `.py`, without a
+character the shell expands (`*`, `?`, `[`, `{`, `~`). A bare word
+(`pytest tests`), and the word right after a long option the hook does not know
+(`--base-url http://localhost:8080/`), can be the value of an option, so such a
+run still counts. A list run in the background with `&` does not move the
+directory. A compound command is one command of the list around it,
 however many lines it spans; a test command inside a loop whose body leaves the
 directory unknown is unknown too. The words of an array literal `name=(...)`
 are no commands, and a quoted word is no reserved word. A here-document is
@@ -186,39 +227,38 @@ argument) is no run, one inside `try`, `finally`, `do` or `& { }` is, and a
 option other than `-Path`, `-LiteralPath`, `-PassThru` and `-ErrorAction`
 leaves the directory unknown. A line for `cmd` is read up to its first `if` or
 `for`. A command that is not read whole reaches no package: one of more than
-20000 characters, with 60 or more arguments, with an argument of 300 or more
-characters, or with an argument known only at run time (`$VAR`, `$(...)`).
-A `colcon test`
-reaches a package only when it was started in a directory inside the checked
-root that holds the package, and no other directory under it uses the
-package's name (`same_name` in the package state, which counts every package
-found, also those with more files than the limit) and no directory under it was
-left out of the search by an exclusion or a link (`not_searched`). When the
-search stopped short of the whole tree, or the report does not say this
-(contract 1.8.0), a `colcon test` reaches nothing and the tests are still
-asked for. The record is made when
-the command is issued: whether it was allowed to run, and what it showed, is
-not known to the hook. The command named is
-`cd <package> && python3 -m pytest test -q`, with every path quoted, and,
-when the name is unique in the package's workspace, `colcon test
---packages-select <name>` started in that workspace. A package is followed
-whatever the length of its path (a record key longer than 200 characters is
-kept as a digest). When no command can be written for it, because its path
-holds characters a command here is not built from or is too long for one line,
-the handover names the package, says why, and asks for `python3 -m pytest -q`
-in the package directory. A package whose path is not a plain relative path is
-not followed; one note says how many there are. Paths are relative to the
-checked root; when that is not the directory the session works in, they are
-absolute. From there the package is on the
-import path with every pytest release, and the ament lint tests, which check
-the directory they are started in, check the package and not the whole
-workspace. The handover says that the command starts in the workspace root
-and leaves the shell in the package directory. Run from the workspace root,
-`-o pythonpath=<package>` stops pytest 7.4 before any test runs when there is
-no configuration file, and pytest before 7.0 has no such option. It tells the model to run the tests for the packages it changed unless they would move connected
-hardware. The hook itself runs
-nothing: the command is the model's step, under the client's permission rules
-and the PreToolUse checks. Without the record from the start of the
+20000 characters, with a character no shell can pass (a NUL, or a lone
+surrogate that stands for no byte), with 60 or more arguments, with an argument
+of 300 or more characters, or with an argument known only at run time (`$VAR`,
+`$(...)`). A `colcon test` reaches a package only when it was started in a
+directory inside the checked root that holds the package, and no other
+directory under it uses the package's name (`same_name` in the package state,
+which counts every package found, also those with more files than the limit)
+and no directory under it was left out of the search by an exclusion or a link
+(`not_searched`). When the search stopped short of the whole tree, or the
+report does not say this (contract 1.8.0), a `colcon test` reaches nothing and
+the tests are still asked for. The record is made when the command is issued:
+whether it was allowed to run, and what it showed, is not known to the hook.
+The command named is `cd <package> && python3 -m pytest test -q`, with every
+path quoted, and, when the name is unique in the package's workspace,
+`colcon test --packages-select <name>` started in that workspace. A package is
+followed whatever the length of its path (a record key longer than 200
+characters is kept as a digest). When no command can be written for it, because
+its path holds characters a command here is not built from or is too long for
+one line, the handover names the package, says why, and asks for
+`python3 -m pytest -q` in the package directory. A package whose path is not a
+plain relative path is not followed; one note says how many there are. Paths
+are relative to the checked root; when that is not the directory the session
+works in, they are absolute. From there the package is on the import path with
+every pytest release, and the ament lint tests, which check the directory they
+are started in, check the package and not the whole workspace. The handover
+says that the command starts in the workspace root and leaves the shell in the
+package directory. Run from the workspace root, `-o pythonpath=<package>` stops
+pytest 7.4 before any test runs when there is no configuration file, and pytest
+before 7.0 has no such option. It tells the model to run the tests for the
+packages it changed unless they would move connected hardware. The hook itself
+runs nothing: the command is the model's step, under the client's permission
+rules and the PreToolUse checks. Without the record from the start of the
 conversation, or when the check ran out of time, no test is asked for. A
 package is named once in a session, and at most five in one handover.
 
@@ -309,7 +349,13 @@ those already given. The adapter sets both and never passes on such a key
 from the client. With it, the 40 findings the report keeps are first those
 the session can be held to and has not been given, and an error is among them
 whenever the status fails; without the variable the input is not read for
-it. This is an optional input, not a report field.
+it. The scope counts only for the checked root: its `root` is compared with the
+root the run resolved. Another spelling of it (a link) is resolved beside the
+run, within the time limit, and matters only when the run found more than 40
+findings. A scope that is malformed, that names another root or no path at all,
+or whose root a slow disk does not resolve in time is left unused, and the 40
+findings are then chosen as without a scope. This is an optional input, not a
+report field.
 
 Python sources are decoded as Python decodes them: a UTF-8 byte order mark and
 a PEP 263 coding line are honoured. Other text files (`package.xml`, YAML,
@@ -319,39 +365,52 @@ the checks of the other files go on. A file that could not be read or parsed
 (too large, unreadable, not valid in its encoding, Python, XML or YAML that
 does not parse, a directory that cannot be listed) is named in a `Skipped:`
 line with the first five, so what it declares is not taken as checked.
-Parameter files are read as `rcl_yaml_param_parser` reads them: a key is the
-text as written (`on:`, `yes:`, `017:`) and an unquoted date stays a string.
-A file holding a value PyYAML cannot build (an explicit tag such as
-`!!bool maybe`) is named as not read, with the reason `YAML value that cannot
-be read` and its line.
+A `setup.py` that Python cannot parse is the exception: no line and no check of
+its own names it, and the checks that need its console scripts say nothing about
+the package. Parameter files are read as `rcl_yaml_param_parser` reads them: a
+key is the text as written (`on:`, `yes:`, `017:`) and an unquoted date stays a
+string. A file holding a value PyYAML cannot build (an explicit tag such as
+`!!bool maybe`) is named as not read, with the reason
+`YAML value that cannot be read` and its line.
 
 The check compares declarations between files of `ament_python` packages and
 their Python launch files. A Python launch file is a `*.launch.py` file, a
 `.py` file under a directory called `launch`, or a `*_launch.py` file elsewhere
 in the package that defines `generate_launch_description` at module level and
 is not a test (under a `test` or `tests` directory, or named `test*` or
-`*_test.py`). The definition is read from the syntax tree; nothing is
-imported. In `launch/`, the launch check runs on a module that defines
+`*_test.py`). Only directories inside the package count, here and for the QoS
+checks. The definition is read from the syntax tree; nothing is imported. In
+`launch/`, the launch check runs on a module that defines
 `generate_launch_description` at module level, or on a `*_launch.py` file that
 is not a test, imports launch and names the function in code; a mention in a
 comment, string or docstring does not count. The launch validator and the Stop
 check call a file a test by a narrower rule (named `test_*`, or under `test` or
-`tests`).
+`tests` of its package; outside a package, anywhere in its path). The package is
+the outermost directory with a `package.xml`. Its `<build_type>` says which
+setup file installs it: `ament_python` reads `setup.py`, `ament_cmake` and
+`cmake` read `CMakeLists.txt`. An element that its condition keeps for ROS 1
+(`$ROS_VERSION == 1` or `$ROS_VERSION != 2`) is left out; other conditions are
+not evaluated. A `package.xml` without the element is read by the setup file
+that is there. The package's install rules and executables are not judged when
+more than one element is left, when all of them are left out, or when there is no
+element and the package has both setup files. Launch actions and substitutions
+are known by the imports of the launch file: `Node as RosNode` is a `Node`, and
+a class of another library with the name of a launch one is not.
 
 | Check | Reported when |
 |---|---|
 | `install-rules` | A `launch/`, `config/` or similar directory that a launch file needs has no entry in `setup.py` or `CMakeLists.txt`. A `data_files` list written out in `setup()` is read on its own, so the word elsewhere in `setup.py` (`install_requires`, `find_packages(exclude=...)`) does not count as an entry; `data_files` in `setup.cfg` or `pyproject.toml` counts too |
-| `launch-executable` | A launch `Node` of the package names an executable the package does not install: console and GUI scripts of `setup.py`, `setup.cfg` or `pyproject.toml`, `scripts=`, or `data_files` into `lib/<package>`, with what `append()`, `extend()`, `insert()` or `+=` adds to that list later. A package whose executables cannot all be read is not judged |
+| `launch-executable` | A launch `Node` of the package names an executable the package does not install: console and GUI scripts of `setup.py`, `setup.cfg` or `pyproject.toml`, `scripts=`, or `data_files` into `lib/<package>`, with what `append()`, `extend()`, `insert()` or `+=` adds to that list later. A `setup.py` without the `entry_points` keyword declares none, and the other places decide. A package whose executables cannot all be read is not judged. The main cases are `**kwargs`, `cmdclass` in any setup file, a setup file that cannot be read, and scripts, entry points or files for `lib/<package>` that are not written out: a computed list in `setup.py` (also one a function returns, as in `data_files=package_files(data_files, ['launch/'])`), `file:` or `attr:` in `setup.cfg`, `dynamic` in `pyproject.toml`, or a glob pattern. Where the keyword is missing, the same holds for a `setup()` that is not setuptools' own, more than one `setup()` call, a keyword that is not known to leave the scripts unchanged (`pbr=`, `distclass=`), a `data_files` list that is bound again or put into another list, another build backend, or a build requirement other than setuptools and wheel. A `data_files` destination counts by its first directory: one under `share/` that is completed with `%`, `.format()`, `pathlib`, `os.path.join()` or a loop variable leaves the package judged, one under `lib/` or `./` does not. A destination held in a name is read this way only when nothing else in `setup.py` binds that name, unless it is written out whole |
 | `entry-point` | A console script points at a module or function the package does not contain. Any module-level binding counts, `entry_points` is read as Python builds it (`**`, the last of repeated keys), and a module that takes hold of its own namespace (`globals()`, `sys.modules[...]`, the module object) other than by a plain read is not judged: storing it, returning it or handing it to other code counts, even when that code only reads it. A module that calls `setattr()` on a module, or writes a module's `__dict__`, is not judged either, whether it has that module from an import, `importlib.import_module()`, `__import__()` or `inspect.getmodule()`; `setattr()` on another object, such as `self` or a message, does not count unless its name is also bound to a module. A module that calls `exec()` is not judged unless `exec()` is given only dictionaries written out in the call (`{}`, `dict()`) or names that one plain assignment (`names = {}`, without an annotation) binds to such a dictionary |
-| `parameter-section` | A parameter file given to a node, directly or as the default of the launch argument it reads, has no section that applies to the node. A section applies to the node whose fully qualified name it matches: `demo` is `/demo` and does not apply to `/robot1/demo`, `*` stands for one token and `**` for any number. A `namespace` written with a leading slash is taken as the whole namespace; a relative one, or none, may sit under namespaces pushed around the node, which is allowed for. Section and package names are compared as written, and a parameter file held in a launch variable is read like one written inline |
-| `parameter-name` | A section that applies to the node as it is written sets a parameter the node's source does not declare. A section that would apply only under a pushed namespace may belong to another robot and is not read for this. The node's declarations are read from its entry module and the package modules it imports, with the namespace given to `declare_parameters`. A node handed to code that is not read is not judged, nor is one that reads more than 64 package modules, its entry module among them, or whose modules call `__import__()` or import a module by a relative or computed name (`importlib.import_module(name)`, but not a message module written in the call as `package + '.msg'`) |
+| `parameter-section` | A parameter file given to a node, directly or as the default of the launch argument it reads, has no section that applies to the node. A section applies to the node whose fully qualified name it matches: `demo` is `/demo` and does not apply to `/robot1/demo`, `*` stands for one token and `**` for any number. A `namespace` written with a leading slash is taken as the whole namespace; a relative one, or none, may sit under namespaces pushed around the node, which is allowed for. Section and package names are compared as written, and a parameter file held in a launch variable is read like one written inline. The `default=` of a `LaunchConfiguration` counts only for an argument the launch file neither declares nor sets. A file whose name a template completes (`'%s_params.yaml' % robot`) is not judged |
+| `parameter-name` | A section that applies to the node as it is written sets a parameter the node's source does not declare. A section that would apply only under a pushed namespace may belong to another robot and is not read for this. The node's declarations are read from its entry module and the package modules it imports, with the namespace given to `declare_parameters`. A node handed to code that is not read is not judged, nor is one that reads more than 64 package modules, its entry module among them, or whose modules call `__import__()` or import a module by a relative or computed name (`importlib.import_module(name)`, but not a message module written in the call as `package + '.msg'`), nor one whose class, or a class of the package it derives from, has no `__init__` of its own (`Talker('talker')`) |
 | `dependencies` | The code imports a ROS package that `package.xml` does not declare, or an `ament_python` package imports, unconditionally at module level, one of a fixed list of third-party modules (`serial`, `cv2`, `scipy`, `requests` and others) and declares nothing that provides it. `yaml` and `numpy` are not reported for a package that declares `rclpy`, which brings both. An import is optional, and not reported, when the `except` that catches its `ImportError` or `ModuleNotFoundError` by name gives a replacement (binds the imported name, a flag set to `None`, `True` or `False`, or imports the name from elsewhere) or leaves the function or loop; an import under `if TYPE_CHECKING:` is not one at run time. When that `except` only passes or logs, later code may still use the module, and the finding is `info`: declare it, or give the branch a fallback. A broad `except`, a branch that raises something else or exits, and a `try` around a function, which does not guard what the function imports when it runs, leave the import required; a bare `raise` hands it to the `try` around |
 | `missing-qos` | `create_publisher` or `create_subscription` is called on an rclpy node without the QoS argument. A base class of another package that is imported by name is read where `import-name` looks. A class whose base is not found there or cannot be followed to its own base (a star import, a base named through its module), and that has no other base that is a node, counts as a node only when it uses itself as one: it calls `declare_parameter()`, `get_parameter()` or their plurals, `add_on_set_parameters_callback()`, `get_logger()`, `get_clock()`, `create_timer()`, `create_client()` or `create_service()` on `self`, hands itself to an action client or server or to a spin function, or gives `__init__()` a `node_name` or a one-word string as its name. A call on an object that a function or an attribute of `self` shows to be of such a class is not judged |
 | `timer-period` | A literal `create_timer` period contradicts the rate written in the comment on that call |
 | `blocking-call` | A synchronous service call or `rclpy.spin*` is inside a subscription, timer or service callback |
 | `keyword-argument` | `create_timer`, `create_publisher`, `create_subscription`, `create_service`, `create_client` or `declare_parameter` is given a keyword that the method has in no supported distribution. Also a function defined once at module level in the same file, called by its name with a keyword it has no parameter for |
 | `callback-signature` | A callback defined in the same module cannot be called with what rclpy passes in any supported distribution (`TimerInfo` is known under any import name) |
-| `name-mismatch` | A topic, service or action is used under a name nothing in the workspace offers, one or two characters from a name offered with the same type |
+| `name-mismatch` | A topic, service or action is used under a name nothing in the workspace offers, one or two characters from a name offered with the same type, whatever name a module imports the type under. Silent when an endpoint of the same kind is offered under a computed name or type that may be the one used |
 | `interface-field` | A callback reads or writes a field its message or service does not have, when the `.msg` or `.srv` file is in the workspace or under `AMENT_PREFIX_PATH`. A package of the workspace is read from the workspace only; a definition read from an installed distribution is named in the message. A subscription created with `raw` is left alone: its callback receives bytes. Names of lambdas, nested functions and type parameters are not taken for fields, and annotations are not judged |
 | `missing-self` | A method uses `self` and does not take it as a parameter |
 | `invariant-loop` | A `while` tests membership in a container that the function created and nothing else holds, and the body neither rebinds the names in the condition nor names the container |
@@ -361,10 +420,10 @@ check call a file a test by a narrower rule (named `test_*`, or under `test` or
 | `other-client` | A function waits for one client attribute of `self` and sends its only request through another, which it never waits for |
 | `class-attribute` | A function makes an instance of an imported class and then assigns an attribute on the class itself |
 | `scan-ranges` | A file imports `LaserScan`, reads `.ranges` as distances (indexing, iteration, `min` and the like) and nowhere reads `range_min` or `range_max`. The message says whether the file excludes `inf` and `NaN` at all or only leaves out the range limits |
-| `remapping` | A launch file remaps a name the node's source never creates. The endpoints rclpy creates for every node and lifecycle node count as created; one the node's constructor turns off is reported with that reason, and a node that `parameter-name` cannot follow is not judged |
+| `remapping` | A launch file remaps a name the node's source never creates. Both names are made fully qualified as rcl does it, with the node's name and namespace, and a rule may carry a node name (`driver:scan`) or `rostopic://` or `rosservice://`. A namespace pushed in a Python launch file of the package or set there with `SetRemap('__ns', ...)`, or set by the node or by a `__ns` rule, is allowed for; without one, a rule that only a pushed namespace would make match is reported with that reason. A rule rcl does not accept (a wildcard, `service://`) is reported because the node does not start, or, when the program gives `rclpy.init()` arguments of its own, because the rule has no effect. The endpoints rclpy creates for every node and lifecycle node count as created; one the node's constructor turns off is reported with that reason, and a node that `parameter-name` cannot follow is not judged |
 | `lifecycle` | A lifecycle node is launched and nothing in that launch file configures and activates it |
 | `qos-incompatible`, `qos-late-joiner` | A declared publisher and subscription cannot connect under the request/offered rules of DDS (the message says that `rmw_zenoh_cpp` connects them), or a subscription cannot receive the retained sample of a TRANSIENT_LOCAL publisher: it is VOLATILE, or it is TRANSIENT_LOCAL and BEST_EFFORT, which Fast DDS and Cyclone DDS serve no past samples. A late joiner is not reported for a pair that cannot connect, for an endpoint in a test file, or where QoS overrides may change the policy, and it names the publisher |
-| `launch` | An error from `launch_validator.py`; its warnings and information are left out |
+| `launch` | An error from `launch_validator.py`; its warnings and information are left out. Nodes of one name that variables hold are compared where the launch description places them. When the validator cannot tell that place in a launch file that pushes a namespace, it gives a warning, which is left out here |
 
 What it cannot see: most of logic. The last four rows of the table are plain
 Python defects that can be read off one function or one import; they are a
@@ -410,8 +469,10 @@ continues a turn; `off` does not run the check; anything else is the default.
 check that cannot run is reported as skipped, never as a clean workspace.
 The record of what a session has been shown lives under
 `$XDG_CACHE_HOME/ros2-engineering-skills/workspace/` (`~/.cache` by default).
-Without a usable session id or a writable cache the turn is never continued,
-because the same list would otherwise come back at every turn end.
+Without a usable session id or a writable cache (also when neither
+`XDG_CACHE_HOME` nor a home directory says where it is) the turn is never
+continued, because the same list would otherwise come back at every turn end.
+The checks themselves still run.
 
 Limits. At most 200 packages, 300 files per package and 512 KiB per file are
 read, within 8 seconds, of which the search may use half; the note of a
@@ -422,16 +483,23 @@ files were only partly listed is named and not checked. Every reader of the
 check holds the 512 KiB limit, launch validation included, and no file is
 parsed after the deadline. If a step is still waiting on the disk 2 seconds
 after the 8, the report is written from what was finished and says where the
-run was stopped. The report holds at most 40 findings, of which 24 and 7000
-characters after the fixed preface reach the model; the user's message holds
-at most 4000 characters after its `ROS 2 validation:` prefix. Test commands,
-`Skipped:` lines and the findings of the changed-file check are placed within
-the same bounds, and a finding longer than its room is shortened in the middle,
-keeping its beginning and end. A run that stops at a limit says so in a
-`Skipped:` line; a partial result is labelled as partial. A home directory and the filesystem root are not searched. In a
-directory with no `package.xml` under it the check reports nothing and nothing
-is said; the adapter keeps only the session's record in its cache, so other
-projects are left alone.
+run was stopped; from then on nothing is read from the disk. The release of this
+skill is read beside the checks: when that read does not end within the 8
+seconds, `bundle_version` is null and nothing else is missing. The other two
+hooks read it the same way, within the 9 seconds of the check of changed files
+and the first 4 seconds of the PreToolUse validator, and a refusal does not
+wait for it. Loading the
+hook's own modules and finding the workspace directory count in the 8 seconds
+but cannot be cut short. The report holds at most 40 findings, of which 24 and
+7000 characters after the fixed preface reach the model; the user's message
+holds at most 4000 characters after its `ROS 2 validation:` prefix. Test
+commands, `Skipped:` lines and the findings of the changed-file check are placed
+within the same bounds, and a finding longer than its room is shortened in the
+middle, keeping its beginning and end. A run that stops at a limit says so in a
+`Skipped:` line; a partial result is labelled as partial. A home directory and
+the filesystem root are not searched. In a directory with no `package.xml` under
+it the check reports nothing and nothing is said; the adapter keeps only the
+session's record in its cache, so other projects are left alone.
 
 The same checks run by hand, in any client, without the time limit:
 
@@ -543,20 +611,37 @@ power, unlock, release, play, resume or start with a hardware noun in the name
 or its namespace (`/robot/power_on`); any other action verb
 (`/dashboard_client/power_on`) makes the call not evaluated. A literal
 read-only type (`GetState`, `ListParameters`, `IsProgramRunning`) and a name
-that starts with a query verb or ends in `status` or `state` are not findings.
+that starts with a query verb or ends in `status` or `state` are not findings,
+unless the type itself says that the call changes something (next paragraph). A
+name with a word for the stop path or the arming of a robot (`/estop_status`,
+`/robot/arm_status`, `/robot/motor_state`) stays a high-confidence finding
+whatever its verb or ending, unless a read-only type is given.
 The vocabulary is a heuristic drawn from the Universal Robots and Spot drivers;
 a name outside it (`resend_robot_program`, Spot `claim`) is not detected.
 
-The request of `ros2 service call` is read as ros2cli reads it, with
-`yaml.safe_load`. `SetParameters` and `SetParametersAtomically` are
-high-confidence when they set a limit, timeout or safety parameter;
+A service can be remapped to any name, so a literal type that says what the call
+changes is judged before a name that reports nothing (`/test/get_config`) or
+cannot be judged (`/enable`), except turtlesim names (`/turtle1/...`), which
+stay exempt whatever the type. `SwitchController`, `LoadController`,
+`UnloadController`, `ConfigureController` and `SetHardwareComponentState` of
+`controller_manager_msgs` are high-confidence whatever the service is called and
+whatever the request holds.
+
+The request of `SetParameters`, `SetParametersAtomically` and `ChangeState`
+is read as ros2cli reads it, with `yaml.safe_load`: the first two are
+high-confidence when they set a limit, timeout or safety parameter, and
 `ChangeState` is low-confidence for `activate`, by label or by id 3, as
-`ros2 lifecycle set` is. A request from `--stdin`, one that is not literal,
-longer than 4096 characters, not valid YAML or without the request's fields,
-and any request when PyYAML is missing, is not evaluated. So is
+`ros2 lifecycle set` is; to a name that is not literal it is not evaluated.
+A name that cannot be judged stays not evaluated when the request sets no
+such parameter, and it is reported beside a low-confidence `activate`, so
+`ask` still asks. A request from `--stdin`, one that is not literal, longer
+than 4096 characters, not valid YAML or of another shape than the request (no
+mapping, or a field of the wrong kind), and any request when PyYAML is missing,
+is not evaluated. A mapping that leaves the fields out sets nothing and is no
+finding. Also not evaluated is
 `ros2 param load`, whose file is not read, and a `std_msgs` or
-`example_interfaces` `Bool` published to a name with an action verb, which is
-never high; `Empty` topics are not checked.
+`example_interfaces` `Bool` published to a name with an action verb, which
+is never high; `Empty` topics are not checked.
 
 Options are read as the ros2cli parsers of Humble through Rolling read them,
 as the union of those releases: global and per-command options, unique
@@ -720,11 +805,13 @@ changes; it is not a record of which files the agent edited in this session.
 A `package.xml` is checked when it has the shape of a ROS manifest (a
 `package` root whose only plain attribute is `format` 1 to 3, or no format with
 an `ament_*` or `catkin` build), and left alone when it is another kind, such
-as PEAR or PECL. When the file does not tell, a ROS package above it, a
-`CMakeLists.txt` that calls `ament_package()` or `catkin_package()`, or a
-`setup.py` that installs the ament index marker decides; otherwise a note says
-it was not checked. A
-launch file that does not parse is reported at the line of its syntax error.
+as PEAR or PECL. When the file does not tell, for example because it does not
+parse, one of these decides: its own text (`<package format="1">` to `"3"`, or a
+`buildtool_depend` or `build_type` that starts with `ament_` or `catkin`), a ROS
+package above it, a `CMakeLists.txt` that calls `ament_package()` or
+`catkin_package()`, or a `setup.py` that installs the ament index marker.
+Otherwise a note says it was not checked. A launch file that does not parse is
+reported at the line of its syntax error.
 
 In the Stop report, `file` is a display string. On POSIX a path that holds a
 backslash or a byte that is not UTF-8 is shown with the backslash doubled and

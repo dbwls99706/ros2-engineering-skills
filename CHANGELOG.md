@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## 1.13.0 - 2026-12-21
+## 1.13.0 - 2026-12-23
 
 Source bundle version 1.13.0. An audit of 1.12.1, and the reviews that
 followed it, tracked defects and intended changes in the hooks, the workspace
@@ -23,15 +23,15 @@ preregistered model benchmark, the hooks in a real client session,
 Linux) and `install.sh` on macOS, Gazebo itself, and any microcontroller. The
 ROS container gates run in CI, which reports each one as executed, skipped or
 excluded per distribution; a skipped or excluded distribution is not counted
-as passed. Every reference gate executed on Humble, Jazzy, Kilted and Lyrical;
-on Rolling the gates that start nodes are excluded and the others executed;
-none was skipped. The core suite completed on all five distributions without a
-failure: it executed every step on Humble, Jazzy, Kilted and Lyrical; on
-Rolling it excluded the steps that create a node or load the DDS middleware
-(the DDS configuration examples, the tests of the generated C++, component and
-lifecycle packages and the node-creation test of the Python package, the QoS
-event, lifecycle, shutdown and fleet runtime checks, the lifecycle reference
-examples, live node discovery and the QoS round trip) and executed the others.
+as passed. Every reference gate is executed on Humble, Jazzy, Kilted and
+Lyrical; on Rolling the gates that start nodes are excluded and the others are
+executed; none is skipped. Every step of the core suite is executed on Humble,
+Jazzy, Kilted and Lyrical; on Rolling the steps that create a node or load the
+DDS middleware are excluded (the DDS configuration examples, the tests of the
+generated C++, component and lifecycle packages and the node-creation test of
+the Python package, the QoS event, lifecycle, shutdown and fleet runtime
+checks, the lifecycle reference examples, live node discovery and the QoS
+round trip) and the others are executed.
 
 ### Fixed
 
@@ -94,9 +94,12 @@ Stop hook and adapter (`claude_hook.py`, `skill_stop_hook.py`):
   files there are checked whether changed or not, after the files Git did list
   and as far as time allows. Repositories nested deeper are not checked, and a
   `Skipped:` line says so.
+- A repository whose directory name ends in a newline was reported as passed
+  without its changed files being checked.
 - A PEAR or PECL `package.xml` was validated as a ROS manifest; it is now left
-  alone. A manifest whose kind the file does not tell is checked when the
-  files around it mark a ROS package, and otherwise named as not checked.
+  alone. A manifest that does not parse, or does not tell its kind, is checked
+  when its own text or the files around it mark a ROS package, and otherwise
+  named as not checked.
 - A launch file that does not parse is reported at the line of its syntax
   error.
 - A line continuation or a comment broke the tracking of test commands, the
@@ -115,6 +118,30 @@ Stop hook and adapter (`claude_hook.py`, `skill_stop_hook.py`):
   of packages. A command that is not read whole (too many or too long
   arguments, an argument known only at run time, an overlong command) now
   reaches no package, so its tests are asked for again.
+- Some commands that run no test counted as a test run: `pytest --collectonly`
+  and other second spellings of such options, `pytest --cache-show`, `colcon
+  test --pytest-args=--co`, `launch_test --show-args`, `command -v pytest` and
+  `python3 tool.py -m pytest`. They no longer count. Some commands that do run
+  tests did not count and now do: `python3 -Bm pytest`, `python3 -mpytest`,
+  joined pytest options such as `-vk NAME`, and a test behind `sudo`, `env`,
+  `exec` or `timeout` with an option that takes a value (`sudo -u me pytest`,
+  `env -u VAR pytest`, `timeout -s INT 60 pytest`).
+- A test started somewhere else, or with arguments from somewhere else,
+  counted for the whole workspace. The directory given to `env -C` or
+  `--chdir` is now read. Behind an option that is not read (`env -S`, `sudo
+  --chdir=`), behind `env command`, with `PYTEST_ADDOPTS=`,
+  `COLCON_DEFAULTS_FILE=` or `COLCON_HOME=` in front, or with `-o testpaths=`,
+  the tests are asked for again; so are they after a `cd` behind `sudo` or
+  with two directories, and after `python -m unittest discover` with the
+  directory joined to its option (`-sDIR`, `--start-directory=DIR`), which
+  1.12.1 counted.
+- A test command given a path that is not there counted, although pytest then
+  ends with an error and runs nothing: `cd src/demo && pytest src/demo/test`,
+  or a misspelt file. The tests are now asked for again.
+- `colcon test --packages-select a --packages-select b` counted as testing
+  both packages. colcon keeps the last list only, and so does the record now.
+  `colcon test demo` and `colcon test --package-select demo`, which colcon
+  refuses, no longer count.
 - A package whose test command did not fit in the handover was recorded as
   asked; only packages whose tests are shown are recorded now, and the others
   are named at the next Stop.
@@ -127,6 +154,23 @@ Stop hook and adapter (`claude_hook.py`, `skill_stop_hook.py`):
 - The Stop output could exceed its documented bounds because each part was
   sized on its own; every field is now sized as it is finally written.
 - A deeply nested `INSTALL_PROVENANCE.json` no longer makes a hook fail.
+- A test command with a NUL or a broken character in a path, and a session
+  record or client directory that is damaged, could end every later Stop of
+  the session with a traceback. Such a command no longer counts as a test run,
+  and what is damaged is ignored.
+- Each hook read `SKILL.md` for `bundle_version` before it answered, the
+  workspace check even after its time limit. A slow disk there lost the whole
+  report, and before a tool ran also the refusal of a destructive command. The
+  release is now read beside the checks and is null when it does not arrive in
+  time, and a refusal does not wait for it.
+- Without a home directory (no `HOME`, no `XDG_CACHE_HOME` and no entry in the
+  user database, as in a container started with an arbitrary uid) every hook
+  ended with a traceback: PreToolUse before the validator ran, so a
+  destructive command was not refused, and Stop without its checks. The checks
+  now run, and no record is kept.
+- At a Stop the adapter resolved the workspace root again for every package
+  and recorded test command, which took long on a slow disk. It now does so
+  only for packages whose tests it may ask for.
 
 File reading (`scripts/source_encoding.py` and its callers):
 
@@ -194,17 +238,40 @@ Python package checks (`scripts/workspace_checks.py`):
   `pyproject.toml`, `gui_scripts`, `scripts=` or `data_files` into
   `lib/<package>`, and judged packages it could not read. It now finds them,
   also those that `append()`, `extend()`, `insert()` or `+=` adds to
-  `data_files` later, and leaves alone a package whose lists are built in a
-  way it cannot read.
+  `data_files` later, and leaves alone a package whose executables it cannot
+  all read, such as one that sets `cmdclass` in any of its setup files. A
+  `setup.py` without the `entry_points` keyword was not judged at all; it now
+  counts as declaring none, unless something else in the package may add
+  executables (`docs/SKILL_CONTRACT.md` gives the main cases).
 - install-rules did not read `data_files` from `setup.cfg` or
   `pyproject.toml`.
 - parameter-section did not read a parameter file held in a launch variable;
   it is read like one written inline.
+- parameter-section took the `default=` of a `LaunchConfiguration` for the
+  file although the launch file declares or sets that argument. launch uses
+  `default=` only when it does neither.
+- parameter-section took a file beside the launch file, or one whose name is
+  made from the launch file's own path or from a template (`'%s_params.yaml' %
+  robot`), for the parameter file of that name. Such a file is not judged now.
+- parameter-section, parameter-name and remapping took the text an exception
+  class passes to `super().__init__()` for the name of the node.
 - parameter-name read only a node's entry module; it now reads the package
   modules the node imports and the namespace of `declare_parameters`.
 - remapping did not know the endpoints rclpy creates for every node and
   lifecycle node. It knows them now, and names the reason when the node turns
   one off.
+- remapping compared names without the node's namespace: `/r1/scan` for `scan`
+  of a node in `/r1`, `driver:scan` and `rostopic:///r1/scan` were reported as
+  having no effect, and `/scan` for the same node was not. Names are now
+  compared fully qualified, as rcl does. A rule that rcl does not accept, such
+  as one with a wildcard, is reported with what follows from it, usually that
+  the node does not start.
+- name-mismatch said that nothing in the workspace offers a name, although a
+  module offers an endpoint of the same type under a name computed at run
+  time. The check is now silent in that case. It also compared types by the
+  name each module gives them; a type imported under another name (`AddTwoInts
+  as Srv`) is now the same type, and two types imported under one name are
+  not.
 - qos-late-joiner paired a transient-local publisher in a test file with a
   production subscription, and reported a late joiner where QoS overrides may
   change the policy. Test files, by the workspace's test-file rule, and
@@ -217,6 +284,23 @@ Launch files (`scripts/launch_validator.py`, `scripts/workspace_checks.py`):
   names, and `rclpy`'s `Node`, a local class or a same-named class from
   another library was checked as a launch action. Each call is now resolved
   through the file's imports.
+- Nodes, namespace pushes and lists of actions held in variables were compared
+  where they are written, not where the launch description places them. Two
+  nodes of one name in groups that push different namespaces, or in groups
+  with opposite conditions, were a false error, and a variable that meets a
+  node written in its group was not reported. A variable that the file binds
+  once and uses once is now read as its value in the place of that use, also
+  when it holds the namespace, when `append()`, `extend()` or `+=` adds it to
+  a list, or when it stands in a helper function. A finding goes away only
+  when the file shows the node apart from every other node of its name: their
+  namespaces end differently, as `[ns, '/front']` and `[ns, '/rear']` do, or
+  their conditions exclude each other. When the check cannot tell, it is a
+  warning that says so. Two nodes that only the group around a `TimerAction`
+  keeps apart are a warning that names Humble: launch 1.0.x starts the actions
+  outside of that group, Jazzy and later inside. Two nodes that such a group
+  brings together on Jazzy and later only are a warning too, unless they are a
+  duplicate where they are written, which stays an error. Files in which no
+  variable holds a node are judged as before. 1.12.1 has the same defect.
 - A missing required argument that `**kwargs` may pass was reported;
   `**kwargs` now excuses any argument and `*args` only one that can be given
   positionally.
@@ -235,9 +319,15 @@ Launch files (`scripts/launch_validator.py`, `scripts/workspace_checks.py`):
 - The workspace check reported a helper module in `launch/` that only mentions
   `generate_launch_description` in a comment, string or docstring as missing
   it.
-- The workspace check took `DeclareLaunchArgument`, `LaunchConfiguration` or
-  `Node` from another library for launch's when it compared launch files with
-  packages.
+- The workspace check took `DeclareLaunchArgument`, `LaunchConfiguration`,
+  `ParameterFile` or `Node` from another library for launch's when it compared
+  launch files with packages, and did not follow an alias (`Node as RosNode`).
+  These names are now resolved through the imports of the launch file.
+- A package below a directory called `test` or `tests` was taken for tests:
+  its endpoints were left out of the QoS checks, and the Stop check and
+  `launch_validator.py` run on a directory did not report a `*_launch.py` file
+  without `generate_launch_description`. Only directories inside the package
+  count now.
 
 QoS guidance (`scripts/qos_checker.py`, `scripts/qos_audit.py`):
 
@@ -298,6 +388,26 @@ Installers (`install.sh`, `install.ps1`, `scripts/install_skill.py`):
   nested manifest; it now reports each as an invalid manifest with short
   reasons. `install.sh` explains a manifest it cannot read instead of printing
   a traceback.
+- `install.sh` and `install.ps1` recognised the source checkout only by the
+  spelling of its path. `--force` onto the checkout under another name (a
+  linked or mounted parent directory, a junction, another letter case)
+  replaced it and deleted its `.git`, and a target that contains the checkout,
+  or its repository when that is a linked worktree or its `.git` is a link,
+  was accepted. All three installers now compare directories by identity,
+  before a dry run and again right before the swap, and look for a mount of
+  the checkout or of its repository below the target; `install_skill.py`
+  already followed links to the checkout, but not mounts or letter case.
+- `install.sh` and `install.ps1` answered a target that is a link to a
+  checkout with the advice to run again on the resolved path. For the source
+  checkout they then refused that; another clone they replaced, which deleted
+  its `.git`. They now say to update that checkout or to remove the link, also
+  where the source is a ZIP download, which has no `.git`.
+- `install_skill.py` without `--force` moved aside and deleted a directory
+  that another program created at the target while the copy was being built.
+  It now stops, as the shell installers do.
+- `install.sh` used another directory when a target path, or the path of the
+  checkout, ended in a newline, or when `CDPATH` led to a directory of the
+  same name. Such paths are refused now, and `CDPATH` is ignored.
 
 Communication, executors, build and migration references:
 
@@ -444,7 +554,15 @@ Hardware actuation check:
   `ChangeState`, `ros2 param load`, and a `Bool` published to an enable-like
   topic were no finding. They are now judged like the matching command-line
   rule, or reported as not evaluated when the request cannot be read; a `Bool`
-  topic is never more than not evaluated. Users of `ask` are asked more often.
+  topic is never more than not evaluated. The request of the three service
+  types also counts when the name of the service reports nothing
+  (`/test/get_config`) or cannot be judged (`/enable`), except for turtlesim
+  names. Users of `ask` are asked more often.
+- `SwitchController`, `LoadController`, `UnloadController`,
+  `ConfigureController` and `SetHardwareComponentState` of
+  `controller_manager_msgs` were a finding only when the name of the service
+  said so. A call of one is now a high-confidence finding whatever the service
+  is called, except for turtlesim names. Users of `ask` are asked more often.
 - A `ros2 service call` whose name has an action verb that cannot be judged
   from its name and type, such as `/dashboard_client/power_on`, passed without
   a finding. It is now reported as not evaluated. Users of `ask` are asked
@@ -520,11 +638,16 @@ Workspace and launch checks:
   watermarks, and the Fast DDS lease-duration and Cyclone DDS deadline "too
   small" warnings, which had no upstream basis, are removed. Affects readers
   of the vendor notes, who see fewer of them.
-- As false positives are removed, a workspace that failed may now pass; new
-  true positives (thin entry modules, `setup.cfg` data, launch variables,
-  exact import names, reversed duplicate entry points) may make one that
-  passed fail. Affects CI that gates on the exit status of
-  `workspace_checks.py`.
+- As false positives are removed, a workspace that failed may now pass. New
+  errors may make one that passed fail: an executable name in a launch file
+  that the package does not install, now also found when `setup.py` has no
+  `entry_points`, when the launch file imports `Node` under another name and
+  in a `*_launch.py` file outside `launch/`; an entry point that a repeated
+  key replaces; and an import of a name that a module which only reads or
+  mentions `globals()` does not define. Affects CI that gates on the exit
+  status of `workspace_checks.py`. The new findings about nodes with a thin
+  entry module, remap rules that miss the namespace and parameter files held
+  in launch variables are warnings, which do not change the exit status.
 
 Package generator (`scripts/create_package.py`):
 
@@ -565,6 +688,17 @@ Installers:
   the target's parent, and a lock left by an interrupted run is reported with
   its path and must be removed by hand. Affects users who install concurrently
   into one parent directory or re-run after a killed install.
+- No installer replaces a target that holds a `.git` entry any more, even with
+  `--force`: a clone lost its history, stashes and unpushed commits that way,
+  and a linked worktree its connection to its repository. Update that checkout
+  with `git pull` or choose another target. Affects users who cloned the
+  repository into a skill directory and updated it with an installer.
+- `install.sh` and `install.ps1` refuse a target that they cannot compare with
+  the source checkout, such as one in a directory that cannot be entered. To
+  replace an installation, `install.sh`, and `install.ps1` on Linux and macOS,
+  need a `find` that knows `-samefile`. All three installers refuse a target
+  path with a newline in it, and refuse to replace an installation when the
+  `.git` of the source is a file that cannot be read.
 
 Communication, executors, build and migration references:
 
@@ -623,14 +757,22 @@ ros2_control, realtime, safety and SROS2 references:
   interface authors.
 - The heartbeat watchdog relied on QoS events that some middlewares never
   deliver and used `std_msgs/Empty`. It now detects silence with a
-  steady-clock timeout, latches the fault, and uses `std_msgs/Bool` so a
-  driver can revoke explicitly. Affects anyone reusing the watchdog example.
+  steady-clock timeout, is healthy only after a first valid heartbeat, latches
+  the fault also when a late heartbeat ends the gap before the timer checks
+  it, and uses `std_msgs/Bool` so a driver can revoke explicitly. The driver
+  snippet latches its own fault and publishes `false` until it is restarted,
+  so after a revocation the driver is restarted before the watchdog. The
+  permit callback in the safety reference judges the gap since the last
+  message in the same way. Affects anyone reusing these examples.
 - Access-control verification counted a failed spoof attempt as proof. A probe
   on a mock topic is now classified as denied, delivered or inconclusive, and
   only an explicit middleware denial next to a working positive control
-  counts. The procedure generates its test keystore after exporting the test
-  domain, because sros2 writes the domain in effect into governance and
-  permissions. Affects anyone validating an SROS2 policy.
+  counts: the probe's own enclave must have initialised, and the
+  access-control plugin must name the refused operation and topic. A timeout,
+  a missing security file or `Permission denied` on a file stays inconclusive.
+  The procedure generates its test keystore after exporting the test domain,
+  because sros2 writes the domain in effect into governance and permissions.
+  Affects anyone validating an SROS2 policy.
 - Certificate rotation reached only the first robot in the list, because ssh
   read the rest of the list from standard input, and sent that robot the whole
   enclaves tree; the Docker deployment copied enclave keys into the image.
@@ -675,8 +817,9 @@ Navigation, manipulation and micro-ROS references:
   arm applications built from the example.
 - The micro-ROS `cmd_vel` subscriber drove the motors directly from each
   message. Motion now starts disabled, a command timeout or a lost agent link
-  stops and latches, and only an explicit re-approval followed by a new
-  command resumes. Affects firmware authors who copied the example.
+  stops and latches, also when the next command arrives before the timeout
+  check runs, and only an explicit re-approval followed by a new command
+  resumes. Affects firmware authors who copied the example.
 
 Deployment, testing, rosbag2 and simulation references:
 
@@ -723,8 +866,11 @@ Validation and CI:
 - A new `ros2-reference` CI job runs the runtime checks of reference examples
   and of the package generator for each distribution in its own image and time
   budget, in isolated mock graphs, and prints each gate as executed, skipped
-  or excluded; the core ROS job keeps its limit. Affects contributors who
-  change the references or the generator.
+  or excluded. A gate that expects a failure asks for its reason, and a
+  documented test that was skipped or never ran is not a pass. The core ROS
+  job keeps its limit; it now requires a result of every generated gtest, and
+  its DDS example check counts only where a malformed file is rejected first.
+  Affects contributors who change the references or the generator.
 
 ### Known limitations
 
@@ -733,6 +879,10 @@ Hardware actuation check:
 - Service and topic names outside the vocabulary (`resend_robot_program`, Spot
   `claim`) are not detected; `Empty` topics used as enable switches are not
   checked, and a `Bool` topic is never a high-confidence finding.
+- A `SetBool`, or a type of a driver's own, called under a query name
+  (`/driver/get_power`) is not detected, and neither are `CleanupController`
+  and `ReloadControllerLibraries` of `controller_manager_msgs`. Turtlesim
+  names (`/turtle1/...`) are exempt whatever the type.
 - The file given to `ros2 param load` is not read, and text that reads as a
   command that can move hardware is reported as not evaluated although nothing
   runs it, for example in `/bin/echo ros2 topic pub ...`, in an expression
@@ -756,8 +906,22 @@ Stop hook and adapter:
   files colcon and ament generate do. A sourced script that changes the
   directory, or a missing one followed by `&& cd`, places the tests after it
   wrongly.
-- A test command after `exit`, `return` or `throw` on the same line counts as
-  run, and so do both branches of a PowerShell ternary, as in 1.12.1.
+- A test command after `exit`, `return`, `throw` or `exec` on the same line
+  counts as run, and so do both branches of a PowerShell ternary, as in
+  1.12.1.
+- After a `cd` into a directory that does not exist, a test behind `;` runs
+  where the shell stayed. It is asked for again, and so is one started in a
+  directory, or given a path, that was removed or renamed before Stop.
+- A test command given a path that is not there still counts when that path is
+  a bare word (`pytest tests`) or comes right after a long option the hook
+  does not know (`pytest --lf src/gone`). As in 1.12.1.
+- `python3 -m unittest` counts as testing a package also when it finds no test
+  there: discovery enters only directories with an `__init__.py`, and it does
+  not collect pytest-style functions. As in 1.12.1.
+- Options in a configuration file (`addopts`, `testpaths`,
+  `colcon_defaults.yaml`) or in an exported `PYTEST_ADDOPTS` are not read.
+  With `PYTEST_ADDOPTS=...` in front of the command its tests are asked for
+  again, even when the value does not change which tests run.
 - In a PowerShell command the directory is not followed past `Pop-Location`, a
   `cd` in a pipeline (`cd src/demo | Out-Null`) or a `cd` with an option other
   than `-Path`, `-LiteralPath`, `-PassThru` and `-ErrorAction`. Tests run
@@ -767,11 +931,18 @@ Stop hook and adapter:
   seconds of the check can end before the changed file is reached; a
   `Skipped:` line then says what was not listed or checked. 1.12.1 waited
   longer for Git.
+- One file that a slow disk keeps waiting past the adapter's 12 seconds loses
+  the whole check of changed files, also what it had found by then. The user
+  is told only that the validator could not run (`TimeoutExpired`). As in
+  1.12.1.
 - A submodule that Git shows as unchanged is not asked for its own changes:
   clones in its ignored directories, and changes in a submodule of its own
   that a Git setting hides (`submodule.<name>.ignore`,
   `diff.ignoreSubmodules`), are not seen by the check of changed files, and no
   `Skipped:` line says so. A session started in that submodule sees them.
+- The adapter's own look at the workspace root has no time limit besides the
+  client's, so on a disk that takes seconds for each call the client can still
+  end a Stop before it answers.
 - The workspace report can still show a file name that is not UTF-8 with an
   escaped character.
 
@@ -788,6 +959,50 @@ Workspace and launch checks:
   runs, so nodes built in methods or through dynamic calls are compared as
   possible alternatives (warning), as is a node built by an `OpaqueFunction`
   beside one of the same name built directly.
+- In a launch file that pushes a namespace, a duplicate node name is a warning
+  instead of an error when the check cannot tell where a node held in a
+  variable is placed, even if it is a real duplicate that 1.12.1 reported as
+  an error. Unless both nodes stand in one group, this can be so for a
+  variable name that the file binds or uses more than once, a list that is
+  changed in another way than by `append()`, `extend()` or `+=`, or by these
+  in a branch, in a loop or after its use, nodes held in an attribute of an
+  object or taken out of a list or dict one by one, a loop, and a function
+  that is called more than once or in a group; for a group with
+  `scoped=False`, `forwarding=False` or `launch_configurations=`, a push with
+  a condition, and actions that follow a call the check does not know; and for
+  a namespace that is computed or set at launch, unless both groups push the
+  same expression and the file does not set what it reads. It is also so after
+  a `with` block of `suppress()` or of a context manager that the file writes
+  to end an error. It is so for the whole file when that uses
+  `PushLaunchConfigurations`, `PopLaunchConfigurations` or
+  `ResetLaunchConfigurations`, a star import from a module outside of launch,
+  `globals()` and the like, or a text that remaps names (`__ns`, `__node`).
+  Two nodes that 1.12.1 did not compare are reported only when both are sure
+  to start in one place. Nodes held in class attributes keep the error of
+  1.12.1, also below different namespaces.
+- Included launch files and imported modules are not read. An included file is
+  taken to end the namespaces it pushes, and both to leave the launch
+  configurations of the file as they are. The same is taken of a launch
+  description that the file writes itself and includes. Two nodes held in
+  variables that only such a push or change brings together are not reported,
+  also where 1.12.1 gave an error. Calls of a name such as `Node` that the
+  file binds to something else than a launch class as well
+  (`functools.partial()`, a function) are not checked.
+- When no variable holds the nodes, a push that is joined with `+`
+  (`[PushRosNamespace('one')] + [Node(...)]`), written in a tuple or added to
+  the launch description with `add_action()` is not applied to the nodes after
+  it. The two nodes of `a if sim else b` are read as one place, also when
+  variables hold them. Each can give a false duplicate, as in 1.12.1, and now
+  also for a `Node` imported under another name, which 1.12.1 did not compare.
+- Two nodes that no variable holds are not compared in groups that push a
+  namespace held in a variable or set at launch (`PushRosNamespace(ns)`), as
+  in 1.12.1. This now also holds for `PushROSNamespace` and import aliases,
+  which 1.12.1 did not know: it reported such nodes, rightly or not. Nor is a
+  node whose own `namespace=` is not written as a text, or whose `**kwargs`
+  may pass a namespace or a condition, unless the file writes them out as
+  dicts without these keys, gives their names to nothing else, and only
+  unpacks them or reads their items (`COMMON['output']`, `COMMON.get()`,
+  `COMMON.items()`); 1.12.1 compared a node with any `**kwargs`.
 - `GroupAction(*args)`, `GroupAction(**kwargs)` and other unpacked arguments
   are not judged; XML and YAML launch files are not checked; Python that uses
   syntax newer than the hook's interpreter is checked with the narrower text
@@ -825,11 +1040,40 @@ Workspace and launch checks:
   the validator could not run; 1.12.1 finished in time.
 - The CMake install rules of a mixed CMake and Python package are not
   modelled; such a package is not judged by them.
+- `launch-executable` does not judge a package whose `data_files` a function
+  works out, such as `data_files=package_files(data_files, ['launch/',
+  'config/'])`, because the function may install into `lib/<package>`. The
+  same holds when a destination that is not written out whole is held in a
+  name that a loop, a comprehension or a parameter in `setup.py` binds too.
+  1.12.1 judged these packages.
+- A destination that is written out whole and held in a name counts as written
+  even when a loop, a comprehension or a parameter of the same name holds
+  another one (`dest = 'share/demo'` beside `def add(dest, names)`). An
+  executable installed only through the other one is then reported as missing.
+  1.12.1 did so in a `setup.py` with `entry_points`.
+- A `setup.cfg` whose values stand for more than 512 KiB of text is treated as
+  a file that cannot be read.
 - `launch-executable` does not see an executable that `setup.py` adds to
-  `data_files` through a second name for the list or through the file list of
-  an entry taken in a loop, nor a `gui_scripts` group that `entry_points`
-  unpacks from a named dict before `console_scripts`; it reports such an
-  executable as missing, as 1.12.1 did.
+  `data_files` through a second name for the list, through the file list of an
+  entry taken in a loop, through another list that holds the list, or after an
+  import, a loop or a `with` block binds the name again. In a package whose
+  `setup.py` has `entry_points` it reports such an executable as missing, as
+  1.12.1 did; a package without that keyword is not judged then.
+- A `setup.py` that Python cannot parse is not reported by a check of its own
+  and not named in a `Skipped:` line. `launch-executable`, `entry-point`,
+  `parameter-name`, `remapping`, `lifecycle`, and `parameter-section` for a
+  node that the launch file gives no `name`, are then silent for the package,
+  and `install-rules` takes any mention of the directory in the file, even in
+  a comment, for an entry. 1.12.1 did the same.
+- Names in `[options.entry_points]` of `setup.cfg` count as installed even
+  when `setup.py` passes entry points of its own, although setuptools then
+  ignores that section, so a launch file that uses such a name gets no
+  finding.
+- `remapping` does not report `~/x` for a node that creates the relative name
+  `x`, although rcl does not apply that rule. A namespace that a Python launch
+  file of a package pushes, or sets with `SetRemap('__ns', ...)`, counts for
+  every node of the package; one pushed in an XML or YAML launch file is not
+  seen.
 - QoS override kinds are read only from `with_default_policies()` without
   arguments or a literal `policy_kinds`; other forms and C++ override options
   are not judged, and override values in QoS-override YAML are not
@@ -847,6 +1091,12 @@ Workspace and launch checks:
   (`importlib.import_module(name)`; a message module written in the call as
   `package + '.msg'` or `f'{package}.msg'`, also `.srv` and `.action`, is
   fine). 1.12.1 judged these nodes.
+- `parameter-name` and `remapping` do not judge a node whose class, or a class
+  of the package it derives from, has no `__init__` of its own, such as one
+  created as `Talker('talker')`. 1.12.1 judged these nodes.
+- `parameter-section` reads a file name put together with `+` or an f-string
+  (`robot + '_' + 'params.yaml'`) as the part that is written out, so it can
+  compare the wrong file, as in 1.12.1.
 - A program that makes a node of its own and a node of another package's class
   (`from other_pkg.filt import Filt`) is read for its own node only, so a
   parameter or remapping of the other node can get a false finding, as in
@@ -909,7 +1159,17 @@ Installers:
   leave it unchanged; remove it first, or update it with `install.sh`. In
   1.12.1 `install.ps1` deleted the previous installation before copying, so it
   did replace one.
-- Windows PowerShell 5.1 is not tested; CI uses PowerShell 7.
+- The installers do not recognise three cases as part of the source checkout:
+  a target below a mount of a directory inside it (`references/` mounted
+  elsewhere); an old installation below which such a directory is mounted,
+  where replacing the installation deletes the files of that directory; and a
+  network share of the same Windows computer (`\\localhost\...`). On a file
+  system that reports no inode numbers `install_skill.py` compares resolved
+  paths only, so a mount of the checkout or another letter case is not
+  recognised there.
+- With Windows PowerShell 5.1, CI tests only that `install.ps1` refuses the
+  source checkout and other Git checkouts and that it installs next to one;
+  everything else is tested with PowerShell 7.
 
 References:
 

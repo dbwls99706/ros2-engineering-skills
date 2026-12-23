@@ -271,7 +271,7 @@ evals:
         description: "Must order systemd units with After/Wants on network-online.target"
         weight: 1.0
       - id: heartbeat-watchdog
-        description: "Must design a heartbeat watchdog using DEADLINE or LIVELINESS QoS events"
+        description: "Must design a heartbeat watchdog on a steady-clock timeout, healthy only after the first heartbeat, with a latched fault (QoS events only in addition)"
         weight: 1.0
       - id: boot-health-check
         description: "Must verify bringup health at the graph level (node list, topic data flow)"

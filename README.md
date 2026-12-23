@@ -2,7 +2,7 @@
 
 ![ros2-engineering-skills cover](docs/assets/cover.svg)
 
-Source version: **1.13.0**. See [release notes](CHANGELOG.md#1130---2026-12-21) and
+Source version: **1.13.0**. See [release notes](CHANGELOG.md#1130---2026-12-23) and
 [release procedure](docs/RELEASING.md).
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
@@ -208,10 +208,11 @@ skill and the files match it. `drifted` means installed files changed under a
 valid manifest. `unverified` means nothing could be compared: the manifest is
 missing or invalid (each problem listed under `manifest_errors`), or the target
 is missing or a symbolic link. `--force` refuses to replace an installation
-that is not clean; add `--force --discard-local-changes` to replace it anyway,
-unless its manifest is a valid record of another skill, which has to be removed
-by hand. The manifest is an installation snapshot for detecting accidental or
-local drift, not a signed attestation: it cannot prove the absence of deliberate
+that is not clean; add `--force --discard-local-changes` to replace it anyway.
+Two exceptions remain: a Git checkout is never replaced (see below), and a
+directory whose manifest is a valid record of another skill has to be removed by
+hand. The manifest is an installation snapshot for detecting accidental or local
+drift, not a signed attestation: it cannot prove the absence of deliberate
 tampering, because the manifest and the files can be edited together. The
 installer never searches for custom installation locations; name them with
 `--target`.
@@ -226,9 +227,23 @@ The original `./install.sh` and `.\install.ps1` still support full-checkout
 copy/link installation, force replacement, and dry-run. They write no provenance
 manifest, and they refuse to replace a target that is a symbolic link or reparse
 point, so a link shared by several clients is never split into a separate copy;
-pass the resolved path instead. A full checkout includes the Claude plugin
+pass the resolved path of a copied installation instead, or update a linked
+checkout with `git pull`. A full checkout includes the Claude plugin
 manifest; it is not necessarily a knowledge-only installation when placed in
 Claude's skill directories. Prefer the new installer for that use.
+
+No installer replaces a Git checkout, even with `--force`: a copy leaves `.git`
+out and the replaced directory is deleted, so a target that holds a `.git` entry
+(a clone or a linked worktree) is refused. Update that checkout with `git pull`
+or choose another target. The source checkout itself, a directory inside it and
+one that contains it (or its repository, for a linked worktree or a `.git` that
+is a link) are refused as a target too, also when a link hides that, or a mount
+of the checkout, of its repository or of a directory above them. Three cases are
+not recognised: a target below a mount of a directory inside the checkout, an
+old installation below which such a directory is mounted (replacing it deletes
+the files of that directory), and a network share of the same Windows computer.
+On a file system that reports no inode numbers `install_skill.py` does not
+recognise a mount or another letter case either.
 
 ### Verify installation and run tools
 

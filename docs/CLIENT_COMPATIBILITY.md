@@ -54,8 +54,9 @@ or a symbolic link, or an invalid manifest, whose problems are listed under
 cannot be parsed, or has a top-level empty key or top-level keys that differ
 only in letter case is invalid. `--force` refuses every installation that is
 not clean, which includes every installation made before the manifest existed;
-`--force --discard-local-changes` replaces it anyway, except a directory whose
-manifest is a valid record of another skill, which has to be removed by hand.
+`--force --discard-local-changes` replaces it anyway, with two exceptions: a Git
+checkout is never replaced (see below), and a directory whose manifest is a
+valid record of another skill has to be removed by hand.
 The manifest is a snapshot for detecting accidental or local drift, not a
 signed attestation. The installer does not search for custom installation
 locations; name a non-default directory with `--target`.
@@ -63,7 +64,8 @@ locations; name a non-default directory with `--target`.
 The legacy `install.sh` and `install.ps1` remain full-checkout copy/link tools.
 They write no manifest and refuse to replace a target that is a symbolic link or
 reparse point, so a link shared by several clients is never replaced by a copy;
-re-run with the resolved path as the target instead. `--force` (`-Force`) only
+re-run with the resolved path as the target instead, unless the link leads to a
+checkout, which `git pull` updates. `--force` (`-Force`) only
 replaces a directory that is a previous installation of this skill: `SKILL.md`
 naming `ros2-engineering-skills`, a `references/` directory, and, when an
 `INSTALL_PROVENANCE.json` is present, a manifest that passes the same identity
@@ -98,6 +100,34 @@ installers take the same `.ros2-engineering-skills.install-lock` directory in
 the target's parent; a lock left behind by an interrupted run is reported with
 its path and has to be removed by hand. `--verify` never follows a symlinked
 target; its report names the resolved directory to verify instead.
+
+All three installers refuse a target that holds a `.git` entry, even with
+`--force`: another clone, or a linked worktree, whose `.git` is a file. A copy
+leaves `.git` out and the replaced directory is deleted, so a clone would lose
+its history, stashes and unpushed commits, and a linked worktree its connection
+to its repository. Update that checkout with `git pull`, or choose another
+target. They also refuse a target that is the source checkout, lies inside it or
+contains it, and one that contains the repository of a source that is a linked
+worktree or whose `.git` is a link.
+
+Directories are compared by identity, not by spelling, so symbolic links,
+junctions, substituted drives, letter case and mounts of the checkout, of its
+repository or of a directory above them do not hide them. The comparison runs
+before a dry run and again under the lock right before the swap, for copies and
+links alike. A target that cannot be compared, such as one in a directory that
+cannot be entered, is refused, and an installation is not replaced when the
+`.git` of the source is a file that cannot be read. A repository that cannot be
+entered is judged by where it lies: it stops an update only when it is in the
+target. There is one exception: on a file system that reports no inode numbers
+`install_skill.py` compares resolved paths only, so a mount of the checkout or
+another letter case is not recognised there. To replace an installation,
+`install.sh`, and `install.ps1` on Linux and macOS, need a `find` that knows
+`-samefile`. A target path with a newline in it is refused. No installer
+recognises these three cases: a target below a mount of a directory inside the
+checkout, such as `references/` mounted elsewhere; an old installation below
+which such a directory is mounted, where replacing the installation deletes the
+files of that directory; and a network share of the same Windows computer
+(`\\localhost\...`).
 
 A `--link` install points the client at the whole checkout, including
 `.claude-plugin/plugin.json` and `hooks/hooks.json`. A client that scans the
@@ -292,22 +322,27 @@ command that can move hardware is surfaced by the plugin hook: `advise`
 
 Since 1.13.0, `ask` also asks where these commands used to pass, because they
 are reported as not evaluated: a `ros2` command in the arguments of a program
-outside the hook's tables, a service request that cannot be read, a service
-call whose name has an action verb that cannot be judged from its name and type
-(such as `/dashboard_client/power_on`), `ros2 param load`, a `Bool` published to
-a name with an action verb, an unrecognized ros2 option, a `trap` action or a
-`coproc` whose command name is known only at run time (`trap "$CLEANUP" EXIT`),
-a run-time word where `sg` reads its group or its command
+outside the hook's tables, a service request that cannot be read
+(`SetParameters`, `SetParametersAtomically` or `ChangeState`, whatever the
+service is called, except turtlesim names), a service call whose name has an
+action verb that cannot be judged from its name and type (such as
+`/dashboard_client/power_on`), `ros2 param load`, a `Bool` published to a name
+with an action verb, an unrecognized ros2 option, a `trap` action or a `coproc`
+whose command name is known only at run time (`trap "$CLEANUP" EXIT`), a
+run-time word where `sg` reads its group or its command
 (`sg dialout -c "$CMD"`), an `env -S` string that holds a run-time part or a
 backslash, a `ros2 run --prefix` with a run-time part in the name of its program
 (`--prefix "$DEBUGGER --args"`), and a `--set-state` of
 `ros2 control load_controller` that is not literal. As everywhere in this check,
 they count only in a call that contains the text `ros2`. The first kind includes
-text that no program runs, such as `perl -pi -e 's|ros2 topic pub ...|...|'`; the
-[skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware) says which
-arguments are searched. A `--help` that a ROS parser takes, and a literal
+text that no program runs, such as `perl -pi -e 's|ros2 topic pub ...|...|'`;
+the [skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware) says
+which arguments are searched. A `--help` that a ROS parser takes, and a literal
 read-only service type such as `GetState` under a hardware namespace, no longer
-ask.
+ask. A call of `SwitchController`, `LoadController`, `UnloadController`,
+`ConfigureController` or `SetHardwareComponentState` of
+`controller_manager_msgs` is now a high-confidence finding whatever the service
+is called, so `ask` asks for it too.
 
 Record the client version with each observation before describing `ask` as
 verified. Until the first row is observed, treat `ask` as untested in a client:

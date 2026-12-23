@@ -687,6 +687,8 @@ NEWLY_ASKED = (
     ("launch-helper ros2 topic pub /cmd_vel geometry_msgs/msg/Twist '{}'", "a program outside the hook's tables"),
     ('ros2 service call /ctl/set_parameters rcl_interfaces/srv/SetParameters "$REQ"',
      'a service request that cannot be read'),
+    ('ros2 service call --stdin /test/get_config rcl_interfaces/srv/SetParameters',
+     'a service request that cannot be read'),
     ('ros2 service call /dashboard_client/power_on std_srvs/srv/Trigger',
      'a service call whose name has an action verb'),
     ('ros2 param load /ctl params.yaml', '`ros2 param load`'),
