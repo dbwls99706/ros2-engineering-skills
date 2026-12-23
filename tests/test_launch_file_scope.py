@@ -22,7 +22,7 @@ import launch_validator  # noqa: E402
 import skill_stop_hook  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from scripts import skill_workspace_hook as hook  # noqa: E402
-from tests.test_workspace_checks import LAUNCH, found, make_package  # noqa: E402
+from tests.test_workspace_checks import INTERFACES, LAUNCH, SERVICE_NODE, found, make_package  # noqa: E402
 
 TYPO = LAUNCH.replace("executable='driver'", "executable='typo'")
 SETUP_BRINGUP = """\
@@ -193,6 +193,20 @@ class TestOneAnswerAcrossHooks:
         assert hook._is_launch_description(path, path.relative_to(package))
         assert path in checks.launch_files(checks.find_packages(tmp_path)[0])
 
+    @pytest.mark.parametrize("path,is_test", [
+        ("test/src/demo/launch/a_launch.py", False), ("tests/src/demo/bringup/a_launch.py", False),
+        ("src/demo/test/a_launch.py", True), ("test/src/demo/tests/a_launch.py", True),
+        ("src/demo/launch/test_a_launch.py", True), ("test/plain/a_launch.py", True), ("src/plain/a_launch.py", False),
+        ("src/demo/test/fixtures/bad/launch/bad_launch.py", True),
+    ])
+    def test_test_directories_count_from_the_package(self, tmp_path, path, is_test):
+        # A package.xml further in, as of a fixture, does not begin a package: packages do not hold packages.
+        for folder in ("src/demo", "test/src/demo", "tests/src/demo", "src/demo/test/fixtures/bad"):
+            (tmp_path / folder).mkdir(parents=True)
+            (tmp_path / folder / "package.xml").write_text("<package format='3'><name>demo</name></package>\n")
+        for module in (launch_validator, skill_stop_hook):
+            assert module._is_test_module(str(tmp_path / path)) is is_test
+
 
 class TestNothingIsRun:
     def test_setup_and_launch_file_are_read_not_run(self, tmp_path):
@@ -334,6 +348,17 @@ class TestEffectsOfBeingALaunchFile:
         plain = tmp_path / "c"
         bringup(plain, {"bringup/start.py": server, "demo/client.py": client})
         assert found(plain, "name-mismatch") != []  # the same server in a node module is an endpoint
+
+    @pytest.mark.parametrize("path,node_module", [
+        ("demo/sim_launch.py", True), ("scripts/bringup_launch.py", True), ("demo/sim.launch.py", False),
+        ("launch/sim_launch.py", False), ("launch/sim.py", False)])
+    def test_the_node_checks_read_a_node_module_that_also_describes_a_launch(self, tmp_path, path, node_module):
+        node = SERVICE_NODE.format(service_body="response.total = 1", message_body="pass").replace(
+            "self.on_status, 10)", "self.on_status)") + "\n    def tick():\n        self.srv.destroy()\n"
+        make_package(tmp_path, name="demo_interfaces", setup=False, files=INTERFACES)
+        make_package(tmp_path, installed=("launch",), files={path: f"{node}\n\n{LAUNCH}"})
+        checked = {"missing-qos", "missing-self", "interface-field"}
+        assert checked & {issue["check"] for issue in found(tmp_path)} == (checked if node_module else set())
 
 
 # --- one test predicate for the workspace ------------------------------------------------------------------------

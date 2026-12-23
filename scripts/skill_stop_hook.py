@@ -303,9 +303,22 @@ def _imports_launch(tree):
     return False
 
 
+def _below_package(filepath):
+    """*filepath* as seen from the package it is in, or as given when it is in none.
+
+    The package is the outermost directory with a package.xml: packages do not
+    hold packages, and one further in is a fixture of its tests.
+    """
+    path = Path(os.path.abspath(filepath))
+    for folder in reversed(path.parents):
+        if os.path.isfile(folder / 'package.xml'):
+            return path.relative_to(folder)
+    return Path(filepath)
+
+
 def _is_test_module(filepath):
-    """pytest-style module: `test_*.py`, or anything under test/ or tests/."""
-    path = Path(filepath)
+    """pytest-style module: `test_*.py`, or anything under test/ or tests/ of its package."""
+    path = _below_package(filepath)
     return path.name.startswith('test_') or any(
         part in ('test', 'tests') for part in path.parts[:-1])
 
@@ -903,7 +916,8 @@ def _repo_changes(cwd, paths, listing, depth):
         return _UNREAD
     if status is None or status.returncode != 0:
         return _UNREAD
-    root = os.fsdecode(top.stdout.rstrip(b'\n'))
+    # Git ends the path with one newline (on Windows too); any other one belongs to the directory's name.
+    root = os.fsdecode(top.stdout.removesuffix(b'\n'))
     deeper = cut = False
     for record in status.stdout.split(b'\0'):
         if len(record) < 4:
@@ -1160,22 +1174,29 @@ def _text(value):
                    else '\\u%04x' % ord(char) if '\ud800' <= char <= '\udfff' else char for char in value)
 
 
-def _ros_evidence(path):
-    """Signs besides the manifest itself that the directory of *path* is a ROS package.
+# What only a ROS manifest says, read as text because the file may not parse: a mistyped end tag, an unescaped `&`.
+_ROS_MANIFEST_TEXT = (r"""<package\s+format\s*=\s*["'][123]["']\s*>"""
+                      r'|<(?:buildtool_depend|build_type)\b[^<>]*>\s*(?:ament_|catkin)')
 
-    A ROS package above it, a CMakeLists.txt that calls ament_package() or
-    catkin_package(), or a setup.py that installs the ament index marker.
+
+def _ros_evidence(path):
+    """Signs that the directory of the package.xml at *path* is a ROS package, when its shape does not tell.
+
+    A ROS package above it, what the manifest says as text, a CMakeLists.txt
+    that calls ament_package() or catkin_package(), or a setup.py that
+    installs the ament index marker.
     """
     folder = os.path.dirname(os.path.abspath(path))
     if _ros_package_above(folder):
         return True
-    for name, marks in (('CMakeLists.txt', ('ament_package(', 'catkin_package(')), ('setup.py', ('ament_index',))):
+    for name, mark in (('package.xml', _ROS_MANIFEST_TEXT),
+                       ('CMakeLists.txt', r'(?:ament|catkin)_package\('), ('setup.py', 'ament_index')):
         try:
             with open(os.path.join(folder, name), 'rb') as handle:
                 text = handle.read(_MANIFEST_MAX_BYTES).decode('utf-8', 'replace')
         except OSError:
             continue
-        if any(mark in text for mark in marks):
+        if re.search(mark, text):
             return True
     return False
 

@@ -1984,6 +1984,65 @@ class TestRclpyOrigin:
         assert pub.reasons == ["QoS: QoSProfile is not imported by name from rclpy"]
         assert [p["compatibility"] for p in report.pairs] == [None]
 
+    # A name that several imports bind is the class of rclpy when each of them imports it from rclpy: which of them
+    # runs does not matter then.
+
+    BEST_EFFORT_PUB = "QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)"
+    PROFILE = "from rclpy.qos import QoSProfile\n"
+
+    @pytest.mark.parametrize("imports", [
+        PROFILE + "try:\n    from rclpy.qos import ReliabilityPolicy\nexcept ImportError:\n"
+        "    from rclpy.qos import QoSReliabilityPolicy as ReliabilityPolicy\n",
+        PROFILE + "try:\n    from rclpy.qos import ReliabilityPolicy\nexcept ImportError:\n    raise\n",
+        "try:\n    from rclpy.qos import QoSProfile, ReliabilityPolicy\nexcept ImportError:\n    pass\n",
+        PROFILE + "import os\nif os.environ['ROS_DISTRO'] == 'foxy':\n"
+        "    from rclpy.qos import QoSReliabilityPolicy as ReliabilityPolicy\n"
+        "else:\n    from rclpy.qos import ReliabilityPolicy\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from rclpy.qos import QoSProfile\n" + SUB_IMPORTS,
+        "try:\n    from rclpy.qos import QoSProfile, ReliabilityPolicy\nexcept ImportError:\n"
+        "    from rclpy.node import QoSProfile\n    from rclpy.qos import ReliabilityPolicy\n",
+    ], ids=["older-name", "raise", "pass", "distro", "type-checking", "another-module"])
+    def test_a_name_that_each_import_takes_from_rclpy_resolves(self, tmp_path, imports):
+        report, pub = rclpy_pair(tmp_path, imports, self.BEST_EFFORT_PUB)
+        assert pub.reasons == [] and pub.qos.reliability == BEST_EFFORT_STATE
+        assert [p["compatibility"] for p in report.pairs] == [INCOMPATIBLE]
+
+    @pytest.mark.parametrize("fallback,name", [
+        ("from demo.profiles import QoSProfile, ReliabilityPolicy", "QoSProfile"),
+        ("from rclpy.qos import QoSProfile, DurabilityPolicy as ReliabilityPolicy", "ReliabilityPolicy"),
+        ("from rclpy.qos import QoSProfile\n    from demo.profiles import ReliabilityPolicy", "ReliabilityPolicy"),
+    ], ids=["own-module", "another-class", "own-policy"])
+    def test_a_name_an_import_may_take_from_elsewhere_is_unresolved(self, tmp_path, fallback, name):
+        imports = ("try:\n    from rclpy.qos import QoSProfile, ReliabilityPolicy\n"
+                   f"except ImportError:\n    {fallback}\n")
+        report, pub = rclpy_pair(tmp_path, imports, self.BEST_EFFORT_PUB)
+        assert pub.qos is None and any(f"which import binds {name}" in reason for reason in pub.reasons)
+        assert INCOMPATIBLE not in [p["compatibility"] for p in report.pairs]
+
+    @pytest.mark.parametrize("change", [
+        "    ReliabilityPolicy = None\n", "    class ReliabilityPolicy:\n        BEST_EFFORT = 1\n"],
+        ids=["assigned", "class"])
+    def test_a_name_that_is_bound_without_an_import_too_is_unresolved(self, tmp_path, change):
+        imports = self.PROFILE + "try:\n    from rclpy.qos import ReliabilityPolicy\nexcept ImportError:\n" + change
+        _report, pub = rclpy_pair(tmp_path, imports, self.BEST_EFFORT_PUB)
+        assert pub.qos is None or pub.qos.reliability == qos_audit.UNKNOWN
+
+    def test_a_name_that_is_imported_after_its_use_is_unresolved(self, tmp_path):
+        write(tmp_path, "demo/node.py", """
+from rclpy.qos import QoSProfile
+from std_msgs.msg import String
+
+
+def publish(node):
+    node.create_publisher(String, '/data', QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
+    try:
+        from rclpy.qos import ReliabilityPolicy
+    except ImportError:
+        from rclpy.qos import QoSReliabilityPolicy as ReliabilityPolicy
+""")
+        endpoint, = scan(tmp_path).endpoints
+        assert endpoint.qos is None or endpoint.qos.reliability == qos_audit.UNKNOWN
+
 
 # ---------------------------------------------------------------------------
 # The policy kinds runtime overrides may replace, when the call states them

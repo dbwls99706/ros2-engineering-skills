@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.timing import cpu_clock
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import qos_audit  # noqa: E402
@@ -62,6 +64,9 @@ def generate_launch_description():
     ])
 """
 
+# The same with a typing error in the name of the executable.
+MISSPELT = LAUNCH.replace("executable='driver'", "executable='drvier'")
+
 SETUP = """\
 from setuptools import setup
 
@@ -97,6 +102,12 @@ def make_package(root, name="demo", *, depends=("rclpy", "std_msgs"), scripts=No
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(textwrap.dedent(text))
     return package
+
+
+def exports(package, elements):
+    """Write *elements* into the <export> of the package.xml of *package*."""
+    manifest = (package / "package.xml").read_text()
+    (package / "package.xml").write_text(manifest.replace("</package>", f"  <export>{elements}</export>\n</package>"))
 
 
 def found(root, check=None):
@@ -286,6 +297,18 @@ class TestInstallRules:
         issue, = found(tmp_path, "install-rules")
         assert issue["file"] == "demo/CMakeLists.txt"
 
+    @pytest.mark.parametrize("build_types", [
+        "<build_type>ament_cmake</build_type>", "<build_type>cmake</build_type>",
+        "<build_type condition='$ROS_VERSION == 1'>catkin</build_type>"
+        "<build_type condition='$ROS_VERSION == 2'>ament_cmake</build_type>",
+    ], ids=["ament-cmake", "cmake", "catkin-for-ros-1"])
+    def test_each_build_type_that_runs_cmake_reads_cmakelists(self, tmp_path, build_types):
+        package = make_package(tmp_path, setup=False, files={"launch/demo.launch.py": LAUNCH})
+        (package / "CMakeLists.txt").write_text("project(demo)\n")
+        exports(package, build_types)
+        issue, = found(tmp_path, "install-rules")
+        assert "launch/ is not installed: CMakeLists.txt has no entry for it" in issue["message"]
+
 
 class TestExecutables:
     def test_launch_names_an_executable_setup_does_not_define(self, tmp_path):
@@ -369,6 +392,18 @@ class TestExecutables:
         issue, = found(tmp_path, "launch-executable")
         assert "(setup.py defines: old)" in issue["message"]
 
+    @pytest.mark.parametrize("key,no_group", [
+        ("f'{package_name}.plugins'", True), ("package_name + '.plugins'", True), ("f'{package_name}.' + KIND", True),
+        ("package_name + '_scripts'", False), ("KIND", False),
+    ])
+    @pytest.mark.parametrize("before", [False, True], ids=["after", "before"])
+    def test_a_computed_key_with_a_dot_is_neither_script_group(self, tmp_path, key, no_group, before):
+        groups = ["'console_scripts': ['driver = demo.driver:mian']", f"{key}: ['a = demo.driver:main']"]
+        self.with_groups(tmp_path, "import os\npackage_name = 'demo'\nKIND = os.environ['KIND']\n",
+                         "{%s}" % ", ".join(reversed(groups) if before else groups), "drvier")
+        expected = {"entry-point", "launch-executable"} if no_group else {"entry-point"} if before else set()
+        assert {issue["check"] for issue in found(tmp_path)} == expected
+
     # What setuptools installs into lib/<package> besides console scripts is runnable too.
 
     def installed(self, tmp_path, executable, keywords="", setup_cfg=None, pyproject=None, build_type=None):
@@ -382,9 +417,7 @@ class TestExecutables:
             if text is not None:
                 (package / name).write_text(text)
         if build_type:
-            manifest = (package / "package.xml").read_text()
-            (package / "package.xml").write_text(manifest.replace(
-                "</package>", f"  <export><build_type>{build_type}</build_type></export>\n</package>"))
+            exports(package, f"<build_type>{build_type}</build_type>")
         return found(tmp_path, "launch-executable")
 
     @pytest.mark.parametrize("keywords,setup_cfg,pyproject", [
@@ -409,6 +442,79 @@ class TestExecutables:
     def test_executable_installed_another_way_is_found(self, tmp_path, keywords, setup_cfg, pyproject):
         assert self.installed(tmp_path, "watchdog", keywords, setup_cfg, pyproject) == []
 
+    # setup.cfg is read with configparser.ConfigParser and its keys as the setuptools of each distribution reads them.
+
+    @pytest.mark.parametrize("setup_cfg,executable", [
+        ("[options.entry_points]\nconsole_scripts = other = demo.driver:main, watchdog = demo.driver:main\n",
+         "watchdog"),
+        ("[options.entry_points]\nconsole-scripts =\n    watchdog = demo.driver:main\n", "watchdog"),
+        ("[DEFAULT]\npkg = demo\n\n[options.entry_points]\nconsole_scripts =\n"
+         "    %(pkg)s_watchdog = demo.driver:main\n", "demo_watchdog"),
+        ("[options.data_files]\n./lib/demo =\n    scripts/watchdog\n", "watchdog"),
+        ("[options.entry_points]\nconsole_scripts =\n    old = demo.driver:main\n"
+         "console-scripts =\n    watchdog = demo.driver:main\n", "watchdog"),
+    ], ids=["one-line-comma", "dashed-key", "interpolated-name", "dot-destination", "last-of-two-spellings"])
+    def test_setup_cfg_is_read_as_setuptools_reads_it(self, tmp_path, setup_cfg, executable):
+        assert self.installed(tmp_path / "right", executable, setup_cfg=setup_cfg) == []
+        issue, = self.installed(tmp_path / "wrong", executable + "s", setup_cfg=setup_cfg)
+        assert f"setup.cfg installs: {'other, ' if 'other' in setup_cfg else ''}{executable})" in issue["message"]
+
+    def test_a_setup_cfg_key_in_capitals_is_another_key(self, tmp_path):
+        setup_cfg = "[options.entry_points]\nConsole_Scripts =\n    watchdog = demo.driver:main\n"
+        issue, = self.installed(tmp_path, "watchdog", setup_cfg=setup_cfg)
+        assert "'watchdog' is not a console script of demo (setup.py defines: driver);" in issue["message"]
+
+    def test_what_the_build_requires_does_not_matter_beside_entry_points(self, tmp_path):
+        issue, = self.installed(tmp_path, "watchdog", "setup_requires=['pytest-runner'],",
+                                "[options]\nsetup_requires =\n    pytest-runner\n",
+                                "[build-system]\nrequires = ['setuptools', 'numpy']\nbuild-backend = 'backend'\n")
+        assert "'watchdog' is not a console script of demo (setup.py defines: driver);" in issue["message"]
+
+    def test_an_interpolated_module_leaves_the_names_readable(self, tmp_path):
+        setup_cfg = ("[DEFAULT]\npkg = demo\n\n[options.entry_points]\nconsole_scripts =\n"
+                     "    watchdog = %(pkg)s.driver:main\n")
+        issue, = self.installed(tmp_path, "watchdgo", setup_cfg=setup_cfg)
+        assert "(setup.py defines: driver; setup.cfg installs: watchdog)" in issue["message"]
+
+    @pytest.mark.parametrize("section", ["options.entry_points", "options.data_files"])
+    def test_setup_cfg_that_setuptools_cannot_expand_is_not_judged(self, tmp_path, section):
+        make_package(tmp_path, installed=(), files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", "executable='watchdog'"),
+            "setup.cfg": f"[{section}]\nconsole_scripts =\n    %(nowhere)s = demo.driver:main\n"})
+        checks_found = {issue["check"] for issue in found(tmp_path)}
+        assert "launch-executable" not in checks_found
+        assert ("install-rules" in checks_found) is (section == "options.entry_points")
+
+    @pytest.mark.no_cover
+    @pytest.mark.parametrize("levels,options", [
+        (8, "[options]\nscripts = %(a8)s\n"), (8, "[options.data_files]\nshare/demo = %(a8)s\n"),
+        (5, "[options.data_files]\n" + "".join(f"share/{index} = %(a5)s\n" for index in range(500))),
+        (0, f"long = {'%%' * 200_000}\n[options]\nscripts = {'%(long)s' * 5}\n"),
+        (0, f"[options]\nscripts = {'%(' * 60_000}\n"), (0, f"[options]\nscripts = {'%(' * 200_000})\n"),
+    ], ids=["one-option", "data-files", "many-options", "long-value", "unclosed", "closed-once"])
+    def test_setup_cfg_that_stands_for_far_more_text_is_not_judged(self, tmp_path, levels, options):
+        names = "".join(f"a{level} = {f'%(a{level - 1})s' * 7}\n" for level in range(1, levels + 1))
+        make_package(tmp_path, files={"launch/demo.launch.py": MISSPELT,
+                                      "setup.cfg": f"[DEFAULT]\na0 = xxxxxxxxxx\n{names}{options}"})
+        make_package(tmp_path, name="other", files={"launch/other.launch.py": MISSPELT.replace("demo", "other")})
+        used = cpu_clock()
+        issues = found(tmp_path, "launch-executable")
+        assert used() < 2.0
+        assert [issue["file"] for issue in issues] == ["other/launch/other.launch.py"]
+
+    @pytest.mark.parametrize("name,text", [
+        ("setup.cfg", "[options]\ncmdclass =\n    install = demo.build.Install\n"),
+        pytest.param("pyproject.toml", "[tool.setuptools]\ncmdclass = {install = 'demo.build.Install'}\n",
+                     marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is Python 3.11+")),
+    ])
+    def test_a_cmdclass_outside_setup_py_is_not_judged_either(self, tmp_path, name, text):
+        package = make_package(tmp_path, files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", "executable='helper'"), name: text})
+        assert found(tmp_path, "launch-executable") == []
+        (package / name).write_text(text.replace("cmdclass", "zip-safe" if name != "setup.cfg" else "zip_safe"))
+        issue, = found(tmp_path, "launch-executable")
+        assert "'helper' is not a console script of demo (setup.py defines: driver)" in issue["message"]
+
     @pytest.mark.parametrize("keywords,setup_cfg,build_type", [
         ("data_files=[(destination(), ['scripts/watchdog'])],", None, None),
         ("scripts=SCRIPTS,", None, None),
@@ -418,12 +524,32 @@ class TestExecutables:
         ("", "[options]\nscripts = file: scripts.txt\n", None),
         ("", "[options.data_files]\nlib/demo = scripts/*\n", None),
         ("", "[options]\nentry_points = file: entry_points.cfg\n", None),
-        ("", None, "ament_python</build_type><build_type condition='$ROS_VERSION == 1'>catkin"),
+        ("", None, "ament_python</build_type><build_type>catkin"),
     ], ids=["computed-destination", "scripts-name", "cfg-duplicate", "cmdclass", "ament-cmake", "cfg-file",
             "cfg-glob", "cfg-entry-points-file", "two-build-types"])
     def test_what_installs_executables_that_cannot_be_read_is_not_judged(
             self, tmp_path, keywords, setup_cfg, build_type):
         assert self.installed(tmp_path, "watchdgo", keywords, setup_cfg, build_type=build_type) == []
+
+    # A manifest shared with ROS 1 gives a build type for each; catkin_pkg leaves out the one whose condition is false.
+
+    @pytest.mark.parametrize("build_types,judged", [
+        ("<build_type condition='$ROS_VERSION == 1'>catkin</build_type>"
+         "<build_type condition='$ROS_VERSION == 2'>ament_python</build_type>", True),
+        ("<build_type condition='$ROS_VERSION==&quot;1&quot;'>catkin</build_type><build_type>ament_python</build_type>",
+         True),
+        ("<build_type>ament_python</build_type><build_type condition='$ROS_VERSION != 2'>catkin</build_type>", True),
+        ("<build_type>ament_python</build_type><build_type condition='$ROS_VERSION != 1'>ament_cmake</build_type>",
+         False),
+        ("<build_type condition='$ROS_DISTRO == noetic'>catkin</build_type><build_type>ament_python</build_type>",
+         False),
+        ("<build_type condition='$ROS_VERSION == 1'>catkin</build_type>", False),
+    ], ids=["one-for-each", "quoted", "not-2", "both-for-ros-2", "other-condition", "none-for-ros-2"])
+    def test_a_build_type_for_ros_1_is_left_out(self, tmp_path, build_types, judged):
+        package = make_package(tmp_path, files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", "executable='drvier'")})
+        exports(package, build_types)
+        assert len(found(tmp_path, "launch-executable")) == judged
 
     @pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is Python 3.11+")
     @pytest.mark.parametrize("pyproject", [
@@ -475,6 +601,58 @@ class TestExecutables:
         messages = [issue["message"] for issue in found(tmp_path, "launch-executable")]
         assert len(messages) == (shown is not None) and all(shown in message for message in messages)
 
+    @pytest.mark.parametrize("before,entry_points", [
+        ("GUI = groups()", "{**GUI, 'console_scripts': ['driver = demo.driver:main']}"),
+        ("from demo.groups import GUI", "{**GUI, 'console_scripts': ['driver = demo.driver:main']}"),
+        ("GUI = {}\nGUI['gui_scripts'] = ['viewer = demo.driver:main']",
+         "{**GUI, 'console_scripts': ['driver = demo.driver:main']}"),
+        ("", "{**groups(), 'console_scripts': ['driver = demo.driver:main']}"),
+        ("", "{'gui' + '_scripts': ['viewer = demo.driver:main'], 'console_scripts': ['driver = demo.driver:main']}"),
+        ("GUI = {**GUI}", "{**GUI, 'console_scripts': ['driver = demo.driver:main']}"),
+    ], ids=["call", "import", "item-stored", "unpacked-call", "computed-key", "of-itself"])
+    def test_gui_scripts_that_may_be_unpacked_are_not_judged(self, tmp_path, before, entry_points):
+        self.with_groups(tmp_path, before, entry_points, "viewer")
+        assert found(tmp_path, "launch-executable") == []
+
+    @pytest.mark.parametrize("entry_points", [
+        "{**GUI, 'console_scripts': ['driver = demo.driver:main']}",
+        "{**{**GUI}, 'console_scripts': ['driver = demo.driver:main']}",
+        "{**GUI, **OTHER, **OTHER, **OTHER, **OTHER, 'console_scripts': ['driver = demo.driver:main']}",
+    ])
+    def test_gui_scripts_unpacked_from_a_named_dict_are_read(self, tmp_path, entry_points):
+        before = "GUI = {'gui_scripts': ['viewer = demo.driver:main']}\nOTHER = {'pytest11': []}"
+        self.with_groups(tmp_path / "right", before, entry_points, "viewer")
+        assert found(tmp_path / "right", "launch-executable") == []
+        self.with_groups(tmp_path / "wrong", before, entry_points, "veiwer")
+        issue, = found(tmp_path / "wrong", "launch-executable")
+        assert "(setup.py defines: driver; setup.py installs: viewer)" in issue["message"]
+
+    def test_groups_that_are_all_written_out_are_still_judged(self, tmp_path):
+        self.with_groups(tmp_path, "OTHER = {'pytest11': []}",
+                         "{**OTHER, 'console_scripts': ['driver = demo.driver:main']}", "viewer")
+        issue, = found(tmp_path, "launch-executable")
+        assert "(setup.py defines: driver)" in issue["message"]
+
+    @pytest.mark.no_cover
+    @pytest.mark.parametrize("innermost,judged", [("{'pytest11': []}", True), ("{**other.groups()}", False)])
+    def test_a_dict_that_is_named_many_times_is_read_once(self, tmp_path, innermost, judged):
+        before = f"C = {innermost}\nB = {{{'**C, ' * 250}}}\nA = {{{'**B, ' * 250}}}\n"
+        make_package(tmp_path, name="other", files={"launch/other.launch.py": MISSPELT.replace("demo", "other")})
+        used = cpu_clock()
+        self.with_groups(tmp_path, before, "{%s'console_scripts': ['driver = demo.driver:main']}" % ("**A, " * 250),
+                         "drvier")
+        issues = found(tmp_path, "launch-executable")
+        assert used() < 2.0
+        assert [issue["file"] for issue in issues] == ["demo/launch/demo.launch.py"] * judged + [
+            "other/launch/other.launch.py"]
+
+    def with_groups(self, root, before, entry_points, executable):
+        package = make_package(root, entry_points=entry_points, files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", f"executable='{executable}'")})
+        setup = (package / "setup.py").read_text()
+        assert setup.count("\nsetup(") == 1
+        (package / "setup.py").write_text(setup.replace("\nsetup(", f"\n{before}\n\nsetup("))
+
     # data_files built step by step: setup() gets what the list holds by then.
 
     def built(self, tmp_path, executable, change, start="[('share/' + package_name, ['package.xml'])]"):
@@ -492,11 +670,24 @@ class TestExecutables:
         f"data_files.append({ENTRY})", f"data_files.extend([{ENTRY}])", f"data_files.insert(0, {ENTRY})",
         f"data_files += [{ENTRY}]", f"if os.path.isdir('scripts'):\n    data_files.append({ENTRY})",
         f"MORE = [{ENTRY}]\ndata_files += MORE", f"MORE = [{ENTRY}]\ndata_files.extend(MORE)",
-    ], ids=["append", "extend", "insert", "iadd", "if-append", "iadd-name", "extend-name"])
+        f"list.append(data_files, {ENTRY})", f"MORE = [{ENTRY}]\nlist.extend(data_files, MORE)",
+        "data_files.append(('./lib/' + package_name + '/', ['scripts/watchdog']))",
+    ], ids=["append", "extend", "insert", "iadd", "if-append", "iadd-name", "extend-name", "list-append",
+            "list-extend", "dot-destination"])
     def test_what_is_added_to_data_files_later_is_installed(self, tmp_path, change):
         assert self.built(tmp_path, "watchdog", change) == []
         message, = self.built(tmp_path / "other", "watchdgo", change)
         assert "(setup.py defines: driver; setup.py installs: watchdog)" in message
+
+    # A list bound again, or put into another one: a misspelt console script stays reported.
+
+    @pytest.mark.parametrize("change", [
+        "try:\n    from extra import data_files\nexcept ImportError:\n    pass",
+        "for data_files in [data_files]:\n    pass", "groups = []\ngroups.append(data_files)",
+    ], ids=["import", "for", "put-into-another"])
+    def test_a_misspelt_console_script_beside_a_list_bound_again_is_reported(self, tmp_path, change):
+        message, = self.built(tmp_path, "drvier", change)
+        assert "'drvier' is not a console script of demo (setup.py defines: driver);" in message
 
     @pytest.mark.parametrize("change", [
         "for path in glob('scripts/*'):\n    data_files.append(('lib/' + package_name, [path]))",
@@ -518,6 +709,48 @@ class TestExecutables:
     def test_what_is_added_elsewhere_does_not_hide_a_missing_executable(self, tmp_path, change):
         message, = self.built(tmp_path, "watchdog", change)
         assert "(setup.py defines: driver)" in message
+
+    # The first directory of a destination is enough: what is not installed into lib/ is not run by launch.
+
+    @pytest.mark.parametrize("built,loop", [
+        ("'{}/%s/launch' % package_name", ""), ("'{}/{{}}/launch'.format(package_name)", ""),
+        ("str(Path('{}') / package_name / 'launch')", ""), ("Path('{}', package_name)", ""),
+        ("'/'.join(['{}', package_name, 'launch'])", ""), ("os.path.normpath('{}/%s' % package_name)", ""),
+        ("'{}/%s/%s' % (package_name, d)", "for d in ('launch', 'config')"),
+        ("str(pathlib.Path('{}')" + " / 'x'" * 2 * sys.getrecursionlimit() + ")", ""),
+    ], ids=["percent", "format", "pathlib", "path-of-two", "slash-join", "normpath", "comprehension", "long-chain"])
+    @pytest.mark.parametrize("first,reported", [("share", True), ("lib", False), ("./", False)])
+    def test_a_destination_whose_first_directory_is_written_out(self, tmp_path, built, loop, first, reported):
+        issues = self.installed(tmp_path, "watchdgo",
+                                f"data_files=[({built.format(first)}, glob('launch/*')) {loop}],")
+        assert ["(setup.py defines: driver)" in issue["message"] for issue in issues] == [True] * reported
+
+    @pytest.mark.parametrize("target,reported", [
+        ("os.path.join('share', package_name, path)", True), ("os.path.join('lib', package_name, path)", False),
+        ("os.path.join(target, path)", False), ("str(target)", False), ("os.path.join(path, 'share')", False),
+        ("'%s/launch' % path", False), ("'{}/{}'.format('share', path)", False), ("'share%s' % path", False),
+        ("Path('.') / path", False), ("'/'.join(['', path])", False), ("','.join(['share', path])", False),
+        ("Path('.', path)", False), ("'/'.join(path)", False),
+    ])
+    def test_a_destination_held_in_a_variable_of_a_loop(self, tmp_path, target, reported):
+        change = f"for path, _, files in os.walk('x'):\n    target = {target}\n    data_files.append((target, files))"
+        assert len(self.built(tmp_path, "watchdog", change)) == reported
+
+    @pytest.mark.parametrize("change", [
+        f"for target, files in [{ENTRY}]:\n    data_files.append((target, files))",
+        f"data_files += [(target, files) for target, files in [{ENTRY}]]",
+        "def add(target, files):\n    data_files.append((target, files))\n\n\nadd(*%s)" % ENTRY,
+    ], ids=["loop", "comprehension", "parameter"])
+    def test_a_variable_of_the_same_name_may_hold_another_destination(self, tmp_path, change):
+        computed = "for path, _, files in os.walk('x'):\n    target = os.path.join('share', path)\n"
+        assert self.built(tmp_path, "watchdog", computed + change) == []
+
+    def test_destinations_a_function_works_out_are_not_judged(self, tmp_path):
+        change = ("def package_files(data_files, folders):\n    for folder in folders:\n"
+                  "        for path, _, files in os.walk(folder):\n"
+                  "            data_files.append((os.path.join('share', package_name, path), files))\n"
+                  "    return data_files\n\n\ndata_files = package_files(data_files, ['launch/', 'config/'])")
+        assert self.built(tmp_path, "watchdog", change) == []
 
     @pytest.mark.parametrize("keywords,setup_cfg,shown", [
         ("scripts=['scripts/watchdog'],", None, "(setup.py defines: driver; setup.py installs: watchdog)"),
@@ -555,6 +788,171 @@ class TestExecutables:
             "      entry_points={'console_scripts': ['driver = demo.driver:missing']})\n")
         assert [issue["check"] for issue in found(tmp_path) if "executable" in issue["check"] or (
             issue["check"] == "entry-point")] == ["entry-point"]
+
+
+PYPROJECT_READ = pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is Python 3.11+")
+
+
+class TestSetupWithoutEntryPoints:
+    """setup() without the entry_points keyword declares none; what the other setup files install decides."""
+
+    DECLARED = "    driver = demo.driver:main\n"
+    IN_LIB = "('lib/demo', ['scripts/driver'])"
+
+    def messages(self, root, executable, keywords="", before="", setup=None, setup_cfg=None, pyproject=None,
+                 build_type=None, cmake=None):
+        package = make_package(root, setup=False, files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", f"executable='{executable}'"),
+            "scripts/driver": "#!/usr/bin/env python3\n"})
+        text = setup or f"from setuptools import setup\n{before}\nsetup(name='demo', {keywords})\n"
+        assert "entry_points=" not in text
+        for name, content in (("setup.py", text), ("setup.cfg", setup_cfg), ("pyproject.toml", pyproject),
+                              ("CMakeLists.txt", cmake)):
+            if content is not None:
+                (package / name).write_text(content)
+        if build_type:
+            manifest = (package / "package.xml").read_text()
+            (package / "package.xml").write_text(manifest.replace(
+                "</package>", f"  <export><build_type>{build_type}</build_type></export>\n</package>"))
+        return [issue["message"] for issue in found(root, "launch-executable")]
+
+    # What installs `driver`, and what the report says of it when the launch file names another executable.
+    INSTALLERS = [
+        pytest.param({"setup_cfg": "[options.entry_points]\nconsole_scripts =\n" + DECLARED},
+                     "setup.py defines: none; setup.cfg installs: driver", id="setup-cfg"),
+        pytest.param({"keywords": "scripts=['scripts/driver']"},
+                     "setup.py defines: none; setup.py installs: driver", id="scripts"),
+        pytest.param({"keywords": f"data_files=[{IN_LIB}]"},
+                     "setup.py defines: none; setup.py installs: driver", id="data-files"),
+        pytest.param({"keywords": "data_files=[('./lib/demo', ['scripts/driver'])]"},
+                     "setup.py defines: none; setup.py installs: driver", id="data-files-dot"),
+        pytest.param({"setup_cfg": "[options]\nscripts =\n    scripts/driver\n"},
+                     "setup.py defines: none; setup.cfg installs: driver", id="cfg-scripts"),
+        pytest.param({"pyproject": "[project.scripts]\ndriver = 'demo.driver:main'\n"},
+                     "setup.py defines: none; pyproject.toml installs: driver", id="pyproject", marks=PYPROJECT_READ),
+        pytest.param({"pyproject": "[project.entry-points.console_scripts]\ndriver = 'demo.driver:main'\n"},
+                     "setup.py defines: none; pyproject.toml installs: driver", id="pyproject-console-group",
+                     marks=PYPROJECT_READ),
+        pytest.param({"pyproject": "[project.entry-points]\ngui_scripts = {driver = 'demo.driver:main'}\n"},
+                     "setup.py defines: none; pyproject.toml installs: driver", id="pyproject-gui-group",
+                     marks=PYPROJECT_READ),
+        pytest.param({"setup": "import setuptools\nsetuptools.setup(name='demo', scripts=['scripts/driver'])\n"},
+                     "setup.py defines: none; setup.py installs: driver", id="module-setup"),
+        pytest.param({"setup": "try:\n    from setuptools import setup\nexcept ImportError:\n"
+                               "    from distutils.core import setup\n"
+                               "setup(name='demo', scripts=['scripts/driver'])\n"},
+                     "setup.py defines: none; setup.py installs: driver", id="import-fallback"),
+        pytest.param({"keywords": "scripts=['scripts/driver'], setup_requires=['setuptools>=30', 'wheel'], "
+                                  "options={'build_scripts': {'executable': '/usr/bin/python3'}}",
+                      "pyproject": "[build-system]\nrequires = [\n    'setuptools>=61', # the \"backend\"\n"
+                                   "    \"wheel\"]\nbuild-backend = 'setuptools.build_meta'\n"},
+                     "setup.py defines: none; setup.py installs: driver", id="setuptools-backend"),
+        pytest.param({"before": f"files = []\nfiles.append({IN_LIB})", "keywords": "data_files=files"},
+                     "setup.py defines: none; setup.py installs: driver", id="appended-list"),
+        pytest.param({"before": f"files = []\nlist.append(files, {IN_LIB})", "keywords": "data_files=files"},
+                     "setup.py defines: none; setup.py installs: driver", id="list-append"),
+        pytest.param({"before": f"files = []\nfiles += [{IN_LIB}]\nfiles += []", "keywords": "data_files=files"},
+                     "setup.py defines: none; setup.py installs: driver", id="grown-list"),
+        pytest.param({"pyproject": "[tool.setuptools.data-files]\n'./lib/demo/' = ['scripts/driver']\n"},
+                     "setup.py defines: none; pyproject.toml installs: driver", id="pyproject-data-files-dot",
+                     marks=PYPROJECT_READ),
+    ]
+
+    @pytest.mark.parametrize("files,shown", INSTALLERS)
+    def test_a_misspelt_executable_is_reported(self, tmp_path, files, shown):
+        message, = self.messages(tmp_path, "drvier", **files)
+        assert f"executable 'drvier' is not a console script of demo ({shown})" in message
+
+    @pytest.mark.parametrize("files,shown", INSTALLERS)
+    def test_the_installed_name_is_found(self, tmp_path, files, shown):
+        assert self.messages(tmp_path, "driver", **files) == []
+
+    def test_a_name_in_another_case_is_another_name(self, tmp_path):
+        setup_cfg = "[options.entry_points]\nconsole_scripts =\n    Driver = demo.driver:main\n"
+        message, = self.messages(tmp_path, "driver", setup_cfg=setup_cfg)
+        assert "(setup.py defines: none; setup.cfg installs: Driver)" in message
+
+    def test_nothing_declared_anywhere_is_reported_as_an_empty_dict_is(self, tmp_path):
+        omitted = self.messages(tmp_path / "omitted", "driver")
+        make_package(tmp_path / "empty", entry_points="{}", files={"launch/demo.launch.py": LAUNCH})
+        assert omitted == [issue["message"] for issue in found(tmp_path / "empty", "launch-executable")]
+        assert len(omitted) == 1 and "(setup.py defines: none)" in omitted[0]
+
+    @pytest.mark.parametrize("files", [
+        {"keywords": "**settings"}, {"keywords": "*settings"},
+        {"setup": "from setuptools import setup\nsetup('demo')\n"},
+        {"setup": "from setuptools import setup\nfrom catkin_pkg.python_setup import generate_distutils_setup\n"
+                  "setup(**generate_distutils_setup(packages=['demo']))\n"},
+        {"setup": "from skbuild import setup\nsetup(name='demo')\n"},
+        {"setup": "def setup(name):\n    build(name)\n\n\nsetup(name='demo')\n"},
+        {"setup": "from setuptools import *\nsetup(name='demo')\n"},
+        {"before": "from demo_build import *"}, {"setup": "from .setuptools import setup\nsetup(name='demo')\n"},
+        {"before": "import functools\nsetup = functools.partial(setup, **settings)"},
+        {"setup": "import tools\ntools.setup(name='demo')\n"},
+        {"setup": "import os\nfrom setuptools import setup\nif os.environ.get('ROS_VERSION') == '1':\n"
+                  "    setup(name='demo')\nelse:\n    setup(name='demo', scripts=['scripts/driver'])\n"},
+        {"keywords": "pbr=True", "setup_cfg": "[entry_points]\nconsole_scripts =\n" + DECLARED},
+        {"keywords": "rust_extensions=[driver]"}, {"keywords": "distclass=Installer"},
+        {"keywords": "cmdclass={'install': Install}"},
+        {"keywords": "setup_requires='setupmeta'"}, {"keywords": "setup_requires=['setuptools', 'setupmeta>=3']"},
+        {"keywords": "setup_requires=REQUIRES"},
+        {"setup_cfg": "[options]\nsetup_requires =\n    setupmeta\n"},
+        {"setup_cfg": "[options]\ncmdclass =\n    install = demo.build.Install\n"},
+        {"setup_cfg": "[options]\nentry_points = file: entry_points.txt\n"},
+        {"keywords": "scripts=SCRIPTS"}, {"keywords": "data_files=collect()"},
+        {"keywords": "data_files=[('./' + path, files) for path, files in found]"},
+        {"keywords": "data_files=[(f'./{path}', files) for path, files in found]"},
+        {"keywords": "data_files=[(os.path.join('.', path), files) for path, files in found]"},
+        {"before": f"files = []\nmore = files\nmore.append({IN_LIB})", "keywords": "data_files=files"},
+        {"before": "from extra import files\n\n\ndef other():\n    files = []\n", "keywords": "data_files=files"},
+        {"before": "files = [('lib/demo', [])]\nfor entry in files:\n    entry[1].append('scripts/driver')",
+         "keywords": "data_files=files"},
+        {"pyproject": "[build-system]\nrequires = ['poetry-core']\nbuild-backend = 'poetry.core.masonry.api'\n"},
+        {"pyproject": "[build-system]\nrequires = ['setuptools']\nbuild-backend = 'backend'\nbackend-path = ['.']\n"},
+        {"pyproject": "[build-system]\nrequires = ['setuptools', \"setuptools-rust\"]\n"
+                      "build-backend = 'setuptools.build_meta'\n"},
+        {"pyproject": "[build-system]\nrequires = ['''\nsetuptools-rust''']\n"},
+        {"pyproject": "build-system = {requires = ['setuptools', 'pbr>=6']}\n"},
+        pytest.param({"pyproject": "[project]\ndynamic = ['scripts']\n"}, marks=PYPROJECT_READ),
+        pytest.param({"pyproject": "[project.entry-points]\nconsole_scripts = 'driver'\n"}, marks=PYPROJECT_READ),
+        {"setup": "setup(\n"},
+    ], ids=["kwargs", "args", "positional", "catkin", "skbuild", "local-setup", "star-import", "star-import-after",
+            "relative-import", "wrapped-setup", "other-object", "two-calls", "pbr", "plugin-keyword", "distclass",
+            "cmdclass", "setup-requires", "setup-requires-list", "setup-requires-name", "cfg-setup-requires",
+            "cfg-cmdclass", "cfg-file", "computed-scripts", "computed-data-files", "computed-below-dot",
+            "computed-below-dot-f-string", "computed-below-dot-join", "second-name", "name-of-a-function",
+            "loop-over-entries", "poetry", "own-backend", "rust-plugin", "requires-over-two-lines",
+            "inline-build-system", "dynamic", "group-not-a-table", "syntax-error"])
+    def test_setup_that_may_be_given_more_is_not_judged(self, tmp_path, files):
+        assert self.messages(tmp_path, "driver", **files) == []
+
+    @pytest.mark.parametrize("line", [
+        f"files: list = [{IN_LIB}]", f"with collected([{IN_LIB}]) as files:\n    pass",
+        "try:\n    from extra import files\nexcept ImportError:\n    pass", "import extra as files",
+        f"for files in [[{IN_LIB}]]:\n    pass", f"print(files := [{IN_LIB}])", f"files, more = [{IN_LIB}], []",
+        f"*files, more = [{IN_LIB}, 0]", f"match [{IN_LIB}]:\n    case files:\n        pass",
+        f"more = []\nmore.append(files)\nmore[0].append({IN_LIB})",
+        f"more = []\nlist.append(more, files)\nmore[0].append({IN_LIB})",
+        f"more = []\nmore.insert(0, files)\nmore[0].append({IN_LIB})",
+        "more = []\nmore.extend(files)\nmore[0][1].append('scripts/driver')",
+    ], ids=["annotated", "with", "import", "import-as", "for", "walrus", "tuple", "starred", "match", "appended",
+            "list-append", "inserted", "extended"])
+    def test_a_list_that_may_hold_more_is_not_judged(self, tmp_path, line):
+        start = "files = [('lib/demo', ['scripts/other'])]"
+        message, = self.messages(tmp_path / "start", "driver", "data_files=files", start)
+        assert "(setup.py defines: none; setup.py installs: other)" in message
+        assert self.messages(tmp_path / "more", "driver", "data_files=files", f"{start}\n{line}") == []
+
+    @pytest.mark.parametrize("value", ["None", "GROUPS", "'[console_scripts]\\ndriver = demo.driver:main'"])
+    def test_a_keyword_that_is_not_a_dict_is_not_an_omitted_one(self, tmp_path, value):
+        make_package(tmp_path, entry_points=value, files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", "executable='other'")})
+        assert found(tmp_path, "launch-executable") == []
+
+    @pytest.mark.parametrize("build_type", ["ament_cmake", None])
+    def test_a_package_cmake_may_build_is_not_judged(self, tmp_path, build_type):
+        assert self.messages(tmp_path, "driver", build_type=build_type,
+                             cmake="project(demo)\nament_package()\n") == []
 
 
 class TestEntryPoints:
@@ -703,6 +1101,29 @@ class TestParameterFiles:
         declared = ["DeclareLaunchArgument('params_file', default_value=default_file)"]
         assert self.from_argument(tmp_path, declared, section="driver") == []
 
+    @pytest.mark.parametrize("declared,default,given", [
+        ([], "default_file", True),
+        ([], "'config/params.yaml'", True),
+        ([], "[share, '/config/params.yaml']", True),
+        ([], "pick()", False),
+        # An argument the file declares or sets does not get the default of the substitution: without a default in
+        # the declaration the launch stops when it is not given.
+        (["DeclareLaunchArgument('params_file')"], "default_file", False),
+        (["DeclareLaunchArgument('params_file', **options)"], "default_file", False),
+        (["DeclareLaunchArgument('params_file', default_value='other.yaml')"] * 2, "default_file", False),
+        (["SetLaunchConfiguration('params_file', 'other.yaml')"], "default_file", False),
+        (["SetLaunchConfiguration('other', 'other.yaml')"], "default_file", True),
+        (["DeclareLaunchArgument('params_file', default_value=default_file)",
+          "SetLaunchConfiguration('params_file', 'other.yaml')"], "'other.yaml'", True),
+        # The default of the declaration is used, not the one of the substitution.
+        (["DeclareLaunchArgument('params_file', default_value='other.yaml')"], "default_file", False),
+    ])
+    def test_file_that_is_the_default_of_the_substitution(self, tmp_path, declared, default, given):
+        issues = self.from_argument(tmp_path, declared, used=f"LaunchConfiguration('params_file', default={default})")
+        assert len(issues) == given
+        assert all("given config/params.yaml (the default of the launch argument 'params_file')" in issue["message"]
+                   for issue in issues)
+
     @pytest.mark.parametrize("declared,used", [
         ([], "LaunchConfiguration('params_file')"),
         (["DeclareLaunchArgument('params_file')"], "LaunchConfiguration('params_file')"),
@@ -737,6 +1158,7 @@ class TestParameterFiles:
         ("/robot1", "/**/driver", False),
         ("/robot1", "/*/driver", False),
         ("/robot1", "/robot1/*", False),
+        ("/robot1", "/robot1/driver/**/*", True),  # `**` may be none, `*` is one more token
         ("robot1", "/robot2/driver", True),
         ("robot1", "driver", True),
         ("robot1", "/robot1/driver", False),
@@ -897,6 +1319,52 @@ def generate_launch_description():
     def test_each_path_builder_is_followed(self, tmp_path, used):
         issue, = self.variable(tmp_path, used=used)
         assert "node 'driver' is given config/params.yaml" in issue["message"]
+
+    # What names the directory of the file adds no file name: dirname(base) + '/other.yaml' is not the file base.
+
+    @pytest.mark.parametrize("used", [
+        "os.path.join(os.path.dirname(__file__), '..', 'config', 'params.yaml')",
+        "os.path.join(os.path.dirname(os.path.abspath(__file__)), '../config/params.yaml')",
+        "os.path.realpath(os.path.join(share, 'config', 'params.yaml'))", "os.fspath(default_file)",
+        "Path(__file__).parent.parent / 'config' / 'params.yaml'",
+        "str(Path(__file__).resolve().parents[1] / 'config' / 'params.yaml')",
+        "(Path(share) / 'config/params.yaml').resolve()", "Path(share, 'config/params.yaml').absolute().as_posix()",
+        "'%s/config/params.yaml' % share", "'{}/config/params.yaml'.format(share)",
+        "'%s/config/%s' % (share, 'params.yaml')", "'{0}/config/{1!s}'.format(share, 'params.yaml')",
+        "'%s%s' % (share, '/config/params.yaml')", "'{}{}'.format(share, '/config/params.yaml')",
+        "get_package_prefix('demo') + '/share/demo/config/params.yaml'",
+        "[ThisLaunchFileDir(), '/../config/params.yaml']",
+        "PathJoinSubstitution([ThisLaunchFileDir(), '..', 'config', 'params.yaml'])",
+    ])
+    def test_a_path_built_from_the_launch_file_or_a_template_is_followed(self, tmp_path, used):
+        for name, kwargs in (("inline", {"used": used}), ("variable", {"body": f"params = {used}\n"})):
+            issue, = self.variable(tmp_path / name, **kwargs)
+            assert "node 'driver' is given config/params.yaml" in issue["message"]
+        declared = [f"DeclareLaunchArgument('params_file', default_value={used})"]
+        issue, = self.from_argument(tmp_path / "argument", declared)
+        assert "(the default of the launch argument 'params_file')" in issue["message"]
+
+    @pytest.mark.parametrize("used", [
+        "os.path.join(os.path.dirname(default_file), 'other.yaml')", "Path(default_file).parent / 'other.yaml'",
+        "Path(default_file).parents[0] / 'other.yaml'", "Path(default_file).with_name('other.yaml')",
+        "fill_in(os.path.join(os.path.dirname(__file__), 'params.yaml'))",
+        "RewrittenYaml(source_file='%s/config/params.yaml' % share)", "open(default_file).read().format(share)",
+        "os.path.join(share, 'config', '%s_%s' % (robot, 'params.yaml'))",
+        "os.path.join(share, 'config', '{}_{}'.format(robot, 'params.yaml'))",
+        "'{}/config/r1_{name}'.format(share, name='params.yaml')",
+    ])
+    def test_a_file_beside_it_or_made_from_it_is_not_judged(self, tmp_path, used):
+        assert self.variable(tmp_path, used=used) == []
+
+    @pytest.mark.no_cover
+    @pytest.mark.parametrize("built", ["os.path.join({})", "'%s' % ({})", "'{{}}'.format({})"],
+                             ids=["join", "percent", "format"])
+    def test_a_path_that_is_named_many_times_is_read_once(self, tmp_path, built):
+        names = "".join(f"{name} = {built.format(f'{below}, ' * 30)}\n" for name, below in (
+            ("a", "'config/params.yaml'"), ("b", "a"), ("c", "b"), ("d", "c"), ("e", "d")))
+        used = cpu_clock()
+        assert len(self.variable(tmp_path, module=names, used="e")) == 1
+        assert used() < 2.0
 
     def test_section_named_with_a_substitution_is_not_judged(self, tmp_path):
         assert self.variable(tmp_path, used="default_file",
@@ -1172,6 +1640,129 @@ class TestParameterNames:
         assert "TransformListener(Buffer(), node)" in source
         assert self.program(tmp_path, "driver:\n  ros__parameters:\n    rate_hz: 1.0\n",
                             {"demo/driver.py": source}) == []
+
+    # The variable that holds the node is one of its function: another function may use the name for something else.
+
+    def named(self, tmp_path, other, main="node = Driver()\n    rclpy.spin(node)", header=""):
+        source = NODE.replace("import rclpy\n", f"import ast\nimport json\nimport rclpy\n{header}", 1).replace(
+            "\n\ndef main():\n", f"\n\n{textwrap.dedent(other)}\n\ndef main():\n").replace(
+            "rclpy.spin(Driver())", main)
+        make_package(tmp_path, files={
+            "demo/driver.py": source, "config/params.yaml": "driver:\n  ros__parameters:\n    rate_hz: 1.0\n",
+            "launch/demo.launch.py": launch("Node(package='demo', executable='driver', name='driver', parameters="
+                                            "['config/params.yaml'], remappings=[('comand', '/x')])")})
+        return {issue["check"] for issue in found(tmp_path)}
+
+    @pytest.mark.parametrize("other", [
+        "def show(node):\n    return json.dumps(node)\n",
+        "def names(tree):\n    for node in ast.walk(tree):\n        yield ast.dump(node)\n",
+        "def search(queue):\n    while queue:\n        cost, node = queue.pop()\n        ast.dump(node)\n",
+        "def load(text):\n    node = ast.parse(text)\n    return ast.dump(node)\n",
+        "class App:\n    def __init__(self):\n        self.driver = Driver()\n\n\n"
+        "class Shape:\n    def show(self):\n        return json.dumps(self)\n",
+    ], ids=["parameter", "loop", "tuple", "assigned", "self"])
+    def test_a_variable_of_the_same_name_elsewhere_is_not_the_node(self, tmp_path, other):
+        assert self.named(tmp_path, other) == {"parameter-name", "remapping"}
+
+    @pytest.mark.parametrize("other,main,header", [
+        ("", "node = Driver()\n    json.dumps(node)", ""),
+        ("def show():\n    json.dumps(node)\n", "global node\n    node = Driver()\n    show()", ""),
+        ("def show():\n    json.dumps(node)\n", "global node\n    node = Driver()\n    show()", "node = None\n"),
+        ("node = Driver()\n\n\ndef show():\n    json.dumps(node)\n", "show()", ""),
+        ("", "node = Driver()\n\n    def show():\n        json.dumps(node)\n    show()", ""),
+        ("", "node = Driver()\n    show = lambda: json.dumps(node)\n    show()", ""),
+        ("class App:\n    def __init__(self):\n        self.driver = Driver()\n\n"
+         "    def show(self):\n        json.dumps(self)\n", "App().show()", ""),
+    ], ids=["handed-over", "global", "global-and-module", "module", "nested-function", "lambda", "self"])
+    def test_the_variable_of_the_node_is_followed_where_it_is_read(self, tmp_path, other, main, header):
+        assert self.named(tmp_path, other, main, header) == set()
+
+    def test_a_class_on_a_builtin_is_no_node(self, tmp_path):
+        assert self.named(tmp_path, "class Timers(dict):\n    def create_timer(self, name):\n        self[name] = 0\n\n"
+                          "    def restart(self):\n        self.create_timer('start')\n") == {
+            "parameter-name", "remapping"}
+
+    # rclpy's node classes may be named through a module of rclpy that has another name in the file.
+
+    @pytest.mark.parametrize("line,base,judged", [
+        ("import rclpy.node as rn", "rn.Node", True), ("from rclpy import node", "node.Node", True),
+        ("from rclpy import lifecycle as lc", "lc.LifecycleNode", True), ("import rclpy as r", "r.node.Node", True),
+        ("import rclpy.node", "rclpy.node.Node", True), ("import vendor.node as rn", "rn.Node", False),
+        ("from .rclpy import node", "node.Node", False), ("from vendor import node", "node.Node", False),
+        ("from rclpy import node\nfrom vendor import node", "node.Node", False),
+    ])
+    def test_a_node_class_named_through_a_module(self, tmp_path, line, base, judged):
+        source = NODE.replace("from rclpy.node import Node", line).replace("Driver(Node)", f"Driver({base})")
+        make_package(tmp_path, files={
+            "demo/driver.py": source, "config/params.yaml": "driver:\n  ros__parameters:\n    rate_hz: 1.0\n",
+            "launch/demo.launch.py": launch("LifecycleNode(package='demo', executable='driver', name='driver', "
+                                            "parameters=['config/params.yaml'], remappings=[('comand', '/x')])")})
+        assert {issue["check"] for issue in found(tmp_path)} == ({"parameter-name", "remapping"} if judged else set())
+
+    def test_a_node_class_without_init_is_not_judged(self, tmp_path):
+        source = NODE.replace("    def __init__(self):\n        super().__init__('driver')\n",
+                              "    def start(self):\n").replace("Driver()", "Driver('driver')")
+        assert "def __init__" not in source
+        assert self.program(tmp_path, "driver:\n  ros__parameters:\n    rate_hz: 1.0\n",
+                            {"demo/driver.py": source}) == []
+
+    # The message an exception class passes to its base is not the name of the node.
+
+    ERROR = ("class DriverError(RuntimeError):\n    def __init__(self):\n"
+             "        super().__init__('timeout')\n\n\nclass Driver(Node):")
+
+    @pytest.mark.parametrize("own,name,checks_found", [
+        ("self, name='driver'", "name", set()),
+        ("self", "'driver'", {"parameter-name"}),
+        ("self", "'drive'", {"parameter-section"}),
+    ], ids=["computed", "written", "another"])
+    def test_the_message_of_an_exception_is_not_the_name_of_the_node(self, tmp_path, own, name, checks_found):
+        source = NODE.replace("class Driver(Node):", self.ERROR).replace(
+            "    def __init__(self):\n        super().__init__('driver')",
+            f"    def __init__({own}):\n        super().__init__({name})")
+        make_package(tmp_path, files={
+            "demo/driver.py": source, "config/params.yaml": "driver:\n  ros__parameters:\n    rate_hz: 1.0\n",
+            "launch/demo.launch.py": with_parameters("['config/params.yaml']", name="")})
+        assert {issue["check"] for issue in found(tmp_path)} == checks_found
+
+    @pytest.mark.parametrize("base,message", [("DriverError", "timeout"), ("VendorError", "no device")])
+    def test_an_exception_that_derives_from_another_one_does_not_name_the_node(self, tmp_path, base, message):
+        errors = ("from vendor_base import VendorError\n\n\nclass DriverError(RuntimeError):\n    pass\n\n\n"
+                  f"class NoDevice({base}):\n    def __init__(self):\n        super().__init__('{message}')\n\n\n")
+        source = NODE.replace("class Driver(Node):", errors + "class Driver(Node):").replace(
+            "__init__(self):\n        super().__init__('driver')",
+            "__init__(self, name='driver'):\n        super().__init__(name)")
+        assert "def __init__(self, name='driver')" in source
+        make_package(tmp_path, files={
+            "demo/driver.py": source, "config/params.yaml": "driver:\n  ros__parameters:\n    rate: 1.0\n",
+            "launch/demo.launch.py": with_parameters("['config/params.yaml']", name="")})
+        assert found(tmp_path, "parameter-section") == []
+
+    @pytest.mark.parametrize("header,base", [
+        ("from vendor_base import VendorNode\n", "VendorNode"), ("Base = make_base()\n", "Base"),
+        ("from demo.base import Base\n", "Base"),
+    ], ids=["vendor", "computed", "package"])
+    def test_a_class_on_a_base_that_is_not_known_may_be_the_node_too(self, tmp_path, header, base):
+        camera = f"class Camera({base}):\n    def __init__(self):\n        super().__init__('camera')\n\n\n"
+        source = NODE.replace("class Driver(Node):", f"{header}\n\nclass Driver(Node):").replace(
+            "def main():", camera + "def main():")
+        assert "class Camera" in source
+        make_package(tmp_path, files={
+            "demo/driver.py": source, "config/params.yaml": "camera:\n  ros__parameters:\n    rate: 1.0\n",
+            "demo/base.py": "from vendor_base import VendorNode\n\n\nclass Base(VendorNode):\n    pass\n",
+            "launch/demo.launch.py": with_parameters("['config/params.yaml']", name="")})
+        assert found(tmp_path, "parameter-section") == []
+
+    def test_the_name_a_class_passes_on_to_a_node_class_is_read(self, tmp_path):
+        source = NODE.replace("class Driver(Node):\n    def __init__(self):\n        super().__init__('driver')",
+                              "class Base(Node):\n    def __init__(self, name):\n        super().__init__(name)\n\n\n"
+                              "class Driver(Base):\n    def __init__(self):\n        super().__init__('driver')")
+        assert "class Base(Node)" in source
+        make_package(tmp_path, files={
+            "demo/driver.py": source, "config/params.yaml": "camera:\n  ros__parameters:\n    rate: 1.0\n",
+            "launch/demo.launch.py": with_parameters("['config/params.yaml']", name="")})
+        issue, = found(tmp_path)
+        assert issue["check"] == "parameter-section" and "node 'driver' is given" in issue["message"]
 
     def test_base_class_of_the_package_is_followed(self, tmp_path):
         base = NODE.replace("class Driver(Node):", "class BaseDriver(Node):").split("def main")[0]
@@ -1785,6 +2376,20 @@ class TestRemappings:
     def test_lifecycle_endpoints_of_a_lifecycle_node_are_silent(self, tmp_path, origin):
         assert self.remaps(tmp_path, origin, LIFECYCLE_NODE) == []
 
+    def test_a_rule_for_topics_or_services_reaches_only_those(self, tmp_path):
+        topics = ["/parameter_events", "/rosout", "/clock", "~/transition_event"]
+        services = [f"~/{name}" for name in (
+            "describe_parameters", "get_parameter_types", "get_parameters", "list_parameters", "set_parameters",
+            "set_parameters_atomically", "get_logger_levels", "set_logger_levels", "get_type_description",
+            "change_state", "get_state", "get_available_states", "get_available_transitions", "get_transition_graph")]
+        reached = [f"rostopic://{name}" for name in topics] + [f"rosservice://{name}" for name in services]
+        missed = [f"rosservice://{name}" for name in topics] + [f"rostopic://{name}" for name in services]
+        source = LIFECYCLE_NODE.replace("super().__init__('driver')",
+                                        "super().__init__('driver', enable_logger_service=True)")
+        make_package(tmp_path, files={"demo/driver.py": source, "launch/demo.launch.py": remapped(
+            *((origin, "/x") for origin in reached + missed))})
+        assert [issue["message"].split("'")[1] for issue in found(tmp_path, "remapping")] == missed
+
     @pytest.mark.parametrize("old,new", [
         ("super().__init__('driver')", "super().__init__('driver', enable_logger_service=True)"),
         ("super().__init__('driver')", "super().__init__('driver', **kwargs)"),
@@ -1865,6 +2470,276 @@ class TestRemappings:
         if reported:
             assert "demo/driver.py (with the 1 package module it imports) creates no topic" in issues[0]["message"]
             assert "it uses: command, scan, status" in issues[0]["message"]
+
+    # rcl makes both names fully qualified and compares those (remap.c, expand_topic_name.c, lexer.c, arguments.c;
+    # cited in docs/sources.json).
+
+    USES = {"arm": "self.create_client(String, 'arm')", "follow": "ActionClient(self, String, 'follow')"}
+
+    def using(self, use):
+        """The statement that makes the endpoint *use*: one of USES, else a subscription."""
+        subscription = f"self.create_subscription(String, {use!r}, self.on_message, 10)"
+        return f"self.endpoint = {self.USES.get(use, subscription)}"
+
+    def ruled(self, root, origin, use, keywords="", init="", extra="", files=None, actions=""):
+        """Remapping messages for the rule *origin* on a node driver that makes one endpoint, *use*."""
+        source = node_source(self.using(use), header="from rclpy.action import ActionClient")
+        rule = f"[({origin!r}, '/x')]" if isinstance(origin, str) else origin[0]
+        node = f"Node(package='demo', executable='driver', {keywords} remappings={rule})"
+        make_package(root, files={
+            "demo/driver.py": source.replace("super().__init__('driver')", f"super().__init__('driver'{init})"),
+            "launch/demo.launch.py": launch(*([actions] if actions else []) + [node], extra=extra), **(files or {})})
+        return [issue["message"] for issue in found(root, "remapping")]
+
+    IN_R1 = "name='driver', namespace='/r1',"
+
+    @pytest.mark.parametrize("origin,use", [
+        ("/r1/scan", "scan"), ("driver:scan", "scan"), ("rostopic:///r1/scan", "scan"), ("rostopic://scan", "scan"),
+        ("driver:rostopic://scan", "scan"), ("/r1/driver/scan", "~/scan"), ("driver/scan", "~/scan"),
+        ("/r1/driver/scan", "{node}/scan"), ("rosservice:///r1/arm", "arm"), ("/r1/follow", "follow"),
+        ("follow/_action/send_goal", "follow"), ("rostopic://follow/_action/feedback", "follow"),
+        ("/r1/driver/get_parameters", "scan"), ("driver:__ns", "scan"),
+    ])
+    def test_a_rule_is_compared_by_its_full_name(self, tmp_path, origin, use):
+        assert self.ruled(tmp_path, origin, use, self.IN_R1) == []
+
+    PUSH = "from launch_ros.actions import PushRosNamespace"
+    SET = "from launch_ros.actions import SetRemap"
+
+    @pytest.mark.parametrize("origin,kwargs", [
+        ("/r1/scan", {"keywords": "namespace='r1',"}),
+        ("/r1/scan", {"actions": "PushRosNamespace('r1')", "extra": PUSH}),
+        ("/r1/cam/scan", {"actions": "PushRosNamespace('/r1'), PushRosNamespace(namespace='cam')", "extra": PUSH}),
+        ("/fleet/r1/scan", {"keywords": "namespace='r1',", "actions": "PushRosNamespace('fleet')", "extra": PUSH}),
+        ("/r1/scan", {"actions": "PushRosNamespace(PREFIX)", "extra": PUSH + "\n\nPREFIX = 'r1'"}),
+        ("/r1/scan", {"actions": "PushRosNamespace(LaunchConfiguration('ns'))", "extra": PUSH}),
+        ("/r1/scan", {"actions": "SetLaunchConfiguration('ros_namespace', 'r1')"}),
+        ("/r1/scan", {"files": {"launch/robot.launch.py": launch(
+            "Push(LaunchConfiguration('ns'))", extra="from launch_ros.actions import PushROSNamespace as Push")}}),
+        ("/r1/scan", {"actions": "SetRemap('__ns', '/r1')", "extra": SET}),
+        ("/r1/scan", {"actions": "SetRemap(src='driver:__ns', dst=LaunchConfiguration('ns'))", "extra": SET}),
+        ("/r1/scan", {"actions": "SetRemap(LaunchConfiguration('from'), '/r1')", "extra": SET}),
+        ("/r1/scan", {"actions": "SetRemap(**rule)", "extra": SET}),
+        ("/r1/scan", {"init": ", namespace='r1'"}), ("/r1/scan", {"init": ", namespace=NAMESPACE"}),
+        ("/r1/scan", {"init": ", **options"}),
+    ], ids=["relative", "pushed", "pushed-twice", "pushed-before-relative", "pushed-name", "pushed-computed",
+            "configuration", "pushed-elsewhere", "set-remap", "set-remap-computed", "set-remap-computed-rule",
+            "set-remap-kwargs", "constructor", "constructor-computed", "constructor-kwargs"])
+    def test_a_namespace_the_package_shows_is_allowed_for(self, tmp_path, origin, kwargs):
+        assert self.ruled(tmp_path, origin, "scan", **kwargs) == []
+
+    @pytest.mark.parametrize("pairs", ["[('__ns', '/r1'), ('/r1/scan', '/x')]", "[(RULE, '/r1'), ('/r1/scan', '/x')]",
+                                       "[pair, ('/r1/scan', '/x')]"])
+    def test_a_rule_beside_it_may_set_the_namespace(self, tmp_path, pairs):
+        assert self.ruled(tmp_path, (pairs,), "scan") == []
+
+    # The rules for the name and the namespace the launch file gives come before those of the list.
+
+    @pytest.mark.parametrize("pairs,use,given", [
+        ("[('__ns', '/r2'), ('/r2/scan', '/x')]", "scan", "namespace='/r1',"),
+        ("[('__node', 'other'), ('/other/scan', '/x')]", "~/scan", "name='driver',"),
+    ])
+    def test_a_rule_beside_it_does_not_replace_what_the_launch_file_gives(self, tmp_path, pairs, use, given):
+        assert self.ruled(tmp_path / "open", (pairs,), use) == []
+        assert len(self.ruled(tmp_path / "given", (pairs,), use, given)) == 1
+
+    # The arguments come before the rules for the name and namespace the launch file gives, and cli_args before both.
+
+    ARGUMENTS = [
+        {"keywords": "namespace='/r1', arguments=['--ros-args', '-r', '__ns:=/r2'],"},
+        {"keywords": "namespace='/r1', ros_arguments=['-r', 'driver:__ns:=/r2'],"},
+        {"keywords": "namespace='/r1', arguments=ARGUMENTS,"},
+        {"keywords": "namespace='/r1', arguments=['--ros-args', '-r', LaunchConfiguration('rule')],"},
+        {"keywords": "namespace='/r1',", "init": ", cli_args=['--ros-args', '-r', '__ns:=/r2']"},
+        {"keywords": "namespace='/r1',", "init": ", cli_args=arguments"},
+    ]
+
+    @pytest.mark.parametrize("kwargs", ARGUMENTS, ids=["arguments", "ros-arguments", "computed", "computed-item",
+                                                       "cli-args", "cli-args-computed"])
+    def test_arguments_may_set_another_namespace(self, tmp_path, kwargs):
+        assert self.ruled(tmp_path, "/r2/scan", "scan", **kwargs) == []
+        assert self.ruled(tmp_path / "absolute", "/scan", "scan", **kwargs) == []
+
+    def test_the_node_may_take_another_name_from_arguments_of_its_own(self, tmp_path):
+        assert len(self.ruled(tmp_path / "given", "/other/scan", "~/scan", "name='driver',")) == 1
+        assert self.ruled(tmp_path / "own", "/other/scan", "~/scan", "name='driver',",
+                          init=", cli_args=['--ros-args', '-r', '__node:=other']") == []
+
+    def started(self, root, call, origin):
+        """Remapping messages for the rule *origin* on a node that uses scan, in a program that starts with *call*."""
+        source = node_source(self.using("scan"), header="import sys\nfrom sys import argv").replace(
+            "def main():\n    rclpy.init()", f"def main(args=None, *, given=None):\n    words = sys.argv\n    {call}")
+        assert call in source
+        make_package(root, files={"demo/driver.py": source, "launch/demo.launch.py": launch(
+            f"Node(package='demo', executable='driver', remappings=[({origin!r}, '/x')])")})
+        return [issue["message"] for issue in found(root, "remapping")]
+
+    INIT_CALLS = [
+        ("rclpy.init(args=['--ros-args', '-r', '__ns:=/r1'])", True), ("rclpy.init(args=arguments())", True),
+        ("rclpy.init(**options)", True), ("rclpy.init(args=[])", True),
+        ("rclpy.init()", False), ("rclpy.init(args=None)", False), ("rclpy.init(args=sys.argv)", False),
+        ("rclpy.init(args=args)", False), ("rclpy.init(args=argv)", False), ("rclpy.init(args=sys.argv[1:])", False),
+        ("rclpy.init(args=words)", False), ("rclpy.init(args=given)", False),
+    ]
+
+    @pytest.mark.parametrize("call,silent", INIT_CALLS)
+    def test_rclpy_init_with_arguments_of_its_own(self, tmp_path, call, silent):
+        assert len(self.started(tmp_path, call, "/r1/scan")) == (not silent)
+
+    NO_NAMESPACE = ("(no Python launch file of this package pushes a namespace that would make it match, nor does the "
+                    "node's source set one); the remapping has no effect.")
+
+    @pytest.mark.parametrize("origin,use,kwargs,reason", [
+        ("camera:scan", "scan", {"keywords": IN_R1}, "(the rule is for a node named 'camera')"),
+        ("rosservice://scan", "scan", {"keywords": IN_R1}, "(for this node the rule means the service /r1/scan)"),
+        ("rosservice:///clock", "scan", {"keywords": IN_R1}, "(for this node the rule means the service /clock)"),
+        ("rostopic://~/get_parameters", "scan", {"keywords": IN_R1},
+         "(for this node the rule means the topic /r1/driver/get_parameters)"),
+        ("/r1/scan", "scan", {}, NO_NAMESPACE), ("/r1/driver/get_parameters", "scan", {}, NO_NAMESPACE),
+        ("/r1/scan", "scan", {"actions": "GroupAction([PushRosNamespace('cam'), Node(package='a', executable='b')])",
+                              "extra": PUSH}, NO_NAMESPACE),
+        ("/r1/scan", "scan", {"actions": "PushRosNamespace(PREFIX)", "extra": PUSH + "\n\nPREFIX = 'cam'"},
+         NO_NAMESPACE),
+        ("/r1/scan", "scan", {"actions": "SetRemap('__ns', '/cam'), SetRemap('/image', '/r1')", "extra": SET},
+         NO_NAMESPACE),
+        ("/r1/scan", "scan", {"actions": "Node(package='a', executable='b', namespace='/r1')"}, NO_NAMESPACE),
+        ("/r1/scan", "scan", {"files": {"launch/robot.launch.xml": '<launch><push_ros_namespace namespace="r1"/>'
+                                                                   "</launch>"}}, NO_NAMESPACE),
+        ("/r2/scan", "scan", {"keywords": "namespace='r1',"}, None),
+        ("/cam/r1/scan", "scan", {"keywords": IN_R1, "actions": "PushRosNamespace('cam')", "extra": PUSH}, None),
+        ("/r2/scan", "scan", {"init": ", namespace='r1'"}, NO_NAMESPACE),
+        ("/cam/scan", "scan", {"keywords": "namespace='r1',", "init": ", namespace='cam'"}, None),
+        ("/r1/scan", "scan", {"keywords": "arguments=['--verbose'],", "init": ", cli_args=None"}, NO_NAMESPACE),
+    ], ids=["other-node", "other-kind", "clock-is-a-topic", "a-parameter-service-is-no-topic", "no-namespace",
+            "no-namespace-for-a-parameter-service", "other-push", "other-pushed-name", "other-set-remap",
+            "namespace-of-another-node", "pushed-in-an-xml-file", "other-relative", "pushed-around-an-absolute-one",
+            "other-constructor", "constructor-beside-a-given-one", "arguments-without-a-rule"])
+    def test_a_rule_for_another_place_is_reported_with_the_reason(self, tmp_path, origin, use, kwargs, reason):
+        message, = self.ruled(tmp_path, origin, use, **kwargs)
+        assert f"remaps '{origin}' to '/x'" in message and message.endswith("the remapping has no effect.")
+        assert reason in message if reason else "it uses: scan); the remapping" in message
+
+    @pytest.mark.parametrize("origin,use,meant", [
+        ("/scan", "scan", "/scan"), ("scan", "/scan", "/r1/scan"), ("clock", "scan", "/r1/clock"),
+        ("~/scan", "/scan", "/r1/driver/scan"),
+    ])
+    def test_a_rule_that_misses_the_namespace_is_reported(self, tmp_path, origin, use, meant):
+        message, = self.ruled(tmp_path, origin, use, self.IN_R1)
+        assert f"(for this node the rule means the name {meant}); the remapping has no effect." in message
+
+    def test_a_parameter_service_without_the_namespace_is_reported(self, tmp_path):
+        assert len(self.ruled(tmp_path, "/driver/set_parameters", "scan", self.IN_R1)) == 1
+
+    # rcl_parse_arguments fails on these, so rclpy.init() raises.
+
+    @pytest.mark.parametrize("origin", ["/r1/*", "/**/scan", "scan/", "{ns}/scan", "my-scan", "service://scan", "~",
+                                        "2d/scan", "scan__raw", "/r1//scan", "", "__scan", "driver:"])
+    def test_a_rule_rcl_refuses_is_reported_with_what_happens(self, tmp_path, origin):
+        message, = self.ruled(tmp_path, origin, "scan", self.IN_R1)
+        assert message == (f"remaps '{origin}' to '/x', but rcl does not accept '{origin}' as the name in a remap "
+                           "rule, so the node does not start.")
+
+    @pytest.mark.parametrize("call,own", INIT_CALLS)
+    def test_a_program_that_does_not_read_the_command_line_starts_with_a_refused_rule(self, tmp_path, call, own):
+        message, = self.started(tmp_path, call, "my-scan")
+        assert message.endswith("in a remap rule; the remapping has no effect." if own else
+                                "in a remap rule, so the node does not start.")
+
+    def test_cli_args_of_the_node_do_not_make_a_refused_rule_accepted(self, tmp_path):
+        message, = self.ruled(tmp_path, "my-scan", "scan", init=", cli_args=['--ros-args', '-r', '__ns:=/r1']")
+        assert message.endswith("in a remap rule, so the node does not start.")
+
+    # What is not known may stand for any number of tokens, each time it is written.
+
+    @pytest.mark.no_cover
+    @pytest.mark.parametrize("name,rule,reported", [
+        ("{ns}/a/" * 7 + "scan", "/" + "a/" * 33 + "b/scan", True),
+        ("{ns}/a/" * 7 + "scan", "/" + "a/" * 27 + "scan", False),
+        ("a/" * 1100 + "scan", "/" + "a/" * 1150 + "scan", False), ("a/" * 1100 + "scan", "/b" * 1150 + "/scan", True),
+    ], ids=["repeated", "repeated-and-reached", "long", "long-and-other"])
+    def test_a_name_is_compared_without_trying_every_split(self, tmp_path, name, rule, reported):
+        actions, used = "PushRosNamespace(LaunchConfiguration('ns'))", cpu_clock()
+        assert len(self.ruled(tmp_path, rule, name, actions=actions, extra=self.PUSH)) == reported
+        assert used() < 2.0
+
+    @pytest.mark.parametrize("origin,use,keywords", [
+        ("camera:scan", "scan", "name=LaunchConfiguration('name'),"),
+        ("/driver/scan", "~/scan", "name=LaunchConfiguration('name'),"),
+        ("/other/scan", "~/scan", "name='driver', arguments=['-r', '__node:=other'],"),
+    ])
+    def test_a_node_whose_name_is_not_known_may_be_the_one(self, tmp_path, origin, use, keywords):
+        assert self.ruled(tmp_path, origin, use, keywords) == []
+
+    def test_each_node_of_a_program_keeps_its_own_name(self, tmp_path):
+        source = node_source(self.using("~/scan")).replace(
+            "    rclpy.init()\n", "    rclpy.init()\n    rclpy.create_node('helper')\n")
+        for index, (origin, name, reported) in enumerate((
+                ("/helper/scan", "", 0), ("/driver/scan", "", 0), ("/hepler/scan", "", 1),
+                ("/driver/scan", "name='driver',", 0), ("/helper/scan", "name='driver',", 1))):
+            root = tmp_path / str(index)
+            make_package(root, files={"demo/driver.py": source, "launch/demo.launch.py": launch(
+                f"Node(package='demo', executable='driver', {name} remappings=[({origin!r}, '/x')])")})
+            assert len(found(root, "remapping")) == reported
+
+    @pytest.mark.parametrize("origin,use,kwargs", [
+        ("/r1/scna", "scan", {"keywords": IN_R1}), ("/r1/other/scan", "~/scan", {"keywords": IN_R1}),
+        ("/r1/scna", "scan", {"actions": "PushRosNamespace(LaunchConfiguration('ns'))", "extra": PUSH}),
+        ("scna", "scan", {"keywords": "arguments=ARGUMENTS,"}),
+        ("follow/_action/sendgoal", "follow", {"keywords": IN_R1}), ("driver:scna", "scan", {"keywords": IN_R1}),
+        ("frnot/scan", "front/scan", {"actions": "PushRosNamespace(LaunchConfiguration('ns'))", "extra": PUSH}),
+    ])
+    def test_a_typo_in_a_full_name_stays_reported(self, tmp_path, origin, use, kwargs):
+        message, = self.ruled(tmp_path, origin, use, **kwargs)
+        assert f"it uses: {use}); the remapping has no effect." in message  # no reason: nothing resembles it
+
+    @pytest.mark.parametrize("origin,use,keywords", [
+        ("/scan", "scan", ""), ("/scan", "scan", "namespace='',"), ("/scan", "scan", "namespace='/',"),
+        ("/scan", "/scan", IN_R1), ("/clock", "scan", IN_R1), ("scan", "scan", IN_R1),
+    ])
+    def test_a_rule_that_applies_stays_silent(self, tmp_path, origin, use, keywords):
+        assert self.ruled(tmp_path, origin, use, keywords) == []
+
+    def test_the_message_of_an_exception_does_not_name_the_node(self, tmp_path):
+        source = node_source(self.using("~/scan")).replace("class Driver(Node):", TestParameterNames.ERROR).replace(
+            "def __init__(self):\n        super().__init__('driver')",
+            "def __init__(self, name='driver'):\n        super().__init__(name)")
+        rules = "[('/driver/scan', '/x'), ('driver:~/scan', '/x'), ('driver/scan', '/x'), ('/driver/scna', '/x')]"
+        make_package(tmp_path, files={"demo/driver.py": source, "launch/demo.launch.py": launch(
+            f"Node(package='demo', executable='driver', remappings={rules})")})
+        issue, = found(tmp_path, "remapping")
+        assert "remaps '/driver/scna' to '/x'" in issue["message"]
+
+    # A generated launch file: many nodes, each with many rules, and many namespaces that may be in front of them.
+
+    @pytest.mark.no_cover
+    @pytest.mark.parametrize("rule,count,reported", [("/r{i}/t{i}", 80, 0), ("/r{i}/x{i}", 50, 50 * 50)],
+                             ids=["apply", "do-not"])
+    def test_many_rules_and_namespaces_are_compared_in_time(self, tmp_path, rule, count, reported):
+        many = range(count)
+        rules = ", ".join(f"('{rule.format(i=i)}', '/x')" for i in many)
+        nodes = [f"Node(package='demo', executable='driver', name='n{i}', remappings=[{rules}])" for i in many]
+        make_package(tmp_path, files={
+            "demo/driver.py": node_source("\n".join(f"self.create_publisher(String, '/r{i}/t{i}', 10)" for i in many)),
+            "launch/demo.launch.py": launch(*(f"PushRosNamespace('r{i}')" for i in many), *nodes, extra=self.PUSH)})
+        used = cpu_clock()
+        assert len(found(tmp_path, "remapping")) == reported
+        assert used() < 2.0
+
+    @pytest.mark.parametrize("use", ["{node}", "{ns}", "~", "/cam/{node}", "scan/", "/r1/~"])
+    def test_a_name_whose_last_part_is_filled_in_is_still_compared(self, tmp_path, use):
+        origin = {"{node}": "/r1/driver", "{ns}": "/r1", "~": "/r1/driver", "/cam/{node}": "/cam/driver",
+                  "scan/": "/r1/scan"}.get(use, "/r1/other")
+        assert len(self.ruled(tmp_path, origin, use, self.IN_R1)) == (origin == "/r1/other")
+
+    def test_rules_are_read_only_until_the_time_is_up(self, tmp_path, monkeypatch):
+        make_package(tmp_path, files={"launch/demo.launch.py": remapped(("cmd", "/x"), ("cmd2", "/x"))})
+        package, = checks.find_packages(tmp_path)
+        node, = checks.launch_nodes(package)
+        program = checks._node_program(package, package.root / "demo/driver.py")
+        used = {("topic", "command")}
+        assert len(checks._check_remappings(package, node, program, used)) == 2
+        monkeypatch.setattr(checks, "_DEADLINE", time.monotonic())
+        assert checks._check_remappings(package, node, program, used) == []
 
     def test_node_of_another_base_is_not_judged(self, tmp_path):
         source = NODE.replace("from rclpy.node import Node", "from vendor_base import VendorNode").replace(
@@ -2036,6 +2911,35 @@ class TestQos:
     def test_endpoints_in_test_code_are_not_paired(self, tmp_path, path):
         assert self.workspace(tmp_path, BEST_EFFORT, RELIABLE, path) == []
         assert self.workspace(tmp_path / "second", LATCHED, VOLATILE, path) == []
+
+    @pytest.mark.parametrize("above", ["test/src", "tests/src", "test"])
+    def test_a_directory_above_the_package_does_not_make_it_a_test(self, tmp_path, above):
+        incompatible = QOS_PAIR.format(publisher=BEST_EFFORT, subscription=RELIABLE)
+        make_package(tmp_path / above, files={"demo/pair.py": incompatible})
+        issue, = found(tmp_path, "qos-incompatible")
+        direct, = found(tmp_path / above, "qos-incompatible")
+        assert issue["file"] == f"{above}/{direct['file']}" and direct["file"] == "demo/demo/pair.py"
+
+    def test_a_package_called_test_is_not_a_test(self, tmp_path):
+        make_package(tmp_path, name="test", files={
+            "test/pair.py": "", "nodes/pair.py": QOS_PAIR.format(publisher=BEST_EFFORT, subscription=RELIABLE)})
+        issue, = found(tmp_path, "qos-incompatible")
+        assert issue["file"] == "test/nodes/pair.py"
+
+    def test_a_late_joiner_below_a_directory_called_tests_is_reported(self, tmp_path):
+        make_package(tmp_path / "tests/src", files={"demo/talker.py": endpoint_module(publisher=LATCHED),
+                                                    "demo/listener.py": endpoint_module(subscription=VOLATILE)})
+        issue, = found(tmp_path, "qos-late-joiner")
+        assert "the publisher at tests/src/demo/demo/talker.py:7 keeps its last sample" in issue["message"]
+
+    @pytest.mark.parametrize("above", ["src", "test/src"])
+    @pytest.mark.parametrize("path", ["test/talker.py", "tests/talker.py", "demo/test/talker.py", "demo/a_test.py"])
+    def test_the_packages_own_tests_stay_out(self, tmp_path, above, path):
+        for name, profile in (("incompatible", BEST_EFFORT), ("late", LATCHED)):
+            make_package(tmp_path / name / above, files={
+                path: endpoint_module(publisher=profile),
+                "demo/listener.py": endpoint_module(subscription=RELIABLE if name == "incompatible" else VOLATILE)})
+            assert [issue for issue in found(tmp_path / name) if issue["check"].startswith("qos")] == []
 
     def test_findings_are_ordered_by_severity_then_place(self, tmp_path):
         make_package(tmp_path, installed=(), files={
@@ -2320,6 +3224,14 @@ class TestCommandLine:
         assert checks.main([str(tmp_path)]) == 0
         assert "[WARNING]" in capsys.readouterr().out
 
+    def test_a_typo_beside_a_setup_cfg_declaration_exits_one(self, tmp_path, capsys):
+        package = make_package(tmp_path, setup=False, files={
+            "launch/demo.launch.py": LAUNCH.replace("executable='driver'", "executable='drvier'"),
+            "setup.cfg": "[options.entry_points]\nconsole_scripts =\n    driver = demo.driver:main\n"})
+        (package / "setup.py").write_text("from setuptools import setup\nsetup(name='demo')\n")
+        assert checks.main([str(tmp_path)]) == 1
+        assert "executable 'drvier' is not a console script of demo" in capsys.readouterr().out
+
     def test_no_findings_is_not_called_a_pass(self, tmp_path, capsys):
         make_package(tmp_path)
         assert checks.main([str(tmp_path)]) == 0
@@ -2574,6 +3486,24 @@ class TestCallbackSignatures:
         issue, = self.timer(tmp_path, method, "from typing import Optional\n")
         assert "rclpy calls it with no argument" in issue["message"]
 
+    # With `from __future__ import annotations` a name that nothing binds does not stop the file from loading.
+
+    @pytest.mark.parametrize("annotation", ["rospy.timer.TimerEvent", "TimerEvent"])
+    def test_an_annotation_that_no_scope_binds_is_not_timer_info(self, tmp_path, annotation):
+        issue, = self.timer(tmp_path, f"def cb(self, event: {annotation}):\n    pass",
+                            "from __future__ import annotations\n")
+        assert "rclpy calls it with no argument" in issue["message"]
+
+    @pytest.mark.parametrize("method,header", [
+        ("Info = timer.TimerInfo\n\ndef cb(self, info: Info):\n    pass", "from rclpy import timer\n"),
+        ("def cb(self, info: Info):\n    pass", "from demo.types import *\n"),
+        ("def cb(self, info: object):\n    pass", "from demo.types import *\n"),
+        ("def cb(self, info: TI):\n    pass",
+         "try:\n    from rclpy.timer import TimerInfo as TI\nexcept ImportError:\n    TI = object\n"),
+    ], ids=["class-level", "star-import", "star-import-builtin", "fallback"])
+    def test_an_annotation_that_may_be_timer_info_is_not_judged(self, tmp_path, method, header):
+        assert self.timer(tmp_path, method, header) == []
+
     @pytest.mark.parametrize("header,reported", [
         ("import sys\nthis = sys.modules[__name__]\n", True),
         ("from std_msgs.msg import Float64 as float\nnames = globals()\n", True),
@@ -2682,6 +3612,57 @@ class TestNameMismatch:
         endpoint_package(tmp_path, "asker", "self.create_client(AddTwoInts, 'add_two_int')")
         endpoint_package(tmp_path, "adder", SERVER)
         endpoint_package(tmp_path, "other", "self.create_service(AddTwoInts, 'add_two_inx', self.on_request)")
+        assert found(tmp_path, "name-mismatch") == []
+
+    @pytest.mark.parametrize("offer,silent", [
+        ("self.create_service(AddTwoInts, f'{self.verb}_two_int', self.on_request)", True),
+        ("self.create_service(self.service_type, self.name, self.on_request)", True),
+        ("self.create_service(*arguments)", True),
+        ("self.create_service(self.service_type(), 'add_two_int', self.on_request)", True),
+        ("self.create_service(String, f'{self.verb}_two_int', self.on_request)", False),
+        ("self.create_service(self.service_type(), 'subtract', self.on_request)", False),
+        ("self.create_publisher(AddTwoInts, self.name, 10)", False),
+        ("self.create_client(AddTwoInts, self.name)", False),
+        ("self.create_service(Add, self.name, self.on_request)", True),
+        ("self.create_service(Either, self.name, self.on_request)", True),
+        ("self.create_service(Text, self.name, self.on_request)", False),
+        ("self.create_service(interfaces.AddTwoInts, self.name, self.on_request)", True),
+        ("self.create_service(interfaces.Trigger, self.name, self.on_request)", False),
+    ], ids=["name", "name-and-type", "arguments", "type", "other-type", "other-name", "other-kind", "a-use",
+            "alias", "one-of-two", "alias-of-another-type", "of-a-module", "another-type-of-a-module"])
+    def test_a_computed_offer_of_the_same_type_rules_out_a_name_mismatch(self, tmp_path, offer, silent):
+        endpoint_package(tmp_path, "asker", CLIENT)
+        endpoint_package(tmp_path, "adder", SERVER)
+        third = endpoint_package(tmp_path, "third", offer) / "third/driver.py"
+        third.write_text("from example_interfaces import srv as interfaces\n"
+                         "from example_interfaces.srv import AddTwoInts as Add\n"
+                         "from std_msgs.msg import String as Text\n"
+                         "try:\n    from std_srvs.srv import Trigger as Either\nexcept ImportError:\n"
+                         "    from example_interfaces.srv import AddTwoInts as Either\n" + third.read_text())
+        issues = [issue["message"] for issue in found(tmp_path, "name-mismatch")]
+        assert issues == [] if silent else "calls the service 'add_two_int', which nothing" in issues[0]
+
+    @pytest.mark.parametrize("client", [False, True], ids=["client", "client-alias"])
+    @pytest.mark.parametrize("server", [False, True], ids=["server", "server-alias"])
+    @pytest.mark.parametrize("computed", [False, True, None], ids=["computed", "computed-alias", "no-computed"])
+    def test_a_type_imported_under_another_name_is_the_same_type(self, tmp_path, client, server, computed):
+        calls = {"asker": (CLIENT, client), "adder": (SERVER, server)}
+        if computed is not None:
+            calls["third"] = ("self.create_service(AddTwoInts, self.name, self.on_request)", computed)
+        for name, (call, alias) in calls.items():
+            path = endpoint_package(tmp_path, name, call) / name / "driver.py"
+            if alias:
+                path.write_text(path.read_text().replace("import AddTwoInts", "import AddTwoInts as Srv").replace(
+                    "(AddTwoInts,", "(Srv,"))
+        messages = [issue["message"] for issue in found(tmp_path, "name-mismatch")]
+        assert len(messages) == (computed is None) and all("same type (AddTwoInts)" in text for text in messages)
+
+    def test_two_types_under_one_name_are_not_the_same_type(self, tmp_path):
+        for name, call, imported in (("asker", CLIENT, "example_interfaces.srv import AddTwoInts"),
+                                     ("adder", SERVER, "std_srvs.srv import Trigger")):
+            path = endpoint_package(tmp_path, name, call.replace("AddTwoInts", "Srv")) / name / "driver.py"
+            path.write_text(path.read_text().replace(
+                "from example_interfaces.srv import AddTwoInts", f"from {imported} as Srv"))
         assert found(tmp_path, "name-mismatch") == []
 
     def test_test_code_and_launch_files_are_not_endpoints(self, tmp_path):
@@ -4149,6 +5130,105 @@ class TestLaunchActionSites:
             "launch_ros.actions.Node(package='p')", "RosNode(package='p')"))
         assert checks._call_name(first) == "Node"
         assert checks._call_name(second) == "RosNode"
-        # An alias is not taken up by the launch-action sites either.
+        # An alias is the action it names.
         names = checks._launch_names(ast.parse("from launch_ros.actions import Node as RosNode\n"))
-        assert checks._launch_action_name(second, names) == "RosNode"
+        assert checks._launch_action_name(second, names) == "Node"
+
+    def test_the_imported_name_and_the_kind_agree(self):
+        validator = checks.launch_validator
+        call = ast.parse("Alias()").body[0].value
+        for (library, name), kind in validator._LAUNCH_API.items():
+            names = validator.ImportNames(ast.parse(f"from {library}.somewhere import {name} as Alias"))
+            assert names.exported(call) == (library, name) and validator.action_kind(call, names) == kind
+        for source, exported in (("from my_lib import Node as Alias", ("my_lib", "Node")),
+                                 ("from .my_lib import Node as Alias", None), ("Alias = make()", None),
+                                 ("from launch_ros.actions import Node as Alias, LifecycleNode as Alias", None),
+                                 ("from launch_ros.actions import *", None)):
+            assert validator.ImportNames(ast.parse(source)).exported(call) == exported
+
+    def judged(self, root, header, call, before=""):
+        """(check, message) for a launch file that makes *call*, beside a parameter file for another node."""
+        source = ("from launch import LaunchDescription\nfrom launch.actions import DeclareLaunchArgument\n"
+                  f"from launch.substitutions import LaunchConfiguration\n{header}\n\n\n"
+                  f"def generate_launch_description():\n    return LaunchDescription([{before}{call}])\n")
+        make_package(root, files={"launch/demo.launch.py": source,
+                                  "config/params.yaml": "other:\n  ros__parameters:\n    rate: 1.0\n"})
+        return [(issue["check"], issue["message"]) for issue in found(root)
+                if issue["check"] in ("launch-executable", "parameter-section")]
+
+    @pytest.mark.parametrize("header,name", [
+        ("from launch_ros.actions import Node as RosNode", "RosNode"),
+        ("from launch_ros.actions import LifecycleNode as LC", "LC"),
+        ("from launch_ros.actions import Node\nRosNode = Node", "RosNode"),
+        ("import launch_ros.actions as la", "la.Node"),
+    ])
+    def test_an_alias_of_a_launch_action_is_that_action(self, tmp_path, header, name):
+        call = "(package='demo', executable='drvier', name='driver', namespace='', parameters=['config/params.yaml'])"
+        plain = self.judged(tmp_path / "plain", "from launch_ros.actions import Node", "Node" + call)
+        assert [check for check, _message in plain] == ["launch-executable", "parameter-section"]
+        assert self.judged(tmp_path / "alias", header, name + call) == plain
+
+    def test_an_alias_of_a_lifecycle_node_launches_a_lifecycle_node(self, tmp_path):
+        text = launch("LC(package='demo', executable='driver', name='driver', namespace='')",
+                      extra="from launch_ros.actions import LifecycleNode as LC")
+        make_package(tmp_path, files={"demo/driver.py": LIFECYCLE_NODE, "launch/demo.launch.py": text})
+        assert checks.launch_nodes(checks.find_packages(tmp_path)[0])[0].lifecycle_action is True
+
+    @pytest.mark.parametrize("header,entry,before", [
+        ("from launch.actions import DeclareLaunchArgument as Arg\n"
+         "from launch.substitutions import LaunchConfiguration as Conf",
+         "Conf('params')", "Arg('params', default_value='config/params.yaml'), "),
+        ("from launch.substitutions import PathJoinSubstitution as Join\n"
+         "from launch_ros.substitutions import FindPackageShare as Share",
+         "Join([Share('demo'), 'config', 'params.yaml'])", ""),
+        ("from launch_ros.parameter_descriptions import ParameterFile as File", "File('config/params.yaml')", ""),
+    ], ids=["argument", "path", "parameter-file"])
+    def test_aliased_substitutions_are_followed(self, tmp_path, header, entry, before):
+        (check, message), = self.judged(
+            tmp_path, "from launch_ros.actions import Node\n" + header,
+            f"Node(package='demo', executable='driver', name='driver', parameters=[{entry}])", before)
+        assert check == "parameter-section"
+        assert ("(the default of the launch argument 'params')" in message) is bool(before)
+
+    @pytest.mark.parametrize("header", [
+        "from my_lib import ParameterFile", "import my_lib.files\nParameterFile = my_lib.files.ParameterFile",
+        "try:\n    from my_lib import ParameterFile\nexcept ImportError:\n    from my_lib.old import ParameterFile"])
+    def test_a_parameter_file_class_of_another_library_is_not_launchs(self, tmp_path, header):
+        # It makes a file of its own, as nav2_common's RewrittenYaml does.
+        assert self.judged(tmp_path, "from launch_ros.actions import Node\n" + header,
+                           "Node(package='demo', executable='driver', name='driver', "
+                           "parameters=[ParameterFile('config/params.yaml')])") == []
+
+    @pytest.mark.parametrize("header,entry", [
+        ("from launch_ros.parameter_descriptions import ParameterFile", "ParameterFile('config/params.yaml')"),
+        ("try:\n    from launch_ros.parameter_descriptions import ParameterFile\nexcept ImportError:\n"
+         "    from demo.compat import ParameterFile", "ParameterFile('config/params.yaml')"),
+        ("try:\n    from launch_ros.parameter_descriptions import ParameterFile\nexcept ImportError:\n"
+         "    from my_lib import ParameterFile", "ParameterFile('config/params.yaml')"),
+        ("from demo.launch_common import PathJoinSubstitution, FindPackageShare",
+         "PathJoinSubstitution([FindPackageShare('demo'), 'config', 'params.yaml'])"),
+        ("from .launch_common import PathJoinSubstitution, FindPackageShare",
+         "PathJoinSubstitution([FindPackageShare('demo'), 'config', 'params.yaml'])"),
+        ("from launch_common import PathJoinSubstitution, FindPackageShare",
+         "PathJoinSubstitution([FindPackageShare('demo'), 'config', 'params.yaml'])"),
+        ("from os.path import join\nfrom ament_index_python.packages import get_package_share_directory",
+         "join(get_package_share_directory('demo'), 'config', 'params.yaml')"),
+    ], ids=["plain", "fallback-in-the-package", "fallback-elsewhere", "handed-on", "relative", "beside-the-launch-file",
+            "not-launchs"])
+    def test_path_builders_that_may_be_launchs_keep_their_finding(self, tmp_path, header, entry):
+        call = f"Node(package='demo', executable='driver', name='driver', parameters=[{entry}])"
+        source = launch(call, extra=header)
+        make_package(tmp_path, files={"launch/demo.launch.py": source, "launch/launch_common.py": "import launch\n",
+                                      "config/params.yaml": "other:\n  ros__parameters:\n    rate: 1.0\n"})
+        issue, = found(tmp_path, "parameter-section")
+        assert "node 'driver' is given config/params.yaml" in issue["message"]
+
+    @pytest.mark.parametrize("header,name", [
+        ("from my_lib import Node as RosNode", "RosNode"), ("from rclpy.node import Node as RosNode", "RosNode"),
+        ("from launch_ros.actions import Node as Base\n\n\nclass Node(Base):\n    pass", "Node"),
+        ("try:\n    from launch_ros.actions import Node as RosNode\nexcept ImportError:\n"
+         "    from launch_ros.actions import LifecycleNode as RosNode", "RosNode"),
+    ], ids=["library", "rclpy", "local-class", "two-actions"])
+    def test_an_alias_that_is_not_known_to_be_a_node_is_left_alone(self, tmp_path, header, name):
+        assert self.judged(tmp_path, header, f"{name}(package='demo', executable='drvier', name='driver', "
+                                             "parameters=['config/params.yaml'])") == []

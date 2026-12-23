@@ -382,17 +382,6 @@ def _from_rclpy(dotted: str) -> bool:
     return dotted.split(".")[0] == "rclpy"
 
 
-def _not_from_rclpy(written: str, expanded: str) -> str:
-    """Why a name of rclpy's QoS vocabulary is not taken as rclpy's own.
-
-    A name no import binds by name (a star import, or a definition in the
-    module) has an origin this reading does not follow.
-    """
-    if written == expanded:
-        return f"{written} is not imported by name from rclpy"
-    return f"{expanded} is not imported from rclpy"
-
-
 def _dotted(node: ast.AST) -> Optional[str]:
     parts = []
     while isinstance(node, ast.Attribute):
@@ -417,6 +406,7 @@ class _Scope:
         # name -> [(target or None, line)] for imports that are direct body
         # statements; imports nested in if/try/for/with are conditional.
         self.direct_imports: dict = {}
+        self.imports: dict = {}  # the same for every import of the scope, the conditional ones too
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             for arg in args.posonlyargs + args.args + args.kwonlyargs:
@@ -441,6 +431,9 @@ class _Scope:
                 self.assign_counts[name] = self.assign_counts.get(name, 0) + 1
             if isinstance(child, (ast.Global, ast.Nonlocal)):
                 self.declared.update(child.names)
+            elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                for name, target in _import_bindings(child):
+                    self.imports.setdefault(name, []).append((target, child.lineno))
 
     def import_target(self, name: str, line: int) -> Optional[str]:
         """Return the module path a name is bound to by an import, or None.
@@ -462,6 +455,23 @@ class _Scope:
         if min(import_line for _, import_line in entries) >= line:
             return None
         return next(iter(targets))
+
+    def rclpy_target(self, name: str, line: int) -> Optional[str]:
+        """Return the rclpy path every import of a name binds it to, conditional ones too, or None.
+
+        Whichever import runs, the name is then the same class: an import in a
+        try may take it by its older name (QoSReliabilityPolicy, which rclpy
+        keeps for ReliabilityPolicy) or from another module of rclpy.
+        """
+        if name in self.params or name in self.declared:
+            return None
+        count = self.assign_counts.get(name, 0)
+        if count == 0:
+            return self.parent.rclpy_target(name, line) if self.parent is not None else None
+        targets = [target for target, import_line in self.imports.get(name, [])
+                   if import_line < line and _from_rclpy(target or "")]
+        classes = {target.split(".")[-1].removeprefix("QoS") for target in targets}
+        return targets[0] if len(targets) == count and len(classes) == 1 else None
 
     def owner(self, name: str) -> "_Scope":
         """The scope whose binding lookup() returns for *name*."""
@@ -936,11 +946,24 @@ class PythonExtractor:
             kinds.add(parts[-1])
         return frozenset(kinds)
 
+    def _not_from_rclpy(self, written: str, expanded: str) -> str:
+        """Why a name of rclpy's QoS vocabulary is not taken as rclpy's own.
+
+        A name no import binds by name (a star import, or a definition in the
+        module), or whose imports do not agree, has an origin this reading does
+        not follow.
+        """
+        if written != expanded:
+            return f"{expanded} is not imported from rclpy"
+        if written.partition(".")[0] in self._imports:
+            return f"which import binds {written} is not known"
+        return f"{written} is not imported by name from rclpy"
+
     @staticmethod
     def _expand(dotted: str, scope: _Scope, line: int) -> str:
         """Replace an imported name at the head of a dotted name."""
         head, _, rest = dotted.partition(".")
-        target = scope.import_target(head, line)
+        target = scope.import_target(head, line) or scope.rclpy_target(head, line)
         if target is None:
             return dotted
         return target + ("." + rest if rest else "")
@@ -1000,7 +1023,7 @@ class PythonExtractor:
             known = (last in PY_STANDARD_PROFILES or last == "qos_profile_best_available"
                      or (len(parts) >= 3 and parts[-3] == "QoSPresetProfiles"))
             if known and not _from_rclpy(dotted):
-                raise Unresolved(_not_from_rclpy(written, dotted))
+                raise Unresolved(self._not_from_rclpy(written, dotted))
             if last in PY_STANDARD_PROFILES:
                 return _standard(PY_STANDARD_PROFILES[last])
             if last == "qos_profile_best_available":
@@ -1016,7 +1039,7 @@ class PythonExtractor:
             expanded = self._expand(written, scope, line)
             if expanded.split(".")[-1] == "QoSProfile":
                 if not _from_rclpy(expanded):
-                    raise Unresolved(_not_from_rclpy(written, expanded))
+                    raise Unresolved(self._not_from_rclpy(written, expanded))
                 return self._qos_profile_call(node, scope, line)
         raise Unresolved("QoS expression is not statically resolvable")
 
@@ -1059,7 +1082,7 @@ class PythonExtractor:
         if cls not in PY_POLICY_CLASSES[policy]:
             raise Unresolved(f"{policy} uses {dotted}")
         if not _from_rclpy(dotted):
-            raise Unresolved(f"{policy}: {_not_from_rclpy(written, dotted)}")
+            raise Unresolved(f"{policy}: {self._not_from_rclpy(written, dotted)}")
         return _policy_member(policy, member)
 
 

@@ -865,6 +865,30 @@ def test_a_byte_and_its_escape_written_out_are_two_files(tmp_path, monkeypatch, 
         str(tmp_path / 'launch' / name) for name in (byte, written))
 
 
+# Git prints the path of a repository and one newline.
+
+@pytest.mark.skipif(os.sep != '/', reason='POSIX file names')
+@pytest.mark.parametrize('name', ['ws\n', 'ws\n\n', 'ws', 'ws ', 'w\ns'])
+def test_a_repository_whose_name_ends_in_a_newline_is_checked(tmp_path, monkeypatch, capsys, name):
+    root = tmp_path / name
+    launch = package(root, 'demo')
+    committed(root)
+    launch.write_text(BROKEN)
+    assert hook._git_touched_paths(str(root)) == {str(launch)}
+    code, report = _run_main(root, monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(launch)]
+    assert report['checks_skipped'] == []
+
+
+@pytest.mark.skipif(os.sep != '/', reason='POSIX file names')
+@pytest.mark.parametrize('name', ['demo\n', 'demo'])
+def test_a_nested_repository_whose_name_ends_in_a_newline_is_checked(tmp_path, name):
+    launch = package(tmp_path / 'src' / name, 'demo')
+    committed(tmp_path / 'src' / name)
+    launch.write_text(BROKEN)
+    assert hook._git_touched_paths(str(tmp_path)) == {str(launch)}
+
+
 # --- a package.xml is checked when it is a ROS manifest (A2-7) ------------------------------------------------------
 
 PECL_2 = ('<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -897,6 +921,32 @@ def test_a_broken_manifest_of_a_ros_package_is_still_reported(tmp_path, monkeypa
     (tmp_path / 'demo' / 'package.xml').write_text('<package format="3"><name>demo</name>')
     code, report = _run_main(tmp_path, monkeypatch, capsys)
     assert code == 1 and 'Failed to parse package.xml' in report['issues'][0]['message']
+
+
+@pytest.mark.parametrize('manifest', [
+    '<package format="3">\n<name>demo</name>\n</pakage>\n',
+    "<package format='2'>\n<name>demo</name>\n<description>a & b</description>\n</package>\n",
+    '<package>\n<name>demo</name>\n<buildtool_depend>ament_cmake_auto</buildtool_depend>\n</pakage>\n',
+    '<package>\n<name>demo</name>\n<export><build_type condition="$ROS_VERSION == 2">ament_cmake</build_type>\n',
+], ids=['mistyped end tag', 'unescaped character', 'no format, a build tool', 'no format, a build type'])
+def test_a_broken_manifest_that_reads_as_a_ros_manifest_is_reported(tmp_path, monkeypatch, capsys, manifest):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'demo').mkdir()
+    (tmp_path / 'demo' / 'CMakeLists.txt').write_text('find_package(ament_cmake_auto REQUIRED)\nament_auto_package()\n')
+    (tmp_path / 'demo' / 'package.xml').write_text(manifest)
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert [issue['message'].split(':')[0] for issue in report['issues']] == ['Failed to parse package.xml'], report
+    assert code == 1 and report['checks_skipped'] == []
+
+
+@pytest.mark.parametrize('manifest', [PECL_2, PEAR_1], ids=['PECL 2.0', 'PEAR 1.0'])
+def test_a_broken_php_package_manifest_is_said_not_checked(tmp_path, monkeypatch, capsys, manifest):
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'package.xml').write_text(manifest.replace('</package>', '</pakage>'))
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 0 and report['issues'] == []
+    assert [note.split(': ', 2)[2] for note in report['checks_skipped']] == [
+        'not checked: nothing marks it as a ROS package manifest']
 
 
 def test_a_manifest_that_does_not_tell_its_kind_is_said_not_checked(tmp_path, monkeypatch, capsys):
