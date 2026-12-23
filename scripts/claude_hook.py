@@ -79,11 +79,51 @@ HANDOVER_TESTS = (
 HANDOVER_TEST_PACKAGES = 5
 # The room the `Skipped:` lines of one Stop may take, a part of one user message.
 NOTES_ROOM = 1600
-# Words that may stand in front of a command without being it, and pytest or
-# unittest options whose next word is a value, not a path to test.
-COMMAND_PREFIXES = ('sudo', 'time', 'nice', 'env', 'exec', 'command', 'timeout', 'stdbuf')
-TEST_OPTION_VALUES = ('-k', '-m', '-o', '-c', '-p', '-n', '-W', '-t', '--rootdir', '--deselect', '--ignore',
-                      '--timeout', '--maxfail', '--junitxml', '--cov', '--cov-report', '--durations')
+# The commands that run another one: their options without a value, those with one (`-n 5`, `-n5`, `--signal KILL`,
+# `--signal=KILL`), and the operand in front of the command. An option that is not here (`command -v`, `sudo -l`,
+# `env -S`, `--help`, a shortened one) leaves it open which command runs, and where: `sudo -D DIR` is refused unless
+# the sudoers file allows it. bash: Builtin Commands; coreutils: env, nice, stdbuf, timeout; sudo(8); time(1).
+WRAPPERS = {
+    'command': ('-p', '', None),
+    'exec': ('-c -l', '-a', None),
+    'env': ('- -i -v --ignore-environment --debug', '-u -C --unset --chdir', None),
+    'nice': ('-0 -1 -2 -3 -4 -5 -6 -7 -8 -9', '-n --adjustment', None),
+    'stdbuf': ('', '-i -o -e --input --output --error', None),
+    'sudo': ('-A -B -E -H -k -N -n -P -S --askpass --bell --non-interactive --no-update --preserve-env '
+             '--preserve-env= --preserve-groups --reset-timestamp --set-home --stdin',
+             '-g -p -u --group --prompt --user', None),
+    'time': ('-a -p -q -v --append --portability --quiet --verbose', '-f -o --format --output', None),
+    'timeout': ('-v --foreground --preserve-status --verbose', '-k -s --kill-after --signal',
+                r'\d+(\.\d+)?[smhd]?'),
+}
+# pytest, unittest or launch_test options whose next word is a value, not a path to test, and a group of short ones
+# that ends in such an option (`-vk NAME`).
+TEST_OPTION_VALUES = (
+    '-k', '-m', '-o', '-c', '-p', '-n', '-r', '-W', '-t', '--assert', '--basetemp', '--capture', '--code-highlight',
+    '--color', '--confcutdir', '--config-file', '--cov', '--cov-report', '--deselect', '--doctest-glob',
+    '--doctest-report', '--durations', '--durations-min', '--ignore', '--import-mode', '--junit-prefix', '--junit-xml',
+    '--junitprefix', '--junitxml', '--last-failed-no-failures', '--lfnf', '--log-auto-indent',
+    '--log-cli-date-format', '--log-cli-format', '--log-cli-level', '--log-date-format', '--log-disable', '--log-file',
+    '--log-file-date-format', '--log-file-format', '--log-file-level', '--log-file-mode', '--log-format',
+    '--log-level', '--max-warnings', '--maxfail', '--override-ini', '--package-name', '--pastebin', '--pattern',
+    '--pdbcls', '--pythonwarnings', '--report-chars', '--rootdir', '--show-capture', '--tb', '--test-name',
+    '--timeout', '--top-level-directory', '--verbosity')
+_OPTION_GROUP = re.compile(r'-[bdflqsvx]+([ckmnoprtW])')
+# What leaves it open which tests run: an argument of pytest that takes arguments or test paths from elsewhere (a
+# file, an installed package, addopts, testpaths), and a variable in front of the command that does so.
+_PYTEST_ELSEWHERE = re.compile(r'@.*|--pyargs|(-[bdflqsvx]*o|--override-ini=)?(addopts|testpaths)=.+', re.S)
+_ELSEWHERE_VARIABLES = {'pytest': ('PYTEST_ADDOPTS=',),
+                        'colcon': ('PYTEST_ADDOPTS=', 'COLCON_DEFAULTS_FILE=', 'COLCON_HOME=')}
+# The options of unittest that are read here, and those it has after `discover` only. Another one may name the
+# directory (`-sDIR`, `--start-directory=DIR`) or stand for something else in pytest (`-c`).
+_UNITTEST_OPTION = re.compile(
+    r'-[bfqv]*(k.*)?|--(verbose|quiet|failfast|buffer|catch|locals)|--durations(=.*)?', re.S)
+_DISCOVER_OPTION = re.compile(
+    r'-[bfqv]*([pt].*|s)|--start-directory|--(pattern|top-level-directory)(=.*)?', re.S)
+# An option of the Python interpreter (CPython, Python/getopt.c): letters without a value, then at most one that takes
+# the rest of its word, or the next word, as its value.
+_PYTHON_OPTION = re.compile(
+    r'-[bBdEiIOPqRsStuvx]*([cmWX])(.*)|-[bBdEiIOPqRsStuvx]+|(-)-check-hash-based-pycs', re.S)
 PACKAGE_SELECTORS = ('--packages-select', '--packages-up-to', '--packages-above')
 # The options with which colcon chooses packages, spelled out: argparse also
 # takes a shortened one (--base for --base-paths), which must not pass for none.
@@ -94,9 +134,19 @@ CHOOSING_OPTIONS = ('--base-paths', '--paths', '--packages-above', '--packages-a
                     '--packages-skip', '--packages-skip-build-finished', '--packages-skip-by-dep',
                     '--packages-skip-regex', '--packages-skip-test-passed', '--packages-skip-up-to',
                     '--packages-start', '--packages-up-to', '--packages-up-to-regex')
-# Options with which pytest, unittest or colcon run no test at all.
-NOT_A_TEST_RUN = ('--collect-only', '--co', '--help', '-h', '--version', '-V', '--fixtures',
-                  '--fixtures-per-test', '--markers', '--setup-plan', '--setup-only')
+# The other options of `colcon test`, by the words they take: none, one, or a list.
+COLCON_FLAGS = ('--abort-on-error', '--merge-install', '--pytest-with-coverage', '--return-code-on-test-failure')
+COLCON_ONE_VALUE = ('--build-base', '--executor', '--install-base', '--parallel-workers', '--python-testing',
+                    '--retest-until-fail', '--retest-until-pass', '--test-result-base')
+COLCON_LISTS = ('--ctest-args', '--event-handlers', '--pytest-args', '--unittest-args')
+COLCON_PLUGINS = ('--ignore-user-meta', '--mixin', '--mixin-files')  # of colcon-metadata and colcon-mixin
+# Options with which pytest, unittest or colcon run no test at all, in every spelling pytest has for them, and those
+# of launch_test and of ctest (after colcon's --ctest-args) besides.
+NOT_A_TEST_RUN = ('--collect-only', '--collectonly', '--co', '--help', '-h', '--version', '-V', '--fixtures',
+                  '--funcargs', '--fixtures-per-test', '--markers', '--cache-show', '--setup-plan', '--setupplan',
+                  '--setup-only', '--setuponly')
+NOT_A_RUN_OF = {'launch_test': ('-s', '--show-args', '--show-arguments'),
+                'colcon': ('-N', '--show-only', '--print-labels')}
 MAX_TEST_RUNS = 200
 # "handover" (default) continues the turn once with the findings; "advise"
 # only shows them to the user; "off" does not run the check. Unknown values
@@ -952,62 +1002,197 @@ def _test_run(words, cwd):
     MAX_RUN_WORD characters or more. An assignment in front of the command
     is no argument: what the shell expands in it does not count. `eval` runs
     code that is not read here: the directory after it is unknown. A file run
-    by `source` or `.` is taken to leave the directory as it was.
+    by `source` or `.` is taken to leave the directory as it was. Nor is a
+    command a run when an option or a variable leaves it open which tests run
+    (_chosen_elsewhere), or when it ends without running one (_runs_nothing).
     """
-    words = _without_prefixes(words)
+    given = words
+    words, cwd, apart = _command(words, cwd)
+    front = [text for text, _dynamic in given[:len(given) - len(words)]]
     if words[:1] == [('builtin', False)] and words[1:2] and not words[1][1]:
         words.pop(0)  # `builtin cd` is the shell's own cd
+        if words[0][0] == 'command' and words[1:2] not in ([('-v', False)], [('-V', False)]):
+            return [], _LOST  # it may be `builtin command cd`: not read further
         if words[0][0] not in ('cd', 'pushd', 'popd') + _UNREAD_CODE:
             return [], None
     if not words or words[0][1]:
         return [], None
-    if words[0][0] in _UNREAD_CODE:
-        return [], _LOST  # code that may change the directory: a later run reaches nothing
-    name = os.path.basename(words[0][0])
+    if words[0][0] in _UNREAD_CODE or apart and words[0][0] in ('command', 'exec'):
+        # code that may change the directory, or a word that only the shell itself has: a later run reaches nothing
+        return [], _LOST
+    name, args = os.path.basename(words[0][0]), [text for text, _dynamic in words[1:]]
     if name in ('cd', 'pushd', 'popd'):
-        target, dynamic = words[1] if len(words) > 1 and name != 'popd' else (None, False)
-        if target is None or dynamic or target == '-' or target.startswith(('~', '$')):
-            return [], _LOST  # a directory this hook cannot follow: a later run reaches nothing
-        if os.path.isabs(target):
-            return [], os.path.normpath(target)
-        return [], os.path.normpath(os.path.join(cwd, target)) if isinstance(cwd, str) else (
-            _LOST if cwd is _LOST else None)
-    texts = [text for text, _dynamic in words]
-    kind, args = None, texts[1:]
-    if name in ('pytest', 'py.test', 'launch_test'):
-        kind = 'pytest'
-    elif name == 'colcon' and args[:1] == ['test']:
-        kind, args = 'colcon', args[1:]
-    elif re.fullmatch(r'python[\d.]*', name) and '-m' in args:
-        module = args[args.index('-m') + 1:args.index('-m') + 2]
-        if module in (['pytest'], ['unittest']):
-            kind, args = 'pytest', args[args.index('-m') + 2:]
-    if kind is None or any(word in NOT_A_TEST_RUN for word in args):
+        if apart or name == 'popd' or len(words) != 2:
+            return [], _LOST  # a change this hook cannot follow: a later run reaches nothing
+        moved = _directory(cwd, *words[1])
+        return [], moved if moved is _LOST else os.path.normpath(moved)
+    program = 'pytest' if name == 'py.test' else name
+    if re.fullmatch(r'python[\d.]*', name):
+        program, args = _python_module(args)
+    elif name == 'colcon':
+        program, args = (name, args[1:]) if args[:1] == ['test'] else (None, [])
+    if program not in ('pytest', 'launch_test', 'unittest', 'colcon') or _runs_nothing(program, args):
         return [], None  # collecting or listing is not running
-    if any(dynamic for _text, dynamic in words) or not _read_whole(args):
+    if any(dynamic for _text, dynamic in words) or not _read_whole(args) or _chosen_elsewhere(program, args, front):
         return [], None
-    run = {'cwd': cwd if isinstance(cwd, str) else None, 'kind': kind, 'args': args}
+    run = {'cwd': cwd if isinstance(cwd, str) else None, 'kind': 'colcon' if program == 'colcon' else 'pytest',
+           'args': args}
     if cwd is _LOST:
         run['lost'] = True
     return [run], None
 
 
-def _without_prefixes(words):
-    """*words* from the command name on: without VAR=value, sudo, timeout 30, env -i and the like."""
-    words = list(words)
-    while words and (re.fullmatch(r'[A-Za-z_]\w*=.*', words[0][0]) or not words[0][1] and (
-            words[0][0] in COMMAND_PREFIXES or words[0][0].startswith('-')
-            or re.fullmatch(r'\d+(\.\d+)?[smhd]?', words[0][0]))):
-        words.pop(0)
-    return words
+def _directory(cwd, target, dynamic=False):
+    """The directory *target* names for a command in *cwd*; _LOST when it is not written out as a path.
+
+    A relative one below a directory the client did not give is lost too: it
+    must not pass for the checked root.
+    """
+    if dynamic or not target or target.startswith(('~', '$', '-', '+')):
+        return _LOST
+    if os.path.isabs(target):
+        return target
+    return os.path.join(cwd, target) if isinstance(cwd, str) else _LOST
+
+
+def _command(words, cwd):
+    """(*words* from the command name on, the directory it starts in, whether it runs apart from this shell).
+
+    What stands in front of it is read whole: VAR=value, and the commands of
+    WRAPPERS with their options. No word is returned when an option is not
+    known, so that nothing passes for a command that may not run, or that may
+    run elsewhere.
+    """
+    words, apart, assigns = list(words), False, True
+    while words:
+        name, dynamic = words[0]
+        if assigns and re.fullmatch(r'[A-Za-z_]\w*=.*', name):
+            words.pop(0)
+        elif dynamic or name not in WRAPPERS or apart and name in ('command', 'exec'):
+            break  # `command` and `exec` are the shell's own: another program does not find them
+        else:
+            words.pop(0)
+            flags, values, operand = WRAPPERS[name]
+            options = _leading_options(words, flags.split(), values.split())
+            if options is None or name == 'stdbuf' and not options:  # stdbuf runs nothing without a mode
+                return [], cwd, apart
+            if operand:
+                text, dynamic = words.pop(0) if words else ('', True)
+                if dynamic or not re.fullmatch(operand, text):
+                    return [], cwd, apart
+            moves = [value for option, value in options if option in ('-C', '--chdir')]
+            if moves:
+                cwd = _directory(cwd, moves[-1])  # one env goes to the last directory given only (coreutils, env.c)
+            apart, assigns = apart or name != 'command', name in ('env', 'sudo')
+    return words, cwd, apart
+
+
+def _leading_options(words, flags, values):
+    """[(option, value)] taken off the front of *words*, or None when one is not in *flags* or *values*, is known
+    only at run time or lacks its value."""
+    found = []
+    while words and words[0][0].startswith('-'):
+        text, dynamic = words.pop(0)
+        if text == '--' or text == '-' and text in flags:
+            break
+        option, equals, value = text.partition('=')
+        if not text.startswith('--'):
+            # letters without a value, then at most one that takes the rest, or the next word, as its value
+            option, equals, value = text[:2], '', text[2:]
+            while option in flags and value:
+                option, value = '-' + value[0], value[1:]
+        if option in values and not equals and not value:
+            value, dynamic = words.pop(0) if words else ('', True)
+        elif option not in values and option + equals not in flags:
+            return None
+        if dynamic:
+            return None
+        found.append((option, value))
+    return found
 
 
 def _command_name(words):
-    """The name of the command *words* run (after `builtin` too), or None when it is not written out."""
-    words = _without_prefixes(words)
+    """The name of the command *words* run in this shell (after `builtin` too), or None when it is not known."""
+    words, _cwd, apart = _command(words, None)
     if words[:1] == [('builtin', False)]:
         words.pop(0)
-    return words[0][0] if words and not words[0][1] else None
+    return words[0][0] if words and not words[0][1] and not apart else None
+
+
+def _python_module(args):
+    """(module, its arguments) when the interpreter's own options run pytest or unittest with -m, or (None, []).
+
+    Python reads options up to the first word that is none. -c and -m end
+    them; what follows a script, `-` or `--` is the program's own. -h, -? and
+    -V run nothing, and with an option not known here nothing is claimed.
+    """
+    args = list(args)
+    while args:
+        option = _PYTHON_OPTION.fullmatch(args.pop(0))
+        if option is None or option[1] == 'c':
+            break
+        value = option[2] or (args.pop(0) if (option[1] or option[3]) and args else '')
+        if option[1] == 'm':
+            return (value, args) if value in ('pytest', 'unittest') else (None, [])
+    return None, []
+
+
+def _runs_nothing(program, args):
+    """Whether one of *args* makes *program* end without running a test (NOT_A_TEST_RUN, NOT_A_RUN_OF).
+
+    A shortened long option counts too: argparse takes it (colcon, unittest,
+    launch_test) or pytest refuses the line. So does a letter in a group,
+    `-qh`, in front of one that takes the rest of the word as its value. A word
+    with a space in it, `--ctest-args "-R hello"`, is no group.
+    """
+    names = NOT_A_TEST_RUN + NOT_A_RUN_OF.get(program, ())
+    letters = ''.join(name[1] for name in names if len(name) == 2)
+    given = None  # the last option of colcon's own: the words after it are its arguments, `--output-on-failure` too
+    for word in args:
+        if program == 'colcon':
+            option, equals, value = word.partition('=')
+            own = [full for full in CHOOSING_OPTIONS + COLCON_LISTS + COLCON_FLAGS + COLCON_ONE_VALUE + COLCON_PLUGINS
+                   if word.startswith('--') and full.startswith(option)]
+            given = own[0] if len(own) == 1 else option if own else given
+            if given == '--ctest-args' and re.fullmatch(r'\s*-V+', value if equals else word):
+                continue  # ctest prints more with it, pytest its version
+            if equals and any(full.startswith(option) for full in COLCON_LISTS):
+                word = value  # `--pytest-args=--co`, the option shortened too
+            word = word.lstrip()  # `--pytest-args " --co"`: colcon passes the argument on without the space
+        option = word.split('=', 1)[0]
+        if option in names or len(option) > 2 and option.startswith('--') and any(
+                name.startswith(option) for name in names):
+            return True
+        if re.match(r'-[^-kmonprtW]*[%s]' % letters, word) and not re.search(r'\s', word):
+            return True
+    return False
+
+
+def _chosen_elsewhere(program, args, front):
+    """Whether it is left open which tests *program* runs: by an argument, or by a variable among the words *front*
+    before it (_PYTEST_ELSEWHERE, _ELSEWHERE_VARIABLES, _UNITTEST_OPTION)."""
+    variables = _ELSEWHERE_VARIABLES.get(program, ())
+    if any(word.startswith(variables) and word not in variables for word in front):
+        return True
+    if program == 'pytest':
+        return any(_PYTEST_ELSEWHERE.fullmatch(word) for word in args)
+    if program != 'unittest':
+        return False
+    # `discover` is the command only as the first argument; after another one it names a module
+    discover = args[:1] == ['discover']
+    return any(word == 'discover' or word.startswith('-') and not _UNITTEST_OPTION.fullmatch(word)
+               and not (discover and _DISCOVER_OPTION.fullmatch(word)) for word in args[discover:])
+
+
+def _with_options(args):
+    """[(option, word)]: each argument of pytest, unittest or launch_test with the option it is the value of, or
+    None (TEST_OPTION_VALUES)."""
+    read, option = [], None
+    for word in args:
+        read.append((option, word))
+        group = _OPTION_GROUP.fullmatch(word)
+        option = '-' + group[1] if group else word if word in TEST_OPTION_VALUES else None
+    return read
 
 
 def _read_whole(args):
@@ -1082,17 +1267,30 @@ def _covers(run, root, package_path, name, tests=None, place=None, unsearched=No
     # every path is compared with its links resolved.
     base, root = os.path.realpath(base), os.path.realpath(root)
     package = os.path.realpath(os.path.join(root, package_path))
-    targets, ignored, option = [], [], None
-    for word in args:
+    if os.path.isdir(package) and not os.path.isdir(base):
+        return False  # a `cd` or `env -C` into a directory that is not there: nothing ran in it
+    targets, ignored = [], []
+    for option, word in _with_options(args):
+        if word.startswith(('--ignore=', '--deselect=')):
+            option, _equals, word = word.partition('=')
         if option == '--ignore':
             ignored.append(word)
-        elif word.startswith('--ignore-glob'):
-            return False  # which paths a pattern leaves out is not worked out here
-        elif word.startswith('--ignore='):
-            ignored.append(word.split('=', 1)[1])
+        elif word.startswith('--ignore-glob') or option == '--deselect' and '::' not in word:
+            return False  # which tests a pattern, or the start of a test's name, leaves out is not worked out here
         elif option is None and not word.startswith('-') and word != 'discover':
             targets.append(word.split('::')[0])
-        option = word if word in TEST_OPTION_VALUES else None
+    if args[:1] == ['discover']:
+        if len(targets) > 1 and any(re.fullmatch(r'-[bfqv]*s|--start-directory', word) for word in args):
+            return False  # unittest starts in the last directory it is given, by the option or without
+        targets = targets[:1]  # the directory to start in, then a pattern and the top directory
+    targets = [word for word in targets if ':=' not in word] or targets  # launch_test FILE name:=value
+    # The word after a long option that is not known here may be its value: `--base-url http://localhost:8080/`.
+    values = [word.split('::')[0] for option, word in zip(args, args[1:]) if re.fullmatch(r'--[^=]+', option)
+              and not (_UNITTEST_OPTION.fullmatch(option) or _DISCOVER_OPTION.fullmatch(option))]
+    if os.path.isdir(package) and any(
+            ('/' in word or word.endswith('.py')) and not re.search(r'[*?[{~]', word)  # the shell's to expand
+            and word not in values and not os.path.exists(os.path.join(base, word)) for word in targets):
+        return False  # a path that is not there: the run ends with an error, and pytest runs nothing at all
 
     def inside(path, folder):
         return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
@@ -1117,19 +1315,27 @@ def _colcon_selects(args, name):
     then taken as not tested, so that its tests are still asked for. colcon
     takes only the packages every selection given chooses; two different
     selections (--packages-select a --packages-up-to b) would need the
-    dependency graph, and are not worked out either.
+    dependency graph, and are not worked out either. An option given again
+    counts with its last words only, as argparse keeps them
+    (colcon-package-selection: nargs='*' without an append action), but every
+    package named after a --packages-skip is taken as left out. colcon refuses
+    a line with a word that belongs to no option.
     """
     groups, option = {}, None
     for word in args:
-        if word.startswith('-'):
-            option = word.split('=', 1)[0]
-            groups.setdefault(option, [])
-            if '=' in word:
-                groups[option].append(word.split('=', 1)[1])
-        elif option is not None:
-            groups[option].append(word)
-    choosing = [option for option in groups
-                if option.startswith(('--packages-', '--paths', '--base-paths'))]
+        if word.startswith('-') and word != '--':
+            option, equals, value = word.partition('=')
+            held = groups.get(option, []) if option == '--packages-skip' else []
+            groups[option] = held + ([value.lstrip()] if equals else [])
+            if option in COLCON_FLAGS or equals and option in CHOOSING_OPTIONS + COLCON_ONE_VALUE + COLCON_LISTS:
+                option = None  # it takes no further word
+        elif option is None or word == '--':
+            return False
+        else:
+            groups[option].append(word.lstrip())  # colcon drops a space in front of a name
+            option = None if option in COLCON_ONE_VALUE else option
+    choosing = [option for option in groups  # `--package-select` too, which colcon refuses
+                if option.startswith(('--package', '--paths', '--base-paths'))]
     if any(option.startswith('--') and len(option) > 2 and option not in CHOOSING_OPTIONS
            and any(full.startswith(option) for full in CHOOSING_OPTIONS) for option in groups):
         return False  # a shortened selection option: not worked out

@@ -872,6 +872,61 @@ def test_tests_of_a_changed_package_end_to_end(tmp_path):
     assert 'decision' not in run('Stop')  # named once
 
 
+@pytest.mark.parametrize('command,asked', [
+    # these run no test, or none of demo's
+    ('pytest --collectonly', True), ('command -v pytest', True), ('python3 tool.py -m pytest', True),
+    ('env --chdir=src/clean python3 -m pytest', True),
+    ('colcon test --packages-select demo --packages-select clean', True),
+    ('colcon test --packages-select demo --pytest-args=--co', True),
+    ('env -C src/demo command python3 -m pytest', True),
+    ('pytest --collect-only', True), ('env -C src/clean python3 -m pytest', True),
+    # nothing runs in a directory that is not there: src/demo has none named clean
+    ('cd src/demo; cd clean && python3 -m pytest', True), ('cd src/demo; env -C clean python3 -m pytest', True),
+    # nor when a path is not there: pytest ends with an error, whatever else the line names
+    ('cd src/demo && python3 -m pytest src/demo/test -q', True),
+    ('cd src/demo && python3 -m pytest src/clean/test -q', True), ('cd src/demo && pytest src/clean/test test', True),
+    ('python3 -m pytest src/demo/tests -q', True), ('pytest src/demo/test/test_drvier.py', True),
+    ('pytest --base-url http://localhost:8080/ -x src/demo/tests', True), ('pytest --verbose src/demo/tests', True),
+    ('python3 -m unittest discover --start-directory src/demo/tests', True),
+    # nor when colcon does not know the option
+    ('colcon test --package-select demo', True),
+    # no shell can be given these, and no path holds them
+    ('cd "\0x" && pytest', True), ('env -C "\0x" pytest', True), ('pytest "src/\ud800"', True),
+    # and these run them
+    ('pytest', False), ('python3 -m pytest', False), ('env --chdir=src/demo python3 -m pytest', False),
+    ('cd src/demo; cd test && python3 -m pytest', False),
+    ('cd src/demo && pytest test/test_*.py', False), ('pytest src/demo/test/test_drive?.py', False),
+    ('pytest src/demo/test/test_driver.py::test_it', False), ('pytest --reruns 1 src/demo', False),
+    ('cd src/demo && pytest --reruns 1', False), ('cd src/demo && python3 -m unittest test.test_driver', False),
+    ('pytest src/demo --base-url http://localhost:8080/', False), ('pytest src/demo --only-rerun a/b::c', False),
+    ('colcon test --packages-select clean --packages-select demo', False),
+])
+def test_only_a_command_that_ran_the_tests_of_the_changed_package_ends_the_request(tmp_path, command, asked):
+    from tests.test_workspace_checks import make_package
+    tests = {'test/test_driver.py': 'def test_it():\n    assert True\n'}
+    demo = make_package(tmp_path / 'src', files=tests)
+    make_package(tmp_path / 'src', 'clean', files=tests)
+    script = os.path.join(os.path.dirname(hook.__file__), 'claude_hook.py')
+    env = {key: value for key, value in os.environ.items()
+           if key not in (hook.DISABLE_ENV, hook.WORKSPACE_ENV, 'SKILL_WORKSPACE', 'CLAUDE_PROJECT_DIR')}
+    env['XDG_CACHE_HOME'] = str(tmp_path / 'cache')
+
+    def run(event, **extra):
+        payload = {'hook_event_name': event, 'cwd': str(tmp_path), 'session_id': 'two-packages', **extra}
+        done = subprocess.run([hook.sys.executable, '-B', script, event], capture_output=True, text=True,
+                              env=env, input=json.dumps(payload), timeout=60)
+        assert done.returncode == 0 and done.stderr == ''
+        return json.loads(done.stdout)
+
+    assert run('SessionStart', source='startup') == {}
+    driver = demo / 'demo' / 'driver.py'
+    driver.write_text(driver.read_text() + '\n# edited in the session\n')
+    assert run('PreToolUse', tool_name='Bash', tool_input={'command': command}) == {}
+    reason = run('Stop').get('reason', '')
+    assert ('demo: `cd src/demo && python3 -m pytest test -q`' in reason) is asked
+    assert 'clean: ' not in reason  # nothing changed there
+
+
 # ---------------------------------------------------------------- message conventions
 
 def tool_payload(name, **tool_input):
@@ -960,6 +1015,9 @@ def test_tests_the_session_ran_are_not_asked_for(state, command):
     'ls test', 'cat pytest.ini', 'colcon build', 'echo my-pytest-notes', 'grep unittests x',
     # the word is an argument, not the command
     'echo pytest', 'echo "done; pytest src/demo"', 'grep -rn pytest src/demo', 'pip install pytest',
+    'type pytest', 'hash pytest', 'builtin command -v pytest', 'python3 tool.py pytest',
+    # no such module
+    'python3 -m launch_test src/demo/test/x.launch.py', 'python3 -m colcon test',
     'which pytest colcon', 'cat notes | grep unittest', 'colcon test-result --verbose', 'python3 -m pip show pytest',
     # a test command that reaches another package only
     'python3 -m pytest src/other/test -q', 'cd src/other && python3 -m pytest test -q',
@@ -1518,6 +1576,56 @@ def test_a_cwd_that_is_not_known_does_not_count_as_a_colcon_run():
     (['--packages-select', 'demo', '--packages-skip', 'demo'], False),
 ])
 def test_colcon_selections_are_combined_as_colcon_combines_them(args, selected):
+    assert hook._colcon_selects(args, 'demo') is selected
+
+
+@pytest.mark.parametrize('args,selected', [
+    (['--packages-select', 'demo', '--packages-select', 'clean'], False),
+    (['--packages-up-to', 'demo', '--packages-up-to', 'clean'], False),
+    (['--packages-above', 'demo', '--packages-above', 'clean'], False),
+    (['--packages-select=demo', '--packages-select=clean'], False),
+    (['--packages-select', 'demo', '--packages-select=clean'], False),
+    (['--packages-select', 'demo', '--packages-select'], False),
+])
+def test_a_selection_given_again_replaces_the_one_before(args, selected):
+    # colcon-package-selection, select_skip.py and dependencies.py: nargs='*' without an append action
+    assert hook._colcon_selects(args, 'demo') is selected
+
+
+def test_a_package_only_the_first_selection_names_is_asked_for(state):
+    assert demo_asked(state, 'colcon test --packages-select demo --packages-select clean')
+
+
+@pytest.mark.parametrize('args', [
+    ['demo'], ['--packages-select=clean', 'demo'], ['--packages-select', 'demo', '--', 'clean'], ['--', 'demo'],
+    ['--merge-install', 'demo'], ['--abort-on-error', 'demo'], ['--return-code-on-test-failure', 'demo'],
+    ['--pytest-with-coverage', 'demo'], ['--retest-until-pass', '2', 'demo'], ['--retest-until-pass=2', 'demo'],
+    ['--test-result-base', 'results', 'demo'], ['--event-handlers=console_direct+', 'demo'],
+    ['--package-select', 'demo'], ['--package-select=demo'],
+])
+def test_a_line_colcon_refuses_tests_nothing(args):
+    # argparse: `unrecognized arguments: demo`, or the option that is not one of colcon's
+    assert hook._colcon_selects(args, 'demo') is False
+
+
+@pytest.mark.parametrize('args', [['--packages-skip', ' demo'], ['--packages-skip= demo']])
+def test_a_skipped_name_is_read_without_the_space_in_front(args):
+    # colcon-package-selection, argument.py: a package name is stripped on the left
+    assert hook._colcon_selects(args, 'demo') is False
+
+
+@pytest.mark.parametrize('args,selected', [
+    (['--packages-select', 'clean', '--packages-select', 'demo'], True),
+    (['--packages-select', 'demo', '--packages-skip', 'clean'], True),
+    (['--packages-select', 'demo', '--packages-skip', 'demo'], False),
+    (['--packages-select', 'demo', '--packages-up-to', 'demo'], False),
+    (['--packages-select', 'demo', '--merge-install', '--event-handlers', 'console_direct+'], True),
+    (['--retest-until-pass', '2', '--packages-select', 'demo', '--parallel-workers=2'], True),
+    (['--pytest-args', '--cov=demo', 'x'], True),
+    # colcon keeps the last list here too, and tests demo: every name skipped is taken as left out
+    (['--packages-skip', 'demo', '--packages-skip', 'clean'], False),
+])
+def test_the_last_selection_counts_and_different_ones_are_still_combined(args, selected):
     assert hook._colcon_selects(args, 'demo') is selected
 
 
@@ -2269,6 +2377,208 @@ def test_a_command_scan_stays_fast():
     used = cpu_clock()
     hook.test_runs(command, '/ws')
     assert used() < 0.5
+
+
+# --- the session's own tests: which commands run them, and where ------------------------------------------------
+
+def demo_reached(command, cwd='/ws'):
+    """True when *command*, issued in *cwd*, counts as a test run of src/demo in the workspace /ws."""
+    return any(hook._covers(json.dumps(run), '/ws', 'src/demo', 'demo', 'src/demo/test', ('.', []), [])
+               for run in hook.test_runs(command, cwd))
+
+
+def places(command, cwd='/ws'):
+    """[(directory, whether it is unknown)] of the test runs in *command*."""
+    return [(run['cwd'], bool(run.get('lost'))) for run in hook.test_runs(command, cwd)]
+
+
+@pytest.mark.parametrize('command', [
+    # the second spellings pytest has (main.py, fixtures.py, setuponly.py, setupplan.py), --cache-show, and a group of
+    # letters with -h or -V in it (pytest 9 goes on after -vV, the releases before it do not)
+    'pytest --collectonly src/demo', 'python3 -m pytest --funcargs', 'pytest --setuponly', 'pytest --setupplan',
+    'pytest --cache-show', 'pytest --cache-show=x', 'pytest -qh', 'pytest -vV', 'python3 -m unittest -vh',
+    # launch_testing prints the arguments of the launch file and returns
+    'launch_test --show-args src/demo/test/x.launch.py', 'launch_test -vs src/demo/test/x.launch.py',
+    # ctest lists the tests; argparse takes a shortened option; colcon takes off the space in front of an argument
+    'colcon test --ctest-args -N', 'colcon test --ctest-args --show-only=json-v1', 'colcon test --hel',
+    'colcon test --packages-select demo --pytest-args " --co"', 'colcon test --pytest-args " --help"',
+    'colcon test --pytest-args -qh', 'colcon test --packages-select demo --ctest-args " -N"',
+    'colcon test --ctest-args --print-labels',
+    # the same written in one word with colcon's option, spelled out or shortened
+    'colcon test --packages-select demo --pytest-args=--co', 'colcon test --pytest-args=" --collect-only"',
+    'colcon test --ctest-args=-N', 'colcon test --pytest-a=-qh',
+    # -V is the version for pytest, which is where colcon passes it
+    'colcon test --pytest-args " -V"', 'colcon test --ctest-args " -V" --pytest-args -VV',
+    'colcon test --ctest-args --output-on-failure --pytest-args -V', 'colcon test --ctest -V --pytest -V',
+    # behind an option of a colcon plugin, -V is no argument of ctest
+    'colcon test --ctest-args --output-on-failure --ignore-user-meta -V',
+    'colcon test --ctest-args --output-on-failure --mixin debug -V',
+    # the shell names the command
+    'command -v pytest', 'command -V pytest', 'command -pv pytest',
+])
+def test_a_command_that_ends_without_running_a_test_is_no_test_run(state, command):
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'python3 tool.py -m pytest', 'python3 -c "x" -m pytest', 'python3 - -m pytest', 'python3 -V -m pytest',
+    'python3 -- tool.py -m pytest', 'python3 -h -m pytest', 'python3 tool.py -m unittest discover',
+])
+def test_dash_m_counts_only_among_the_interpreters_own_options(command):
+    # CPython, Python/getopt.c: the options end at the first word that is none, `-` and `--` too, and at -c
+    assert hook.test_runs(command, '/ws') == []
+
+
+@pytest.mark.parametrize('command', ['python3 -Bm pytest src/demo', 'python3 -mpytest src/demo',
+                                     'python3 -Im pytest src/demo', 'python3 -W -m -m pytest src/demo'])
+def test_the_interpreters_options_before_dash_m_are_read_as_python_reads_them(command):
+    assert hook.test_runs(command, '/ws') == [{'cwd': '/ws', 'kind': 'pytest', 'args': ['src/demo']}]
+
+
+@pytest.mark.parametrize('command', [
+    'pytest --trace-config src/demo', 'pytest --setup-show src/demo', 'pytest --cache-clear src/demo',
+    'pytest -xvs src/demo', 'pytest -rA src/demo', 'python3 -B -m pytest src/demo',
+    'python3 -W error -m pytest src/demo', 'python3 -Werror -m pytest src/demo',
+    'python3 --check-hash-based-pycs always -m pytest src/demo', 'launch_test -v src/demo/test/x.launch.py',
+    'launch_test src/demo/test/x.launch.py use_sim_time:=true', 'colcon test --ctest-args -VV',
+    'colcon test --packages-select demo --pytest-args=-q', 'colcon test --ctest-args=-VV',
+    'colcon test --ctest-args=-V', 'colcon test --ctest-args "-R hello"', 'colcon test --ctest-args="-V -L unit"',
+    'colcon test --ctest-args " -V"', 'colcon test --ctest-args=" -V"', 'colcon test --ctest-args -V',
+    'colcon test --packages-select demo --ctest-args " -R" hello " -V"',
+    # an option of ctest's own ends nothing: -V after it is still for ctest
+    'colcon test --packages-select demo --ctest-args --output-on-failure -VV',
+    'colcon test --ctest-args --timeout 300 -V', 'colcon test --ctest-args --rerun-failed -VV',
+    'colcon test --ctest-args --output-on-failure -V --packages-select demo',
+    'colcon test --ctest -VV', 'colcon test --ctest-arg=-V',
+    'pytest -kharness src/demo',
+    'command -p pytest src/demo', 'command -v pytest && pytest src/demo',
+])
+def test_options_that_do_run_the_tests_still_count(state, command):
+    assert not demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command,cwd', [
+    ('env --chdir=src/clean python3 -m pytest', '/ws/src/clean'), ('env -Csrc/clean pytest', '/ws/src/clean'),
+    ('env -C src/clean pytest', '/ws/src/clean'), ('env -iC src/clean pytest', '/ws/src/clean'),
+    ('env --chdir src/clean A=1 colcon test', '/ws/src/clean'),
+    ('timeout -k 5 30 env -C src/clean pytest', '/ws/src/clean'),
+    ('cd src; env -C clean colcon test', '/ws/src/clean'),
+    # one env goes to the last directory given only (coreutils, env.c); a second env starts where the first one went
+    ('env -C /ws/src/demo -C src/clean pytest', '/ws/src/clean'),
+    ('env --chdir=/ws/src/demo --chdir=src/clean pytest', '/ws/src/clean'),
+    ('env -C src env -C clean pytest', '/ws/src/clean'),
+    # no directory that is written out
+    ('env --chdir= pytest', None), ('env --chdir=~/ws pytest', None),
+])
+def test_env_starts_a_test_in_the_directory_it_names(command, cwd):
+    assert places(command) == [(cwd, cwd is None)]
+
+
+@pytest.mark.parametrize('command', [
+    'env --chdir=src/clean python3 -m pytest', 'env -C src/clean pytest', 'env --chdir=src/clean colcon test',
+    'env --chdir=src/demo --chdir=src/clean pytest', 'env --chd=src/clean pytest', 'sudo --chdir=src/clean pytest',
+])
+def test_a_test_started_in_another_package_does_not_credit_the_changed_one(state, command):
+    assert demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'env --chd=src/clean pytest', 'env -S pytest', 'env --help pytest', 'env -0 pytest', 'timeout --help pytest',
+    # sudo refuses -D, -T and -C unless the sudoers file allows them; -i starts in the home directory, -l lists
+    'sudo --chdir=src/demo pytest', 'sudo -Dsrc/demo pytest', 'sudo -T5 pytest', 'sudo -i pytest', 'sudo -l pytest',
+    # no such command, and what timeout and stdbuf refuse
+    '30 pytest', '-q pytest', 'nice A=1 pytest', 'time -v pytest', 'timeout pytest src/demo', 'stdbuf pytest',
+    'timeout 30x pytest src/demo', 'env --debug=1 pytest', 'env - -C src/demo pytest',
+    # the shell's own commands, which another program does not find
+    'env -C src/demo command pytest', 'env exec pytest src/demo', 'timeout 30 command pytest src/demo',
+    'exec command pytest src/demo', 'sudo exec pytest src/demo',
+])
+def test_a_word_in_front_that_is_not_read_makes_no_test_run(command):
+    assert hook.test_runs(command, '/ws') == []
+
+
+@pytest.mark.parametrize('command', [
+    'PYTEST_ADDOPTS=--co pytest', 'env PYTEST_ADDOPTS=--co pytest', 'PYTEST_ADDOPTS="$OPTS" colcon test',
+    'COLCON_DEFAULTS_FILE=ci.yaml colcon test', 'COLCON_HOME=/tmp/ci colcon test',
+    'pytest --pyargs clean.tests', 'pytest @list.txt', 'pytest -o testpaths=src/clean',
+    'pytest -otestpaths=src/clean', 'pytest --override-ini=testpaths=src/clean', 'pytest -o addopts=--co',
+    # pytest 8 reads the file here too, and an earlier one refuses the expression
+    'pytest src/demo -k @smoke', 'pytest -m @smoke src/demo',
+    # unittest: a directory that is not read, -c, which is no file there, and `discover` after an option, a module name
+    'python3 -m unittest discover -ssrc/clean', 'python3 -m unittest discover --start-directory=src/clean',
+    'python3 -m unittest -c src.clean.test.test_x', 'python3 -m unittest -v discover',
+    'python3 -m unittest -v discover -s src/demo/test', 'python3 -m unittest -s src/demo/test',
+])
+def test_a_test_command_whose_tests_are_chosen_elsewhere_is_no_test_run(command):
+    assert hook.test_runs(command, '/ws') == []
+
+
+@pytest.mark.parametrize('command', [
+    # the word after an option is its value, not a path in src/demo
+    'cd src/demo; pytest --tb short ../clean/test', 'cd src/demo; pytest --log-cli-level INFO ../clean/test',
+    'cd src/demo; pytest -r A ../clean/test', 'cd src/demo; pytest -vk fast ../clean/test',
+    'cd src/demo; python3 -m unittest discover --pattern "test_*.py" -s ../clean/test',
+    'cd src/demo; python3 -m unittest discover -vp "test_*.py" -s ../clean/test',
+    # nor is the pattern after the directory, or an argument of the launch file
+    'cd src/demo; python3 -m unittest discover ../clean/test "test_*.py"',
+    'cd src/demo; launch_test ../clean/test/x.launch.py use_sim_time:=true',
+    # unittest starts in the last directory it is given
+    'python3 -m unittest discover -s src/demo/test src/clean/test',
+    'python3 -m unittest discover -s src/demo/test -s src/clean/test',
+    'python3 -m unittest discover -vs src/demo/test src/clean/test',
+    'python3 -m unittest discover --start-directory src/demo/test src/clean/test',
+    # pytest leaves out every test whose name starts so, seen from the directory of its configuration file
+    'pytest --deselect src/demo', 'pytest --deselect=src/demo/test', 'pytest --deselect src/de',
+    'pytest --deselect src/demo/test/test_', 'cd src/demo && pytest --deselect src/demo/test',
+])
+def test_a_word_that_is_no_path_to_test_does_not_reach_the_package(command):
+    assert hook.test_runs(command, '/ws') and not demo_reached(command)
+
+
+@pytest.mark.parametrize('command', [
+    'cd src/demo; cd -P ../clean; pytest', 'cd src/demo; cd -- ../clean; pytest', 'cd src/demo; pushd +1; pytest',
+    'cd src/demo ../clean; pytest', 'cd src/clean; sudo cd ../demo; pytest', 'cd src/clean; env cd ../demo; pytest',
+    'cd src/clean; sudo source x && cd ../demo; pytest', 'builtin command cd src/clean && pytest',
+    'cd src/$P/..; pytest', 'cd src/demo; env command cd ../clean && pytest',
+])
+def test_a_cd_this_shell_does_not_make_as_written_leaves_the_directory_unknown(command):
+    # a program of its own cannot move the shell, and an option or a second directory is not read
+    assert places(command) == [(None, True)]
+
+
+@pytest.mark.parametrize('command', ['cd src/clean && pytest', 'env --chdir=src/clean pytest'])
+def test_a_directory_below_an_unknown_one_is_not_the_checked_root(command):
+    assert places(command, cwd=None) == [(None, True)] and not demo_reached(command, cwd=None)
+
+
+@pytest.mark.parametrize('command', [
+    'sudo -E env "PATH=$PATH" pytest src/demo', 'sudo --preserve-env=PATH pytest src/demo',
+    'timeout -k5 2m pytest src/demo', 'timeout --signal=KILL 30 pytest src/demo', 'nice -n 10 pytest src/demo',
+    'nice -10 pytest src/demo', 'stdbuf -oL pytest src/demo', 'env -i pytest src/demo', 'env - pytest src/demo',
+    'time -p pytest src/demo', 'exec pytest src/demo', 'env --chdir=src/demo python3 -m pytest',
+    'nice -- pytest src/demo', 'command exec pytest src/demo', 'time -p command pytest src/demo',
+    'exec env pytest src/demo',
+    'command cd src/demo && pytest', 'PYTEST_ADDOPTS= pytest src/demo',
+    'PYTEST_ADDOPTS=-q launch_test src/demo/test/x.launch.py',
+    'COLCON_HOME= colcon test', 'pytest src/demo -k smoke', 'pytest -o addopts= src/demo',
+    'pytest --deselect src/demo/test/test_x.py::test_a',
+    'python3 -m unittest discover -s src/demo/test', 'python3 -m unittest discover -vs src/demo/test',
+    'python3 -m unittest discover src/demo/test "test_*.py" src/demo',
+    'python3 -m unittest discover --pattern "test_*.py" -s src/demo/test',
+    'python3 -m unittest discover -s src/demo/test --top-level-directory src/demo',
+    'python3 -m unittest discover --durations=5 -s src/demo/test', 'python3 -m unittest -v src/demo/test/test_x.py',
+])
+def test_a_test_run_with_words_that_change_nothing_about_it_still_counts(state, command):
+    assert not demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'timeout -s KILL 30 pytest src/demo', 'stdbuf -o L pytest src/demo', 'env -u A pytest src/demo',
+    'sudo -u me pytest src/demo', 'exec -a tests pytest src/demo', '\\time -f %e pytest src/demo',
+    'env -C src/demo pytest', 'pytest --tb short', 'pytest -vk fast',
+])
+def test_a_value_in_a_word_of_its_own_is_read_with_its_option(command):
+    assert demo_reached(command)
 
 
 # --- hooks_disabled (I03h) ---------------------------------------------------------------------------------------
