@@ -16,6 +16,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+import time
 import unicodedata
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -61,6 +63,32 @@ def bundle_version(root=None):
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
         pass
     return None
+
+
+def beside(work, name):
+    """*work* started on a thread of its own, which is left to itself when a slow disk keeps it past the deadline."""
+    thread = threading.Thread(target=work, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def read_release():
+    """Starts to read bundle_version() beside the caller's work; returns the function that gives it.
+
+    That function takes a time.monotonic() deadline and waits no longer: a
+    SKILL.md on a slow disk costs a report its bundle version (None), never
+    its findings.
+    """
+    found = []
+    try:
+        thread = beside(lambda: found.append(bundle_version()), 'skill release')
+    except RuntimeError:  # the system allows no further thread
+        return lambda deadline: None
+
+    def release(deadline):
+        thread.join(max(deadline - time.monotonic(), 0.0))
+        return found[0] if found else None
+    return release
 
 
 # A directory of one of these names holds code a workspace takes from
@@ -111,6 +139,18 @@ def finding_key(issue):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()[:24]
 
 
+def can_be_path(text):
+    """True for a text the file system can hold as a path: no NUL, and only characters os.fsencode takes.
+
+    os.path.realpath() raises ValueError for any other text, which a damaged
+    record or a client may name as a path all the same.
+    """
+    try:
+        return isinstance(text, str) and b'\0' not in os.fsencode(text)
+    except UnicodeError:
+        return False
+
+
 def package_path(text):
     """True for a package path a report may name, whatever its length.
 
@@ -131,11 +171,7 @@ def package_path(text):
         return False
     if any(unicodedata.category(char) == 'Cc' for char in text):
         return False
-    try:
-        os.fsencode(text)
-    except UnicodeError:
-        return False
-    return True
+    return can_be_path(text)
 
 
 def tests_path(path, tests):
@@ -231,9 +267,9 @@ def changed_packages(before, now, packages_complete, unrecorded=None):
     return changed
 
 
-def too_broad(workspace):
-    """A home directory or the filesystem root is not a workspace to walk."""
-    real = os.path.realpath(workspace)
+def too_broad(workspace, real=None):
+    """A home directory or the filesystem root is not a workspace to walk. *real* is it resolved, when known."""
+    real = os.path.realpath(workspace) if real is None else real
     return real in (os.path.realpath(os.path.expanduser('~')), os.path.abspath(os.sep))
 
 

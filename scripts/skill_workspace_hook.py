@@ -46,6 +46,7 @@ TIME_LIMIT = 8.0
 # Every step keeps to TIME_LIMIT, but one call that a slow disk keeps waiting
 # cannot be cut short from inside. GRACE seconds after it, the report is made
 # from what was finished, so that it is written well within the adapter's 12.
+# Nothing is read from the disk after that: no limit would hold such a read.
 GRACE = 2.0
 # Test files that every generated package carries and that say nothing about its code.
 LINT_TESTS = {'test_copyright.py', 'test_flake8.py', 'test_pep257.py', 'test_xmllint.py',
@@ -378,14 +379,16 @@ class _Record:
     """What the run has finished, as snapshots: what the report holds if a later step stalls.
 
     Each value is replaced whole, never changed in place, and only under the
-    lock; nothing is read, parsed or sorted while the lock is held.
+    lock; nothing is read, parsed or sorted while the lock is held. *payload*,
+    the hook input that may carry the session's scope, is only read.
     """
 
-    def __init__(self):
+    def __init__(self, payload=None):
+        self.payload = payload
         self._lock = threading.Lock()
         self._values = {'issues': [], 'skipped': [], 'packages': 0, 'states': [], 'waiting': 0,
                         'stage': 'looking for packages', 'notes': [], 'workspaces': [], 'not_searched': [],
-                        'root': None, 'external': None}
+                        'root': None, 'external': None, 'session': None, 'bundle_version': None}
 
     def publish(self, **values):
         with self._lock:
@@ -397,12 +400,19 @@ class _Record:
 
 
 def _collect(workspace, deadline, record):
-    """The work of main(), published into *record* step by step."""
-    workspace_checks = _modules()[0]
+    """The work of main(), published into *record* step by step; main() reads nothing from the disk after it."""
+    workspace_checks, _launch_validator, contract = _modules()
+    # The two reads that are not of the workspace, and may wait on another
+    # disk, start first and each publish their own result, so that they have
+    # the whole run to arrive and no finding waits for them.
+    release = contract and contract.beside(
+        lambda: record.publish(bundle_version=contract.bundle_version()), 'skill release')
     scope = workspace_checks.Scope(defer_count=True)
     root = Path(os.path.realpath(workspace))  # Path.resolve() raises on a link loop up to Python 3.12
     real = str(root)
-    record.publish(root=real)
+    session = _session_scope(record.payload, real, contract)
+    record.publish(root=real, session=session)
+    respelled = None if session is not None else _respelled_scope(record, real, contract)
 
     def found(packages):
         # What the finished search established: the same in every later snapshot.
@@ -441,6 +451,10 @@ def _collect(workspace, deadline, record):
     skipped = list(skipped)
     workspace_checks.count_unsearched(workspace, scope, skipped, deadline)
     record.publish(skipped=skipped, stage=None)
+    # The scope matters only when the report has no room for every finding.
+    for thread in (release, respelled if len(issues) > MAX_ISSUES else None):
+        if thread is not None:
+            thread.join(max(deadline - time.monotonic(), 0.0))
 
 
 _HEX_KEY = re.compile(r'[0-9a-f]{24}')
@@ -453,13 +467,16 @@ def _session_scope(payload, root, contract):
     {version: 1, root, packages: {record key: fingerprint}, packages_complete,
     baseline: [key] or None, shown: [key]}. The form and the root are
     checked; who sent it is not: it only changes which findings the limit
-    on listed findings keeps first (_kept).
+    on listed findings keeps first (_kept). *root* is compared as text, the
+    adapter sends it with its links resolved: nothing is read from the disk
+    here, and no input raises. _respelled_scope reads another spelling.
     """
     scope = payload.get(SCOPE_KEY) if isinstance(payload, dict) else None
-    if not isinstance(scope, dict) or contract is None or scope.get('version') != 1:
+    if (not isinstance(scope, dict) or contract is None or type(scope.get('version')) is not int
+            or scope['version'] != 1):
         return None
     packages, baseline, shown = scope.get('packages'), scope.get('baseline'), scope.get('shown')
-    if not (isinstance(scope.get('root'), str) and os.path.realpath(scope['root']) == os.path.realpath(root)
+    if not (isinstance(scope.get('root'), str) and scope['root'] == root
             and isinstance(packages, dict) and len(packages) <= contract.MAX_RECORDED_PACKAGES
             and all((contract.package_path(key) or _DIGEST_KEY.fullmatch(key)) and isinstance(value, str)
                     and len(value) <= 128 for key, value in packages.items())
@@ -470,6 +487,24 @@ def _session_scope(payload, root, contract):
             and all(isinstance(key, str) and _HEX_KEY.fullmatch(key) for key in shown)):
         return None
     return scope
+
+
+def _respelled_scope(record, root, contract):
+    """The thread that publishes the scope when its root is *root* in another spelling, or None without such a scope.
+
+    A workspace moved and linked since the start is still the session's. The
+    path is the scope's, so it may lie on another, slower disk (hook_contract.beside).
+    """
+    scope = record.payload.get(SCOPE_KEY) if isinstance(record.payload, dict) else None
+    named = scope.get('root') if isinstance(scope, dict) else None
+    if (not contract or not contract.can_be_path(named) or not os.path.isabs(named)
+            or _session_scope(record.payload, named, contract) is None):
+        return None
+
+    def resolve():
+        if os.path.realpath(named) == root:
+            record.publish(session=scope)
+    return contract.beside(resolve, 'scope root')
 
 
 def _kept(issues, ranked, scope, states, contract):
@@ -512,12 +547,15 @@ def main():
     warnings.filterwarnings('ignore', category=SyntaxWarning)  # what Python says about the files under check
     scoped = os.environ.get(SCOPE_ENV) == 'stdin'
     payload = _read_input() if scoped or not os.environ.get('SKILL_WORKSPACE') else None
-    workspace = _resolve_workspace(payload)
     deadline = time.monotonic() + TIME_LIMIT
-    workspace_checks = _modules()[0]
-    record = _Record()
+    workspace = _resolve_workspace(payload)
+    named = os.path.abspath(workspace)  # for a run stopped before it resolved the root
+    workspace_checks, _launch_validator, contract = _modules()
+    record = _Record(payload if scoped else None)
     finished = workspace_checks.leave_at(deadline + GRACE, lambda: _collect(workspace, deadline, record),
                                          'workspace check')
+    # From here on nothing is read from the disk and no path is resolved: a disk that is still slow would keep
+    # the whole report past the 12 seconds the adapter waits for it.
     report = record.snapshot()
     issues, skipped = report['issues'], report['skipped']
     if not finished:
@@ -529,7 +567,6 @@ def main():
                                  "not recorded"]
         skipped = skipped + [f"time limit reached: the run was stopped while {report['stage']}; what it had "
                              "found is reported"]
-    contract = _modules()[2]
     # Which findings are in external code, as the run decided it (a package
     # checked by itself is not external by its own name); before the search
     # finished, by the path alone.
@@ -547,9 +584,7 @@ def main():
         order = workspace_checks.SEVERITY_ORDER
         ranked = sorted(range(len(issues)), key=lambda number: (
             order.get(issues[number]['severity'], 3), bool(external(issues[number].get('file'))), number))
-        root = report['root'] or os.path.abspath(workspace)
-        kept = _kept(issues, ranked, _session_scope(payload, root, contract) if scoped else None,
-                     report['states'], contract)
+        kept = _kept(issues, ranked, report['session'], report['states'], contract)
         if status == 'fail' and not any(issues[number]['severity'] == 'error' for number in kept):
             kept = sorted(kept, key=ranked.index)[:-1] + [ranked[0]]
         kept = set(kept)
@@ -563,9 +598,8 @@ def main():
     print(json.dumps({
         'hook': HOOK,
         'version': contract.CONTRACT_VERSION if contract else VERSION,
-        'bundle_version': contract.bundle_version() if contract else None,
-        # Resolved by the run itself: past a stalled step the disk is not touched again.
-        'root': report['root'] or os.path.abspath(workspace),
+        'bundle_version': report['bundle_version'],
+        'root': report['root'] or named,
         'packages': report['packages'],
         'issues_count': len(issues),
         'issues': issues,

@@ -1604,8 +1604,9 @@ _ACTUATION_ADVICE = (
 # Budget of the actuation-only work, shared by everything one input causes:
 # embedded commands analyzed on their own (at most _ACTUATION_CANDIDATES, and
 # their text plus parsed request payloads within the character budget) and
-# one deadline per process, well inside the PreToolUse time limit. The clock
-# and the start time are module attributes so that tests can move them.
+# one deadline per process, well inside the PreToolUse time limit. A report
+# waits for the bundle version no longer than that either. The clock and the
+# start time are module attributes so that tests can move them.
 _ACTUATION_CANDIDATES = 8
 _ACTUATION_SECONDS = 4.0
 _PAYLOAD_MAX_CHARS = 4096
@@ -3974,13 +3975,13 @@ def _event_mode_issues():
 
 
 def _report_versions():
-    """(contract version, bundle version) for the report; the bundle version is None when unread."""
+    """(contract version, the function that gives the bundle version by a deadline: hook_contract.read_release)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         import hook_contract
-        return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
+        return hook_contract.CONTRACT_VERSION, hook_contract.read_release()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.10.0', None
+        return '1.10.0', lambda deadline: None
     finally:
         sys.path.pop(0)
 
@@ -4006,6 +4007,7 @@ def main(argv=None):
         '--debug', action='store_true',
         help='include payload-resolution debug info in the JSON result')
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    contract, release = _report_versions()
 
     manual_mode = bool(args.file) or args.command is not None
 
@@ -4035,26 +4037,9 @@ def main(argv=None):
     checks_skipped = list(checks_skipped) + [
         'actuation: ' + reason for reason in actuation['reasons']]
 
-    contract, bundle = _report_versions()
-    result = {
-        'hook': 'ros2-engineering-skills:pre-tool-use',
-        'version': contract,
-        'bundle_version': bundle,
-        'mode': 'manual' if manual_mode else 'event',
-        'issues_count': len(issues),
-        'issues': issues,
-        'checks_skipped': checks_skipped,
-        'actuation': _actuation_report(actuation),
-        'status': 'fail' if any(
-            i['severity'] == 'error' for i in issues
-        ) else 'pass',
-    }
-    if args.debug and not manual_mode:
-        result['debug'] = {**debug, 'tool_name': tool_name,
-                           'tool_input_keys': sorted(tool_input.keys())}
-
     has_errors = any(i['severity'] == 'error' for i in issues)
 
+    # Before the report is made: a refusal waits for nothing the report reads.
     if has_errors and not manual_mode:
         # Event mode, blocking: exit 2 is the only code Claude Code treats
         # as a refusal, and it takes the reason from stderr. The report is
@@ -4067,6 +4052,23 @@ def main(argv=None):
             if issue['severity'] == 'error':
                 print(f"{issue['file']}: {issue['message']}", file=sys.stderr)
         sys.exit(2)
+
+    result = {
+        'hook': 'ros2-engineering-skills:pre-tool-use',
+        'version': contract,
+        'bundle_version': release(_PROCESS_START + _ACTUATION_SECONDS),
+        'mode': 'manual' if manual_mode else 'event',
+        'issues_count': len(issues),
+        'issues': issues,
+        'checks_skipped': checks_skipped,
+        'actuation': _actuation_report(actuation),
+        'status': 'fail' if any(
+            i['severity'] == 'error' for i in issues
+        ) else 'pass',
+    }
+    if args.debug and not manual_mode:
+        result['debug'] = {**debug, 'tool_name': tool_name,
+                           'tool_input_keys': sorted(tool_input.keys())}
 
     # Non-blocking paths keep the machine-readable report: manual mode is a
     # CLI whose output is the point, and a passing event-mode run has no

@@ -694,7 +694,8 @@ def test_symlinked_state_is_not_trusted(state, tmp_path):
     assert 'not a console script' in output['systemMessage']  # shown, not hidden, and no block
 
 
-@pytest.mark.parametrize('content', ['{broken', '[]', '{"shown": "all", "baseline": 5}'])
+@pytest.mark.parametrize('content', ['{broken', '[]', '{"shown": "all", "baseline": 5}',
+                                     pytest.param('[' * 200000, id='nested too deeply')])
 def test_corrupt_state_shows_the_findings(state, content):
     state('SessionStart', start_payload(), workspace([ISSUE]))
     hook._workspace_state_path('session-1').write_text(content)
@@ -1002,7 +1003,8 @@ def test_the_record_of_an_earlier_release_still_counts(state):
     assert output == {}
 
 
-@pytest.mark.parametrize('line', ['not json', '{"kind": "pytest"}', '[1, 2]', '{"kind": 3, "args": 4}'])
+@pytest.mark.parametrize('line', ['not json', '{"kind": "pytest"}', '[1, 2]', '{"kind": 3, "args": 4}',
+                                  pytest.param('[' * 200000, id='nested too deeply')])
 def test_a_damaged_record_is_not_a_test_run(state, line):
     state('SessionStart', start_payload(), workspace(package_state=states()))
     hook._log_append(hook._session_log(stop_payload(), '.tests'), [line])
@@ -2656,3 +2658,207 @@ def test_a_repeated_stop_leaves_the_record_as_it_was(state):
     now = workspace([ISSUE, SECOND, dict(SECOND, line=9, message='new')], package_state=CHANGED)
     (output, _error, _status), _calls = state('Stop', stop_payload(stop_hook_active=True), now)
     assert 'decision' not in output and hook._workspace_state_path('session-1').read_bytes() == before
+
+
+# --- a session record that holds what can be no path ---------------------------------------------------------------
+
+NO_PATH = {'nul': '/workspace\0', 'surrogate': '/work\ud800space'}
+
+
+@pytest.mark.parametrize('value', NO_PATH.values(), ids=NO_PATH)
+@pytest.mark.parametrize('key', ['checked_root', 'root'])
+def test_a_recorded_root_that_is_no_path_does_not_stop_the_check(state, tmp_path, key, value):
+    # os.path.realpath() raises for such a text. The start is then one of an unknown root: with checked_root it
+    # tells nothing apart, and the findings are handed over once as they are without a start.
+    root = str(tmp_path)
+    state('SessionStart', start_payload(cwd=root), workspace([ISSUE], root=root))
+    path = hook._workspace_state_path('session-1')
+    path.write_text(json.dumps(dict(stored(), **{key: value})))
+    stop = workspace([ISSUE, SECOND], root=root, package_state=CHANGED)
+    (output, _error, status), calls = state('Stop', stop_payload(cwd=root), stop)
+    assert status == 0 and output['decision'] == 'block'
+    assert ISSUE['message'] in output['reason'] and SECOND['message'] in output['reason']
+    known = key == 'root'  # checked_root still says which root the start is of
+    assert ('not reported when this conversation started' in output['reason']) is known
+    sent = json.loads(calls.call_args_list[0][1]['input'])
+    assert (hook.SCOPE_KEY in sent) is known
+    (output, _error, _status), _calls = state('Stop', stop_payload(cwd=root), stop)
+    assert 'decision' not in output  # given once
+
+
+@pytest.mark.parametrize('recorded,command,asked', [
+    (NO_PATH['nul'], 'pytest src/other', True), (NO_PATH['surrogate'], 'pytest src/other', True),
+    (NO_PATH['nul'], 'pytest src/demo/test', False),
+    ('/gone', 'pytest src/other', True), ('/gone', 'cd /gone/src/demo && pytest', False)])
+def test_a_report_without_a_usable_root_is_read_against_the_directory_of_the_session(state, recorded, command, asked):
+    # The recorded one when it can be a path, or the one that was checked. With none at all every command would do.
+    state('SessionStart', start_payload(), workspace(package_state=states()))
+    path = hook._workspace_state_path('session-1')
+    path.write_text(json.dumps(dict(stored(), root=recorded)))
+    state('PreToolUse', tool_payload('Bash', command=command), completed())
+    (output, _error, status), _calls = state(
+        'Stop', stop_payload(), workspace(package_state=states('bbbb'), root='/no/such/dir'))
+    assert status == 0 and ('src/demo && python3 -m pytest test -q`' in output.get('reason', '')) is asked
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """One event of a session in tmp_path/'ws', as the client gives it: to a process of its own."""
+    for name in (hook.DISABLE_ENV, hook.WORKSPACE_ENV, 'SKILL_WORKSPACE', 'CLAUDE_PROJECT_DIR'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+
+    def run(event, **extra):
+        done = subprocess.run([sys.executable, '-B', hook.__file__, event], capture_output=True, text=True, timeout=60,
+                              input=json.dumps(dict(extra, hook_event_name=event, cwd=str(tmp_path / 'ws'),
+                                                    session_id='session-1')))
+        assert (done.returncode, done.stderr) == (0, '')
+        return json.loads(done.stdout)
+    return run
+
+
+@pytest.mark.parametrize('value', NO_PATH.values(), ids=NO_PATH)
+def test_a_recorded_root_that_is_no_path_end_to_end(tmp_path, client, value):
+    # More findings than the report holds, so that the workspace hook reads the root of the start too.
+    from tests.test_workspace_hook import crowded
+    crowded(tmp_path / 'ws')
+    assert client('SessionStart', source='startup') == {}
+    path = hook._workspace_state_path('session-1')
+    path.write_text(json.dumps(dict(stored(), checked_root=value, root=value)))
+    assert "executable 'other' is not a console script of tp00" in client('Stop').get('reason', '')
+
+
+@pytest.mark.parametrize('command,asked', [
+    ('pytest src/demo -k "\ud55c\uae00"', False), ('pytest src/demo/test/test_driver.py::test_\ud55c', False),
+    ('pytest src/demo src/\ud55c', True)], ids=['expression', 'name of a test', 'directory'])
+def test_a_test_command_the_locale_of_the_hook_cannot_encode(tmp_path, monkeypatch, client, command, asked):
+    # A shell starts it all the same. Only a directory is asked of the disk, and one that cannot be is none.
+    from tests.test_workspace_checks import make_package
+    package = make_package(tmp_path / 'ws' / 'src', files={'test/test_driver.py': 'def test_it():\n    assert True\n'})
+    for name, value in (('LC_ALL', 'C'), ('PYTHONUTF8', '0'), ('PYTHONCOERCECLOCALE', '0')):  # ASCII, nothing else
+        monkeypatch.setenv(name, value)
+    assert client('SessionStart', source='startup') == {}
+    (package / 'demo' / 'driver.py').write_text((package / 'demo' / 'driver.py').read_text() + '\n# edited\n')
+    assert client('PreToolUse', tool_name='Bash', tool_input={'command': command}) == {}
+    assert ('No test of these packages was run' in client('Stop').get('reason', '')) is asked
+
+
+@pytest.mark.parametrize('damage', [
+    {'args': ['src/\0x']}, {'args': ['src/demo/test', '--ignore', '\ud800']}, {'cwd': '/workspace\0'},
+    {'cwd': '/\ud800'}, {'kind': 'colcon', 'args': [], 'cwd': '/workspace\0'},
+    {'args': ['src/demo/test', '-k', 'a\0']}],
+    ids=['argument', 'ignored path', 'directory', 'directory, surrogate', 'colcon', 'expression'])
+def test_a_recorded_run_that_names_no_path_is_no_test_run(state, damage):
+    # A shell never ran such a command. The record is kept for the whole session, so it must not end every Stop.
+    state('SessionStart', start_payload(), workspace(package_state=states()))
+    run = dict({'kind': 'pytest', 'args': ['src/demo/test'], 'cwd': '/workspace'}, **damage)
+    hook._log_append(hook._session_log(stop_payload(), '.tests'), [json.dumps(run)])
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=states('bbbb')))
+    assert output['decision'] == 'block' and 'demo: `cd src/demo && python3 -m pytest test -q`' in output['reason']
+
+
+@pytest.mark.parametrize('command,cwd,kept', [
+    ('python3 -m pytest "src/\0x"', '/workspace', 0), ('cd "src/\0x" && pytest', '/workspace', 0),
+    ('pytest "src/\ud800"', '/workspace', 0), ('pytest src/demo/test', '/workspace\0', 0),
+    ('colcon test', '/workspace/\ud800', 0), ('pytest src/demo/test -k "a\0"', '/workspace', 0),
+    ('pytest src/demo/test', '/workspace', 1), ('pytest "src/\udcff"', '/workspace', 1)])
+def test_a_test_command_that_names_no_path_is_not_recorded(state, command, cwd, kept):
+    # \udcff is how Python reads a byte that is not UTF-8 (os.fsdecode): a file may be named so.
+    state('PreToolUse', dict(tool_payload('Bash', command=command), cwd=cwd), completed())
+    assert len(hook._log_lines(hook._session_log(stop_payload(), '.tests'))) == kept
+
+
+@pytest.mark.parametrize('exists', [False, True], ids=['no workspace', 'workspace'])
+@pytest.mark.parametrize('event', ['SessionStart', 'Stop'])
+def test_a_client_directory_that_is_no_path_does_not_stop_the_check(state, tmp_path, monkeypatch, event, exists):
+    # SKILL_WORKSPACE names the directory to check, so the client's is only compared with it. When that one does
+    # not exist, the report has no usable root, and the client's directory stands in.
+    root = tmp_path / 'ws'
+    monkeypatch.setenv('SKILL_WORKSPACE', str(root))
+    monkeypatch.delenv('CLAUDE_PROJECT_DIR', raising=False)
+    if exists:
+        root.mkdir()
+    payload = dict(start_payload() if event == 'SessionStart' else stop_payload(), cwd='/workspace\0')
+    (output, _error, status), _calls = state(event, payload, workspace([ISSUE], root=str(root)))
+    assert status == 0 and (ISSUE['message'] in output.get('reason', '')) is (event == 'Stop'), output
+
+
+# --- no home directory to keep a record in -------------------------------------------------------------------------
+
+@pytest.fixture
+def homeless(monkeypatch):
+    """No HOME, no XDG_CACHE_HOME and no entry in the user database, as in a container started with any uid."""
+    import pwd
+    monkeypatch.delenv('HOME', raising=False)
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    monkeypatch.setattr(pwd, 'getpwuid', Mock(side_effect=KeyError('no such uid')))
+
+
+def test_without_a_home_directory_a_destructive_command_is_still_refused(homeless):
+    # The record of test commands is kept on the way to the validator; it must never cost the check.
+    output, error, status = hook.run_hook('PreToolUse', tool_payload('Bash', command='rm -rf /'))
+    assert status == 2 and output is None and error
+
+
+def test_without_a_home_directory_the_findings_go_to_the_user(monkeypatch, homeless):
+    answers = [workspace([ISSUE]), workspace([ISSUE]), completed(issues=[SECOND])]
+    monkeypatch.setattr(hook.subprocess, 'run', Mock(side_effect=answers))
+    assert hook.run_hook('SessionStart', start_payload()) == ({}, '', 0)
+    output, _error, status = hook.run_hook('Stop', stop_payload())
+    assert status == 0 and 'decision' not in output  # nothing can be remembered, so the turn is not continued
+    assert ISSUE['message'] in output['systemMessage'] and SECOND['message'] in output['systemMessage']
+
+
+# --- the root is not asked for again and again ----------------------------------------------------------------------
+
+@pytest.mark.parametrize('linked', [False, True], ids=['root', 'link to the root'])
+def test_the_adapter_asks_the_disk_about_the_root_a_few_times_only(state, tmp_path, monkeypatch, linked):
+    # Each of these calls waits when the disk is slow, and only the client's time limit holds the adapter itself.
+    root, link = tmp_path / 'ws', tmp_path / 'link'
+    root.mkdir()
+    link.symlink_to(root)
+    cwd = str(link if linked else root)
+    asked = {'stat': 0, 'lstat': 0}
+
+    def counted(name):
+        original = getattr(os, name)
+
+        def call(path, *args, **kwargs):
+            if path == str(root):
+                asked[name] += 1
+            return original(path, *args, **kwargs)
+        return call
+
+    def run(event, payload, *reports):
+        asked.update(stat=0, lstat=0)
+        (output, _error, _status), _calls = state(event, payload, *reports)
+        return output, dict(asked)
+
+    for name in asked:
+        monkeypatch.setattr(os, name, counted(name))
+    _output, start = run('SessionStart', start_payload(cwd=cwd), workspace([ISSUE], root=str(root)))
+    found = [dict(SECOND, file=str(root / 'src' / 'demo' / 'setup.py'), line=line) for line in range(5)]
+    output, stop = run('Stop', stop_payload(cwd=cwd), workspace([ISSUE], root=str(root), package_state=CHANGED),
+                       changed_files(*found))
+    assert ISSUE['message'] in output['reason'] and SECOND['message'] in output['reason']
+    # At Stop: is it still there (as the session names it, and as the report does), the root itself, the changed
+    # file in it, and, when the session came in through a link, whether both are one directory.
+    assert (start, stop) == ({'stat': 1, 'lstat': 1}, {'stat': 1, 'lstat': 4} if linked else {'stat': 2, 'lstat': 2})
+
+
+def test_only_packages_the_session_changed_are_compared_with_its_test_runs(state, monkeypatch):
+    # The comparison resolves paths for every run and every package it is asked about.
+    many = [{'package': 'p%02d' % n, 'path': 'src/p%02d' % n, 'fingerprint': 'a', 'tests': 'src/p%02d/test' % n}
+            for n in range(20)]
+    state('SessionStart', start_payload(), workspace(packages=20, package_state=many))
+    state('PreToolUse', tool_payload('Bash', command='pytest src/p02/test'), completed())
+    covers, asked = hook._covers, []
+    monkeypatch.setattr(hook, '_covers', lambda run, root, path, *args: asked.append(path) or covers(
+        run, root, path, *args))
+    now = [dict(one, fingerprint='b') if one['package'] in ('p01', 'p02') else one for one in many]
+    fixing = dict(ISSUE, file='src/p03/setup.py', message='new')
+    (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([fixing], packages=20,
+                                                                                package_state=now))
+    assert 'p01: `cd src/p01 && ' in output['reason'] and 'p03: `cd src/p03 && ' in output['reason']
+    assert 'p02: `' not in output['reason']
+    assert sorted(set(asked)) == ['src/p01', 'src/p02', 'src/p03']

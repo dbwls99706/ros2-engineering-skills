@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts import claude_hook
 from scripts import skill_workspace_hook as hook
 from tests.test_workspace_checks import LAUNCH, make_package
 
@@ -270,8 +271,16 @@ class TestLimits:
         assert report['checks_skipped'] == ['time limit reached: 1 of 2 packages were checked']
         assert report['status'] == 'pass' and report['packages'] == 2
 
+    def test_finding_the_workspace_counts_against_the_time_limit(self, workspace, monkeypatch, capsys):
+        seen = []
+        monkeypatch.setattr(hook, '_resolve_workspace', lambda _payload: time.sleep(0.5) or str(workspace))
+        monkeypatch.setattr(hook, '_survey', lambda path, deadline=None, scope=None, record=None: (
+            seen.append(deadline - time.monotonic()) or ([], [], [])))
+        hook.main()
+        assert json.loads(capsys.readouterr().out)['packages'] == 0
+        assert 0 < seen[0] <= hook.TIME_LIMIT - 0.5
+
     def test_time_limit_fits_inside_the_adapter_and_client_timeouts(self):
-        from scripts import claude_hook
         config = json.loads((ROOT / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))
         start = config['hooks']['SessionStart'][0]['hooks'][0]['timeout']
         stop = config['hooks']['Stop'][0]['hooks'][0]['timeout']
@@ -873,3 +882,294 @@ class TestSessionScope:
         states = [{'package': 'mine', 'path': 'src/mine', 'fingerprint': 'new', 'tests': None}]
         kept = hook._kept(many + other, list(range(51)), scope, states, contract)
         assert kept[:40] == list(range(40))
+
+    # What json.loads gives for each: the adapter's scope arrives as JSON.
+    @pytest.mark.parametrize('changes', [
+        {'version': True}, {'version': 1.0}, {'version': [1]}, {'version': {}}, {'version': 10 ** 4000},
+        {'version': float('nan')},
+        {'root': '\0'}, {'root': '/\ud800'}, {'root': ''}, {'root': 5}, {'root': None}, {'root': ['/ws']},
+        {'packages': None}, {'packages': []}, {'packages': {'src/\0': 'a'}}, {'packages': {'src/\ud800': 'a'}},
+        {'packages': {'src/demo': []}}, {'packages_complete': 1},
+        {'baseline': 'a' * 24}, {'baseline': [['a' * 24]]}, {'baseline': [{}]},
+        {'shown': None}, {'shown': [[1]]}, {'shown': ['\ud800']}, {'shown': ['a' * 24] * 4001}])
+    def test_a_malformed_scope_is_none_and_never_raises(self, changes):
+        scope = {'version': 1, 'root': '/ws', 'packages': {'src/demo': 'a'}, 'packages_complete': True,
+                 'baseline': None, 'shown': []}
+        contract = hook._modules()[2]
+        sent = json.loads(json.dumps({hook.SCOPE_KEY: scope}))
+        assert hook._session_scope(sent, '/ws', contract) == scope
+        sent = json.loads(json.dumps({hook.SCOPE_KEY: dict(scope, **changes)}))
+        assert hook._session_scope(sent, '/ws', contract) is None
+
+    @pytest.mark.parametrize('root', ['{ws}\0', '/\ud800'], ids=['nul', 'surrogate'])
+    def test_a_scope_whose_root_is_no_path_leaves_the_usual_order(self, tmp_path, root):
+        # From 41 findings on the scope decides what is kept; this one names no directory at all.
+        crowded(tmp_path)
+        plain, why = claude_hook.workspace_report({'cwd': str(tmp_path)}, str(tmp_path))
+        assert why == '' and plain['issues_count'] == hook.MAX_ISSUES and not serial_kept(plain)
+        scope = scope_for(tmp_path, root=root.format(ws=tmp_path))
+        assert claude_hook.workspace_report({'cwd': str(tmp_path)}, str(tmp_path), scope) == (plain, '')
+
+    @pytest.mark.parametrize('spelling', ['link', 'ws/../ws'])
+    def test_a_scope_that_names_the_root_in_another_spelling_is_used(self, tmp_path, spelling):
+        # A workspace moved and linked since the start is the same one.
+        crowded(tmp_path / 'ws')
+        (tmp_path / 'link').symlink_to(tmp_path / 'ws')
+        scope = scope_for(tmp_path / 'ws', root=str(tmp_path / spelling))
+        report, _done = run_hook({'cwd': str(tmp_path / 'ws'), hook.SCOPE_KEY: scope}, **{hook.SCOPE_ENV: 'stdin'})
+        assert serial_kept(report)
+
+    def in_process(self, root, scope, monkeypatch, capsys):
+        """The report of main() for *root* with *scope* as the adapter would send it."""
+        monkeypatch.setenv('SKILL_WORKSPACE', str(root))
+        monkeypatch.setenv(hook.SCOPE_ENV, 'stdin')
+        monkeypatch.setattr(hook, '_read_input', lambda: {hook.SCOPE_KEY: scope})
+        hook.main()
+        return json.loads(capsys.readouterr().out)
+
+    @pytest.mark.parametrize('case,seconds', [('the run hits its limit', 0.2), ('the run ends first', 1.5)])
+    def test_another_spelling_of_the_root_has_the_whole_run_to_be_resolved(
+            self, tmp_path, monkeypatch, capsys, case, seconds):
+        crowded(tmp_path / 'ws')
+        link = tmp_path / 'link'
+        link.symlink_to(tmp_path / 'ws')
+        # Past the limit no state is recorded, so the findings of the start tell what is new: all but the one of serial.
+        known = sorted({hook._modules()[2].finding_key(issue) for issue in hook.collect(str(tmp_path / 'ws'))[0]
+                        if 'serial' not in issue['message']})
+        scope = scope_for(tmp_path / 'ws', root=str(link), baseline=known)
+        survey, realpath = hook._survey, os.path.realpath
+
+        def past_the_limit(path, deadline, *args):
+            found = survey(path, None, *args)
+            time.sleep(max(deadline - time.monotonic(), 0) + 0.1)
+            return found
+
+        def slow(path, *args, **kwargs):
+            if os.fspath(path) == str(link):
+                time.sleep(seconds)
+            return realpath(path, *args, **kwargs)
+
+        monkeypatch.setattr(os.path, 'realpath', slow)
+        if case == 'the run hits its limit':
+            # The deadline has passed when the findings are there: which thread is faster then must not matter.
+            monkeypatch.setattr(hook, '_survey', past_the_limit)
+            monkeypatch.setattr(hook, 'TIME_LIMIT', 1.0)
+            monkeypatch.setattr(hook, 'GRACE', 30.0)
+        report = self.in_process(tmp_path / 'ws', scope, monkeypatch, capsys)
+        assert report['issues_count'] == hook.MAX_ISSUES and serial_kept(report)
+        assert (report['package_state'] == []) is (case == 'the run hits its limit')
+
+    @pytest.fixture
+    def slow_disk(self, monkeypatch):
+        """Makes os.lstat wait for what lies in a directory, whoever asks, and returns the threads that waited."""
+        release, lstat, waited = threading.Event(), os.lstat, []
+
+        def slow_below(folder):
+            def slow(path, *args, **kwargs):
+                if str(path).startswith(folder):
+                    waited.append(threading.current_thread())
+                    release.wait(10)
+                return lstat(path, *args, **kwargs)
+            monkeypatch.setattr(os, 'lstat', slow)
+            return waited
+        yield slow_below
+        release.set()
+        for thread in waited:
+            if thread is not threading.main_thread():
+                thread.join(30)
+
+    def test_a_root_on_another_slow_disk_costs_no_finding(self, tmp_path, monkeypatch, capsys, slow_disk):
+        crowded(tmp_path)
+        scope = scope_for(tmp_path, root='/slow-disk/ws')
+        waited = slow_disk('/slow-disk')
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 3.0)
+        monkeypatch.setattr(hook, 'GRACE', 5.0)
+        start = time.monotonic()
+        report = self.in_process(tmp_path, scope, monkeypatch, capsys)
+        assert waited and time.monotonic() - start < 7.0
+        assert report['issues_count'] == hook.MAX_ISSUES and len(report['package_state']) == 42
+        assert not serial_kept(report)
+        assert not [note for note in report['checks_skipped'] if 'time limit' in note]
+
+    def test_a_report_with_room_for_every_finding_does_not_wait_for_the_root(
+            self, tmp_path, monkeypatch, capsys, slow_disk):
+        crowded(tmp_path, 1)
+        scope = scope_for(tmp_path, root='/slow-disk/ws')
+        slow_disk('/slow-disk')
+        start = time.monotonic()
+        report = self.in_process(tmp_path, scope, monkeypatch, capsys)
+        assert time.monotonic() - start < hook.TIME_LIMIT / 2
+        assert report['issues_count'] == 2 and serial_kept(report) and report['checks_skipped'] == []
+
+    @pytest.fixture
+    def after_the_run(self, monkeypatch):
+        """(armed, touched): what the main thread asks of the disk from the snapshot on, until *armed* is cleared."""
+        armed, touched = [], []
+
+        def watch(owner, name):
+            original = getattr(owner, name)
+
+            def watched(*args, **kwargs):
+                if armed and threading.current_thread() is threading.main_thread():
+                    touched.append((name, str(args[:1])))
+                return original(*args, **kwargs)
+            monkeypatch.setattr(owner, name, watched)
+
+        for name in ('lstat', 'stat', 'readlink', 'scandir', 'listdir', 'getcwd', 'open'):
+            watch(os, name)
+        watch(io, 'open')
+        monkeypatch.setattr('builtins.open', io.open)
+        snapshot = hook._Record.snapshot
+        monkeypatch.setattr(hook._Record, 'snapshot', lambda record: armed.append(True) or snapshot(record))
+        return armed, touched
+
+    @pytest.mark.no_cover  # coverage itself asks the disk about each file it sees for the first time
+    @pytest.mark.parametrize('sent', [True, False], ids=['scope', 'no scope'])
+    def test_nothing_is_read_from_the_disk_once_the_run_has_ended(
+            self, tmp_path, monkeypatch, capsys, after_the_run, sent):
+        crowded(tmp_path)
+        scope = scope_for(tmp_path) if sent else None
+        armed, touched = after_the_run
+        report = self.in_process(tmp_path, scope, monkeypatch, capsys)
+        armed.clear()
+        assert touched == []
+        assert report['issues_count'] == hook.MAX_ISSUES and serial_kept(report) is sent
+        from scripts import hook_contract
+        assert report['bundle_version'] == hook_contract.bundle_version()
+
+    @pytest.mark.no_cover  # as above
+    def test_a_relative_workspace_whose_root_never_resolves_is_named_without_the_disk(
+            self, tmp_path, monkeypatch, capsys, slow_disk, after_the_run):
+        (tmp_path / 'ws').mkdir()
+        monkeypatch.chdir(tmp_path)
+        hook._modules()  # loaded before the short limit starts
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 1.0)
+        monkeypatch.setattr(hook, 'GRACE', 0.5)
+        waited = slow_disk(str(tmp_path / 'ws'))
+        armed, touched = after_the_run
+        report = self.in_process('ws', None, monkeypatch, capsys)
+        armed.clear()
+        assert waited and touched == [] and report['root'] == str(tmp_path / 'ws')
+
+
+class TestTheAdapterPastAStall:
+    """What a slow disk keeps waiting never costs the adapter the report.
+
+    claude_hook.workspace_report() and run_validator() start the hook itself, with the limits of the product: 8 and
+    2 seconds in the workspace check and 12 in the adapter, 4 and 8 before a tool runs, 9 and 12 for the changed
+    files. The delays are put into that process by a sitecustomize module on PYTHONPATH, which Python imports before
+    the hook starts.
+    """
+
+    DELAYS = '''import builtins, os, sys, threading, time
+sys.path.insert(0, {scripts!r})
+import workspace_checks
+sys.path.pop(0)
+root, lstat, opened, count = {root!r}, os.lstat, builtins.open, workspace_checks.count_unsearched
+'''
+    COUNT = '''
+def stalled_count(*args):
+    time.sleep(15)
+    return count(*args)
+workspace_checks.count_unsearched = stalled_count
+'''
+    # Only the main thread waits: it is the one no limit holds.
+    ROOT_LSTAT = '''
+def slow_lstat(path, *args, **kwargs):
+    if threading.current_thread() is threading.main_thread() and os.fspath(path) == root:
+        time.sleep(3)
+    return lstat(path, *args, **kwargs)
+os.lstat = slow_lstat
+'''
+    # Every thread waits: a file on a slow disk is slow whoever reads it.
+    SKILL_FILE = '''
+def slow_open(path, *args, **kwargs):
+    if str(path).endswith('SKILL.md'):
+        time.sleep({seconds})
+    return opened(path, *args, **kwargs)
+builtins.open = slow_open
+'''
+
+    @pytest.fixture
+    def ask(self, tmp_path, monkeypatch):
+        """Ask the adapter for the report on tmp_path/'ws', with delays in the process of the hook."""
+        root = tmp_path / 'ws'
+        crowded(root)
+        scope = scope_for(root)
+        monkeypatch.delenv('SKILL_WORKSPACE', raising=False)
+
+        def run(*delays):
+            site = tmp_path / 'site'
+            site.mkdir(exist_ok=True)
+            (site / 'sitecustomize.py').write_text(
+                self.DELAYS.format(scripts=str(ROOT / 'scripts'), root=os.path.realpath(root)) + ''.join(delays))
+            with monkeypatch.context() as patch:
+                patch.setenv('PYTHONPATH', str(site))
+                report, why = claude_hook.workspace_report({'cwd': str(root)}, str(root), scope)
+            assert why == '' and report is not None
+            return report
+        return run
+
+    def test_a_session_scope_costs_nothing_after_the_time_limit(self, ask):
+        report = ask(self.COUNT, self.ROOT_LSTAT)
+        assert report['issues_count'] == hook.MAX_ISSUES and len(report['package_state']) == 42
+        assert serial_kept(report)  # the scope was read before the stall
+        assert any('the run was stopped while counting' in note for note in report['checks_skipped'])
+
+    def test_a_skill_file_that_stalls_costs_only_the_release(self, ask):
+        report = ask(self.SKILL_FILE.format(seconds=60))
+        assert report['issues_count'] == hook.MAX_ISSUES and len(report['package_state']) == 42
+        assert serial_kept(report) and report['bundle_version'] is None
+        assert not [note for note in report['checks_skipped'] if 'time limit' in note]
+
+    def test_a_skill_file_that_is_slow_within_the_limit_costs_nothing(self, ask):
+        report = ask(self.SKILL_FILE.format(seconds=2))
+        assert report['bundle_version'] is not None and report == ask()
+
+    @pytest.fixture
+    def start_with(self, tmp_path, monkeypatch):
+        """Put *code* into every Python process the test starts from here on."""
+        def put(code):
+            (tmp_path / 'site').mkdir()
+            (tmp_path / 'site' / 'sitecustomize.py').write_text(
+                'import builtins, threading, time\nopened = builtins.open\n' + code)
+            monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'site'))
+        return put
+
+    @pytest.mark.parametrize('code', [
+        SKILL_FILE.format(seconds=60),
+        'def start(thread):\n    raise RuntimeError("can\'t start new thread")\nthreading.Thread.start = start\n',
+    ], ids=['a skill file that stalls', 'no thread to be had'])
+    def test_a_refusal_does_not_wait_for_the_release(self, start_with, code):
+        start_with(code)
+        start = time.monotonic()
+        output, feedback, status = claude_hook.run_validator(
+            'PreToolUse', {'tool_name': 'Bash', 'tool_input': {'command': 'rm -rf ~/'}})
+        assert status == 2 and 'Refusing to remove home directory' in feedback, output
+        assert time.monotonic() - start < 4.0  # as long as any other answer would wait
+
+    def test_a_question_does_not_need_the_release(self, start_with, monkeypatch):
+        start_with(self.SKILL_FILE.format(seconds=60))
+        monkeypatch.setenv('ROS2_SKILL_ACTUATION', 'ask')
+        output, _feedback, status = claude_hook.run_validator('PreToolUse', {
+            'tool_name': 'Bash', 'tool_input': {'command': 'ros2 service call /robot/enable std_srvs/srv/Trigger'}})
+        assert status == 0 and output.get('hookSpecificOutput', {}).get('permissionDecision') == 'ask', output
+
+    @pytest.mark.parametrize('seconds', [2, 60])
+    def test_a_finding_in_a_changed_file_does_not_need_the_release(self, tmp_path, start_with, monkeypatch, seconds):
+        from scripts import hook_contract
+        make_package(tmp_path / 'ws' / 'src', files={'launch/bad.launch.py': 'def generate_launch_description(:\n'})
+        monkeypatch.delenv('SKILL_WORKSPACE', raising=False)
+        start_with(self.SKILL_FILE.format(seconds=seconds))
+        report, _feedback, _status = claude_hook.run_validator('Stop', {'cwd': str(tmp_path / 'ws')})
+        assert 'bad.launch.py' in [Path(issue['file']).name for issue in report.get('issues', [])], report
+        assert report['bundle_version'] == (hook_contract.bundle_version() if seconds == 2 else None)
+        assert report['checks_skipped'] == []
+
+    def test_a_skill_file_that_is_slow_within_the_limit_is_still_read_before_a_tool_runs(self, start_with):
+        from scripts import hook_contract
+        start_with(self.SKILL_FILE.format(seconds=2))
+        script = SCRIPT.with_name('skill_validate_hook.py')
+        done = subprocess.run([sys.executable, '-B', str(script), '--command', 'ls'],
+                              capture_output=True, text=True, timeout=30)
+        assert json.loads(done.stdout)['bundle_version'] == hook_contract.bundle_version()

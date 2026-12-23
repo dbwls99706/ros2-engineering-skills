@@ -137,7 +137,17 @@ def hooks_disabled(event, root=None):
 
 
 def _advisory_state_path(session_id):
-    base = os.environ.get('XDG_CACHE_HOME') or os.path.join(Path.home(), '.cache')
+    """The state file of the changed-file check, or None when nothing says where the cache is.
+
+    That is so without XDG_CACHE_HOME for a process whose user has neither
+    HOME nor an entry in the user database (a container started with any
+    uid). No record is kept then, and the checks run as they do for a session
+    that cannot be told apart.
+    """
+    try:
+        base = os.environ.get('XDG_CACHE_HOME') or os.path.join(Path.home(), '.cache')
+    except RuntimeError:
+        return None
     digest = hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:32]
     return Path(base) / 'ros2-engineering-skills' / 'stop-advisories' / digest
 
@@ -224,23 +234,36 @@ def workspace_mode():
 
 
 def _workspace_state_path(session_id):
-    return _advisory_state_path(session_id).parent.parent / 'workspace' / (
-        hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:32] + '.json')
+    path = _advisory_state_path(session_id)
+    return None if path is None else path.parent.parent / 'workspace' / (path.name + '.json')
 
 
 def _read_workspace_state(payload):
-    """(path, state) for this session; path is None when no state can be kept."""
+    """(path, state) for this session; path is None when no state can be kept.
+
+    A recorded root that can be no path (hook_contract.can_be_path) is
+    dropped here, once: wherever it was resolved, it would end the hook.
+    Without the checked_root it named, the start is one of an unknown root,
+    and its packages tell nothing (_state_view).
+    """
     session_id = payload.get('session_id')
     if not isinstance(session_id, str) or not _SESSION_ID.match(session_id):
         return None, {}
     path = _workspace_state_path(session_id)
     try:
-        if any(part.is_symlink() for part in (path, path.parent, path.parent.parent)):
+        if path is None or any(part.is_symlink() for part in (path, path.parent, path.parent.parent)):
             return None, {}
         state = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested too deeply to parse
         return path, {}
-    return path, state if isinstance(state, dict) else {}
+    if not isinstance(state, dict):
+        return path, {}
+    for key in ('root', 'checked_root'):
+        if isinstance(state.get(key), str) and not hook_contract.can_be_path(state[key]):
+            del state[key]
+            if key == 'checked_root':
+                state.pop('packages', None)
+    return path, state
 
 
 def _write_workspace_state(path, state):
@@ -259,11 +282,12 @@ def _write_workspace_state(path, state):
 
 
 def _session_log(payload, suffix):
-    """An append-only per-session file, or None when the session cannot be told apart."""
+    """An append-only per-session file, or None when the session cannot be told apart or no record can be kept."""
     session_id = payload.get('session_id')
     if not isinstance(session_id, str) or not _SESSION_ID.match(session_id):
         return None
-    return _workspace_state_path(session_id).with_suffix(suffix)
+    path = _workspace_state_path(session_id)
+    return None if path is None else path.with_suffix(suffix)
 
 
 def _log_lines(path):
@@ -349,11 +373,25 @@ def _package_places(report):
 
 
 def report_root(report, fallback=None):
-    """The directory the report's paths are relative to: the one the workspace hook checked."""
+    """The directory the report's paths are relative to: the one the workspace hook checked.
+
+    None when the report names none and *fallback*, which may be the client's text, can be no path.
+    """
     root = report.get('root')
     if isinstance(root, str) and os.path.isabs(root) and os.path.isdir(root):
         return root
-    return fallback
+    return fallback if hook_contract.can_be_path(fallback) else None
+
+
+def _same_directory(first, second):
+    """True when two paths name one directory. The same text does, and the disk is not asked then.
+
+    A text that can be no path (the client's directory may be one) names none.
+    """
+    if first == second:
+        return True
+    return (hook_contract.can_be_path(first) and hook_contract.can_be_path(second)
+            and os.path.realpath(first) == os.path.realpath(second))
 
 
 def _not_searched(report):
@@ -988,6 +1026,7 @@ def note_test_run(payload):
     if not isinstance(command, str) or len(command) > MAX_TEST_COMMAND:
         return
     runs = test_runs(command, payload.get('cwd'), payload.get('tool_name'))
+    runs = [run for run in runs if _could_run(run)]  # one no shell could start is no test run
     log = _session_log(payload, '.tests')
     if runs and len(_log_lines(log)) < MAX_TEST_RUNS:
         _log_append(log, [json.dumps(run, sort_keys=True) for run in runs])
@@ -1136,7 +1175,36 @@ def _legacy_kept(path, tests):
     return kept(path) and (tests is None or kept(tests))
 
 
-def untested_packages(payload, state, report, pending=(), view=None):
+def _could_run(run):
+    """True when a shell could start the recorded test command: each word, and its directory, can be an argument.
+
+    None holds a NUL, or a lone surrogate other than those that stand for a
+    byte that is not UTF-8 (os.fsdecode). Whether this process can name it as
+    a path is asked of the paths alone (_run_reaches): with a locale that is
+    not UTF-8 it cannot encode every `-k` expression a shell passes on.
+    """
+    words, cwd = [str(word) for word in run['args']], run.get('cwd')
+    try:
+        return not any(b'\0' in word.encode('utf-8', 'surrogateescape')
+                       for word in words + ([cwd] if isinstance(cwd, str) else []))
+    except UnicodeError:
+        return False
+
+
+def _run_reaches(line, *package):
+    """_covers for one line of this session's record of test commands, which may be damaged.
+
+    A line that is no JSON, that no shell could start (_could_run), or that
+    names what can be no path here, reaches no package: the record lasts as
+    long as the session, and resolving such a path would end every Stop of it.
+    """
+    try:  # 'run': the record of an earlier release
+        return _covers(line, *package) and (line == 'run' or _could_run(json.loads(line)))
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return False
+
+
+def untested_packages(payload, state, report, pending=(), view=None, root=None):
     """[(path, name, tests)] for packages with tests that this session changed and has not tested.
 
     A package also counts when a finding that is handed over now lies in it:
@@ -1145,13 +1213,13 @@ def untested_packages(payload, state, report, pending=(), view=None):
     package is taken as tested when a test command the session issued reaches
     it: started in it, given a path in it or above it, or selecting it by name.
     Without the record made when the conversation started there is nothing to
-    compare with, and nothing is claimed.
+    compare with, and nothing is claimed. *root* is the directory the paths
+    of the report are relative to, or None when nothing names one.
     """
     view = view if view is not None else _state_view(state)
     if view['packages'] is None:
         return []
     runs = _log_lines(_session_log(payload, '.tests'))
-    root = report_root(report, state.get('root'))
     told = set(view['tests_shown'])
     now = _package_states(report)
     places, unsearched = _package_places(report), _not_searched(report)
@@ -1159,13 +1227,12 @@ def untested_packages(payload, state, report, pending=(), view=None):
     touched = {package_of(issue.get('file'), now) for issue in pending}
     changed, fixing = [], []
     for path, (name, _fingerprint, tests) in sorted(now.items()):
+        # _covers resolves paths, so it is asked last, and only about these packages.
         if (not tests or path in told or hook_contract.record_key(path) in told
-                or any(_covers(run, root, path, name, tests, places.get(path), unsearched) for run in runs)):
+                or not (path in changed_now or path in touched)
+                or any(_run_reaches(run, root, path, name, tests, places.get(path), unsearched) for run in runs)):
             continue
-        if path in changed_now:
-            changed.append((path, name, tests))
-        elif path in touched:
-            fixing.append((path, name, tests))
+        (changed if path in changed_now else fixing).append((path, name, tests))
     return changed + fixing
 
 
@@ -1205,9 +1272,11 @@ def workspace_root(payload, state):
     cwd = payload.get('cwd')
     recorded = state.get('root')
     if isinstance(recorded, str) and isinstance(cwd, str) and os.path.isdir(recorded):
+        if cwd == recorded:
+            return recorded
         try:
-            if os.path.commonpath([os.path.realpath(recorded), os.path.realpath(cwd)]) == (
-                    os.path.realpath(recorded)):
+            real = os.path.realpath(recorded)
+            if os.path.commonpath([real, os.path.realpath(cwd)]) == real:
                 return recorded
         except ValueError:
             pass
@@ -1311,7 +1380,7 @@ def _state_view(state, checked=None):
                 if isinstance(packages, dict) else None)
     recorded_root = state.get('checked_root')
     if (packages is not None and isinstance(recorded_root, str) and isinstance(checked, str)
-            and os.path.realpath(recorded_root) != os.path.realpath(checked)):
+            and not _same_directory(recorded_root, checked)):
         packages = None
     complete = (current and packages is not None and state.get('baseline_complete') is True
                 and isinstance(state.get('baseline'), list))
@@ -1351,7 +1420,10 @@ def remember_workspace(payload):
         return notice('skipped: workspace check could not run (' + why + ').')
     path, _state = _read_workspace_state(payload)
     checked = report_root(report, root)
-    if path is None or not isinstance(checked, str) or hook_contract.too_broad(checked):
+    if path is None or checked is None:
+        return {}
+    real = os.path.realpath(checked)
+    if hook_contract.too_broad(checked, real):
         return {}
     notes = report.get('checks_skipped', [])
     partial = report_is_partial(report)
@@ -1370,7 +1442,7 @@ def remember_workspace(payload):
         'baseline_complete': not partial,
         'packages': {hook_contract.record_key(key): value[1] for key, value in kept.items()},
         'packages_complete': whole, 'package_paths': 'whole',
-        'checked_root': os.path.realpath(checked),
+        'checked_root': real,
         'root': root, 'shown': [], 'advised': []})
     return {}
 
@@ -1675,8 +1747,9 @@ def workspace_plan(payload):
     report, why = workspace_report(payload, root, scope)
     if report is None:
         return None, 'skipped: workspace check could not run (' + why + ').'
-    checked = report_root(report, root)
-    view = _state_view(state, os.path.realpath(checked) if isinstance(checked, str) else None)
+    named = report_root(report)  # asked for once: each look at the root waits when its disk is slow
+    checked = named if named is not None else report_root({}, root)
+    view = _state_view(state, checked)
     notes = [str(item) for item in report['checks_skipped'] if _note_key(str(item)) not in view['skipped_shown']]
     told = [item for item in report.get('notes') or [] if isinstance(item, str)] if isinstance(
         report.get('notes'), list) else []
@@ -1710,10 +1783,10 @@ def workspace_plan(payload):
     # also those in external code, which the report lists after the others.
     model = sorted(_grouped(to_model), key=lambda group: (_rank(group[1][0]), external(group[1][0])))
     user = sorted(_grouped(to_user), key=lambda group: (_rank(group[1][0]), external(group[1][0])))
-    session = state.get('root') if isinstance(state.get('root'), str) else workspace_root(payload, state)
-    same_root = (checked is None or (isinstance(session, str)
-                                     and os.path.realpath(session) == os.path.realpath(checked)))
-    plan.update(model=model, user=user, untested=untested_packages(payload, state, report, to_model, view),
+    session = state.get('root') if isinstance(state.get('root'), str) else root
+    same_root = checked is None or (isinstance(session, str) and _same_directory(session, checked))
+    base = named if named is not None else report_root({}, session)
+    plan.update(model=model, user=user, untested=untested_packages(payload, state, report, to_model, view, base),
                 now=now, changed=changed, command_root=None if same_root else checked)
     return plan, ''
 
@@ -1730,6 +1803,7 @@ def _stop_items(report, plan):
     changed = plan['changed'] if plan is not None and plan['view']['recorded'] else set()
     checked = plan['checked'] if plan is not None else None
     base = os.path.realpath(checked) if isinstance(checked, str) and changed else None
+    resolved = {}  # one file may hold many findings
     for issue in report.get('issues', []):
         file, line = issue.get('file', '<input>'), issue.get('line', 0)
         message = issue.get('message', 'Unspecified finding')
@@ -1738,7 +1812,9 @@ def _stop_items(report, plan):
         key = hashlib.sha256(repr((file, line, message)).encode('utf-8', 'surrogatepass')).hexdigest()[:24]
         model = False
         if base is not None and isinstance(file, str):
-            real = os.path.realpath(hook_contract.from_display(file))
+            if file not in resolved:
+                resolved[file] = os.path.realpath(hook_contract.from_display(file))
+            real = resolved[file]
             try:
                 inside = os.path.relpath(real, base)
             except ValueError:

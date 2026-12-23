@@ -1197,13 +1197,13 @@ def _manifest_in_scope(path, notes):
 
 
 def _report_versions():
-    """(contract version, bundle version) for the report; the bundle version is None when unread."""
+    """(contract version, the function that gives the bundle version by a deadline: hook_contract.read_release)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         import hook_contract
-        return hook_contract.CONTRACT_VERSION, hook_contract.bundle_version()
+        return hook_contract.CONTRACT_VERSION, hook_contract.read_release()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.10.0', None
+        return '1.10.0', lambda deadline: None
     finally:
         sys.path.pop(0)
 
@@ -1212,6 +1212,7 @@ def main():
     warnings.filterwarnings('ignore', category=SyntaxWarning)  # what Python says about the files under check
     start = time.monotonic()
     deadline = start + _STOP_SECONDS
+    contract, release = _report_versions()
     workspace = _resolve_workspace()
     all_issues = []
     # Distinguish "no findings" from "check never ran": the key is always
@@ -1254,11 +1255,10 @@ def main():
     all_issues = [dict(issue, file=_shown(issue['file']), message=_text(issue['message']))
                   for issue in all_issues]
 
-    contract, bundle = _report_versions()
     result = {
         'hook': 'ros2-engineering-skills:stop',
         'version': contract,
-        'bundle_version': bundle,
+        'bundle_version': release(deadline),
         'issues_count': len(all_issues),
         'issues': all_issues,
         'checks_skipped': checks_skipped,
