@@ -13,6 +13,7 @@ and graces plus process start-up (pinned in tests/test_ros2_ci.py).
 """
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -425,23 +426,33 @@ def _ros2(*args, timeout=8):
     return subprocess.run(['ros2', *args], capture_output=True, text=True, timeout=timeout)
 
 
+# Seconds of discovery for each attempt. ros2 waits 0.5 s by default, which is enough unless
+# the first announcements get lost: Fast DDS repeats them after 3 s, so the second attempt
+# waits longer than that. A verb discovers twice, once for the names and once for the answer.
+DISCOVERY_S = ('0.5', '3.5')
+
+
+def _answers(query):
+    """Ask ros2 until the running node gives the expected answer, or the attempts are used up."""
+    argv, expected = query
+    for wait in DISCOVERY_S:
+        got = _ros2(*argv, '--spin-time', wait, timeout=12)
+        if got.returncode == 0 and re.search(expected, got.stdout, re.M):
+            return
+    raise AssertionError((argv, got.returncode, got.stdout + got.stderr))
+
+
 def step_lifecycle_get_and_list():
     node = _spawn([sys.executable, '-c', LIFECYCLE_NODE])
-    # Each --no-daemon call starts a fresh participant that has to discover
-    # the probe again, so both queries retry until one shared deadline.
-    checks = [
+    # Each --no-daemon call starts a fresh participant that has to discover the probe again.
+    queries = [
         (('lifecycle', 'get', '--no-daemon'), r'^/c5d_lifecycle_probe: unconfigured \[1\]$'),
         (('lifecycle', 'list', '/c5d_lifecycle_probe', '--no-daemon'), r'^- configure \[1\]$'),
     ]
     try:
-        deadline = time.monotonic() + 9
-        for argv, expected in checks:
-            while True:
-                got = _ros2(*argv)
-                if got.returncode == 0 and re.search(expected, got.stdout, re.M):
-                    break
-                assert time.monotonic() < deadline, (argv, got.returncode, got.stdout + got.stderr)
-                time.sleep(0.3)
+        # Both at once, so that a second attempt of each still fits the limit of the step.
+        with ThreadPoolExecutor(len(queries)) as pool:
+            list(pool.map(_answers, queries))
     finally:
         _stop(node)
     print('lifecycle: get without a node lists every lifecycle node; list <node> lists transitions')

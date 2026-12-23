@@ -229,3 +229,56 @@ def test_controller_step_accepts_the_passed_test_only_with_exit_0(monkeypatch, t
     run_controller_step(monkeypatch, tmp_path, CASE % '')
     with pytest.raises(AssertionError, match='output of launch_test'):
         run_controller_step(monkeypatch, tmp_path, CASE % '', returncode=1)
+
+
+# The lifecycle step ------------------------------------------------------------
+
+LIFECYCLE_ANSWERS = {'get': '/c5d_lifecycle_probe: unconfigured [1]\n',
+                     'list': '- configure [1]\n\tStart: unconfigured\n\tGoal: configuring\n'}
+
+
+def run_lifecycle_step(monkeypatch, answer):
+    """The step with *answer*(verb, seconds of discovery) -> (exit status, output) in place of ros2.
+
+    A call takes the time that ros2 needs, on a clock of its own."""
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(gate, 'time', SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda s: setattr(clock, 'now', clock.now + s)))
+    monkeypatch.setattr(gate, '_spawn', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(gate, '_stop', lambda _node: None)
+    asked = []
+
+    def ros2(group, verb, *args, **_kwargs):
+        assert group == 'lifecycle' and '--no-daemon' in args
+        spin = float(args[args.index('--spin-time') + 1]) if '--spin-time' in args else 0.5
+        clock.now += 1 + spin
+        asked.append((verb, spin))
+        code, out = answer(verb, spin)
+        return SimpleNamespace(returncode=code, stdout=out, stderr='')
+
+    monkeypatch.setattr(gate, '_ros2', ros2)
+    gate.step_lifecycle_get_and_list()
+    return asked
+
+
+def test_lifecycle_step_outlasts_a_lost_first_announcement(monkeypatch):
+    # Fast DDS announces a participant again after 3 s. A query that waits less can miss a
+    # running node each time it is asked.
+    asked = run_lifecycle_step(monkeypatch, lambda verb, spin: (
+        (0, LIFECYCLE_ANSWERS[verb]) if spin > 3 else (1, 'Node not found\n')))
+    assert {verb for verb, _ in asked} == {'get', 'list'}
+
+
+@pytest.mark.parametrize('verb', ['get', 'list'])
+@pytest.mark.parametrize('answer', [(1, 'Node not found\n'), (0, ''), (0, '/c5d_lifecycle_probe: active [3]\n'),
+                                    (1, LIFECYCLE_ANSWERS['get'] + LIFECYCLE_ANSWERS['list'])],
+                         ids=['not-found', 'nothing', 'another-state', 'exit-1'])
+def test_lifecycle_step_needs_both_answers(monkeypatch, verb, answer):
+    with pytest.raises(AssertionError, match=verb):
+        run_lifecycle_step(monkeypatch, lambda asked, _spin: (
+            answer if asked == verb else (0, LIFECYCLE_ANSWERS[asked])))
+
+
+def test_lifecycle_step_asks_once_when_the_node_is_found(monkeypatch):
+    asked = run_lifecycle_step(monkeypatch, lambda verb, _spin: (0, LIFECYCLE_ANSWERS[verb]))
+    assert sorted(verb for verb, _ in asked) == ['get', 'list']
