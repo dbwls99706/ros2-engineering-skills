@@ -19,6 +19,10 @@ if ($Target.StartsWith('~')) {
     $Target = Join-Path $HOME $Target.Substring(1).TrimStart('/', '\')
 }
 $Target = [System.IO.Path]::GetFullPath($Target)
+if ($Target.Contains("`n")) {
+    # As in install.sh, where a shell would drop it at the end of a name.
+    throw 'Refusing unsafe target: a target path with a newline in it is not supported'
+}
 $HomePath = [System.IO.Path]::GetFullPath($HOME)
 $PathRoot = [System.IO.Path]::GetPathRoot($Target)
 
@@ -120,6 +124,144 @@ function Get-ManifestProblem([string]$Path) {
     return ($Problems -join '; ')
 }
 
+# The one name Windows gives a directory, whatever junctions, links, mounted
+# folders, subst drives, short names or letter case lead to it. .NET Framework,
+# under Windows PowerShell 5.1, has no call for it and compiles C# 5 only.
+$FinalPathSource = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace Ros2SkillInstaller
+{
+    public static class FinalPath
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+            IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path,
+            uint size, uint flags);
+
+        public static string Of(string directory)
+        {
+            string name = directory;
+            if (!name.StartsWith(@"\\?\", StringComparison.Ordinal))
+                name = name.StartsWith(@"\\", StringComparison.Ordinal)
+                    ? @"\\?\UNC\" + name.Substring(2) : @"\\?\" + name;
+            // No access, all sharing, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS for a directory.
+            using (SafeFileHandle handle = CreateFileW(name, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                StringBuilder path = new StringBuilder(32768);
+                // VOLUME_NAME_DOS, or VOLUME_NAME_NT for a volume without a drive letter.
+                foreach (uint volume in new uint[] { 0, 2 })
+                {
+                    uint length = GetFinalPathNameByHandleW(handle, path, (uint)path.Capacity, volume);
+                    if (length > 0 && length < path.Capacity) return path.ToString();
+                }
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
+    }
+}
+'@
+
+# The steps of install.sh, for /bin/sh; they end with 0 for yes, 1 for no and
+# another code when they cannot tell. Those of outside() climb from directory $2
+# and look for directory $1. A path from .NET would not do, since it names a bind
+# mount and not what is mounted there.
+$OutsideSteps = '[ "$1" -ef "$1" ] && cd -P -- "$2" || exit 2; until [ . -ef "$1" ]; do ' +
+    'case "$PWD" in /|//) exit 0 ;; esac; cd -P .. || exit 2; done; exit 1'
+# A find that is missing or does not know -samefile does not even find itself.
+# The /. follows a link, but not into a directory that cannot be entered.
+$NotBelowSteps = 'own="$1/."; [ -d "$own" ] || own=$1; ' +
+    '[ -n "$(find "$own" -prune -type d -samefile "$own")" ] || exit 2; ' +
+    '[ -z "$(find "$2" -type d -samefile "$own" 2>/dev/null)" ]'
+
+function Test-Shell([string]$Steps, [string]$First, [string]$Second) {
+    # ArgumentList keeps every argument as it is; PowerShell before 7.3 breaks quotes in one.
+    $Start = New-Object System.Diagnostics.ProcessStartInfo '/bin/sh'
+    foreach ($Argument in @('-c', $Steps, 'sh', $First, $Second)) { $Start.ArgumentList.Add($Argument) }
+    $Shell = [System.Diagnostics.Process]::Start($Start)
+    $Shell.WaitForExit()
+    if ($Shell.ExitCode -notin 0, 1) { throw "the steps for /bin/sh ended with code $($Shell.ExitCode)" }
+    return $Shell.ExitCode -eq 0
+}
+
+function Test-Outside([string]$Container, [string]$Directory) {
+    # Whether $Directory is not $Container and does not lie inside it.
+    if ([System.IO.Path]::DirectorySeparatorChar -ne '\') {
+        return Test-Shell $OutsideSteps $Container $Directory
+    }
+    if (-not ('Ros2SkillInstaller.FinalPath' -as [type])) { Add-Type -TypeDefinition $FinalPathSource }
+    $Outer = [Ros2SkillInstaller.FinalPath]::Of($Container).TrimEnd('\') + '\'
+    $Inner = [Ros2SkillInstaller.FinalPath]::Of($Directory).TrimEnd('\') + '\'
+    return -not $Inner.StartsWith($Outer, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-LinkedRepository {
+    # The .git of a linked worktree is a file that names the directory with its
+    # history, and a .git that is a link leads to that directory. It can lie in
+    # the target although this checkout does not. Returns the directory to look
+    # for and the one that tells where it lies: a directory that cannot be
+    # entered lies where its parent does.
+    $Windows = [System.IO.Path]::DirectorySeparatorChar -eq '\'
+    $Repository = [System.IO.Path]::Combine($Root, '.git')
+    $Link = Get-Item -LiteralPath $Repository -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }
+    if ([System.IO.Directory]::Exists($Repository)) {
+        if (-not $Link) { return }
+    }
+    # .NET also calls a link a file when it cannot be followed.
+    elseif ([System.IO.File]::Exists($Repository) -and
+        (-not $Link -or $Windows -or (Test-Shell '[ -f "$1" ]' $Repository ''))) {
+        $Name = [System.IO.File]::ReadAllText($Repository).Split("`n")[0] -replace '^gitdir: ', ''
+        $Repository = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Root, $Name))
+        $Link = $null
+    }
+    if ($Link -and -not $Windows) {
+        try { $Repository = [System.IO.Directory]::ResolveLinkTarget($Repository, $true).FullName }
+        catch [System.IO.IOException] { return }  # a link to itself
+    }
+    $Place = $Repository
+    while (-not $Windows -and -not (Test-Shell '[ -d "$1/." ]' $Place '')) {
+        $Repository = $Place
+        $Place = [System.IO.Path]::GetDirectoryName($Place)
+    }
+    if ([System.IO.Directory]::Exists($Repository)) { return $Repository, $Place }
+}
+
+function Assert-SeparateTarget {
+    # The target and this checkout must be separate directories: replacing the
+    # target deletes it, and a copy never takes .git along.
+    # The nearest directory that exists decides for a target that does not.
+    $Place = $Target
+    while ($Place -and -not [System.IO.Directory]::Exists($Place)) {
+        $Place = [System.IO.Path]::GetDirectoryName($Place)
+    }
+    $Reason = $null
+    try {
+        if (-not $Place) { $Reason = 'no part of its path exists' }
+        elseif (-not (Test-Outside $Root $Place)) { $Reason = "it is this checkout, or lies inside it ($Root)" }
+        elseif ($Place -eq $Target) {
+            if (-not (Test-Outside $Target $Root)) { $Reason = "it contains this checkout ($Root)" }
+            # In this order: a home directory that cannot be entered does not hold the target.
+            elseif ([System.IO.Directory]::Exists($HomePath) -and
+                -not (Test-Outside $HomePath $Target) -and -not (Test-Outside $Target $HomePath)) {
+                $Reason = 'it is the home directory'
+            }
+        }
+    }
+    catch {
+        $Reason = "it cannot be compared with this checkout: $($_.Exception.Message)"
+    }
+    if ($Reason) { throw "Refusing unsafe target: ${Target}: $Reason" }
+}
+
 function Test-ReplaceableTarget {
     # Returns whether TARGET exists and may be replaced; throws when it must
     # not be. Runs before -DryRun, so a rehearsal cannot pass where the real
@@ -129,13 +271,29 @@ function Test-ReplaceableTarget {
     # report as absent while still occupying the path. Reparse points are never
     # replaced, so a link shared by several clients cannot be split silently.
     $TargetItem = Get-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
+    $Git = Get-Item -LiteralPath ([System.IO.Path]::Combine($Target, '.git')) -Force -ErrorAction SilentlyContinue
     if ($null -ne $TargetItem -and
         ($TargetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
         $Resolved = if ($TargetItem.Target) { $TargetItem.Target | Select-Object -First 1 } else { '<unknown>' }
-        throw "Target is a symbolic link or reparse point to ${Resolved}: $Target; refusing to replace it. " +
-            "Re-run with -Target <resolved path> to update the linked installation, or remove the link explicitly."
+        $Advice = 'Re-run with -Target <resolved path> to update the linked installation, or remove the link explicitly.'
+        # This checkout has no .git when it comes from a ZIP download.
+        $Own = $false
+        if ([System.IO.Directory]::Exists($Target)) {
+            try { $Own = -not (Test-Outside $Root $Target) } catch { $Own = $false }
+        }
+        if ($null -ne $Git -or $Own) {
+            $Advice = 'The link leads to a checkout, not to a copy: update that checkout itself (git pull), ' +
+                'or remove the link explicitly to install a copy.'
+        }
+        throw "Target is a symbolic link or reparse point to ${Resolved}: $Target; refusing to replace it. $Advice"
     }
+    Assert-SeparateTarget
     if ($null -eq $TargetItem) { return $false }
+    # Another checkout, or a linked worktree, whose .git is a file.
+    if ($null -ne $Git) {
+        throw "Refusing to replace ${Target}: it holds a .git entry, so it is a Git checkout; " +
+            'update that checkout with git pull or choose another target'
+    }
     if (-not $Force) {
         throw "Target already exists: $Target (use -Force to replace it)"
     }
@@ -162,6 +320,27 @@ function Test-ReplaceableTarget {
     if ($Problem) {
         throw "Refusing to replace ${Target}: provenance manifest does not describe this skill ($Problem)"
     }
+    $Reason = $null
+    try {
+        $Repository, $Place = Get-LinkedRepository
+        if ($Repository -and -not (Test-Outside $Target $Place)) {
+            $Reason = "it contains the repository of this checkout ($Repository)"
+        }
+        # This checkout or its repository can be mounted somewhere below the target,
+        # where no parent of it shows that; deleting the previous installation would
+        # go through. On Windows such a mount is a reparse point, which Remove-Item
+        # does not enter.
+        elseif ([System.IO.Path]::DirectorySeparatorChar -ne '\') {
+            if (-not (Test-Shell $NotBelowSteps $Root $Target)) { $Reason = "it contains this checkout ($Root)" }
+            elseif ($Repository -and -not (Test-Shell $NotBelowSteps $Repository $Target)) {
+                $Reason = "it contains the repository of this checkout ($Repository)"
+            }
+        }
+    }
+    catch {
+        $Reason = "it cannot be compared with this checkout: $($_.Exception.Message)"
+    }
+    if ($Reason) { throw "Refusing unsafe target: ${Target}: $Reason" }
     return $true
 }
 

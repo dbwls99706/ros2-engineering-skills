@@ -61,10 +61,65 @@ def destination(client, project=None, home=None):
     return base / CLIENT_DIRS[client] / 'skills' / NAME
 
 
+def _identity(path):
+    """(device, inode) of what path leads to, or None when nothing is there.
+
+    A bind mount or another letter case gives one directory two names that no
+    link explains; this pair is the same under each of them.
+    """
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino else None  # 0: a file system without inodes
+
+
+def _linked_repository(source):
+    """The directory that the .git file of a linked worktree names or a .git link leads to, or None.
+
+    It holds the history, and it can lie in a target that the source is not in.
+    Up to Python 3.13 Path.is_file() raises for a path in a directory that cannot
+    be entered; os.path.isfile() says no.
+    """
+    entry = source / '.git'
+    if os.path.isfile(entry):
+        entry = source / os.fsdecode(entry.read_bytes()).split('\n', 1)[0].removeprefix('gitdir: ')
+    elif not entry.is_symlink():
+        return None
+    repository = Path(os.path.realpath(entry))
+    try:
+        return repository if stat.S_ISDIR(os.stat(repository).st_mode) else None
+    except PermissionError:
+        return repository  # in a directory that cannot be entered; its path still says where
+    except OSError:
+        return None
+
+
+def check_separate(source, target):
+    """Refuse a target that is the source, lies inside it or contains it, under any name."""
+    if '\n' in str(target):  # as in install.sh, where a shell would drop it at the end of a name
+        raise ValueError('A target path with a newline in it is not supported')
+    wrong = 'Target must be a separate skill directory named ' + NAME
+    resolved = Path(os.path.realpath(target))  # Path.resolve() raises on a link loop up to Python 3.12
+    if (target.name != NAME or resolved == source
+            or resolved.is_relative_to(source) or source.is_relative_to(resolved)):
+        raise ValueError(wrong)
+    if target.is_symlink():
+        return  # check_target refuses it, and a link to itself leads to nothing that can be compared
+    here, there = _identity(source), _identity(resolved)
+    if here is not None and here in map(_identity, (resolved, *resolved.parents)):
+        raise ValueError(wrong + ': it is the source under another name, or lies inside it')
+    if there is not None and there in map(_identity, source.parents):
+        raise ValueError(wrong + ': it contains the source under another name')
+
+
 def check_target(target, force):
     """Rechecked under the installer lock, before changing an existing target."""
     if target.is_symlink():
         raise ValueError('Refusing to replace a symlink; remove it explicitly first')
+    if os.path.lexists(target / '.git'):  # a directory, or the file of a linked worktree
+        raise ValueError('Refusing to replace the target: it holds a .git entry, so it is a Git checkout; '
+                         'update that checkout with git pull or choose another target')
     if target.exists():
         if not force:
             raise ValueError('Target exists; use --force to replace a skill installation')
@@ -637,13 +692,25 @@ def check_runtime(stage, timeout=RUNTIME_CHECK_TIMEOUT):
 def install(source, target, force=False, dry_run=False, discard_local_changes=False):
     source = Path(source).resolve()
     target = Path(target).expanduser().absolute()
-    resolved = Path(os.path.realpath(target))  # Path.resolve() raises on a link loop up to Python 3.12
-    if (target.name != NAME or resolved == source
-            or resolved.is_relative_to(source) or source.is_relative_to(resolved)):
-        raise ValueError('Target must be a separate skill directory named ' + NAME)
-    check_target(target, force)
-    if force and target.exists():
-        refuse_drift(target, discard_local_changes)
+
+    def guard():
+        check_separate(source, target)
+        check_target(target, force)
+        if force and target.exists():
+            # The source or its repository can be mounted somewhere below the target, where
+            # no parent of it shows that; deleting the old skill would go through.
+            below = {_identity(folder) for folder, _, _ in os.walk(target)} - {None}
+            if _identity(source) in below:
+                raise ValueError('Refusing to replace the target: the source is mounted inside it')
+            repository = _linked_repository(source)
+            if repository is not None and (
+                    repository.is_relative_to(os.path.realpath(target))
+                    or not below.isdisjoint(map(_identity, filter(os.path.isdir, (repository, *repository.parents))))):
+                raise ValueError('Refusing to replace the target: it contains the repository of the source, '
+                                 + str(repository))
+            refuse_drift(target, discard_local_changes)
+
+    guard()
     for relative in BUNDLE:
         entry = source / relative
         if not entry.exists():
@@ -658,9 +725,7 @@ def install(source, target, force=False, dry_run=False, discard_local_changes=Fa
     # Validate in a sibling staging directory before touching an existing install.
     # Backup rename allows restoration if the final rename fails.
     with install_lock(target.parent), tempfile.TemporaryDirectory(prefix='.skill-install-', dir=target.parent) as tmp:
-        check_target(target, force)
-        if force and target.exists():
-            refuse_drift(target, discard_local_changes)
+        guard()
         staging = Path(tmp) / NAME
         staging.mkdir()
         for relative in BUNDLE:
@@ -690,11 +755,12 @@ def install(source, target, force=False, dry_run=False, discard_local_changes=Fa
         failures = check_runtime(staging)
         if failures:
             raise ValueError('Staged skill failed runtime check: ' + '; '.join(failures))
+        guard()  # again, because building the copy took a while
         # Keep the backup OUTSIDE TemporaryDirectory. If final rename and
         # rollback both fail, automatic staging cleanup must never erase it.
         backup_root = None
         backup = None
-        if target.exists():
+        if force and target.exists():
             backup_root = Path(tempfile.mkdtemp(prefix='.skill-backup-', dir=target.parent))
             backup = backup_root / 'previous'
             try:

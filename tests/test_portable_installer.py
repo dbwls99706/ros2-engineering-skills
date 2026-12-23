@@ -12,6 +12,8 @@ from unittest.mock import Mock
 import pytest
 
 from scripts import install_skill as installer
+from tests.test_installers import (CLOSED_REPOSITORIES, MOUNTED_REPOSITORIES, _add_worktree, _git, _mounted,
+                                   _move_repository, _start_closed, _tree)
 from tests.test_skill_contract import bundle as contract_bundle  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1073,3 +1075,253 @@ def test_cli_check_runtime_is_exclusive(capsys, extra):
     with pytest.raises(SystemExit) as exc:
         installer.main(['--check-runtime', '/tmp', *extra])
     assert exc.value.code == 2
+
+
+# ------------------------------------- the source itself, and Git checkouts
+
+SEPARATE = 'separate skill directory'
+FORCED = {'force': True, 'discard_local_changes': True}
+
+
+def forced(source, dst):
+    """The command that replaces dst, for a run of its own in another namespace or with fewer rights."""
+    return [sys.executable, '-B', '-c',
+            'import sys; sys.path.insert(0, sys.argv.pop(1)); from scripts import install_skill as i; '
+            'i.install(*sys.argv[1:], force=True, discard_local_changes=True)', str(ROOT), str(source), str(dst)]
+
+
+def repository(bundle):
+    """Make the bundle a disposable Git checkout with one commit and an uncommitted file."""
+    for folder in ('evals', 'examples'):  # Git keeps no empty directory
+        (bundle / folder / 'note.md').write_text('note')
+    _git(bundle, 'init', '--quiet', '--template=')
+    _git(bundle, 'add', '.')
+    _git(bundle, 'commit', '--quiet', '-m', 'only commit')
+    (bundle / 'uncommitted.txt').write_text('not in any commit')
+    return bundle
+
+
+def related(source, place):
+    """(source, target spelled through a linked parent) for a target that is, is in or contains the source."""
+    top = source.parent
+    if place == 'contains':
+        outer = top / 'outer' / installer.NAME
+        outer.mkdir(parents=True)
+        shutil.copy2(source / 'SKILL.md', outer / 'SKILL.md')
+        source = source.rename(outer / 'checkout')
+        (top / 'linked').symlink_to(top / 'outer', target_is_directory=True)
+        return source, top / 'linked' / installer.NAME
+    (top / 'linked').symlink_to(top, target_is_directory=True)
+    target_path = top / 'linked' / installer.NAME
+    return source, target_path / 'nested' / installer.NAME if place == 'inside' else target_path
+
+
+@pytest.mark.parametrize('options', [{'dry_run': True, **FORCED}, FORCED], ids=['rehearsal', 'forced'])
+@pytest.mark.parametrize('place', ['source', 'inside', 'contains'])
+@pytest.mark.parametrize('explained', [True, False], ids=['by-a-link', 'by-no-link'])
+def test_the_source_is_not_replaced_under_another_name(source, monkeypatch, explained, place, options):
+    # Without realpath the two names look as under a bind mount or in another
+    # letter case: no link explains them, only device and inode are the same.
+    # With it this is a control: a link never hid the source.
+    source, dst = related(repository(source), place)
+    if not explained:
+        monkeypatch.setattr(installer.os.path, 'realpath', lambda path, **_: os.path.abspath(path))
+    top = next(folder for folder in source.parents if (folder / 'linked').is_symlink())
+    before = _tree(top)
+    with pytest.raises(ValueError, match=SEPARATE):
+        installer.install(source, dst, **options)
+    assert _tree(top) == before
+
+
+@pytest.mark.parametrize('place', ['parent', 'letter-case', 'below'])
+def test_the_source_is_not_replaced_through_a_mount(source, place):
+    source = repository(source)
+    top = source.parent
+    if place == 'below':  # deleting the previous installation would go on through the mount
+        dst = installed(source)
+        directory, mount = source, dst / 'mounted'
+    else:
+        directory, mount = top, top.parent / {'parent': 'workspace', 'letter-case': top.name.upper()}[place]
+        dst = mount / installer.NAME
+    mount.mkdir()
+    before = _tree(top)
+    code, output = _mounted(directory, mount, forced(source, dst))
+    assert _tree(top) == before, output
+    assert code == 1 and ('the source is mounted inside it' if place == 'below' else SEPARATE) in output, output
+
+
+@pytest.mark.parametrize('mounted', MOUNTED_REPOSITORIES)
+def test_a_target_that_holds_the_repository_only_through_a_mount_is_refused(source, mounted):
+    dst, worktree = installed(source), source.parent / 'worktree'
+    directory, place = _add_worktree(repository(source), worktree, dst, mounted)
+    before = _tree(source.parent)
+    code, output = _mounted(directory, place, forced(worktree, dst))
+    assert _tree(source.parent) == before, output
+    assert code == 1 and 'it contains the repository of the source' in output, output
+
+
+@pytest.mark.parametrize('mounted,message', [
+    ('.', 'the source is mounted inside it'), ('.git/worktrees/worktree', 'it contains the repository of the source')],
+    ids=['source', 'repository'])
+def test_what_is_mounted_below_the_target_is_recognised_by_its_identity(source, monkeypatch, mounted, message):
+    # The same cases where no mount is permitted: the directory answers as the mounted one does.
+    dst, worktree = installed(source), source.parent / 'worktree'
+    _git(repository(source), 'worktree', 'add', '--quiet', '-b', 'side', worktree)
+    (dst / 'mounted').mkdir()
+    stat = os.stat
+    monkeypatch.setattr(installer.os, 'stat', lambda path, *args, **kwargs: stat(
+        source / mounted if str(path) == str(dst / 'mounted') else path, *args, **kwargs))
+    before = _tree(dst)
+    with pytest.raises(ValueError, match=message):
+        installer.install(source if mounted == '.' else worktree, dst, **FORCED)
+    assert _tree(dst) == before
+
+
+@pytest.mark.parametrize('known_by', ['path', 'identity'])
+@pytest.mark.parametrize('relative', [False, True], ids=['absolute', 'relative'])
+def test_a_target_that_holds_the_repository_of_a_linked_worktree_is_refused(source, monkeypatch, relative, known_by):
+    # The worktree lies elsewhere; its commits are in the checkout below the old installation.
+    dst = installed(source)
+    main = repository(source).rename(dst / 'main')
+    worktree = source.parent / 'worktree'
+    _git(main, 'worktree', 'add', '--quiet', '-b', 'side', worktree)
+    if relative:  # as `git worktree add --relative-paths` writes it
+        named = (worktree / '.git').read_text()
+        (worktree / '.git').write_text(named.replace(str(source.parent), '..'))
+    (source.parent / 'linked').symlink_to(dst.parent, target_is_directory=True)
+    before = _tree(source.parent)
+    if known_by == 'path':  # a file system without inodes
+        monkeypatch.setattr(installer, '_identity', lambda path: None, raising=False)
+    else:  # as under a bind mount, where only device and inode are the same
+        monkeypatch.setattr(installer.os.path, 'realpath', lambda path, **_: os.path.abspath(path))
+    for options in ({'dry_run': True, **FORCED}, FORCED):
+        with pytest.raises(ValueError, match='it contains the repository of the source'):
+            installer.install(worktree, source.parent / 'linked' / installer.NAME, **options)
+        assert _tree(source.parent) == before
+    # An installation that does not hold it is replaced, and so is one that no longer does.
+    installer.install(worktree, source.parent / 'plain' / installer.NAME)
+    installer.install(worktree, source.parent / 'plain' / installer.NAME, **FORCED)
+    (worktree / '.git').write_text('gitdir: ' + str(dst / 'moved-away'))
+    assert installer.install(worktree, dst, dry_run=True, **FORCED)['status'] == 'dry-run'
+
+
+def test_a_target_that_holds_the_repository_a_git_link_leads_to_is_refused(source):
+    dst = installed(repository(source))
+    history = (source / '.git').rename(dst / 'history')
+    (source / '.git').symlink_to(history, target_is_directory=True)
+    before = _tree(source.parent)
+    for options in ({'dry_run': True, **FORCED}, FORCED):
+        with pytest.raises(ValueError, match='it contains the repository of the source'):
+            installer.install(source, dst, **options)
+        assert _tree(source.parent) == before
+    # Elsewhere it is in nobody's way, and neither is a link that leads nowhere.
+    history.rename(source.parent / 'history')
+    assert installer.install(source, dst, dry_run=True, **FORCED)['status'] == 'dry-run'
+    (source / '.git').unlink()
+    (source / '.git').symlink_to(source.parent / 'history', target_is_directory=True)
+    installer.install(source, dst, **FORCED)
+    assert (source.parent / 'history/HEAD').is_file()
+
+
+@pytest.mark.parametrize('kind', [*CLOSED_REPOSITORIES, 'git-directory'])
+def test_a_repository_that_cannot_be_entered_does_not_stop_an_update(source, kind):
+    # Up to Python 3.13 Path.is_dir() raises below a closed directory; from 3.14 on it does not.
+    dst = installed(repository(source))
+    closed = source / '.git' if kind == 'git-directory' else _move_repository(source, kind, source.parent)
+    code, output = _start_closed(closed, forced(source, dst))
+    assert code == 0 and json.loads((dst / installer.PROVENANCE).read_text())['source_commit'] is None, output
+
+
+@pytest.mark.parametrize('kind', CLOSED_REPOSITORIES)
+def test_a_target_that_holds_a_repository_that_cannot_be_entered_is_refused(source, kind):
+    dst = installed(repository(source))
+    closed = _move_repository(source, kind, dst)
+    before = _tree(source.parent)
+    code, output = _start_closed(closed, forced(source, dst))
+    assert _tree(source.parent) == before, output
+    assert code == 1 and 'it contains the repository of the source' in output, output
+
+
+def test_a_sibling_of_the_source_still_installs_through_a_linked_parent(source):
+    source = repository(source)
+    (source.parent / 'real').mkdir()
+    (source.parent / 'linked').symlink_to(source.parent / 'real', target_is_directory=True)
+    before = _tree(source)
+    dst = source.parent / 'linked' / installer.NAME
+    for options in ({'dry_run': True}, {}, {'force': True}, FORCED):
+        installer.install(source, dst, **options)
+    assert (dst / 'SKILL.md').is_file() and leftovers(dst.parent) == []
+    # git status, run for the manifest, may refresh the index.
+    after = _tree(source)
+    assert {name for name in {**before, **after} if before.get(name) != after.get(name)} <= {'.git', '.git/index'}
+
+
+@pytest.mark.parametrize('kind', ['clone', 'linked-worktree', 'link-that-leads-nowhere'])
+def test_a_target_that_is_a_git_checkout_is_refused_even_with_force(source, kind):
+    source = repository(source)
+    dst = target(source)
+    if kind == 'linked-worktree':  # .git is a file; its data lies in the main checkout
+        _git(source, 'worktree', 'add', '--quiet', '-b', 'side', dst)
+    else:
+        installer.install(source, dst)
+        if kind == 'clone':
+            repository(dst)
+        else:
+            (dst / '.git').symlink_to(source.parent / 'moved-away')
+    before = _tree(source.parent)
+    for options in ({'dry_run': True, **FORCED}, FORCED, {'force': True}, {}):
+        with pytest.raises(ValueError, match='it holds a .git entry.*update that checkout with git pull '
+                                             'or choose another target'):
+            installer.install(source, dst, **options)
+        assert _tree(source.parent) == before, options
+
+
+def test_target_and_source_are_compared_again_right_before_the_swap(source, monkeypatch):
+    # While the copy is built, another program lets the parent of the target
+    # lead to the source; the staging directory and the lock move along.
+    source = repository(source)
+    top = source.parent
+    (top / 'other').mkdir()
+    linked = top / 'linked'
+    linked.symlink_to(top / 'other', target_is_directory=True)
+
+    def repoint(_stage):
+        for entry in list((top / 'other').iterdir()):
+            entry.rename(top / entry.name)
+        linked.unlink()
+        linked.symlink_to(top, target_is_directory=True)
+        return []
+
+    monkeypatch.setattr(installer, 'check_runtime', repoint)
+    monkeypatch.setattr(installer, 'source_commit', lambda _source: (None, None))  # git would refresh the index
+    before = _tree(source)
+    with pytest.raises(ValueError, match=SEPARATE):
+        installer.install(source, linked / installer.NAME, **FORCED)
+    assert _tree(source) == before
+    assert sorted(entry.name for entry in top.iterdir()) == ['linked', 'other', installer.NAME]
+
+
+@pytest.mark.parametrize('options,message', [({}, 'Target exists'), ({'force': True}, 'not a skill installation')])
+def test_a_target_that_appears_during_the_build_is_not_moved_aside(source, monkeypatch, options, message):
+    dst = target(source)
+
+    def appear(_stage):
+        dst.mkdir()
+        (dst / 'private.txt').write_text('of another program')
+        return []
+
+    monkeypatch.setattr(installer, 'check_runtime', appear)
+    with pytest.raises(ValueError, match=message):
+        installer.install(source, dst, **options)
+    assert (dst / 'private.txt').read_text() == 'of another program' and leftovers(dst.parent) == []
+
+
+def test_a_target_path_with_a_newline_is_refused(source, monkeypatch):
+    start = source.parent / 'start\n'
+    start.mkdir()
+    monkeypatch.chdir(start)  # a relative target gets the newline only from here
+    for dst in (source.parent / 'a\nb' / installer.NAME, installer.NAME):
+        for options in ({'dry_run': True}, {}):
+            with pytest.raises(ValueError, match='newline'):
+                installer.install(source, dst, **options)
+    assert list(start.iterdir()) == [] and not (source.parent / 'a\nb').exists()

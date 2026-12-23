@@ -352,6 +352,12 @@ jobs:
           if ((Get-Content -LiteralPath (Join-Path $real 'marker.txt')) -ne 'keep') {
             throw 'Linked target was modified'
           }
+      - name: Refuse the checkout under another name and other Git checkouts
+        shell: pwsh
+        run: .\tests\installer_alias_check.ps1
+      - name: Refuse the same targets with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\installer_alias_check.ps1
       - name: Exercise the benchmark helper's JSON writes on Windows
         shell: pwsh
         run: |

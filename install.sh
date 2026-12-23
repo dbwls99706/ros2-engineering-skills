@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Empty when bash reads this script from standard input or from -c; then the
+# checkout is the current directory.
+SCRIPT="${BASH_SOURCE[0]:-}"
+# Without CDPATH, which would let cd enter another directory of the same name.
+ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$SCRIPT")" && pwd)"
+# A command substitution drops the newlines a directory name ends in.
+if [[ ! "$ROOT_DIR/$(basename -- "$SCRIPT")" -ef "${SCRIPT:-.}" ]]; then
+  echo "error: cannot tell the directory of this checkout from ${SCRIPT:-the current directory}" >&2
+  exit 2
+fi
 # The Python the bundle's scripts need (README.md), as in install.ps1.
 MINIMUM_PYTHON="3.10"
 TARGET="${HOME}/.agents/skills/ros2-engineering-skills"
@@ -23,11 +32,15 @@ Options:
   -h, --help     Show this help
 
 Symbolic-link targets are never replaced; pass the resolved path instead.
+The target may not be this checkout, lie inside it or contain it, also when a
+link, a mount of the checkout or of a directory above it, or another letter
+case hides that.
 --force only replaces an existing ros2-engineering-skills installation
 (SKILL.md naming this skill plus references/, and an INSTALL_PROVENANCE.json,
 when present, that is a regular file describing this skill); client
 configuration directories such as ~/.claude or a skills/ parent are never
-removed.
+removed, and neither is a target with a .git entry: update such a checkout
+with git pull instead.
 
 The new copy or link is built and checked next to the target and replaces
 it only after it passes, so a failed run keeps the previous installation.
@@ -68,10 +81,17 @@ while (($#)); do
   esac
 done
 
+# Refused only once it is absolute: the newline can come from the current
+# directory. The command substitutions here and below would drop it at the end
+# of a name and go on with another directory.
 TARGET="$(python3 - "$TARGET" <<'PY'
 import os
 import sys
-print(os.path.abspath(os.path.expanduser(sys.argv[1])))
+target = os.path.abspath(os.path.expanduser(sys.argv[1]))
+if '\n' in target:
+    print('error: a target path with a newline in it is not supported', file=sys.stderr)
+    sys.exit(2)
+print(target)
 PY
 )"
 HOME_DIR="$(python3 - <<'PY'
@@ -92,11 +112,56 @@ refuse_replace() {
   exit 1
 }
 
+refuse_unsafe() {
+  echo "error: refusing unsafe target: $TARGET: $1" >&2
+  exit 2
+}
+
+# Ends with 0 when directory $2 is not directory $1 and does not lie inside it,
+# with 1 when it does and with 2 when that cannot be told. -ef compares device
+# and inode and "cd -P .." enters the real parent, so a link, a bind mount, a
+# leading // or another letter case hides nothing. install.ps1 takes the same steps.
+outside() (
+  [[ "$1" -ef "$1" ]] && cd -P -- "$2" || exit 2
+  until [[ . -ef "$1" ]]; do
+    case "$PWD" in /|//) exit 0 ;; esac
+    cd -P .. || exit 2
+  done
+  exit 1
+)
+
+require_outside() {
+  local status=0
+  outside "$1" "$2" || status=$?
+  if [[ "$status" -eq 1 ]]; then
+    refuse_unsafe "$3"
+  elif [[ "$status" -ne 0 ]]; then
+    refuse_unsafe "it cannot be compared with this checkout ($ROOT_DIR)"
+  fi
+}
+
+# The target and this checkout must be separate directories: replacing the
+# target deletes it, and a copy never takes .git along.
+check_separate() {
+  local place="$TARGET"
+  # The nearest directory that exists decides for a target that does not.
+  while [[ ! -d "$place" ]]; do
+    place="$(dirname -- "$place")"
+  done
+  require_outside "$ROOT_DIR" "$place" "it is this checkout, or lies inside it ($ROOT_DIR)"
+  if [[ -d "$TARGET" ]]; then
+    require_outside "$TARGET" "$ROOT_DIR" "it contains this checkout ($ROOT_DIR)"
+  fi
+  if [[ "$TARGET" -ef "$HOME_DIR" ]]; then
+    refuse_unsafe "it is the home directory"
+  fi
+}
+
 # Decides whether TARGET may be created or replaced. It runs before --dry-run,
 # so a rehearsal cannot pass where the real run would refuse, and again under
 # the installer lock right before the previous installation is moved aside.
 check_target() {
-  local resolved manifest problem rel
+  local resolved manifest problem rel place closed repository=""
   if [[ -L "$TARGET" ]]; then
     resolved="$(python3 - "$TARGET" <<'PY'
 import os
@@ -105,11 +170,20 @@ print(os.path.realpath(sys.argv[1]))
 PY
 )"
     echo "error: target is a symbolic link to $resolved; refusing to replace it." >&2
-    echo "Re-run with --target $resolved to update the linked installation, or remove the link explicitly." >&2
+    if [[ "$TARGET" -ef "$ROOT_DIR" || -e "$TARGET/.git" || -L "$TARGET/.git" ]]; then
+      echo "The link leads to a checkout, not to a copy: update that checkout itself (git pull), or remove the link explicitly to install a copy." >&2
+    else
+      echo "Re-run with --target $resolved to update the linked installation, or remove the link explicitly." >&2
+    fi
     exit 1
   fi
+  check_separate
   if [[ ! -e "$TARGET" ]]; then
     return 0
+  fi
+  # Another checkout, or a linked worktree, whose .git is a file.
+  if [[ -e "$TARGET/.git" || -L "$TARGET/.git" ]]; then
+    refuse_replace "it holds a .git entry, so it is a Git checkout; update that checkout with git pull or choose another target"
   fi
   if [[ "$FORCE" -ne 1 ]]; then
     echo "error: target already exists: $TARGET (use --force to replace it)" >&2
@@ -152,6 +226,47 @@ PROVENANCE
     if [[ -n "$problem" ]]; then
       refuse_replace "provenance manifest does not describe this skill ($problem)"
     fi
+  fi
+  # The .git of a linked worktree is a file that names the directory with its
+  # history, and a .git that is a link leads to that directory. It can lie in
+  # the target although this checkout does not.
+  if [[ -f "$ROOT_DIR/.git" ]]; then
+    { IFS= read -r repository || true; } <"$ROOT_DIR/.git" ||
+      refuse_unsafe "it cannot be compared with this checkout ($ROOT_DIR)"
+    repository="${repository#gitdir: }"
+    [[ "$repository" == /* ]] || repository="$ROOT_DIR/$repository"
+  elif [[ -L "$ROOT_DIR/.git" ]]; then
+    repository="$ROOT_DIR/.git"
+  fi
+  if [[ -n "$repository" ]]; then
+    # A directory that cannot be entered lies where its parent does.
+    repository="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$repository")"
+    place="$repository"
+    closed="$repository"
+    until [[ -d "$place/." ]]; do
+      closed="$place"
+      place="$(dirname -- "$place")"
+    done
+    if [[ -d "$closed" ]]; then
+      require_outside "$TARGET" "$place" "it contains the repository of this checkout ($repository)"
+    else
+      repository=""  # nothing is there
+    fi
+  fi
+  # This checkout or its repository can be mounted somewhere below the target,
+  # where no parent of it shows that; deleting the previous installation would
+  # go through. A find that is missing or does not know -samefile does not even
+  # find itself.
+  if [[ -z "$(find "$ROOT_DIR/." -prune -type d -samefile "$ROOT_DIR/.")" ]]; then
+    refuse_unsafe "it cannot be compared with this checkout ($ROOT_DIR): find -samefile does not work"
+  fi
+  if [[ -n "$(find "$TARGET" -type d -samefile "$ROOT_DIR/." 2>/dev/null)" ]]; then
+    refuse_unsafe "it contains this checkout ($ROOT_DIR)"
+  fi
+  # A search of its own: in one find a repository that cannot be looked up
+  # would hide this checkout too.
+  if [[ -n "$repository" && -n "$(find "$TARGET" -type d -samefile "$closed" 2>/dev/null)" ]]; then
+    refuse_unsafe "it contains the repository of this checkout ($repository)"
   fi
 }
 
