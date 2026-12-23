@@ -145,7 +145,7 @@ def test_rolling_builds_ros2_control_from_source_and_the_other_distros_install_i
 
 def test_runtime_runner_retains_every_gate_and_explicit_rolling_exclusions():
     text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
-    for command in ('python3 tests/run_unit_tests.py 2 ', 'colcon build', 'colcon test ',
+    for command in ('python3 tests/run_unit_tests.py 4 ', 'colcon build', 'colcon test ',
                     'colcon test-result --verbose', 'python3 -m pytest test/',
                     'launch_validator.py', 'qos_checker.py', 'smoke_test_nodes.sh', 'qos_roundtrip.py'):
         assert command in text
@@ -172,10 +172,11 @@ sys.exit(run_unit_tests.main(['2', *sys.argv[2:], '-p', 'no:cacheprovider'], Pat
 """
 
 
-def test_the_parts_of_the_unit_tests_hold_every_file_once():
+@pytest.mark.parametrize('count', [2, 4])
+def test_the_parts_of_the_unit_tests_hold_every_file_once(count):
     files = sorted((ROOT / 'tests').rglob('test_*.py'))
-    parts = run_unit_tests.split(files, 2)
-    assert len(parts) == 2 and sorted(parts[0] + parts[1]) == files
+    parts = run_unit_tests.split(files, count)
+    assert len(parts) == count and sorted(sum(parts, [])) == files
     collected = subprocess.run(
         [sys.executable, '-m', 'pytest', 'tests/', '--collect-only', '-q', '-p', 'no:cacheprovider'],
         cwd=ROOT, capture_output=True, text=True)
@@ -260,7 +261,7 @@ def test_unit_job_is_bounded_without_removing_coverage_or_diagnostics():
     assert job['timeout-minutes'] == 12
     commands = '\n'.join(step.get('run', '') for step in job['steps'])
     assert 'timeout --signal=TERM --kill-after=10s 8m' in commands
-    assert 'python tests/run_unit_tests.py 2 ' in commands
+    assert 'python tests/run_unit_tests.py 4 ' in commands
     assert 'faulthandler_timeout=60' in commands
     assert '--cov=scripts' in commands and job['env']['COVERAGE_FILE']
     combined = commands.index('python -m coverage combine\n')

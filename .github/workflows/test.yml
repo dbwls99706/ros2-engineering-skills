@@ -92,11 +92,12 @@ jobs:
         # local run without dev dependencies still collects; CI must have it.
         run: python -c "import hypothesis, setuptools"
       - name: Run tests with coverage
-        # Every test file, in two pytest processes at once: one after another they need the whole limit.
+        # Every test file, in one pytest process for each core of the runner: with two of them the
+        # larger part needs almost the whole limit.
         run: |
           set -o pipefail
           timeout --signal=TERM --kill-after=10s 8m \
-            python tests/run_unit_tests.py 2 -ra --tb=short --durations=15 \
+            python tests/run_unit_tests.py 4 -ra --tb=short --durations=15 \
               -o faulthandler_timeout=60 '--junitxml=pytest-results-{part}.xml' \
               --cov=scripts --cov-report= 2>&1 | tee pytest-output.log
       - name: Enforce total coverage
