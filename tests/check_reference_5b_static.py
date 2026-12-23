@@ -9,6 +9,8 @@
 3. security.md: rotate_certs.sh's bundle_for_robot/check_bundle run on a keystore
    made by `ros2 security`, with real openssl; robot A's bundle passes, and
    copying only the enclave directory (the old deployment) fails the check.
+4. system-bringup.md: the heartbeat watchdog compiles with -Werror against the
+   installed rclcpp; its behaviour is executed in tests/test_safety_reference.py.
 
 Exit 77 with "SKIP: unreleased <apt-package>" only when a needed package is
 recorded as having no apt candidate for this distro.
@@ -29,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 
 from tests.doc_fences import fences  # noqa: E402
 from tests.test_realtime_reference import ALL_MAJORS, _named_majors, _wrap  # noqa: E402
+from tests.test_safety_reference import watchdog_fence  # noqa: E402
 
 DISTRO = os.environ.get('ROS_DISTRO', '')
 PREFIX = Path('/opt/ros') / DISTRO
@@ -110,6 +113,12 @@ def hardware_jobs(shim_dir):
     return jobs
 
 
+def watchdog_jobs():
+    fence = watchdog_fence()
+    return [('watchdog-%s' % fence.where.replace(':', '-'), fence.code,
+             ['-Werror', '-Wno-unused-parameter'])]
+
+
 def rotation_functions():
     code = next(f.code for f in fences('bash', files=['security.md']) if 'rotate_certs.sh' in f.code)
     found = []
@@ -173,7 +182,7 @@ def main():
     (shim / 'my_robot_driver').mkdir()
     shutil.copy(ROOT / 'tests/fixtures/hwi_stub/include/my_robot_driver/serial_protocol.hpp',
                 shim / 'my_robot_driver/serial_protocol.hpp')
-    jobs = realtime_jobs(rt_major)
+    jobs = realtime_jobs(rt_major) + watchdog_jobs()
     if rc_major >= 4:
         jobs += hardware_jobs(shim)
     else:

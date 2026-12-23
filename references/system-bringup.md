@@ -459,14 +459,20 @@ nothing was ever received), and rmw_zenoh delivers no deadline or liveliness eve
 at all.
 
 The watchdog publishes `~/healthy` with fail-safe polarity: `true` means healthy;
-`false`, silence or a stale value all mean fault. A fault latches until an operator
-restarts the node — a heartbeat that comes back does not clear it. Feed `~/healthy`
-into the safety supervisor's checks (`references/safety-estop.md`), whose `revoked_`
-latch and command gate hold the stop. A single zero `Twist` is not a stop: the next
-upstream command overrides it.
+`false`, silence or a stale value all mean fault. It stays `false` until the first
+valid (`true`) heartbeat: the start-up grace only delays the latched fault, it permits
+nothing. A fault latches until an operator restarts the node — a heartbeat that comes
+back does not clear it. The heartbeat callback judges the silence before it records the
+reception, as the timer does: a heartbeat that ends a gap can run before the timer check
+and would hide the gap. Feed `~/healthy` into the safety supervisor's checks
+(`references/safety-estop.md`), whose `revoked_` latch and command gate hold the stop; a
+restarted watchdog starts at `false` and never rearms them (§5 there). A single zero
+`Twist` is not a stop: the next upstream command overrides it.
 
 ```cpp
 // heartbeat_watchdog.cpp — monitors a critical heartbeat, publishes ~/healthy
+#include <chrono>
+#include <memory>
 #include <optional>
 
 #include <rclcpp/rclcpp.hpp>
@@ -489,14 +495,13 @@ public:
     options.event_callbacks.deadline_callback =
       [this](rclcpp::QOSDeadlineRequestedInfo &) { latch_fault("deadline event"); };
 
+    // Subscription, QoS event and timer stay in the node's default MutuallyExclusive
+    // callback group, so a single- or multi-threaded executor never runs them at the same
+    // time. Do not use an EventsExecutor with a separate timer thread: it ignores callback
+    // groups, and the state below has no lock.
     heartbeat_sub_ = create_subscription<std_msgs::msg::Bool>(
       "/base_driver/heartbeat", qos,
-      [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
-        if (!msg->data) {
-          latch_fault("driver revoked its heartbeat");
-        }
-        last_heartbeat_ = steady_.now();
-      },
+      [this](std_msgs::msg::Bool::ConstSharedPtr msg) { on_heartbeat(msg->data); },
       options);
 
     healthy_pub_ = create_publisher<std_msgs::msg::Bool>("~/healthy", rclcpp::QoS(1).reliable());
@@ -505,6 +510,17 @@ public:
   }
 
 private:
+  void on_heartbeat(bool alive)
+  {
+    const rclcpp::Time now = steady_.now();
+    check_silence(now);  // before this heartbeat overwrites the time of the last one
+    if (!alive) {
+      latch_fault("driver revoked its heartbeat");
+      return;  // a revocation is not a valid heartbeat
+    }
+    last_heartbeat_ = now;
+  }
+
   void check()
   {
     const rclcpp::Time now = steady_.now();
@@ -512,16 +528,24 @@ private:
       latch_fault("watchdog check ran late (executor stall)");
     }
     last_check_ = now;
+    check_silence(now);
+    std_msgs::msg::Bool healthy;
+    // Published on every check, so silence is a fault too. "No fault yet" is not
+    // enough: before the first valid heartbeat nothing vouches for the driver.
+    healthy.data = last_heartbeat_.has_value() && !faulted_;
+    healthy_pub_->publish(healthy);
+  }
+
+  // Called by both callbacks, so the verdict does not depend on which one runs first.
+  void check_silence(const rclcpp::Time & now)
+  {
     if (!last_heartbeat_) {
-      if (now - started_ > timeout_) {
-        latch_fault("no heartbeat since start");
+      if (now - started_ > startup_grace_) {
+        latch_fault("no valid heartbeat since start");
       }
     } else if (now - *last_heartbeat_ > timeout_) {
       latch_fault("heartbeat stopped");
     }
-    std_msgs::msg::Bool healthy;
-    healthy.data = !faulted_;  // published on every check, so silence is a fault too
-    healthy_pub_->publish(healthy);
   }
 
   void latch_fault(const char * reason)
@@ -534,8 +558,10 @@ private:
 
   rclcpp::Clock steady_;
   const rclcpp::Time started_;
+  // The driver's start-up time. It delays the fault; ~/healthy stays false meanwhile.
+  const rclcpp::Duration startup_grace_{500ms};
   const rclcpp::Duration timeout_{500ms};
-  std::optional<rclcpp::Time> last_heartbeat_;
+  std::optional<rclcpp::Time> last_heartbeat_;  // last valid (true) heartbeat
   std::optional<rclcpp::Time> last_check_;
   bool faulted_{false};
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr heartbeat_sub_;
@@ -554,7 +580,10 @@ int main(int argc, char ** argv)
 
 The monitored node publishes the heartbeat from the same loop that does the real work,
 so a stalled loop stops the heartbeat. It publishes `false` to revoke explicitly when
-it detects its own fault:
+it detects its own fault, and keeps publishing `false` until it is restarted: with
+KEEP_LAST(1) a later `true` can replace a `false` that the watchdog has not taken yet.
+After such a revocation clear the cause, restart the driver, then restart the
+watchdog: a watchdog restarted first latches again on the next `false`.
 
 ```cpp
 // Inside the driver's control loop — NOT a separate timer, or it lies about health
@@ -562,12 +591,15 @@ rclcpp::QoS hb_qos(rclcpp::KeepLast(1));
 hb_qos.reliable().deadline(500ms);   // DDS RMWs: offered deadline must be <= requested (RxO)
 heartbeat_pub_ = create_publisher<std_msgs::msg::Bool>("~/heartbeat", hb_qos);
 
+bool revoked_{false};
+
 void control_cycle()   // called at 5 Hz+
 {
   read_hardware();
   update_commands();
+  if (!hardware_ok()) { revoked_ = true; }   // latched here, at the source
   std_msgs::msg::Bool alive;
-  alive.data = hardware_ok();   // false = explicit revoke
+  alive.data = !revoked_;   // false = explicit revoke
   heartbeat_pub_->publish(alive);   // proves the LOOP ran
 }
 ```
@@ -789,7 +821,7 @@ The fleet health endpoint pattern (HTTP liveness for load balancers/monitoring) 
 | tf extrapolation errors only on cold boot | Clock stepped by NTP after nodes started stamping data | Order bringup `After=time-sync.target` and enable `systemd-time-wait-sync`/`chrony-waitsync` (Section 3) |
 | Units with `Wants=` still race | `Wants=`/`Requires=` do not imply ordering | Always pair with `After=` |
 | Autonomy keeps running against dead drivers | Layers not coupled | `PartOf=ros2-base.service` on the autonomy unit so base restarts cascade |
-| Watchdog says healthy while robot is frozen | Heartbeat published from a dedicated timer, not the work loop; or the watchdog waits for QoS events that never come (no first sample, rmw_zenoh) | Publish the heartbeat inside the control cycle; detect silence with a steady-clock timeout and latch the fault (Section 4) |
+| Watchdog says healthy while robot is frozen | Heartbeat published from a dedicated timer, not the work loop; or the watchdog waits for QoS events that never come (no first sample, rmw_zenoh); or it reports healthy before the first heartbeat, or records a late heartbeat before judging the gap | Publish the heartbeat inside the control cycle; detect silence with a steady-clock timeout, also in the heartbeat callback, and latch the fault (Section 4) |
 | Driver crash-loops and wears hardware | Unbounded `Restart=on-failure` | `StartLimitBurst` + `OnFailure=` escalation to a safe-mode unit |
 | `ros2 node list` empty in check script but robot works | CLI daemon cached a stale graph, or discovery env mismatch | `ros2 daemon stop && ros2 daemon start` in the script; align `ROS_DOMAIN_ID` and discovery range env |
 | Health check passes but no sensor data | Check only tested node presence | Assert data flow with `ros2 topic echo --once` / `ros2 topic hz`, not just `ros2 node list` (Section 5) |

@@ -1141,7 +1141,11 @@ callback runs and time out on monotonic time since that receipt. A message still
 waiting in the queue has not been received, so before declaring a dropout
 compare how late the timer itself fired on the same monotonic clock: staleness
 that equals the executor's own latency is a scheduling symptom, not a sensor
-dropout. The stamp's own age belongs on the node's ROS clock, never against
+dropout. If a dropout must latch, judge the gap in the subscription callback as
+well, before it overwrites the receipt time, with the same allowance for the
+executor's latency; only a node that treats its own stall as a fault, such as the
+heartbeat watchdog in `references/system-bringup.md` §4, leaves that allowance out.
+The stamp's own age belongs on the node's ROS clock, never against
 `time.monotonic()` (`references/message-types.md`, Time sources).
 
 > **Note:** The `rclcpp::Executor` protected API varies across distros and is not

@@ -201,6 +201,114 @@ def test_cmd_vel_example_stops_latches_and_needs_reapproval(tmp_path):
     assert run.returncode == 0, '%s:\n%s' % (block.where, run.stdout)
 
 
+# The documented loop runs enforce_cmd_timeout() after rclc_executor_spin_some(), so a
+# command callback runs before the timeout check of the same iteration.
+_TWIST_ORDER_HARNESS = r'''
+#include <stdlib.h>
+#include <uros_stub.h>
+static int64_t now_ms;
+static double out = -99.0;
+int64_t uptime_ms(void) { return now_ms; }
+void set_motor_speeds(double l, double a) { (void)a; out = l; }
+void twist_callback(const void * msgin);
+void approve_motion(void);
+void latch_stop(void);
+void enforce_cmd_timeout(void);
+/* In argument order: a<ms> approve, l<ms> link lost, c<ms>=<speed> command callback,
+   t<ms> loop check, which prints the motor output. */
+int main(int argc, char ** argv)
+{
+  for (int i = 1; i < argc; i++) {
+    char * end = NULL;
+    now_ms = strtoll(argv[i] + 1, &end, 10);
+    switch (argv[i][0]) {
+      case 'a': approve_motion(); break;
+      case 'l': latch_stop(); break;
+      case 't': enforce_cmd_timeout(); printf("%g ", out); break;
+      case 'c': {
+        geometry_msgs__msg__Twist m = {{0, 0, 0}, {0, 0, 0}};
+        m.linear.x = strtod(end + 1, NULL);
+        twist_callback(&m);
+        break;
+      }
+      default: return 64;
+    }
+  }
+  return 0;
+}
+'''
+
+
+@pytest.fixture(scope='module')
+def twist_events(tmp_path_factory):
+    """run(events): the motor output at each loop check."""
+    block = _fence('c', 'void twist_callback(')
+    exe = _build(tmp_path_factory.mktemp('twist_order'), 'twist_order', [block.code, _TWIST_ORDER_HARNESS])
+
+    def run(*events):
+        done = subprocess.run([str(exe), *events], capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, (block.where, done.stdout, done.stderr)
+        return [float(value) for value in done.stdout.split()]
+    return run
+
+
+@needs_cc
+@pytest.mark.parametrize('gap', [201, 210, 1000, 60000])
+def test_a_late_command_cannot_hide_the_expired_one(twist_events, gap):
+    start = ('a0', 'c0=0.5', 't190')
+    # The stream goes on after the gap: every command stays dropped until a re-approval,
+    # which moves nothing by itself.
+    late = ('c%d=0.3' % gap, 't%d' % gap, 'c%d=0.3' % (gap + 20), 't%d' % (gap + 20))
+    again = ('a%d' % (gap + 30), 't%d' % (gap + 30), 'c%d=0.2' % (gap + 40), 't%d' % (gap + 40))
+    assert twist_events(*start, *late, *again) == [0.5, 0.0, 0.0, 0.0, 0.2]
+
+
+@needs_cc
+@pytest.mark.parametrize('gap', [10, 199, 200, 201, 210, 1000])
+def test_command_and_check_order_gives_the_same_result(twist_events, gap):
+    start, late, check = ('a0', 'c0=0.5'), 'c%d=0.3' % gap, 't%d' % gap
+    after = 't%d' % (gap + 1)
+    command_first = twist_events(*start, late, check, after)[-1]
+    check_first = twist_events(*start, check, late, after)[-1]
+    assert command_first == check_first == (0.3 if gap <= 200 else 0.0)
+
+
+@needs_cc
+@pytest.mark.parametrize('before, after', [(5000, 4990), (4294967290, 4)])
+def test_a_clock_that_goes_back_stops_and_latches(twist_events, before, after):
+    """The second case is a 32-bit millisecond tick that wrapped."""
+    start = ('a%d' % before, 'c%d=0.5' % before, 't%d' % before)
+    command, check = 'c%d=0.3' % after, 't%d' % after
+    assert twist_events(*start, command, check) == [0.5, 0.0]
+    assert twist_events(*start, check, command, 't%d' % (after + 10)) == [0.5, 0.0, 0.0]
+
+
+@needs_cc
+def test_a_stop_stays_latched_when_the_clock_catches_up(twist_events):
+    """At 5010 ms the stored command looks fresh again: only the latch that the check or
+    the callback set at 4990 ms holds the stop."""
+    start = ('a5000', 'c5000=0.5', 't5000')
+    assert twist_events(*start, 't4990', 't5010') == [0.5, 0.0, 0.0]
+    assert twist_events(*start, 'c4990=0.3', 't5010') == [0.5, 0.0]
+
+
+@needs_cc
+def test_the_first_command_after_an_approval_has_no_predecessor_to_expire(twist_events):
+    """Controls: a late first command moves, also when the command before the stop is old."""
+    assert twist_events('a0', 't0', 'c5000=0.3', 't5000') == [0.0, 0.3]
+    assert twist_events('a0', 'c0=0.5', 't300', 'a400', 't400', 'c5000=0.3', 't5000') == [0.0, 0.0, 0.3]
+    # The documented queue limit: a bare Twist from before the re-approval looks new.
+    assert twist_events('a0', 'c0=0.5', 't300', 'a400', 'c401=0.5', 't401') == [0.0, 0.5]
+
+
+@needs_cc
+def test_link_loss_and_missing_approval_drop_commands(twist_events):
+    assert twist_events('a0', 'c0=0.5', 'l50', 'c60=0.3', 't60') == [0.0]
+    assert twist_events('c0=0.5', 't0', 'a10', 't10') == [0.0, 0.0]
+    # An approval while moving also waits for a new command.
+    assert twist_events('a0', 'c0=0.5', 't0', 'a100', 't100', 'c110=0.3', 't110') == [0.5, 0.0, 0.3]
+
+
 def test_reconnection_state_machine_makes_no_motor_calls():
     block = _fence('c', 'AGENT_DISCONNECTED', 'switch (state)')
     calls = re.findall(r'\b(set_motor_speeds|latch_stop|enforce_cmd_timeout|approve_motion)\s*\(',

@@ -234,9 +234,14 @@ This example shows the data flow only. It grants no permission to move: the
 firmware still needs its own watchdog and a stop path that does not depend on this
 code, and resuming after a stop follows `references/safety-estop.md` §5. Motion
 starts disabled; a command timeout or a lost agent link stops the motors and
-latches; reconnecting does not clear the latch; only an explicit re-approval
-followed by a new command resumes motion, and a command from before the stop is
-never reused.
+latches, also when the command that ends the gap runs before the timeout check;
+reconnecting does not clear the latch; only an explicit re-approval followed by a
+new command resumes motion. The stored command is dropped at the stop and never
+replayed. A plain `Twist` carries no time or generation, so a command that was
+still queued during the stop is accepted as new after the re-approval unless a
+typed command envelope excludes it (§5 there). Call these functions only from the
+task that spins the executor; an ISR or another task passes a reset button or a
+link loss to it through a flag or queue.
 
 ```c
 #include <stdbool.h>
@@ -254,19 +259,9 @@ static double cmd_linear = 0.0;
 static double cmd_angular = 0.0;
 static int64_t cmd_stamp_ms = 0;
 
-int64_t uptime_ms(void);  // monotonic MCU clock, e.g. esp_timer_get_time() / 1000
-
-void twist_callback(const void * msgin)
-{
-    const geometry_msgs__msg__Twist * msg = (const geometry_msgs__msg__Twist *)msgin;
-    if (!motion_enabled) {
-        return;  // latched: commands are dropped, not stored for later
-    }
-    cmd_linear = msg->linear.x;
-    cmd_angular = msg->angular.z;
-    cmd_stamp_ms = uptime_ms();
-    cmd_valid = true;
-}
+// Monotonic MCU clock, e.g. esp_timer_get_time() / 1000. Keep it 64-bit: a 32-bit
+// millisecond tick wraps after 49.7 days, which cmd_expired() turns into a stop.
+int64_t uptime_ms(void);
 
 // Command timeout or agent link lost: stop, forget the command, stay latched.
 void latch_stop(void)
@@ -284,6 +279,31 @@ void approve_motion(void)
     motion_enabled = true;
 }
 
+// A negative age (clock reset, wrapped tick) proves nothing: it counts as expired.
+static bool cmd_expired(int64_t now)
+{
+    const int64_t age = now - cmd_stamp_ms;
+    return age < 0 || age > CMD_TIMEOUT_MS;
+}
+
+void twist_callback(const void * msgin)
+{
+    const geometry_msgs__msg__Twist * msg = (const geometry_msgs__msg__Twist *)msgin;
+    const int64_t now = uptime_ms();
+    // The executor runs this before enforce_cmd_timeout(). Check the previous command
+    // first: the new stamp would hide the gap, and the timeout would never latch.
+    if (cmd_valid && cmd_expired(now)) {
+        latch_stop();
+    }
+    if (!motion_enabled) {
+        return;  // latched: commands are dropped, not stored for later
+    }
+    cmd_linear = msg->linear.x;
+    cmd_angular = msg->angular.z;
+    cmd_stamp_ms = now;
+    cmd_valid = true;
+}
+
 // Call once per control-loop iteration, whether or not a message arrived.
 void enforce_cmd_timeout(void)
 {
@@ -291,7 +311,7 @@ void enforce_cmd_timeout(void)
         set_motor_speeds(0.0, 0.0);
         return;
     }
-    if (uptime_ms() - cmd_stamp_ms > CMD_TIMEOUT_MS) {
+    if (cmd_expired(uptime_ms())) {
         latch_stop();
         return;
     }

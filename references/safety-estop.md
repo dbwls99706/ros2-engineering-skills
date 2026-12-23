@@ -121,7 +121,8 @@ private:
 
 ```cpp
 // Consumer side — the base controller (or a dedicated estop_gate node).
-// Two triggers, one handler: an explicit false OR a missed deadline.
+// One handler for every trigger: an explicit false, a missed deadline event, or a gap
+// that the next message ends.
 rclcpp::QoS qos(rclcpp::KeepLast(1));
 qos.reliable().deadline(500ms).lifespan(std::chrono::seconds(1));
 
@@ -134,8 +135,14 @@ options.event_callbacks.deadline_callback =
 permit_sub_ = create_subscription<std_msgs::msg::Bool>(
   "/safety/motion_permit", qos,
   [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+    const auto now = std::chrono::steady_clock::now();
+    // Judge the silence before recording this message: a watchdog timer that runs later
+    // sees only the new time. last_sample_ is a std::optional, set by either value: a
+    // `false` that arrives on time is a revocation, not a gap.
+    if (last_sample_ && now - *last_sample_ > 500ms) { engage_estop("permit gap"); }
+    last_sample_ = now;
     if (!msg->data) { engage_estop("permit revoked"); }
-    else { last_permit_ = std::chrono::steady_clock::now(); }
+    else { last_permit_ = now; }
   },
   options);
 ```
@@ -148,6 +155,7 @@ reset requests. A local receipt timestamp alone cannot distinguish a newly made
 decision from delayed data. Account for timestamp clock error when comparing age.
 Start the gate stopped, use a steady-clock watchdog even before the first sample,
 and keep a downstream controller watchdog for an executor or process that hangs.
+The callback judges the gap too, because that watchdog can run too late to see it.
 
 History semantics: [DDS reliability and history](https://fast-dds.docs.eprosima.com/en/v2.14.5/fastdds/dds_layer/core/policy/standardQosPolicies.html#historyqospolicy).
 

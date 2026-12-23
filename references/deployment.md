@@ -652,7 +652,9 @@ class HealthMonitor(Node):
 ```
 
 This check measures receipt age on the steady clock only. Check data freshness
-(`header.stamp`) separately against the same time source as the producer.
+(`header.stamp`) separately against the same time source as the producer. The answer
+describes the moment of the request: a topic that was silent and came back between
+two requests reads as OK. It is a status report, not a permission to move.
 
 ### Prometheus metrics (for fleet dashboards)
 
