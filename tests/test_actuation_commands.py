@@ -15,6 +15,7 @@ import sys
 import time
 
 import pytest
+import yaml
 
 from tests.timing import cpu_clock
 
@@ -1714,6 +1715,310 @@ def test_requests_through_the_adapter():
     low = _call('/driver/change_state', CHANGE_STATE, '"{transition: {id: 3}}"')
     output = json.loads(_adapter(low, 'ask').stdout)['hookSpecificOutput']
     assert 'permissionDecision' not in output and 'Possible actuation' in output['additionalContext']
+
+
+# --- 1.13: types that say what the call does, behind any service name ---------
+# A service can be remapped to any name, so an explicit type of this kind is
+# judged before a name that reports nothing.
+
+SET_ATOMICALLY = 'rcl_interfaces/srv/SetParametersAtomically'
+GATE = '"{parameters: [{name: safety_limit, value: {type: 3, double_value: 9.0}}]}"'
+SIM_TIME = '"{parameters: [{name: use_sim_time}]}"'
+ACTIVATE = '"{transition: {id: 3}}"'
+DEACTIVATE = '"{transition: {id: 4}}"'
+SWITCH_CONTROLLER = 'controller_manager_msgs/srv/SwitchController'
+CONTROLLER_TYPES = ('SwitchController', 'LoadController', 'UnloadController', 'ConfigureController',
+                    'SetHardwareComponentState')
+
+
+@pytest.mark.parametrize('command,expected,reasons', [
+    (_call('/test/get_config', SET_PARAMETERS, GATE), HIGH, []),
+    (_call('/test/get_limits', SET_ATOMICALLY, GATE), HIGH, []),
+    (_call('/list', 'rcl_interfaces/SetParameters', GATE), HIGH, []),
+    (_call('/robot/get_power', 'SetParameters', GATE), HIGH, []),
+    (_call('/driver/get_state', CHANGE_STATE, ACTIVATE), LOW, []),
+    (_call('/driver/is_active', CHANGE_STATE, '"{transition: {label: activate}}"'), LOW, []),
+    (_call('/driver/get_state', 'ChangeState', ACTIVATE), LOW, []),
+    (_call('/test/get_config', SET_PARAMETERS, '"$P"'), UNREAD,
+     ['the request to /test/get_config is not read: it is not literal']),
+    ('ros2 service call --stdin /test/get_config ' + SET_PARAMETERS, UNREAD,
+     ['the request to /test/get_config is not read: it comes from standard input']),
+    (_call('/test/get_config', SET_PARAMETERS, '"[3]"'), UNREAD,
+     ['the request to /test/get_config is not read: it does not have the fields of the request']),
+    (_call('/test/get_config', SET_PARAMETERS, '"{parameters: ["'), UNREAD,
+     ['the request to /test/get_config is not read: it is not valid YAML']),
+    (_call('/driver/get_state', CHANGE_STATE, '"$P"'), UNREAD,
+     ['the request to /driver/get_state is not read: it is not literal']),
+    ('docker exec nav ' + _call('/test/get_config', SET_PARAMETERS, GATE), HIGH, []),
+    ('unbuffer ' + _call('/test/get_config', SET_PARAMETERS, GATE), UNREAD,
+     ['arguments of `unbuffer` are not interpreted, and they include a ros2 command that can move hardware']),
+])
+def test_an_explicit_request_type_is_judged_behind_a_query_name(command, expected, reasons):
+    result = analyze(command)
+    assert (result['status'], result['confidence']) == expected, (command, result)
+    assert result['reasons'] == reasons
+
+
+@pytest.mark.parametrize('verb', sorted(hook._QUERY))
+def test_a_query_verb_in_the_name_never_changes_the_verdict_of_a_request(verb):
+    for type_name in (SET_PARAMETERS, SET_ATOMICALLY, CHANGE_STATE):
+        for payload in ('', GATE, SIM_TIME, '"$P"', '"[3]"', ACTIVATE, DEACTIVATE):
+            command = _call('/x/' + verb + '_config', type_name, payload)
+            assert judged(command) == judged(_call('/x/config', type_name, payload)), command
+
+
+def test_a_request_adds_to_a_name_that_cannot_be_judged():
+    high = analyze(_call('/enable', SET_PARAMETERS, GATE))
+    assert (high['status'], high['confidence'], high['reasons']) == (*HIGH, []), high
+    low = analyze(_call('/enable', CHANGE_STATE, ACTIVATE))
+    assert (low['status'], low['confidence']) == LOW, low
+    # The note on the name stays: without it `ask` would no longer ask.
+    assert low['reasons'] == ['whether `ros2 service call /enable` ' + SERVICE_UNREAD]
+    assert adapter.needs_confirmation({'actuation': low})
+
+
+@pytest.mark.parametrize('command,expected', [
+    (_call('/test/set_parameters', SET_PARAMETERS, GATE), HIGH),
+    (_call('/enable', SET_PARAMETERS), UNREAD),
+    (_call('/enable', SET_PARAMETERS, SIM_TIME), UNREAD),
+    (_call('/enable', SET_PARAMETERS, '"$P"'), UNREAD),
+    (_call('/dashboard_client/power_on', CHANGE_STATE, DEACTIVATE), UNREAD),
+    (_call('/robot/enable', SET_PARAMETERS, SIM_TIME), HIGH),
+    (_call('/robot/enable', CHANGE_STATE, DEACTIVATE), HIGH),
+    (_call('/motor/get_config', SET_PARAMETERS, SIM_TIME), HIGH),
+    (_call('/robot/power_state', CHANGE_STATE, ACTIVATE), LOW),
+    (_call('/robot/power_state', CHANGE_STATE, DEACTIVATE), NONE),
+    (_call('/robot/start_mission', CHANGE_STATE, DEACTIVATE), NONE),
+    (_call('/$NS/get_config', SET_PARAMETERS, SIM_TIME), UNREAD),
+    (_call('/$NS/get_state', CHANGE_STATE, ACTIVATE), UNREAD),
+])
+def test_a_request_never_clears_or_lowers_the_verdict_of_a_name(command, expected):
+    assert judged(command) == expected, (command, analyze(command))
+
+
+@pytest.mark.parametrize('command', [
+    _call('/test/get_config', 'rcl_interfaces/srv/GetParameters', '"{names: [safety_limit]}"'),
+    _call('/motor_driver/get_config', 'rcl_interfaces/srv/GetParameters'),
+    _call('/driver/get_state', 'lifecycle_msgs/srv/GetState'),
+    _call('/test/get_config', 'controller_manager_msgs/srv/ListControllers'),
+    _call('/test/get_config', 'controller_manager_msgs/srv/ListHardwareComponents'),
+    _call('/test/get_config', SET_PARAMETERS),
+    _call('/test/get_config', SET_PARAMETERS, SIM_TIME),
+    _call('/driver/get_state', CHANGE_STATE, DEACTIVATE),
+    _call('/robot/get_power'),
+    # A type of the same name in another package says nothing.
+    _call('/test/get_config', 'my_msgs/srv/SetParameters', GATE),
+    _call('/test/get_config', 'my_msgs/srv/SwitchController'),
+    _call('/driver/get_state', 'my_msgs/srv/ChangeState', ACTIVATE),
+    _call('/test/get_config', SET_PARAMETERS, GATE) + ' --help',
+    _call('/test/get_config', SWITCH_CONTROLLER) + ' --help',
+])
+def test_read_only_types_and_harmless_requests_behind_a_query_name_stay_clean(command):
+    result = analyze(command)
+    assert (result['status'], result['reasons']) == ('none', []), (command, result)
+
+
+@pytest.mark.parametrize('type_name', CONTROLLER_TYPES)
+def test_a_controller_manager_type_is_high_whatever_the_service_is_called(type_name):
+    for package in ('controller_manager_msgs/srv/', 'controller_manager_msgs/', ''):
+        for name in ('/test/get_config', '/cm/swap', '/cm/status', '/enable', '/$NS/swap', '"$SERVICE"'):
+            result = analyze(_call(name, package + type_name, '"$REQUEST"'))
+            assert (result['status'], result['confidence'], result['reasons']) == (*HIGH, []), (
+                name, package, result)
+            assert '`ros2 service call` ' + type_name + ' on ' in result['issues'][0]['message']
+
+
+def test_the_controller_names_and_types_that_are_not_literal_keep_their_results():
+    named = analyze(_call('/controller_manager/switch_controller', SWITCH_CONTROLLER))
+    assert (named['status'], named['confidence']) == HIGH
+    assert '`ros2 service call` to /controller_manager/switch_controller' in named['issues'][0]['message']
+    assert judged(_call('/controller_manager/switch_controller', '$TYPE')) == HIGH
+    assert analyze(_call('/cm/swap', 'controller_manager_msgs/srv/$TYPE'))['reasons'] == [
+        'ros2 service call target is not literal']
+
+
+@pytest.mark.parametrize('type_name,payload', [
+    (SET_PARAMETERS, GATE), (SET_ATOMICALLY, GATE), (CHANGE_STATE, ACTIVATE), (SWITCH_CONTROLLER, '')])
+def test_turtlesim_names_are_an_exemption_from_every_service_type(type_name, payload):
+    # A documented exemption by name (/turtle1/...), not a judgement that the
+    # call is harmless. The node itself (/turtlesim) is outside it.
+    for name in ('/turtle1/get_config', '/turtle1/set_parameters', '/turtle2/controller_server/get_state'):
+        assert judged(_call(name, type_name, payload)) == NONE, name
+    assert judged(_call('/turtlesim/set_parameters', SET_PARAMETERS, GATE)) == HIGH
+
+
+@pytest.mark.parametrize('command,text', [
+    (_call('/test/get_config', SET_PARAMETERS, GATE), 'SetParameters of safety_limit on /test/get_config'),
+    (_call('/test/get_limits', SET_ATOMICALLY, GATE),
+     'SetParametersAtomically of safety_limit on /test/get_limits'),
+    ('ros2 service call --stdin /test/get_config ' + SET_PARAMETERS,
+     'Skipped: actuation: the request to /test/get_config is not read'),
+    (_call('/driver/get_state', CHANGE_STATE, '"$P"'),
+     'Skipped: actuation: the request to /driver/get_state is not read'),
+    (_call('/test/get_config', SWITCH_CONTROLLER, '"{activate_controllers: [jtc]}"'),
+     'SwitchController on /test/get_config'),
+    (_call('/cm/get_hw', 'controller_manager_msgs/srv/SetHardwareComponentState'),
+     'SetHardwareComponentState on /cm/get_hw'),
+])
+def test_a_change_behind_a_query_name_asks_through_the_adapter(command, text):
+    output = json.loads(_adapter(command, 'ask').stdout).get('hookSpecificOutput', {})
+    assert output.get('permissionDecision') == 'ask', output
+    assert text in output['permissionDecisionReason']
+    assert json.loads(_adapter(command, 'off').stdout) == {}
+
+
+def test_an_activation_behind_a_query_name_is_advised_through_the_adapter():
+    command = _call('/driver/get_state', CHANGE_STATE, ACTIVATE)
+    output = json.loads(_adapter(command, 'ask').stdout).get('hookSpecificOutput', {})
+    assert 'Possible actuation' in output.get('additionalContext', ''), output
+    assert 'permissionDecision' not in output
+
+
+@pytest.mark.parametrize('command,asks', [
+    (_call('/test/set_parameters', SET_PARAMETERS, GATE), True),
+    (_call('/enable', CHANGE_STATE, ACTIVATE), True),
+    (_call('/controller_manager/switch_controller', SWITCH_CONTROLLER), True),
+    (_call('/test/get_config', 'rcl_interfaces/srv/GetParameters', '"{names: [safety_limit]}"'), False),
+    (_call('/driver/get_state', 'lifecycle_msgs/srv/GetState'), False),
+    (_call('/test/get_config', 'controller_manager_msgs/srv/ListControllers'), False),
+])
+def test_calls_that_asked_or_stayed_silent_still_do_through_the_adapter(command, asks):
+    answer = json.loads(_adapter(command, 'ask').stdout)
+    if asks:
+        assert answer['hookSpecificOutput']['permissionDecision'] == 'ask'
+    else:
+        assert answer == {}
+
+
+@pytest.mark.parametrize('command', [
+    _call('/test/get_config', SET_PARAMETERS, GATE), _call('/test/get_config', SWITCH_CONTROLLER)])
+def test_a_change_behind_a_query_name_reaches_the_report(command):
+    report = json.loads(_validator('--command', command).stdout)
+    assert report['actuation'] == {'status': 'detected', 'confidence': 'high', 'reasons': []}
+    assert [issue['category'] for issue in report['issues']] == ['actuation']
+    assert (report['status'], report['version']) == ('pass', '1.10.0')
+
+
+def _merging(parameters, depth=7):
+    """A request (450 characters for 7 levels) in which each level merges the one before it 10 times.
+
+    PyYAML before 6.0.4 makes 3 * 10**depth pairs of it.
+    """
+    levels = ''.join(', a%d: &a%d {<<: [%s]}' % (level, level, ','.join(['*a%d' % (level - 1)] * 10))
+                     for level in range(1, depth + 1))
+    return '"{a0: &a0 {k0: 1, k1: 1, k2: 1}' + levels + ', parameters: [' + parameters + ']}"'
+
+
+@pytest.mark.parametrize('name,type_name', [
+    ('/x/config', SET_PARAMETERS), ('/x/get_config', SET_PARAMETERS), ('/enable', SET_PARAMETERS),
+    ('/driver/get_state', CHANGE_STATE)])
+def test_nested_merges_in_a_request_do_not_lose_the_refusal_beside_it(name, type_name):
+    result = _adapter(_call(name, type_name, _merging('')) + '; rm -rf /')
+    assert result.returncode == 2, result.stdout
+    assert 'Refusing to remove root filesystem' in result.stderr
+
+
+@pytest.mark.parametrize('command,text', [
+    (_call('/x/config', SET_PARAMETERS, _merging('{name: safety_limit}')),
+     'SetParameters of safety_limit on /x/config'),
+    (_call('/x/get_config', SET_PARAMETERS, _merging('{name: safety_limit}')),
+     'SetParameters of safety_limit on /x/get_config'),
+    (_call('/x/config', SET_PARAMETERS, _merging('')) + '; ' + PUB, '/cmd_vel'),
+    (_call('/x/get_config', SET_PARAMETERS, _merging('')) + '; ' + PUB, '/cmd_vel'),
+], ids=['request', 'request behind a query name', 'command after it', 'command after a query name'])
+def test_nested_merges_in_a_request_do_not_lose_the_question(command, text):
+    output = json.loads(_adapter(command, 'ask').stdout).get('hookSpecificOutput', {})
+    assert output.get('permissionDecision') == 'ask', output
+    assert text in output['permissionDecisionReason']
+
+
+def test_nested_merges_do_not_multiply_with_an_older_pyyaml(monkeypatch):
+    sizes = []
+
+    def flatten_mapping(self, node):
+        """As in PyYAML up to 6.0.3, for requests without an error."""
+        merged = []
+        for pair in list(node.value):
+            if pair[0].tag == 'tag:yaml.org,2002:merge':
+                node.value.remove(pair)
+                sources = pair[1].value if isinstance(pair[1], yaml.SequenceNode) else [pair[1]]
+                for source in sources:
+                    self.flatten_mapping(source)
+                for source in reversed(sources):
+                    merged.extend(source.value)
+        node.value = merged + node.value
+        sizes.append(len(node.value))
+
+    monkeypatch.setattr(yaml.constructor.SafeConstructor, 'flatten_mapping', flatten_mapping)
+    monkeypatch.setattr(yaml, '__version__', '6.0.3')
+    assert judged(_call('/x/config', SET_PARAMETERS, _merging('{name: safety_limit}', depth=4))) == HIGH
+    assert max(sizes) == 30  # one level: 10 times the 3 pairs of the anchor
+    # The first mapping of a merge list wins there, also when it is named again.
+    again = '"{x: &x {name: safety_limit}, y: &y {name: gain}, parameters: [{<<: [*x, *y, *x]}]}"'
+    assert judged(_call('/x/config', SET_PARAMETERS, again)) == HIGH
+
+
+# An anchor that merges itself, and a mapping that merges it again. PyYAML 6.0.4 reads safety_limit for the parameter.
+OWN_MERGE = '{x: &x {<<: [*x, {name: safety_limit, <<: *x}], name: gain}, parameters: [{<<: *x}]}'
+
+
+def test_an_anchor_merged_into_itself_is_read_as_pyyaml_6_0_4_reads_it(monkeypatch):
+    sizes = []
+
+    def flatten_mapping(self, node):
+        """As in PyYAML 6.0.4, for requests without an error: a merge takes the first copy of each pair."""
+        merged, index = {}, 0
+        while index < len(node.value):
+            if node.value[index][0].tag != 'tag:yaml.org,2002:merge':
+                index += 1
+                continue
+            sources = node.value.pop(index)[1]
+            for source in sources.value if isinstance(sources, yaml.SequenceNode) else [sources]:
+                self.flatten_mapping(source)
+                for pair in source.value:
+                    merged.setdefault(id(pair[0].value), pair)
+        node.value = list(merged.values()) + node.value
+        sizes.append(len(node.value))
+
+    monkeypatch.setattr(yaml.constructor.SafeConstructor, 'flatten_mapping', flatten_mapping)
+    monkeypatch.setattr(yaml, '__version__', '6.0.4')
+    assert yaml.safe_load(OWN_MERGE)['parameters'] == [{'name': 'safety_limit'}]
+    assert judged(_call('/x/config', SET_PARAMETERS, '"' + OWN_MERGE + '"')) == HIGH
+    # Without a limit on the copies each of these merges would add the 50 pairs once more.
+    many = '"{x: &x {' + '<<: *x, ' * 100 + ','.join('k%d' % number for number in range(50)) + '}, '
+    assert judged(_call('/x/config', SET_PARAMETERS, many + 'parameters: [{name: safety_limit}]}"')) == HIGH
+    assert max(sizes) <= 150
+
+
+@pytest.mark.parametrize('request_text', [
+    '{parameters: [{<<: {name: safety_limit}}]}',
+    '{x: &x {name: safety_limit}, y: &y {name: gain}, parameters: [{<<: [*x, *y, *x]}]}',
+    '{x: &x {name: gain}, parameters: [{<<: [*x, *x], name: safety_limit}]}',
+    '{x: &x {<<: *x, <<: *x, name: safety_limit}, parameters: [*x]}',
+    '{x: &x {name: gain}, y: &y {<<: [*x, *y], name: safety_limit}, parameters: [{<<: *y}]}',
+    OWN_MERGE,
+    '{x: &x {' + ','.join('k%d' % number for number in range(700)) + '}, '
+    'parameters: [{<<: [*x, *x], name: safety_limit}]}',
+    '{parameters: [{name: safety_limit}]' + ',a' * 1500 + '}',
+], ids=['one merge', 'order of a merge list', 'own key', 'merge of itself', 'merge of itself and another',
+        'merge of itself in between', '700 pairs twice', '1500 pairs'])
+def test_a_request_with_merges_or_many_pairs_is_read_as_safe_load_reads_it(request_text):
+    data = yaml.safe_load(request_text)
+    assert hook._load_yaml(request_text) == (data, None)
+    # Which mapping of a merge list wins is not the same in each release of PyYAML.
+    gate = any(entry['name'] == 'safety_limit' for entry in data['parameters'])
+    assert judged(_call('/x/config', SET_PARAMETERS, '"' + request_text + '"')) == (HIGH if gate else NONE)
+
+
+@pytest.mark.parametrize('depth', [100, 400, 600])
+def test_a_request_of_nested_merges_is_read_as_deep_as_the_parser_goes(depth):
+    request_text = '{parameters: [' + '{<<: ' * depth + '{name: safety_limit}' + '}' * depth + ']}'
+    try:
+        yaml.load(request_text, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader))
+        expected = HIGH
+    except RecursionError:
+        expected = UNREAD
+    assert judged(_call('/x/config', SET_PARAMETERS, '"' + request_text + '"')) == expected
 
 
 # --- 1.13: Bool enable topics (A1-4) and tutorial packages (A1-5) -------------

@@ -1575,6 +1575,13 @@ _STOP_PATH_SERVICE = re.compile(
 _CONTROLLER_SERVICE = re.compile(
     r'(?:switch_controller|load_controller|unload_controller|configure_controller'
     r'|set_hardware_component_state)\Z')
+# The types of those services (docs/sources.json
+# `controller-manager-msgs-srv-rolling`). Each changes a controller or a
+# hardware component, so a call is a finding whatever the service is called,
+# except turtlesim names.
+_CONTROLLER_TYPES = frozenset((
+    'SwitchController', 'LoadController', 'UnloadController', 'ConfigureController',
+    'SetHardwareComponentState'))
 _GATE_PARAMETER = re.compile(
     r'(?:max|min)[_.]?\w*(?:vel|speed|acc|decel|jerk|effort|torque|current)'
     r'|limit|timeout|watchdog|deadman|safety|e_?stop|collision', re.IGNORECASE)
@@ -2823,11 +2830,34 @@ def _load_yaml(text):
     except ImportError:
         return None, 'PyYAML is not available'
     try:
-        return yaml.load(text, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader)), None
+        loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+        # Without an alias no pair is merged twice.
+        if '*' in text and tuple(map(int, re.findall(r'\d+', yaml.__version__)[:3])) < (6, 0, 5):
+            loader = _merging_once(loader)
+        return yaml.load(text, Loader=loader), None
     except yaml.YAMLError:
         return None, 'it is not valid YAML'
     except Exception:  # noqa: BLE001 - whatever stops the parser is not a pass
         return None, 'it could not be parsed'
+
+
+def _merging_once(loader):
+    """*loader* of PyYAML before 6.0.5, with at most two copies of each pair that `<<` merges more than once.
+
+    Up to 6.0.3 every copy is kept, so nested merges of one anchor multiply:
+    450 characters become millions of pairs, and the hook runs into its time
+    limit. In 6.0.4 only the merges of an anchor into itself still add up. A
+    dict keeps the last copy of a pair and 6.0.4 merges the first one, so both
+    stay where their order differs, and the data stays the same.
+    """
+    class MergingOnce(loader):
+        def flatten_mapping(self, node):
+            super().flatten_mapping(node)
+            first = list(dict.fromkeys(node.value))
+            last = list(dict.fromkeys(reversed(node.value)))[::-1]
+            node.value = last if first == last else first + last
+
+    return MergingOnce
 
 
 def _parameter_names(data):
@@ -2854,6 +2884,40 @@ def _activates(data):
     return label == 'activate' if label else ident == _TRANSITION_ACTIVATE
 
 
+def _typed_request(package, interface, payload, stdin, name, name_dynamic, out):
+    """Judge a call by a type that says what it changes; None for any other type.
+
+    'high': a high-confidence finding was added. 'noted': a low-confidence
+    finding or an unread request was recorded. 'open': nothing was recorded,
+    since the request changes no gate or its node is not known.
+    """
+    if interface in _CONTROLLER_TYPES and package in ('controller_manager_msgs', ''):
+        out.add('high', '`ros2 service call` ' + interface + ' on ' + name[:40])
+        return 'high'
+    sets = interface in _PARAMETER_SERVICES and package in ('rcl_interfaces', '')
+    if not sets and not (interface == 'ChangeState' and package in ('lifecycle_msgs', '')):
+        return None
+    if not sets and name_dynamic:
+        return 'open'  # as `ros2 lifecycle set` with a node that is not literal
+    data = _request(payload, stdin, name, out)
+    if data is None:
+        return 'noted'
+    found = _parameter_names(data) if sets else _activates(data)
+    if found is None:
+        out.abstain('the request to ' + name[:40] + ' is not read: ' + _WRONG_FIELDS)
+        return 'noted'
+    if sets:
+        gates = [entry for entry in found if _gate_parameter(entry)]
+        for entry in gates:
+            out.add('high', '`ros2 service call` ' + interface + ' of ' + entry[:40]
+                    + ' on ' + name[:40])
+        return 'high' if gates else 'open'
+    if found:
+        out.add('low', '`ros2 service call ' + name[:40] + '` ChangeState activate may '
+                'enable a driver or controller, and if it does it')
+    return 'noted' if found else 'open'
+
+
 def _ros2_service_call(rest, out):
     split = _verb_options(rest, ('service', 'call'), out)
     if split is None:
@@ -2874,51 +2938,33 @@ def _ros2_service_call(rest, out):
         out.add('high', '`ros2 service call` to ' + name)
         return
     last, space = _name_tokens(name, name_dynamic)
-    if literal and last and last[0] in _QUERY:
-        return
-    unread = ('whether `ros2 service call ' + name[:40] + '` enables, powers or starts '
-              'hardware cannot be told from its name and type')
     verb = _action_verb(last or [])
     if verb in _MOTION_VERBS or (verb and any(t in _HARDWARE for t in last + space)):
         out.add('high', '`ros2 service call` to ' + name)
         return
+    # A service can be remapped to any name (docs/sources.json
+    # `rcl-service-name-remap-rolling`), so a type that says what the call does
+    # is judged before a name that reports nothing or cannot be judged.
+    request = None if type_dynamic else _typed_request(
+        package, interface, positionals[2] if len(positionals) > 2 else None,
+        '--stdin' in values, name, name_dynamic, out)
+    if request == 'high':
+        return
+    unread = ('whether `ros2 service call ' + name[:40] + '` enables, powers or starts '
+              'hardware cannot be told from its name and type')
     if verb:
+        # Also beside a low-confidence finding: `ask` asks because of this note.
         out.abstain(unread)
+        return
+    if request:
+        if request == 'open' and name_dynamic:
+            out.skip('ros2 service call target is not literal')
+        return
+    if literal and last and last[0] in _QUERY:
         return
     if (interface == 'SetBool' and package in _SET_BOOL_PACKAGES and last
             and all(t in _HARDWARE for t in last)):
         out.add('high', '`ros2 service call` to ' + name)
-        return
-    if not type_dynamic and package in ('rcl_interfaces', '') and interface in _PARAMETER_SERVICES:
-        data = _request(positionals[2] if len(positionals) > 2 else None,
-                        '--stdin' in values, name, out)
-        if data is None:
-            return
-        names = _parameter_names(data)
-        if names is None:
-            out.abstain('the request to ' + name[:40] + ' is not read: ' + _WRONG_FIELDS)
-            return
-        gates = [entry for entry in names if _gate_parameter(entry)]
-        for entry in gates:
-            out.add('high', '`ros2 service call` ' + interface + ' of ' + entry[:40]
-                    + ' on ' + name[:40])
-        if not gates and name_dynamic:
-            out.skip('ros2 service call target is not literal')
-        return
-    if not type_dynamic and package in ('lifecycle_msgs', '') and interface == 'ChangeState':
-        if name_dynamic:
-            out.skip('ros2 service call target is not literal')
-            return
-        data = _request(positionals[2] if len(positionals) > 2 else None,
-                        '--stdin' in values, name, out)
-        if data is None:
-            return
-        activates = _activates(data)
-        if activates is None:
-            out.abstain('the request to ' + name[:40] + ' is not read: ' + _WRONG_FIELDS)
-        elif activates:
-            out.add('low', '`ros2 service call ' + name[:40] + '` ChangeState activate may '
-                    'enable a driver or controller, and if it does it')
         return
     if last and any(t in _ACTION_VERBS for t in last):
         if not (literal and last[-1] in _STATE_NOUNS and all(t in _VOCABULARY for t in last)):
