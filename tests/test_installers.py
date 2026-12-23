@@ -1,11 +1,14 @@
 """Tests for the portable checkout installers."""
 
+import atexit
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -20,9 +23,27 @@ PWSH = shutil.which('pwsh')
 needs_pwsh = pytest.mark.skipif(PWSH is None, reason='requires PowerShell 7 (pwsh)')
 
 
-def _run(*args, script=INSTALL_SH, env=None):
+CHECKOUT_IGNORES = shutil.ignore_patterns('.git', '.venv', 'venv', '__pycache__', '.pytest_cache',
+                                          '.mypy_cache', '.coverage*', '.hypothesis', 'htmlcov')
+
+
+@functools.lru_cache(maxsize=None)
+def _source():
+    """A copy of this checkout that the installers are run from.
+
+    Test files run in several processes, and tar fails on a file or directory
+    that another one changes while it is read (`.hypothesis`, `.pytest_cache`).
+    """
+    parent = tempfile.mkdtemp(prefix='installer-source-')
+    atexit.register(shutil.rmtree, parent, ignore_errors=True)
+    copy = Path(parent).resolve() / 'checkout'
+    shutil.copytree(ROOT, copy, ignore=CHECKOUT_IGNORES)
+    return copy
+
+
+def _run(*args, script=None, env=None):
     return subprocess.run(
-        ['bash', str(script), *map(str, args)],
+        ['bash', str(script or _source() / 'install.sh'), *map(str, args)],
         capture_output=True,
         text=True,
         env=env,
@@ -115,7 +136,7 @@ def test_force_never_deletes_client_configuration_directories(tmp_path):
     for target in (home / '.claude', home / '.claude' / 'skills', home / '.codex' / 'skills',
                    home / '.codex', tmp_path / 'skills'):
         for extra in ((), ('--dry-run',)):
-            result = subprocess.run(['bash', str(INSTALL_SH), '--target', str(target), '--force', *extra],
+            result = subprocess.run(['bash', str(_source() / 'install.sh'), '--target', str(target), '--force', *extra],
                                     capture_output=True, text=True, env=env)
             _assert_refused(result, 'client configuration directory')
     assert (home / '.claude' / 'settings.json').read_text(encoding='utf-8') == '{}'
@@ -219,7 +240,7 @@ def test_link_install(tmp_path):
     result = _run('--target', target, '--link')
     assert result.returncode == 0, result.stderr
     assert target.is_symlink()
-    assert target.resolve() == ROOT.resolve()
+    assert target.resolve() == _source()
 
 
 def test_unsafe_target_is_rejected():
@@ -229,7 +250,7 @@ def test_unsafe_target_is_rejected():
 
 
 def test_target_inside_checkout_is_rejected():
-    target = ROOT / 'nested-install-target'
+    target = _source() / 'nested-install-target'
     result = _run('--target', target)
     assert result.returncode == 2
     assert 'refusing unsafe target' in result.stderr
@@ -318,8 +339,6 @@ def test_source_frontmatter_value_that_cannot_build_is_rejected_without_tracebac
 # ------------------------------------------------- staged replacement (install.sh)
 
 LOCK_NAME = '.ros2-engineering-skills.install-lock'
-CHECKOUT_IGNORES = shutil.ignore_patterns('.git', '.venv', 'venv', '__pycache__', '.pytest_cache',
-                                          '.mypy_cache', '.coverage', '.hypothesis', 'htmlcov')
 
 
 def _leftovers(parent):
@@ -435,7 +454,7 @@ def test_link_force_failure_keeps_previous_install(tmp_path, tool, fails_when):
     assert result.returncode == 1
     _assert_previous_kept(target, stale)
     assert 'error:' in result.stderr
-    assert (ROOT / 'SKILL.md').is_file()  # removing the staged link never reaches the checkout
+    assert (_source() / 'SKILL.md').is_file()  # removing the staged link never reaches the checkout
 
 
 def test_stale_lock_refuses_and_changes_nothing(tmp_path):
@@ -558,8 +577,8 @@ def test_install_sh_fails_closed_when_the_manifest_cannot_be_checked(tmp_path):
 
 # ------------------------------------------------------ install.ps1 twins (pwsh)
 
-def _pwsh(*args, script=INSTALL_PS1, env=None):
-    return subprocess.run([PWSH, '-NoProfile', '-NonInteractive', '-File', str(script),
+def _pwsh(*args, script=None, env=None):
+    return subprocess.run([PWSH, '-NoProfile', '-NonInteractive', '-File', str(script or _source() / 'install.ps1'),
                            *map(str, args)], capture_output=True, text=True, timeout=120, env=env)
 
 
@@ -692,7 +711,7 @@ def test_ps1_success_leaves_no_exit_code_of_a_python_that_did_not_run(tmp_path):
     target = tmp_path / 'ros2-engineering-skills'
     result = subprocess.run(
         [PWSH, '-NoProfile', '-NonInteractive', '-Command',
-         f"& '{INSTALL_PS1}' -Target '{target}'; exit $LASTEXITCODE"],
+         f"& '{_source() / 'install.ps1'}' -Target '{target}'; exit $LASTEXITCODE"],
         capture_output=True, text=True, timeout=120, env={**os.environ, 'PATH': str(shims)})
     output = ' '.join((result.stdout + result.stderr).split())
     assert (target / 'SKILL.md').is_file() and 'without the runtime check' in output, output
@@ -864,6 +883,38 @@ def _with_home(tmp_path, home):
     """The environment with another HOME; PowerShell would keep its caches there."""
     return {**os.environ, 'HOME': str(home),
             **{name: str(tmp_path / 'pwsh') for name in ('XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME')}}
+
+
+def _generated_names():
+    """One name for each pattern of the rule that install_skill.py follows."""
+    code = 'import json, install_skill; print(json.dumps(install_skill.IGNORES))'
+    shown = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT / 'scripts',
+                           capture_output=True, text=True, check=True)
+    return [pattern.replace('*', 'note.md') for pattern in json.loads(shown.stdout)]
+
+
+@pytest.mark.parametrize('installer', SHELL_INSTALLERS)
+def test_what_tools_and_tests_generate_is_not_copied(tmp_path, installer):
+    source = _repository(tmp_path / 'checkout')
+    kept = {'references/hypothesis.md', 'references/coverage.xml.md', 'references/deep/er/swp', 'references/pyc.md',
+            'references/.hidden', 'references/[a] b.md'}
+    for name in kept:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text('part of the skill\n', encoding='utf-8')
+    expected = {str(path.relative_to(source)) for path in source.rglob('*')
+                if path.relative_to(source).parts[0] != '.git'}
+    assert kept < expected
+    for folder in ('.', 'references', 'references/deep/er'):
+        for number, name in enumerate(_generated_names()):
+            if number % 2:  # as a file, and as a directory with something in it
+                (source / folder / name).write_text('generated', encoding='utf-8')
+            else:
+                (source / folder / name).mkdir()
+                (source / folder / name / 'inside').write_text('generated', encoding='utf-8')
+    target = tmp_path / 'installed'
+    result = subprocess.run(_command(installer, source, target), capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {str(path.relative_to(target)) for path in target.rglob('*')} == expected
 
 
 def _start(command, **kwargs):

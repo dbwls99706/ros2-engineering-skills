@@ -382,7 +382,10 @@ Installers (`install.sh`, `install.ps1`, `scripts/install_skill.py`):
 - `install_skill.py` copied and recorded files generated in the source
   checkout (`coverage.xml`, `htmlcov/`, `.hypothesis/`, `.mypy_cache/`), so a
   reinstall reported drift; they are left out, and manifests that recorded
-  them verify clean.
+  them verify clean. `install.sh` and `install.ps1` copied them too,
+  `install.ps1` also every `__pycache__` below the top level, and `install.sh`
+  failed when a test run changed one of them during the copy. All three
+  installers now leave out the same names, in every directory.
 - `install_skill.py --verify` accepted JSON `true` or `1.0` as provenance
   schema 1, reported a broken file table as file drift and failed on a deeply
   nested manifest; it now reports each as an invalid manifest with short

@@ -400,6 +400,28 @@ function Find-Python {
     return $Found
 }
 
+# Copies what $From holds into $To. Left out in every directory: the repository,
+# virtual environments, and the names that scripts/install_skill.py (IGNORES)
+# counts as generated. A test run in the checkout can also change them while
+# they are read.
+function Copy-Bundle([string]$From, [string]$To) {
+    $Excluded = @(
+        '.git', '.venv', 'venv', '__pycache__', '*.pyc', '.pytest_cache', '.coverage', '.DS_Store',
+        '*.swp', '*.swo', '*~', '.mypy_cache', '.hypothesis', 'coverage.xml', 'htmlcov'
+    )
+    foreach ($Item in Get-ChildItem -LiteralPath $From -Force) {
+        if ($Excluded | Where-Object { $Item.Name -like $_ }) { continue }
+        if ($Item.PSIsContainer -and -not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $Folder = Join-Path $To $Item.Name
+            [IO.Directory]::CreateDirectory($Folder) | Out-Null
+            Copy-Bundle $Item.FullName $Folder
+        }
+        else {
+            Copy-Item -LiteralPath $Item.FullName -Destination $To -Recurse -Force
+        }
+    }
+}
+
 function New-SiblingName([string]$Prefix) {
     return Join-Path $Parent ($Prefix + [guid]::NewGuid().ToString('N').Substring(0, 12))
 }
@@ -455,13 +477,7 @@ try {
     }
     else {
         New-Item -ItemType Directory -Path $New | Out-Null
-        $Excluded = @(
-            '.git', '.venv', 'venv', '__pycache__',
-            '.pytest_cache', '.mypy_cache', '.coverage'
-        )
-        Get-ChildItem -LiteralPath $Root -Force |
-            Where-Object { $Excluded -notcontains $_.Name } |
-            Copy-Item -Destination $New -Recurse -Force
+        Copy-Bundle $Root $New
     }
 
     $Skill = Join-Path $New 'SKILL.md'

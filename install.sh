@@ -357,14 +357,25 @@ if [[ "$MODE" == "link" ]]; then
   fi
 else
   mkdir -- "$NEW"
+  # After the repository and virtual environments: the names that
+  # scripts/install_skill.py (IGNORES) counts as generated. A test run in the
+  # checkout can also change them while they are read.
   if ! tar -C "$ROOT_DIR" \
       --exclude='.git' \
       --exclude='.venv' \
       --exclude='venv' \
       --exclude='__pycache__' \
+      --exclude='*.pyc' \
       --exclude='.pytest_cache' \
-      --exclude='.mypy_cache' \
       --exclude='.coverage' \
+      --exclude='.DS_Store' \
+      --exclude='*.swp' \
+      --exclude='*.swo' \
+      --exclude='*~' \
+      --exclude='.mypy_cache' \
+      --exclude='.hypothesis' \
+      --exclude='coverage.xml' \
+      --exclude='htmlcov' \
       -cf - . | tar -C "$NEW" -xf -; then
     echo "error: copying $ROOT_DIR into the staging directory failed" >&2
     unchanged
