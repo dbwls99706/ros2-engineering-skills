@@ -1056,9 +1056,10 @@ class TestSROS2SecurityEnclave:
 
     def test_runtime_gate_counts_only_an_explicit_refusal_as_denied(self):
         from tests import check_generated_sros2 as gate
+        # A client that could not be created proves nothing when no refusal was logged,
+        # and neither does a request that goes unanswered.
         assert gate.classify_change_state(
-            {"change_state": {"created": False, "error": "RCLError: could not create client"}})[0] == "DENIED"
-        # A request that goes unanswered proves nothing about access control.
+            {"change_state": {"created": False, "error": "RCLError: could not create client"}})[0] == "INCONCLUSIVE"
         assert gate.classify_change_state(
             {"change_state": {"created": True, "service_ready": True, "response": None}})[0] == "INCONCLUSIVE"
         assert gate.classify_change_state(

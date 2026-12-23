@@ -337,6 +337,10 @@ def _wait(predicate, seconds, step=0.05):
     return predicate()
 
 
+P05_SCENARIOS = {'succeed', 'stop_and_target_same_cycle', 'cancel_vs_completion', 'deactivate_after_accepted',
+                 'new_goal_while_stopping', 'terminal_exception_releases_busy', 'destroy_running'}
+
+
 def check_p05(report, ws):
     # F04 / P05 runtime gate N: every scenario of the real-rclcpp driver passes.
     from concurrent.futures import ThreadPoolExecutor
@@ -344,6 +348,8 @@ def check_p05(report, ws):
     setup = Path(ws) / 'install' / 'setup.bash'
     sourced = ['bash', '-c', 'source "$1" && exec "$2" "$3"', '_', str(setup), str(binary)]
     listed = subprocess.run(sourced + ['--list'], capture_output=True, text=True, timeout=10, check=True)
+    names = listed.stdout.split()
+    report.check('p05-scenarios', set(names) == P05_SCENARIOS, 'the driver lists %s' % names)
 
     def play(item):
         index, scenario = item
@@ -355,8 +361,9 @@ def check_p05(report, ws):
         return scenario, done.returncode, done.stdout[-1500:]
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for scenario, code, out in pool.map(play, enumerate(listed.stdout.split())):
-            report.check('p05-%s' % scenario, code == 0, out.strip().splitlines()[-1] if out.strip() else out)
+        for scenario, code, out in pool.map(play, enumerate(names)):
+            shown = [line for line in out.splitlines() if line.startswith('INFO ')] + out.strip().splitlines()[-1:]
+            report.check('p05-%s' % scenario, code == 0, '; '.join(shown))
             if code != 0:
                 report.note('p05-%s' % scenario, out)
 
@@ -371,12 +378,25 @@ def _endpoint_pair(node, topic, pub_reliability, sub_reliability):
     return pub, sub, received
 
 
+def rate_ok(elapsed, longest):
+    """Five sleeps of a 20 Hz rate: no sleep hangs, and together they last the five ticks (0.25 s)
+    they wait for. The timer never fires early, so less means that sleep() did not wait."""
+    return longest < 1.0 and elapsed >= 0.2
+
+
+def rosout_seen(logs, name, token):
+    """The Log message with *token* that node *name* logged arrived on /rosout."""
+    return any(log.name == name and token in log.msg for log in logs)
+
+
 def check_rclpy_graph(report):
     import threading
+    import uuid
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.exceptions import ParameterNotDeclaredException
-    from rclpy.qos import ReliabilityPolicy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from rcl_interfaces.msg import Log
     from std_msgs.msg import String
     rclpy.init()
     try:
@@ -428,11 +448,14 @@ def check_rclpy_graph(report):
 
         # R35: Rate.sleep() from a thread other than the executor's returns; undeclared parameters
         # need allow_undeclared_parameters=True; the node logger publishes on /rosout.
+        start = woke = time.monotonic()  # before the timer exists: its fifth tick is 0.25 s away
         rate = node.create_rate(20)
-        start = time.monotonic()
-        rate.sleep()
-        report.check('rate-sleep-thread', time.monotonic() - start < 1.0,
-                     'sleep took %.3f s' % (time.monotonic() - start))
+        longest = 0.0
+        for _ in range(5):
+            rate.sleep()
+            longest, woke = max(longest, time.monotonic() - woke), time.monotonic()
+        report.check('rate-sleep-thread', rate_ok(woke - start, longest),
+                     'five sleeps at 20 Hz took %.3f s, the longest %.3f s' % (woke - start, longest))
         try:
             node.get_parameter('c5a_undeclared')
         except ParameterNotDeclaredException:
@@ -441,8 +464,13 @@ def check_rclpy_graph(report):
             report.fail('undeclared-default', 'undeclared parameter read without error')
         loose = rclpy.create_node('c5a_loose', allow_undeclared_parameters=True)
         report.check('undeclared-allowed', loose.get_parameter('c5a_undeclared') is not None, 'returned')
-        report.check('rosout', _wait(lambda: node.count_publishers('/rosout') > 0, 3.0),
-                     '/rosout publishers %d' % node.count_publishers('/rosout'))
+        logs, token = [], uuid.uuid4().hex
+        node.create_subscription(Log, '/rosout', logs.append, QoSProfile(
+            depth=100, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        quiet.get_logger().info('c5a rosout probe %s' % token)
+        seen = _wait(lambda: rosout_seen(logs, 'c5a_gid', token), 4.0)
+        report.check('rosout', seen, 'log line of c5a_gid on /rosout: %s, %d messages in all' % (
+            'seen' if seen else 'missing', len(logs)))
         executor.shutdown()
         for extra in (quiet, loose, node):
             extra.destroy_node()
@@ -458,11 +486,17 @@ def _python(code, env_extra, timeout=20):
 
 def check_localhost_only(report):
     # R14: Jazzy rcl warns that ROS_LOCALHOST_ONLY is deprecated but still honored; Kilted and
-    # later removed it (rcl 10.1.5), Humble honours it without a warning.
+    # later removed it (rcl 10.1.5), Humble honours it without a warning. A missing warning fits
+    # both, so the installed library decides whether rcl knows the variable at all.
+    from ament_index_python.packages import get_package_prefix
     done = _python('import rclpy; rclpy.init(); rclpy.shutdown()', {'ROS_LOCALHOST_ONLY': '1'})
     warned = 'ROS_LOCALHOST_ONLY is deprecated' in done.stdout + done.stderr
     report.check('localhost-only', done.returncode == 0 and warned == (DISTRO == 'jazzy'),
                  'deprecation warning printed: %s' % warned)
+    library = Path(get_package_prefix('rcl')) / 'lib' / 'librcl.so'
+    known = b'ROS_LOCALHOST_ONLY' in library.read_bytes()
+    report.check('localhost-only-known', known == (DISTRO in ('humble', 'jazzy')),
+                 '%s reads ROS_LOCALHOST_ONLY: %s' % (library.name, known))
 
 
 _CFT_PROBE = '''
@@ -499,7 +533,7 @@ import sys, time, rclpy
 from std_msgs.msg import String
 rclpy.init()
 node = rclpy.create_node('c5a_zenoh_talker')
-pub = node.create_publisher(String, '/c5a_zenoh', 10)
+pub = node.create_publisher(String, sys.argv[2], 10)
 end = time.monotonic() + float(sys.argv[1])
 while time.monotonic() < end:
     pub.publish(String(data='c5a'))
@@ -511,14 +545,21 @@ import sys, time, rclpy
 from std_msgs.msg import String
 rclpy.init()
 node = rclpy.create_node('c5a_zenoh_listener')
-got = []
-node.create_subscription(String, '/c5a_zenoh', got.append, 10)
+got = {topic: [] for topic in sys.argv[2:]}
+for topic, messages in got.items():
+    node.create_subscription(String, topic, messages.append, 10)
 end = time.monotonic() + float(sys.argv[1])
-while time.monotonic() < end and not got:
+while time.monotonic() < end and not all(got.values()):
     rclpy.spin_once(node, timeout_sec=0.1)
-print('GOT' if got else 'NONE')
+for topic, messages in got.items():
+    print(topic, 'GOT' if messages else 'NONE')
 rclpy.shutdown()
 '''
+
+
+def heard(listener_out):
+    """{topic: 'GOT' or 'NONE'} as the listener printed it; empty when it never got that far."""
+    return dict(re.findall(r'^(/\S+) (GOT|NONE)$', listener_out, re.M))
 
 
 def set_endpoints(text, block, endpoints):
@@ -548,7 +589,8 @@ def doc_config_path(variable, directory, file_name):
 
 def check_zenoh(report, ws):
     # R13 / F08: config URIs are plain file paths (spaces included) that rmw_zenoh loads;
-    # a file:// value does not load; routers connect only through configured endpoints.
+    # a file:// value does not load; routers connect only through configured endpoints. The
+    # file:// router has a port of its own: a lost bind would end it like a refused file.
     if unreleased('ros-%s-rmw-zenoh-cpp' % DISTRO):
         report.note('zenoh', 'rmw_zenoh_cpp not released for %s' % DISTRO)
         return
@@ -569,6 +611,7 @@ def check_zenoh(report, ws):
             ('router a', 'ZENOH_ROUTER_CONFIG_URI', 'router a.json5', router_config(7461, [])),
             ('router b', 'ZENOH_ROUTER_CONFIG_URI', 'router b.json5', router_config(7462, [7461])),
             ('router c', 'ZENOH_ROUTER_CONFIG_URI', 'router c.json5', router_config(7463, [])),
+            ('router d', 'ZENOH_ROUTER_CONFIG_URI', 'router d.json5', router_config(7464, [])),
             ('session a', 'ZENOH_SESSION_CONFIG_URI', 'session a.json5',
              set_endpoints(session, 'connect', ['tcp/127.0.0.1:7461'])),
             ('session b', 'ZENOH_SESSION_CONFIG_URI', 'session b.json5',
@@ -580,35 +623,47 @@ def check_zenoh(report, ws):
         paths[key] = value
     report.note('zenoh', 'config values from the reference export lines: %s' % sorted(paths.values()))
     base = dict(os.environ, RMW_IMPLEMENTATION='rmw_zenoh_cpp')
-    bad = subprocess.Popen([str(zenohd)], env=dict(base, ZENOH_ROUTER_CONFIG_URI='file://' + paths['router c']),
+    bad = subprocess.Popen([str(zenohd)], env=dict(base, ZENOH_ROUTER_CONFIG_URI='file://' + paths['router d']),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     routers = [subprocess.Popen([str(zenohd)], env=dict(base, ZENOH_ROUTER_CONFIG_URI=paths[name]),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
                for name in ('router a', 'router b', 'router c')]
     try:
         try:
-            bad_code = bad.wait(timeout=8)
+            bad_out = bad.communicate(timeout=8)[0]
         except subprocess.TimeoutExpired:
-            bad_code = None
-        report.check('zenoh-file-uri', bad_code not in (None, 0),
-                     'rmw_zenohd with a file:// config exited %s' % bad_code)
+            bad_out = ''
+        wanted = 'Failed to read config from file://' + paths['router d']  # printed by the Zenoh loader
+        refused = [line[line.index(wanted):] for line in bad_out.splitlines() if wanted in line]
+        report.check('zenoh-file-uri', bad.poll() not in (None, 0) and bool(refused),
+                     'rmw_zenohd with a file:// config exited %s: %s' % (
+                         bad.poll(), refused[0] if refused else bad_out[-600:]))
         time.sleep(1.0)
         report.check('zenoh-routers-up', all(r.poll() is None for r in routers),
                      'routers from paths with spaces running: %s' % [r.poll() is None for r in routers])
 
         def session_env(name):
             return dict(base, ZENOH_SESSION_CONFIG_URI=paths[name])
-        talker = subprocess.Popen([sys.executable, '-c', _ZENOH_TALKER, '8'], env=session_env('session a'),
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        bridged = subprocess.Popen([sys.executable, '-c', _ZENOH_LISTENER, '6'], env=session_env('session b'),
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        isolated = subprocess.Popen([sys.executable, '-c', _ZENOH_LISTENER, '6'], env=session_env('session c'),
+
+        def talk(name, topic):
+            return subprocess.Popen([sys.executable, '-c', _ZENOH_TALKER, '8', topic], env=session_env(name),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def listen(name, *topics):
+            return subprocess.Popen([sys.executable, '-c', _ZENOH_LISTENER, '6', *topics], env=session_env(name),
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # Router c carries a topic of its own: a listener that reached no router hears nothing either.
+        talkers = [talk('session a', '/c5a_zenoh'), talk('session c', '/c5a_zenoh_local')]
+        bridged = listen('session b', '/c5a_zenoh')
+        isolated = listen('session c', '/c5a_zenoh', '/c5a_zenoh_local')
         bridged_out = bridged.communicate(timeout=20)[0]
         isolated_out = isolated.communicate(timeout=20)[0]
-        talker.wait(timeout=20)
-        report.check('zenoh-bridged', 'GOT' in bridged_out, 'listener on router b: %s' % bridged_out[-200:])
-        report.check('zenoh-isolated', 'NONE' in isolated_out, 'listener on router c: %s' % isolated_out[-200:])
+        for talker in talkers:
+            talker.wait(timeout=20)
+        report.check('zenoh-bridged', heard(bridged_out) == {'/c5a_zenoh': 'GOT'},
+                     'listener on router b: %s' % bridged_out[-200:])
+        report.check('zenoh-isolated', heard(isolated_out) == {'/c5a_zenoh': 'NONE', '/c5a_zenoh_local': 'GOT'},
+                     'listener on router c: %s' % isolated_out[-200:])
     finally:
         for process in routers + [bad]:
             if process.poll() is None:

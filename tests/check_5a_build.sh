@@ -3,7 +3,7 @@
 # against the installed ROS release. Creates no node.
 #   * R31: a CMakeLists.txt that calls ament_target_dependencies() configures on
 #     Humble and Jazzy, configures with a deprecation warning on Kilted, and fails
-#     to configure on Lyrical and Rolling.
+#     to configure on Lyrical and Rolling, which do not have the command.
 #   * P05 (compile gate P): the communication.md action server fence, unchanged,
 #     with the runtime driver run later by gate 5a-graph; the action interface is
 #     generated from the communication.md MoveToPosition.action fence.
@@ -29,10 +29,12 @@ esac
 deprecated=no
 grep -q 'ament_target_dependencies() is deprecated' <<< "$atd_out" && deprecated=yes
 if [[ "$want_rc" == fail ]]; then
-    if [[ $atd_rc -ne 0 ]] && grep -q 'ament_target_dependencies' <<< "$atd_out"; then
-        echo "PASS atd-configure: fails on $ROS_DISTRO (exit $atd_rc)"
+    # A command that exists and stops with an error of its own also names itself.
+    if [[ $atd_rc -ne 0 ]] && unknown="$(grep -m1 'Unknown CMake command "ament_target_dependencies"' <<< "$atd_out")"
+    then
+        echo "PASS atd-configure: fails on $ROS_DISTRO (exit $atd_rc):$unknown"
     else
-        echo "FAIL atd-configure: expected a configure error on $ROS_DISTRO, exit $atd_rc"
+        echo "FAIL atd-configure: expected an unknown command on $ROS_DISTRO, exit $atd_rc"
         failed=1
     fi
 elif [[ $atd_rc -eq 0 && "$deprecated" == "$want_deprecated" ]]; then

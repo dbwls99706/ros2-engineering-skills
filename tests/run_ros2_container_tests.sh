@@ -75,6 +75,15 @@ echo '=== CTest / generated hardware plugin tests ==='
 colcon test --executor sequential --event-handlers console_direct+ \
     --packages-select "${test_pkgs[@]}"
 colcon test-result --verbose
+# test-result also succeeds when there is no result: every generated gtest has to have run.
+for package in "${test_pkgs[@]}"; do
+    [[ "$package" == test_iface_pkg ]] && continue  # interfaces only, the generator writes no gtest
+    result="$WS/build/$package/test_results/$package/test_$package.gtest.xml"
+    if ! grep -q '<testcase .*result="completed"' "$result"; then
+        printf 'No gtest of %s was run: %s\n' "$package" "$result" >&2
+        exit 1
+    fi
+done
 
 source "$WS/install/setup.bash"
 echo '=== Generated QoS event example: imports, containers, signatures ==='

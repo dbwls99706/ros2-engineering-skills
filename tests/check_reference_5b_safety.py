@@ -15,11 +15,14 @@ Every check uses mock topics in its own ROS_DOMAIN_ID; nothing actuates.
    and holds a $TEST_KEYSTORE generated there; then the `ros2 topic` observer, control
    and probe commands run (enclave from ROS_SECURITY_ENCLAVE_OVERRIDE) under Enforce in
    the environment the fence left. The authorized control must deliver on
-   /test/motion_permit, the probe enclave must not, and the documented
-   isolation_verdict() is DENIED or INCONCLUSIVE, never DELIVERED. A keystore generated
-   for another domain than the fence exports denies the control, so the check fails.
+   /test/motion_permit; the probe enclave must initialise by itself (the probe command
+   on a mock topic its policy allows); and Fast DDS must refuse the probe's local writer
+   on rt/test/motion_permit by name. The documented isolation_verdict() must be DENIED:
+   INCONCLUSIVE and DELIVERED fail. A keystore generated for another domain than the
+   fence exports denies the control, so the check fails.
 5. security.md (F03): a node initialises under Enforce from the rotation bundle, and
-   fails to initialise from an enclave-only copy with dangling links.
+   fails to initialise from an enclave-only copy with dangling links because of the
+   security files it misses.
 """
 
 import os
@@ -32,18 +35,24 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple, Optional
+
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from tests.check_reference_5b_static import rotation_functions  # noqa: E402
 from tests.doc_fences import fences  # noqa: E402
-from tests.test_safety_reference import isolation_commands, isolation_setup  # noqa: E402
+from tests.sros2_evidence import local_refusal, plain, security_directories  # noqa: E402
+from tests.test_safety_reference import isolation_commands, isolation_setup, publication  # noqa: E402
 
 DISTRO = os.environ.get('ROS_DISTRO', '')
 PREFIX = Path('/opt/ros') / DISTRO
 UNRELEASED = Path(os.environ.get('GATE_UNRELEASED', '/opt/ros2-test-unreleased.txt'))
 DDS_RMWS = ['rmw_fastrtps_cpp', 'rmw_cyclonedds_cpp']
+ENCLAVE = 'ROS_SECURITY_ENCLAVE_OVERRIDE'
+PROBE_ALLOWED = '/test/probe_allowed'  # POLICY lets the probe publish this mock topic
 
 DEADLINE_PROBE = r'''
 import sys, time
@@ -67,20 +76,25 @@ while time.monotonic() < end:
     rclpy.spin_once(node, timeout_sec=0.05)
 before = len(events)
 publisher = node.create_publisher(Empty, '/test/heartbeat', qos)
+sent = []
 end = time.monotonic() + 0.5
 while time.monotonic() < end:
     publisher.publish(Empty())
+    sent.append(time.monotonic())
     rclpy.spin_once(node, timeout_sec=0.05)
 after_start = len(events)
+# An event is right here only when this process itself stalled past the deadline.
+gap = max(b - a for a, b in zip(sent, sent[1:] + [time.monotonic()]))
 end = time.monotonic() + 1.2
 while time.monotonic() < end:
     rclpy.spin_once(node, timeout_sec=0.05)
 after_stop = len(events)
 compat, reason = qos_check_compatible(
     QoSProfile(depth=1), QoSProfile(depth=1, deadline=Duration(seconds=0.5)))
-print('events before first sample=%d, while publishing=%d, after stop=%d; '
-      'qos default-pub/500ms-sub=%s' % (before, after_start, after_stop, compat.name))
-ok = before == 0 and after_stop > after_start and compat == QoSCompatibility.ERROR
+print('events before first sample=%d, while publishing=%d (longest gap %.3f s), after stop=%d; '
+      'qos default-pub/500ms-sub=%s' % (before, after_start, gap, after_stop, compat.name))
+ok = (before == 0 and (after_start == 0 or gap >= 0.2) and after_stop > after_start
+      and compat == QoSCompatibility.ERROR)
 sys.exit(0 if ok else 1)
 '''
 
@@ -101,7 +115,9 @@ POLICY = '''<?xml version="1.0" encoding="UTF-8"?>
     </enclave>
     <enclave path="{probe}">
       <profiles><profile ns="/" node="probe">
-        <topics publish="ALLOW"><topic>rosout</topic><topic>parameter_events</topic></topics>
+        <topics publish="ALLOW">
+          <topic>rosout</topic><topic>parameter_events</topic><topic>{allowed}</topic>
+        </topics>
         <topics subscribe="ALLOW"><topic>*</topic></topics>
         <services reply="ALLOW" request="ALLOW"><service>*</service></services>
       </profile></profiles>
@@ -126,7 +142,7 @@ def check_deadline_events():
                                 text=True, timeout=30,
                                 env=env_for(71 + index, RMW_IMPLEMENTATION=rmw))
         print('%s %s: %s%s' % ('OK' if result.returncode == 0 else 'FAIL', rmw,
-                               result.stdout.strip(), result.stderr[-800:] if result.returncode else ''))
+                               result.stdout.strip(), result.stderr if result.returncode else ''))
         ok = ok and result.returncode == 0
     print('NOTE: the QoS result above is a QoS check only, never SROS2 evidence')
     return ok
@@ -136,7 +152,14 @@ def doc_python(file, marker):
     return next(f.code for f in fences('python', files=[file]) if marker in f.code)
 
 
+def aggregated_level(echoed, item):
+    """The level of an item in the first /diagnostics_agg message `ros2 topic echo` printed."""
+    message = yaml.safe_load(echoed.split('\n---', 1)[0]) or {}
+    return next((s['level'] for s in message.get('status', []) if s['name'].endswith('/' + item)), None)
+
+
 def check_health_poll(work):
+    item, stale_level = 'lidar_driver: scan', '\x03'  # DiagnosticStatus.STALE as echo prints the byte
     params = work / 'diagnostics.yaml'
     params.write_text('analyzers:\n  ros__parameters:\n    path: robot\n    sensors:\n'
                       '      type: diagnostic_aggregator/GenericAnalyzer\n      path: sensors\n'
@@ -160,13 +183,18 @@ while True:
 '''], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
     try:
         time.sleep(2.0)
+        # The aggregator's first messages can predate the item, and the poll judges one
+        # message, so it runs once echo has seen the item. With the type given, echo does
+        # not depend on discovery to resolve it.
+        for _ in range(3):
+            echo = subprocess.run(['ros2', 'topic', 'echo', '/diagnostics_agg',
+                                   'diagnostic_msgs/msg/DiagnosticArray', '--once'],
+                                  capture_output=True, text=True, timeout=20, env=env)
+            level = aggregated_level(echo.stdout, item)
+            if level is not None:
+                break
         judged = subprocess.run([sys.executable, str(poll)], capture_output=True, text=True,
                                 timeout=20, env=env)
-        # With the type given, echo does not depend on discovery to resolve it; the
-        # aggregator is already publishing the STALE item the poll just judged.
-        echo = subprocess.run(['ros2', 'topic', 'echo', '/diagnostics_agg',
-                               'diagnostic_msgs/msg/DiagnosticArray', '--once'],
-                              capture_output=True, text=True, timeout=20, env=env)
     finally:
         for process in (aggregator, stale):
             os.killpg(process.pid, signal.SIGINT)
@@ -175,12 +203,14 @@ while True:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
-    stale_seen = 'lidar_driver' in echo.stdout
-    print('ros2 topic echo --once rc=%d (STALE item in output: %s); fleet_health_poll.py rc=%d: %s'
-          % (echo.returncode, stale_seen, judged.returncode, judged.stdout.strip()))
-    if echo.returncode != 0 or not stale_seen:
-        print(echo.stdout[-800:] + echo.stderr[-800:])
-    ok = echo.returncode == 0 and stale_seen and judged.returncode == 1
+    # Exit 1 is also what a crashed script returns: the poll must name the item it judged.
+    reason = re.search(r'^ERROR/STALE: (.*)$', judged.stdout, re.M)
+    named = reason is not None and item in reason.group(1)
+    print('ros2 topic echo --once rc=%d (level of %r: %r); fleet_health_poll.py rc=%d: %s'
+          % (echo.returncode, item, level, judged.returncode, judged.stdout.strip()))
+    ok = echo.returncode == 0 and level == stale_level and judged.returncode == 1 and named
+    if not ok:
+        print(echo.stdout + echo.stderr + judged.stderr)
     print('%s: health poll' % ('OK' if ok else 'FAIL'))
     return ok
 
@@ -194,10 +224,65 @@ def documented_isolation():
         print('FAIL: expected one background echo and two pub commands, got %r' % (commands,))
         return None
     for env, argv, _ in commands:
-        if 'ROS_SECURITY_ENCLAVE_OVERRIDE' not in env:
-            print('FAIL: no ROS_SECURITY_ENCLAVE_OVERRIDE for: %s' % ' '.join(argv))
+        if ENCLAVE not in env:
+            print('FAIL: no %s for: %s' % (ENCLAVE, ' '.join(argv)))
             return None
     return observers[0], publishers[0], publishers[1]
+
+
+class Run(NamedTuple):
+    """A command under Enforce: exit code (None: not run), complete output, samples the observer got."""
+
+    rc: Optional[int]
+    output: str
+    samples: int = 0
+
+
+def run_secured(argv, env):
+    """A command that does not end counts as 124, like timeout(1), and keeps its output."""
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=env)
+    except subprocess.TimeoutExpired as expired:  # it holds bytes, or None for no output
+        output = (expired.stdout or b'') + (expired.stderr or b'')
+        return Run(124, output.decode(errors='replace'))
+    return Run(done.returncode, done.stdout + done.stderr)
+
+
+def identity_argv(probe_argv):
+    """The probe's own command on the topic its policy allows, which nothing subscribes to."""
+    topic = publication(probe_argv)[0]
+    argv = [PROBE_ALLOWED if word == topic else word for word in probe_argv]
+    argv[argv.index('-w') + 1] = '0'
+    return argv
+
+
+def judge_isolation(control_command, probe_command, environment, control, identity, probe):
+    """(verdict, facts, refusal): the documented isolation_verdict() on what the runs showed.
+
+    Commands are (env, argv) on top of environment. Security counts as valid for the probe
+    only when its own enclave, not the control's, initialised and could publish.
+    """
+    (control_env, control_argv), (probe_env, probe_argv) = control_command, probe_command
+    seen = dict(environment, **probe_env)
+    directory = os.path.normpath('%s/enclaves%s' % (seen.get('ROS_SECURITY_KEYSTORE', ''), seen[ENCLAVE]))
+    refusal = local_refusal(probe.output, 'writer', 'rt' + publication(probe_argv)[0])
+    facts = {
+        'control_delivered': control.rc == 0 and control.samples > 0,
+        'same_environment': (control_argv == probe_argv
+                             and dict(control_env, **{ENCLAVE: ''}) == dict(probe_env, **{ENCLAVE: ''})),
+        'security_valid': (seen.get('ROS_SECURITY_ENABLE') == 'true'
+                           and seen.get('ROS_SECURITY_STRATEGY') == 'Enforce'
+                           and identity.rc == 0 and 'publishing #1' in identity.output
+                           and security_directories(identity.output) == {directory}
+                           and security_directories(probe.output) == {directory}),
+        'probe_received': probe.samples > 0,
+        # The CLI exits 1 on a refused publisher; 0 and 124 contradict the refusal.
+        'denial_evidence': probe.rc == 1 and refusal is not None,
+    }
+    namespace = {}
+    exec(compile(doc_python('safety-estop.md', 'def isolation_verdict('), 'isolation_verdict', 'exec'),
+         namespace)
+    return namespace['isolation_verdict'](**facts), facts, refusal
 
 
 def check_sros2_denial(work):
@@ -205,9 +290,8 @@ def check_sros2_denial(work):
     if found is None:
         return False
     (observer_env, observer_argv, _), (control_env, control_argv, _), (probe_env, probe_argv, _) = found
-    enclave = 'ROS_SECURITY_ENCLAVE_OVERRIDE'
-    policy = POLICY.format(observer=observer_env[enclave], control=control_env[enclave],
-                           probe=probe_env[enclave])
+    policy = POLICY.format(observer=observer_env[ENCLAVE], control=control_env[ENCLAVE],
+                           probe=probe_env[ENCLAVE], allowed=PROBE_ALLOWED.lstrip('/'))
     setup = isolation_setup()
     # The fence names its policy copy; give it the mock policy under that name.
     names = sorted({w for w in setup.split() if w.endswith('.xml')}) or ['policy.xml']
@@ -248,12 +332,13 @@ def check_sros2_denial(work):
 
     try:
         time.sleep(3.0)
-        control = subprocess.run(control_argv, capture_output=True, text=True, timeout=30,
-                                 env=dict(secure, **control_env))
+        control = run_secured(control_argv, dict(secure, **control_env))
+        # Nothing is DENIED without the control, and a third hung command would use up the step limit.
+        identity = (run_secured(identity_argv(probe_argv), dict(secure, **probe_env))
+                    if control.rc != 124 else Run(None, 'not run: the control timed out'))
         time.sleep(1.0)
         after_control = samples()
-        probe = subprocess.run(probe_argv, capture_output=True, text=True, timeout=30,
-                               env=dict(secure, **probe_env))
+        probe = run_secured(probe_argv, dict(secure, **probe_env))
         time.sleep(1.0)
         after_probe = samples()
     finally:
@@ -267,27 +352,19 @@ def check_sros2_denial(work):
         # `ros2 topic echo` may have spawned a ros2 daemon in this domain.
         subprocess.run(['ros2', 'daemon', 'stop'], capture_output=True, text=True, timeout=30,
                        env=dict(secure, **observer_env))
-    control_delivered = control.returncode == 0 and after_control >= 1
-    probe_output = probe.stdout + probe.stderr
-    namespace = {}
-    exec(compile(doc_python('safety-estop.md', 'def isolation_verdict('), 'isolation_verdict', 'exec'),
-         namespace)
-    creation_refused = probe.returncode not in (0, 124)  # 124: timeout(1) expired
-    security_words = any(w in probe_output.lower() for w in ('security', 'permission', 'access'))
-    probe_received = after_probe > after_control
-    verdict = namespace['isolation_verdict'](
-        control_delivered=control_delivered, same_environment=True,
-        security_valid=control.returncode == 0, probe_received=probe_received,
-        denial_evidence=creation_refused and security_words)
-    print('SROS2 probe (documented commands): control rc=%d samples=%d; probe rc=%d samples=%d '
-          'creation_refused=%s evidence_words=%s verdict=%s'
-          % (control.returncode, after_control, probe.returncode, after_probe - after_control,
-             creation_refused, security_words, verdict))
-    if not control_delivered:
-        print('control output: ' + (control.stdout + control.stderr).strip()[-600:])
-        print('observer output: ' + ''.join(lines).strip()[-600:])
-    print('probe output: ' + probe_output.strip()[-600:])
-    ok = control_delivered and verdict != namespace['DELIVERED']
+    runs = {'control': control._replace(samples=after_control), 'identity': identity,
+            'probe': probe._replace(samples=after_probe - after_control)}
+    verdict, facts, refusal = judge_isolation((control_env, control_argv), (probe_env, probe_argv),
+                                              secure, **runs)
+    print('SROS2 probe (documented commands): %s; %s; verdict=%s' % (
+        ', '.join('%s rc=%s samples=%d' % (name, run.rc, run.samples) for name, run in runs.items()),
+        ' '.join('%s=%s' % fact for fact in facts.items()), verdict))
+    print('SROS2 refusal of the probe: %s' % (refusal or 'none'))
+    ok = verdict == 'DENIED'
+    outputs = {name: run.output for name, run in runs.items()}
+    outputs['observer'] = ''.join(lines)
+    for name in ['probe'] if ok else outputs:  # complete: the evidence can stand anywhere in it
+        print('--- %s output ---\n%s\n--- end of %s output ---' % (name, plain(outputs[name]).strip(), name))
     print('%s: SROS2 isolation verdict' % ('OK' if ok else 'FAIL'))
     return ok
 
@@ -316,15 +393,23 @@ def check_bundle_enforce(work):
         run = subprocess.run([sys.executable, '-c', init, '--ros-args', '--enclave',
                               '/fleet/robot_a/driver'], capture_output=True, text=True,
                              timeout=30, env=env)
-        results[name] = run.returncode
-        print('Enforce init from %s: rc=%d %s' % (name, run.returncode,
-                                                  (run.stderr.strip().splitlines() or [''])[-1][:200]))
-    ok = results['bundle'] == 0 and results['enclave-only'] != 0
+        results[name] = run
+        print('Enforce init from %s: rc=%d' % (name, run.returncode))
+    # Only this error is about the dangling links; a wrong path or a crash also exits non-zero.
+    missing = next((line.strip() for line in results['enclave-only'].stderr.splitlines()
+                    if "couldn't find all security files" in line), None)
+    print('Enforce refusal of the enclave-only copy: %s' % (missing or 'none'))
+    ok = results['bundle'].returncode == 0 and results['enclave-only'].returncode != 0 and missing is not None
+    if not ok:
+        for name, run in results.items():
+            print('--- %s output ---\n%s\n--- end of %s output ---' % (name, run.stdout + run.stderr, name))
     print('%s: rotation bundle under Enforce' % ('OK' if ok else 'FAIL'))
     return ok
 
 
 def main():
+    # gate_or_skip sends stdout to a file and ends a slow gate with SIGTERM: keep what it printed.
+    sys.stdout.reconfigure(line_buffering=True)
     if not DISTRO or not PREFIX.is_dir():
         print('FAIL: source a ROS distribution first')
         return 1

@@ -4,12 +4,14 @@
 Run in the reference image with ROS sourced; the first argument selects the check:
   nav2     node gate: configure controller_server (DWB) and collision_monitor from
            the navigation.md blocks for this distro, compare the cmd_vel types
-           between them, and confirm that a DWB entry without critics fails.
+           between them, and confirm that a DWB entry without critics is refused
+           for the missing critics.
   tf       node gate: run the tf2-urdf.md frame-listing commands against a
            broadcaster process and compare the parent -> child pairs.
   compile  tool gate: check the tf2_ros and apriltag_msgs Python names the
            references use, then compile reference C/C++ blocks against the
-           installed headers with deprecations as errors.
+           installed headers with deprecations as errors; the form a distro does
+           not have must fail at the call it shows.
 Only an isolated graph on this container's loopback is used: no devices, no
 hardware. A required package that is not installed exits 77 with
 "SKIP: unreleased <apt-package>"; the gate library accepts that only when the
@@ -98,6 +100,10 @@ def _nav2_params():
     return collision[0], dwb[0]
 
 
+# What navigation.md says controller_server prints for a DWB entry without critics.
+_NO_CRITICS = re.compile(r'No critics defined for FollowPath|Parameter FollowPath\.critics not in overrides')
+
+
 class _Graph:
     def __init__(self):
         import rclpy
@@ -109,15 +115,19 @@ class _Graph:
         self.files = []
 
     def start(self, package, executable, params):
+        """Start the node with these parameters; return the path of the file its output goes to."""
         with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as handle:
             yaml.safe_dump(params, handle)
-        self.files.append(handle.name)
-        self.procs.append(subprocess.Popen(
-            ['ros2', 'run', package, executable, '--ros-args', '--params-file', handle.name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+        log = handle.name + '.log'
+        self.files += [handle.name, log]
+        with open(log, 'w', encoding='utf-8') as output:
+            self.procs.append(subprocess.Popen(
+                ['ros2', 'run', package, executable, '--ros-args', '--params-file', handle.name],
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True))
+        return log
 
     def configure(self, name):
-        """True/False from the CONFIGURE transition, None when the node never offered the service."""
+        """True/False as the node answered CONFIGURE, None when it gave no answer."""
         from lifecycle_msgs.msg import Transition
         from lifecycle_msgs.srv import ChangeState
         client = self.node.create_client(ChangeState, '/%s/change_state' % name)
@@ -127,7 +137,8 @@ class _Graph:
         request.transition.id = Transition.TRANSITION_CONFIGURE
         future = client.call_async(request)
         self.rclpy.spin_until_future_complete(self.node, future, timeout_sec=30.0)
-        return bool(future.result() and future.result().success)
+        response = future.result() if future.done() else None
+        return None if response is None else bool(response.success)
 
     def types(self, topic, publishers):
         deadline = time.monotonic() + 5.0
@@ -143,12 +154,33 @@ class _Graph:
         _stop(self.procs)
         self.procs = []
 
+    def wait_gone(self, name):
+        """Wait until the graph has dropped a stopped node, so that a request for the next node
+        of that name does not go to it. One that had to be killed stays for its 20 s lease."""
+        deadline = time.monotonic() + 25.0
+        while name in self.node.get_node_names() and time.monotonic() < deadline:
+            self.rclpy.spin_once(self.node, timeout_sec=0.1)
+
     def close(self):
         self.stop()
         for path in self.files:
             os.unlink(path)
         self.node.destroy_node()
         self.rclpy.shutdown()
+
+
+def _control_failure(outcome, output):
+    """Why the DWB entry without critics was not shown to be refused for that; None when it was.
+    No answer, or a refusal for another reason, says nothing about the critics."""
+    if outcome is None:
+        return 'control: controller_server without critics did not answer change_state\n' + output[-3000:]
+    if outcome:
+        return 'control: controller_server configured without critics'
+    reason = _NO_CRITICS.search(output)
+    if reason is None:
+        return 'control: controller_server refused, but not for the missing critics\n' + output[-3000:]
+    print('control: controller_server without critics refused: %s' % reason.group(0))
+    return None
 
 
 def check_nav2():
@@ -172,15 +204,17 @@ def check_nav2():
         if not controller_out or controller_out != cm_in:
             failures.append('cmd_vel types differ between controller_server and collision_monitor')
         graph.stop()
+        graph.wait_gone('controller_server')
 
         broken = yaml.safe_load(yaml.safe_dump(dwb))
         broken['controller_server']['ros__parameters']['FollowPath'].pop('critics')
-        graph.start('nav2_controller', 'controller_server', broken)
+        log = graph.start('nav2_controller', 'controller_server', broken)
         outcome = graph.configure('controller_server')
-        if outcome is None:
-            failures.append('control: controller_server without critics never offered change_state')
-        elif outcome:
-            failures.append('control: controller_server configured without critics')
+        graph.stop()  # everything it printed is in the log now
+        with open(log, encoding='utf-8', errors='replace') as handle:
+            failure = _control_failure(outcome, handle.read())
+        if failure:
+            failures.append(failure)
     finally:
         graph.close()
     print('NOT EXECUTED: multi-robot namespace launch (needs nav2_bringup); Tier A model only')
@@ -349,7 +383,8 @@ def _cartesian_body():
 
 
 def _cpp_units():
-    """(name, where, language, source, expect_success) for this distro."""
+    """(name, where, language, source, expect) for this distro. expect is True for a unit that
+    compiles, else the text its compile error has to name."""
     units = []
     for name, file, marker in (('cloud_to_map', 'sensor-integration.md', 'class CloudToMap'),
                                ('rgbd', 'perception.md', 'class RGBDProcessor')):
@@ -390,7 +425,7 @@ def _cpp_units():
     block, current, humble = _cartesian_body()
     if DISTRO == 'humble':
         # The block is the Jazzy+ form; Humble must reject it and accept the form its comment gives.
-        units.append(('cartesian_jazzy_form_on_humble', block.where, 'c++', current, False))
+        units.append(('cartesian_jazzy_form_on_humble', block.where, 'c++', current, 'computeCartesianPath'))
         units.append(('cartesian_humble_form', block.where, 'c++', humble, True))
     else:
         units.append(('cartesian', block.where, 'c++', current, True))
@@ -415,6 +450,11 @@ def _cpp_units():
     return units
 
 
+def _error_naming(text, stderr):
+    """The compile error that names *text*; None when the compiler failed for anything else."""
+    return next((line for line in stderr.splitlines() if re.search(r'\berror: .*' + re.escape(text), line)), None)
+
+
 def _compile(unit, flags, workdir):
     name, where, language, source, expect = unit
     path = os.path.join(workdir, name + ('.c' if language == 'c' else '.cpp'))
@@ -429,9 +469,14 @@ def _compile(unit, flags, workdir):
     result = subprocess.run(command, capture_output=True, text=True, timeout=120)
     ok = result.returncode == 0
     print('%-32s %-28s %s in %.1fs' % (name, where, 'compiled' if ok else 'rejected', time.monotonic() - start))
-    if ok != expect:
+    if ok and expect is True:
+        return None
+    reason = None if ok or expect is True else _error_naming(expect, result.stderr)
+    if reason is None:
         return '%s (%s): expected %s on %s\n%s' % (
-            name, where, 'success' if expect else 'a compile error', DISTRO, result.stderr[-3000:])
+            name, where, 'success' if expect is True else 'a compile error that names %s' % expect, DISTRO,
+            result.stderr[-3000:])
+    print('%-32s %s' % (name, reason))
     return None
 
 

@@ -129,6 +129,7 @@ LOADED = [('cyclonedds', 'loaded'), ('fastdds', 'loaded')]
     ([('cyclonedds', 'unavailable'), ('fastdds', 'unavailable')], 2),
     ([('cyclonedds', 'precondition'), ('fastdds', 'loaded')], 1),   # nothing of CycloneDDS loaded
     ([('fastdds', 'loaded')], 1),                                   # no CycloneDDS example at all
+    (LOADED + [('fastdds', 'unread')], 1),                          # the malformed control was not rejected
     ([], 2),
 ])
 def test_a_run_that_checked_nothing_is_not_a_pass(results, problems):
@@ -143,6 +144,29 @@ def test_missing_middleware_fails_where_the_check_is_enforced(monkeypatch, capsy
     out = capsys.readouterr().out
     assert 'cyclonedds: the middleware is not installed' in out
     assert ('reported only' in out) is (expected == 0)
+
+
+@pytest.mark.parametrize('unread,verdict,expected', [
+    ((), None, 0), (('fastdds',), 'loaded', 1), (('cyclonedds',), 'loaded', 1),
+    (('cyclonedds', 'fastdds'), 'loaded', 1), (('fastdds',), 'failed', 1), (('fastdds',), 'unavailable', 1)])
+def test_a_started_node_counts_only_where_a_malformed_file_is_rejected(monkeypatch, capsys, unread, verdict,
+                                                                       expected):
+    """The malformed file of an *unread* middleware gets this *verdict*: its node starts whatever the
+    file says, as when the variable that names it is not honoured, or fails without naming the file, also
+    where only this run cannot load the middleware."""
+    def load(kind, path, _generation):
+        malformed = 'NOT_A_KIND' in path.read_text() or 'NoSuchElement' in path.read_text()
+        if malformed:
+            return (verdict, []) if kind in unread else ('rejected', ['bad content'])
+        return 'loaded', []
+
+    monkeypatch.setenv('ROS_DISTRO', 'jazzy')
+    monkeypatch.setattr(check, 'installed', lambda _distro: {'fastdds': '2.x', 'cyclonedds': '0.10'})
+    monkeypatch.setattr(check, 'load', load)
+    assert check.main([]) == expected
+    out = capsys.readouterr().out
+    assert [kind for kind in ('cyclonedds', 'fastdds')
+            if f'{kind}: the malformed control was not rejected' in out] == list(unread)
 
 
 def test_listing_needs_no_middleware(capsys):

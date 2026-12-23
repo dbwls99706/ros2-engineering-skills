@@ -11,7 +11,11 @@ container's loopback network and the generated mock nodes; no devices.
 Access results are classified as DENIED, DELIVERED or INCONCLUSIVE. DENIED
 needs an explicit middleware refusal in the same environment where an allowed
 operation of the same kind succeeded; a timeout alone is INCONCLUSIVE, and
-only DENIED passes.
+only DENIED passes. The refusal is the line in which Fast DDS names the
+response reader or the request writer of that service (tests/sros2_evidence.py),
+and the allowed operation is GetState from the same observer to the same robot,
+before and after. A client that was not created for another reason is
+INCONCLUSIVE; an exception rclpy does not raise for a refusal ends the gate.
 
 Upstream facts this gate relies on, with rmw_fastrtps_cpp, the default RMW.
 A fact cited at four versions names them in the order Humble, Jazzy, Kilted,
@@ -22,7 +26,8 @@ other fact names the releases whose source it was read from.
 - Fast DDS refuses to create a local reader or writer the permissions do not
   grant (eProsima/Fast-DDS v2.6.12, v2.14.7, v3.2.6 and v3.6.3
   src/cpp/rtps/security/SecurityManager.cpp: register_local_reader and
-  register_local_writer call check_create_datareader and
+  register_local_writer call get_datareader_sec_attributes and
+  get_datawriter_sec_attributes, which call check_create_datareader and
   check_create_datawriter). rmw_fastrtps creates a client's response
   DataReader before its request DataWriter (ros2/rmw_fastrtps 6.2.11, 8.4.5,
   9.3.6 and 9.4.12 rmw_fastrtps_cpp/src/rmw_client.cpp), so the ChangeState
@@ -58,6 +63,10 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests.sros2_evidence import local_refusal  # noqa: E402
+
 PACKAGE = 'sros2_probe'
 ROBOTS = 2
 OBSERVER = '/observer'
@@ -82,6 +91,7 @@ def require(condition, message):
 def observer_main(config_path):
     """Graph observer; prints one JSON line with what it saw."""
     import rclpy
+    from rclpy.impl.implementation_singleton import rclpy_implementation
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from lifecycle_msgs.srv import ChangeState, GetState
@@ -133,7 +143,7 @@ def observer_main(config_path):
             target = config['deny']
             try:
                 denied = node.create_client(ChangeState, target + '/change_state')
-            except Exception as exc:  # rclpy raises when the rmw refuses an endpoint of the client
+            except rclpy_implementation.RCLError as exc:  # raised when the rmw creates no client
                 result['change_state'] = {'created': False, 'error': f'{type(exc).__name__}: {exc}'}
             else:
                 request = ChangeState.Request()
@@ -269,18 +279,24 @@ def start_observer(work, env, config, name):
 
 
 def finish_observer(process, log, timeout):
+    """(result, complete output) of the observer."""
+    finished = True
     try:
         stdout, _ = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         from smoke_test_nodes import terminate_group
         terminate_group(process)
-        raise GateFailure('observer did not finish')
+        stdout, _ = process.communicate(timeout=10)  # everything since the start
+        finished = False
+    # Fast DDS 2.x (Humble, Jazzy) logs a refusal to stdout, 3.x to stderr.
+    stdout = stdout.decode(errors='replace')
     log.seek(0)
-    stderr = log.read().decode(errors='replace')
+    output = stdout + log.read().decode(errors='replace')
     log.close()
-    lines = [line for line in stdout.decode(errors='replace').splitlines() if line.startswith('{')]
-    require(process.returncode == 0 and lines, f'observer failed ({process.returncode}):\n{stderr}')
-    return json.loads(lines[-1]), stderr
+    require(finished, f'observer did not finish:\n{output}')
+    lines = [line for line in stdout.splitlines() if line.startswith('{')]
+    require(process.returncode == 0 and lines, f'observer failed ({process.returncode}):\n{output}')
+    return json.loads(lines[-1]), output
 
 
 def start_launch(work, env, commands, launch_file, case):
@@ -345,14 +361,24 @@ def check_process_enclaves(launch_pid, assignments, expected):
     return seen
 
 
-def classify_change_state(result):
-    """DENIED / DELIVERED / INCONCLUSIVE for the observer's ChangeState attempt."""
+def classify_change_state(result, target='', output=''):
+    """DENIED / DELIVERED / INCONCLUSIVE for the observer's ChangeState attempt on target."""
     attempt = result.get('change_state', {})
-    if attempt.get('created') is False:
-        return 'DENIED', attempt.get('error', '')
     if attempt.get('response') is not None:
         return 'DELIVERED', f"response success={attempt['response']}"
-    return 'INCONCLUSIVE', 'request writer created; no response and no refusal'
+    if attempt.get('created') is not False:
+        return 'INCONCLUSIVE', 'request writer created; no response and no refusal'
+    error = attempt.get('error', '')
+    require(error.startswith('RCLError: '), f'unexpected error for the ChangeState client: {error}\n{output}')
+    service = f'{target}/change_state'
+    refusal = (local_refusal(output, 'reader', f'rr{service}Reply')
+               or local_refusal(output, 'writer', f'rq{service}Request'))
+    if refusal is None:
+        return 'INCONCLUSIVE', f'no client and no refusal of {service}: {error}'
+    before, after = result.get('states', {}).get(target), result.get('state_after')
+    if not before == after == ACTIVE:
+        return 'INCONCLUSIVE', f'the allowed GetState answered {before} before and {after} after: {refusal}'
+    return 'DENIED', f'{error}; {refusal}'
 
 
 def gate(work):
@@ -405,20 +431,19 @@ def gate(work):
     process, log, assignments = start_launch(work, secured, commands, 'fleet.launch.py', 'fleet')
     try:
         seen = check_process_enclaves(process.pid, assignments, robots)
-        result, observer_stderr = finish_observer(observer, observer_log, 120)
+        result, observer_output = finish_observer(observer, observer_log, 120)
     finally:
         _, launch_output = stop_launch(process, log)
     states = result['states']
     require(all(states.get(t) == ACTIVE for t in targets),
-            f'robots not ACTIVE under Enforce: {states}\n{launch_output[-4000:]}')
+            f'robots not ACTIVE under Enforce: {states}\n{launch_output}')
     require(all(any(t.split('/')[-1] in name for name in result['logged']) for t in targets),
             f'observer received no /rosout sample from every robot: {result["logged"]}')
-    verdict, evidence = classify_change_state(result)
+    verdict, evidence = classify_change_state(result, targets[0], observer_output)
     report['cases']['positive_fleet'] = {'child_enclaves': seen, 'states': states,
                                          'change_state': verdict, 'evidence': evidence,
                                          'state_after': result.get('state_after')}
-    require(verdict == 'DENIED', f'observer ChangeState was {verdict}: {evidence}\n{observer_stderr[-2000:]}')
-    require(result.get('state_after') == ACTIVE, f'{targets[0]} left ACTIVE: {result.get("state_after")}')
+    require(verdict == 'DENIED', f'observer ChangeState was {verdict}: {evidence}\n{observer_output}')
 
     observer, observer_log = start_observer(
         work, secured, {'mode': 'observe', 'targets': [f'/{PACKAGE}'], 'ready': [f'/{PACKAGE}'],
@@ -430,7 +455,7 @@ def gate(work):
     finally:
         _, launch_output = stop_launch(process, log)
     require(result['states'].get(f'/{PACKAGE}') == ACTIVE,
-            f'bringup node not ACTIVE under Enforce: {result["states"]}\n{launch_output[-4000:]}')
+            f'bringup node not ACTIVE under Enforce: {result["states"]}\n{launch_output}')
     report['cases']['positive_bringup'] = {'child_enclaves': seen, 'states': result['states']}
 
     # Negative control 1: one robot without its signed permissions fails alone.
@@ -446,16 +471,16 @@ def gate(work):
         result, _ = finish_observer(observer, observer_log, 120)
     finally:
         launch_output, whole = stop_launch(process, log)
-    require(result['states'].get(targets[1]) == ACTIVE, f'robot_2 not ACTIVE: {result["states"]}\n{whole[-4000:]}')
+    require(result['states'].get(targets[1]) == ACTIVE, f'robot_2 not ACTIVE: {result["states"]}\n{whole}')
     require(result['states'].get(targets[0]) is None, f'robot_1 answered: {result["states"]}')
     # Before shutdown, only robot_1's process may have died, with a security diagnostic.
     died = re.findall(r'\[ERROR\] \[([^\]]+)\]: process has died.*', launch_output)
     died_lines = [line for line in launch_output.splitlines() if 'process has died' in line]
     require(len(died) == 1 and robots[0] + ' ' in died_lines[0] + ' ',
-            f'expected only robot_1 to die:\n{launch_output[-4000:]}')
+            f'expected only robot_1 to die:\n{launch_output}')
     diagnostics = [line for line in launch_output.splitlines()
                    if line.startswith(f'[{died[0]}]') and SECURITY_ERROR.search(line)]
-    require(diagnostics, f'robot_1 failed without a security diagnostic:\n{launch_output[-4000:]}')
+    require(diagnostics, f'robot_1 failed without a security diagnostic:\n{launch_output}')
     report['cases']['missing_permissions'] = {'died': died_lines, 'diagnostic': diagnostics[0],
                                               'states': result['states']}
 
@@ -471,7 +496,7 @@ def gate(work):
     output = done.stdout + done.stderr
     failures = [line.strip() for line in output.splitlines() if SECURITY_ERROR.search(line)]
     require(done.returncode != 0 and failures,
-            f'node without an enclave: exit {done.returncode}\n{output[-3000:]}')
+            f'node without an enclave: exit {done.returncode}\n{output}')
     report['cases']['no_enclave'] = {'returncode': done.returncode, 'diagnostic': failures[0]}
     return report
 

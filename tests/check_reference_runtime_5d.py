@@ -12,6 +12,7 @@ in tests/reference_gates/5d-deploy-testing.sh covers the sum of the step limits
 and graces plus process start-up (pinned in tests/test_ros2_ci.py).
 """
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -66,7 +68,13 @@ def _stop(proc, grace=2.0):
             proc.wait()
 
 
-def _write_input_bag(path, topic='/input_topic', count=10):
+# One name per message, in the order they are written: a lost, a repeated and a moved
+# message can be told apart. No more of them than the queue depth of play, relay and
+# recorder (10), so that a stalled process does not make a KEEP_LAST queue drop one.
+INPUT_PAYLOADS = tuple(f'sample {i}' for i in range(10))
+
+
+def _write_input_bag(path, topic='/input_topic', payloads=INPUT_PAYLOADS):
     """A bag with std_msgs/String on topic, written without offered QoS (plays RELIABLE)."""
     import rosbag2_py
     from rclpy.serialization import serialize_message
@@ -79,33 +87,59 @@ def _write_input_bag(path, topic='/input_topic', count=10):
     except TypeError:
         meta = rosbag2_py.TopicMetadata(id=0, name=topic, type='std_msgs/msg/String', serialization_format='cdr')
     writer.create_topic(meta)
-    for i in range(count):
+    for i, payload in enumerate(payloads):
         msg = String()
-        msg.data = f'sample {i}'
+        msg.data = payload
         writer.write(topic, serialize_message(msg), 1_000_000_000 + i * 100_000_000)
     del writer
 
 
-def _count_messages(path, topic):
+def _read_payloads(path, topic):
+    """The std_msgs/String payloads of topic in a bag, in the order the bag returns them."""
     import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from std_msgs.msg import String
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(path)),
                 rosbag2_py.ConverterOptions(input_serialization_format='cdr', output_serialization_format='cdr'))
     read = getattr(reader, 'read_next_ext', None) or reader.read_next
-    count = 0
+    payloads = []
     while reader.has_next():
-        if read()[0] == topic:
-            count += 1
-    return count
+        name, data = read()[:2]
+        if name == topic:
+            payloads.append(deserialize_message(data, String).data)
+    return payloads
 
 
+def payload_difference(sent, received):
+    """How received differs from sent (distinct payloads), in words; '' only when count and order are the same."""
+    sent, received = list(sent), list(received)
+    if received == sent:
+        return ''
+    counts = Counter(received)
+    parts = [f'{len(received)} messages for {len(sent)} sent']
+    for word, payloads in (('lost', [p for p in sent if p not in counts]),
+                           ('repeated', [p for p in sent if counts[p] > 1]),
+                           ('never sent', [p for p in counts if p not in sent])):
+        if payloads:
+            parts.append(f'{word}: ' + ', '.join(map(repr, payloads)))
+    first_seen = [p for p in counts if p in sent]  # a Counter keeps the order of first occurrence
+    for wanted, found in zip([p for p in sent if p in counts], first_seen):
+        if wanted != found:
+            parts.append(f'order changed: {found!r} came before {wanted!r}')
+            break
+    return '; '.join(parts)
+
+
+# The input is subscribed before the output is advertised: the block starts play once its
+# recorder has found /output_topic, and by then the relay's subscription exists.
 RELAY = textwrap.dedent('''
     import rclpy
     from std_msgs.msg import String
     rclpy.init()
     node = rclpy.create_node('relay_under_test')
+    node.create_subscription(String, '/input_topic', lambda msg: pub.publish(msg), 10)
     pub = node.create_publisher(String, '/output_topic', 10)
-    node.create_subscription(String, '/input_topic', pub.publish, 10)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
@@ -114,7 +148,7 @@ RELAY = textwrap.dedent('''
 
 
 def _bag_block_run(work, extra_path=None):
-    """Run the testing.md CI block in work/ beside decoys; return (rc, decoys alive)."""
+    """Start the testing.md CI block in work/ beside decoys and a relay; return (block, decoys, relay)."""
     code = _fence('testing.md', 'bash', 'ros2 bag record', 'ros2 bag play')
     (work / 'block.sh').write_text(code)
     _write_input_bag(work / 'input_bag')
@@ -146,9 +180,9 @@ def step_bag_regression_block():
     assert rc == 0, f'block exited {rc}'
     assert all(alive), 'the block stopped a process it did not start'
     assert (work / 'test_output' / 'metadata.yaml').is_file(), 'no finalized output bag'
-    count = _count_messages(work / 'test_output', '/output_topic')
-    assert count > 0, 'output bag holds no /output_topic message'
-    print(f'bag_regression_block: rc 0, {count} output messages, decoys untouched')
+    difference = payload_difference(INPUT_PAYLOADS, _read_payloads(work / 'test_output', '/output_topic'))
+    assert not difference, f'/output_topic is not /input_topic: {difference}'
+    print(f'bag_regression_block: rc 0, {len(INPUT_PAYLOADS)} output messages in input order, decoys untouched')
 
 
 SHIM = '''#!/bin/bash
@@ -211,6 +245,14 @@ CONTROLLERS = '''/**/controller_manager:
 '''
 
 
+def _judge_launch_test(returncode, out, report):
+    """launch_test exits 0 for a skipped test and for no test at all: its JUnit report has to
+    hold the documented test, and hold it as passed."""
+    assert returncode == 0, out[-3000:]
+    cases = {case.get('name'): [child.tag for child in case] for case in ET.parse(report).iter('testcase')}
+    assert cases == {'test_joint_state_broadcaster_active': []}, f'launch_test ran {cases}\n{out[-3000:]}'
+
+
 def _controller_loading(namespace):
     code = _fence('testing.md', 'python', 'test_joint_state_broadcaster_active')
     assert "NAMESPACE = ''" in code
@@ -219,14 +261,15 @@ def _controller_loading(namespace):
     (work / 'test_controllers.yaml').write_text(CONTROLLERS)
     (work / 'test_controller_loading.launch.py').write_text(
         code.replace("NAMESPACE = ''", f'NAMESPACE = {namespace!r}', 1))
-    proc = _spawn(['launch_test', str(work / 'test_controller_loading.launch.py')], cwd=work,
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    report = work / 'junit.xml'
+    proc = _spawn(['launch_test', '--junit-xml', str(report), str(work / 'test_controller_loading.launch.py')],
+                  cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         out, _ = proc.communicate()
     finally:
         _stop(proc)
-    assert proc.returncode == 0, out[-3000:]
-    print(f'controller_loading namespace={namespace!r}: launch_test passed')
+    _judge_launch_test(proc.returncode, out, report)
+    print(f'controller_loading namespace={namespace!r}: launch_test ran its test and passed')
 
 
 def step_controller_loading_root():
@@ -282,11 +325,20 @@ def _sim_motion(moves):
     return result
 
 
+def _judge_sim_motion(moving, still):
+    """The one test runs both times: it passes when the robot moves, and fails for the missing
+    motion when it stands still. An empty or skipped run is successful for unittest, and lost
+    odometry or an error is a failure that says nothing about the motion."""
+    assert moving.testsRun == 1 and not moving.skipped and moving.wasSuccessful(), \
+        f'moving: ran {moving.testsRun}, {moving.skipped + moving.failures + moving.errors}'
+    reasons = [text.rstrip() for _, text in still.failures]
+    assert still.testsRun == 1 and not still.errors and len(reasons) == 1 \
+        and reasons[0].endswith('robot did not move forward'), \
+        f'still: ran {still.testsRun}, {still.skipped + still.failures + still.errors}'
+
+
 def step_sim_motion_mock_odometry():
-    passed = _sim_motion(moves=True)
-    assert passed.wasSuccessful(), passed.failures + passed.errors
-    still = _sim_motion(moves=False)
-    assert not still.wasSuccessful(), 'a stationary robot passed the motion test'
+    _judge_sim_motion(_sim_motion(moves=True), _sim_motion(moves=False))
     print('sim_motion: heading pi from x0=2.0 passes when moving, fails when still')
 
 

@@ -1,5 +1,6 @@
 """Synthetic Docker transport tests; real ROS behavior is gated by the distro jobs."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
@@ -597,3 +599,350 @@ def test_5d_gates_fit_their_budget_and_steps_fit_the_node_gate():
                                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)}
     startup_margin = 10  # interpreter, rclpy import and the joint_state_broadcaster probe
     assert sum(limit + grace for _, limit in steps) + startup_margin <= declared['5d-reference-runtime'][1]
+
+
+# Outcomes the reference and core gates must not take for the one they are after ----------
+#
+# The checks are the real ones. What they start or import is replaced, so that a check sees
+# an outcome which looks like the expected one but has another cause.
+
+def _install(monkeypatch, modules):
+    """Stand-in modules {dotted name: attributes}; a parent package has to come first."""
+    for name, attributes in modules.items():
+        module = ModuleType(name)
+        module.__path__ = []
+        for key, value in attributes.items():
+            setattr(module, key, value)
+        monkeypatch.setitem(sys.modules, name, module)
+        if '.' in name:
+            parent, child = name.rsplit('.', 1)
+            setattr(sys.modules[parent], child, module)
+
+
+CRITICS_REFUSED = '[ERROR] [controller_server]: Original error: No critics defined for FollowPath\n'
+
+
+def _check_nav2(monkeypatch, last_answer, last_output, lingers=0):
+    """check_nav2() with nodes that configure, but for the last one: it gives this answer
+    (None: none at all) and prints this output. The first controller_server is seen in the graph
+    *lingers* more times after it was stopped, and a request sent until then is lost to it."""
+    from tests import check_reference_5c as checker
+    answers = [True, True, last_answer]
+    outputs = ['', '', last_output]
+    stopped = ['controller_server'] * lingers
+
+    class Process:
+        pid = 0
+
+        def __init__(self, _command, stdout=None, **_kwargs):
+            text = outputs.pop(0)
+            if hasattr(stdout, 'write'):
+                stdout.write(text)
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def call_async(_request):
+        answer = answers.pop(0)
+        if stopped and not answers:
+            answer = None
+        return SimpleNamespace(done=lambda: answer is not None,
+                               result=lambda: None if answer is None else SimpleNamespace(success=answer))
+
+    class Node:
+        def __init__(self, _name):
+            pass
+
+        def create_client(self, _type, _name):
+            return SimpleNamespace(wait_for_service=lambda timeout_sec: True, call_async=call_async)
+
+        def get_publishers_info_by_topic(self, _topic):
+            return [SimpleNamespace(topic_type='geometry_msgs/msg/TwistStamped')]
+
+        get_subscriptions_info_by_topic = get_publishers_info_by_topic
+
+        def get_node_names(self):
+            return ['reference_5c_probe', *([stopped.pop()] if stopped else [])]
+
+        def destroy_node(self):
+            pass
+
+    request = SimpleNamespace(transition=SimpleNamespace(id=0))
+    _install(monkeypatch, {
+        'rclpy': {name: lambda *args, **kwargs: None for name in
+                  ('init', 'shutdown', 'spin_once', 'spin_until_future_complete')},
+        'rclpy.node': {'Node': Node}, 'lifecycle_msgs': {},
+        'lifecycle_msgs.msg': {'Transition': SimpleNamespace(TRANSITION_CONFIGURE=1)},
+        'lifecycle_msgs.srv': {'ChangeState': SimpleNamespace(Request=lambda: request)}})
+    monkeypatch.setattr(checker, 'DISTRO', 'jazzy')
+    monkeypatch.setattr(checker, 'require', lambda _packages: None)
+    monkeypatch.setattr(checker.subprocess, 'Popen', Process)
+    monkeypatch.setenv('ROS_DOMAIN_ID', '84')
+    return checker.check_nav2()
+
+
+@pytest.mark.parametrize('answer,output,lingers,failure', [
+    (None, CRITICS_REFUSED, 0, 'did not answer'),
+    (False, '[ERROR] [local_costmap]: plugin obstacle_layer failed to load\n', 0, 'not for the missing critics'),
+    (True, '', 0, 'configured without critics'),
+    (True, '', 3, 'configured without critics'),
+], ids=['no-answer', 'refused-by-the-costmap', 'configured', 'configured-after-the-first-node-left'])
+def test_5c_nav2_control_needs_a_refusal_that_names_the_critics(monkeypatch, answer, output, lingers, failure):
+    failures = _check_nav2(monkeypatch, answer, output, lingers)
+    assert len(failures) == 1 and failure in failures[0]
+
+
+@pytest.mark.parametrize('output', [
+    CRITICS_REFUSED, '[ERROR] [controller_server]: Parameter FollowPath.critics not in overrides\n'])
+def test_5c_nav2_control_accepts_the_documented_refusal(monkeypatch, output):
+    assert _check_nav2(monkeypatch, False, output) == []
+
+
+NO_OVERLOAD = "x.cpp:9:3: error: no matching function for call to 'MoveGroupInterface::computeCartesianPath(int)'\n"
+
+
+@pytest.mark.parametrize('name,returncode,stderr,held', [
+    ('cartesian_jazzy_form_on_humble', 1, NO_OVERLOAD, True),
+    ('cartesian_jazzy_form_on_humble', 0, '', False),
+    ('cartesian_jazzy_form_on_humble', 1,
+     'g++: fatal error: Killed signal terminated program cc1plus\ncompilation terminated.\n', False),
+    ('cartesian_jazzy_form_on_humble', 1,
+     "x.cpp:1:10: fatal error: moveit/move_group_interface/move_group_interface.h: No such file or directory\n"
+     '    9 | move_group.computeCartesianPath(\n', False),
+    ('cartesian_humble_form', 0, '', True),
+    ('cartesian_humble_form', 1, NO_OVERLOAD, False),
+], ids=['no-such-overload', 'compiled', 'compiler-killed', 'missing-header', 'humble-form', 'humble-form-rejected'])
+def test_5c_compile_unit_holds_only_with_the_result_it_expects(monkeypatch, tmp_path, name, returncode, stderr, held):
+    from tests import check_reference_5c as checker
+    monkeypatch.setattr(checker, 'DISTRO', 'humble')
+    unit = next(unit for unit in checker._cpp_units() if unit[0] == name)
+    monkeypatch.setattr(checker.subprocess, 'run', lambda command, **_kwargs:
+                        subprocess.CompletedProcess(command, returncode, '', stderr))
+    assert (checker._compile(unit, [], str(tmp_path)) is None) is held
+
+
+def _gate_5a(monkeypatch, distro):
+    from tests import check_5a_reference as gate
+    monkeypatch.setattr(gate, 'DISTRO', distro)
+    monkeypatch.setattr(gate, 'unreleased', lambda _package: False)
+    return gate, gate.Report()
+
+
+P05_LIST = re.findall(r'^  \{"(\w+)", \1\},$',
+                      (ROOT / 'tests/fixtures/ros2_5a/driver_real.cpp').read_text(), re.M)
+
+
+@pytest.mark.parametrize('listed,complete', [(P05_LIST, True), (P05_LIST[:-1], False), ([], False)],
+                         ids=['all', 'one-missing', 'none'])
+def test_5a_p05_needs_every_scenario_of_the_driver(monkeypatch, tmp_path, listed, complete):
+    gate, report = _gate_5a(monkeypatch, 'jazzy')
+    driver = tmp_path / 'install/p05_harness/lib/p05_harness/p05_driver'
+    driver.parent.mkdir(parents=True)
+    (tmp_path / 'install/setup.bash').touch()
+    driver.write_text('#!/bin/bash\nif [[ $1 == --list ]]; then echo "%s"; else echo "DONE $1 PASS"; fi\n'
+                      % '\n'.join(listed))
+    driver.chmod(0o755)
+    gate.check_p05(report, tmp_path)
+    assert P05_LIST and (report.failed == []) is complete, report.lines
+
+
+class _Graph:
+    """As much of rclpy as check_rclpy_graph() uses, all endpoints in one process and in simulated
+    time: Rate.sleep() takes *sleeps* in turn, and a line that a node logs arrives on /rosout as
+    the (name, text) that *rosout* makes of it, or not at all."""
+
+    def __init__(self, monkeypatch, gate, sleeps, rosout):
+        import threading
+        self.subscriptions, self.stopped = [], threading.Event()
+        self.now, self.sleeps, self.rosout = 0.0, iter(sleeps), rosout
+        monkeypatch.setattr(gate, 'time', SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep))
+        undeclared = type('ParameterNotDeclaredException', (Exception,), {})
+        reliability = SimpleNamespace(RELIABLE='reliable', BEST_EFFORT='best effort')
+        self.undeclared, self.reliability = undeclared, reliability
+        _install(monkeypatch, {
+            'rclpy': {'init': lambda: None, 'shutdown': lambda: None, 'create_node': self.node},
+            'rclpy.executors': {'SingleThreadedExecutor': lambda: SimpleNamespace(
+                add_node=lambda _node: None, spin=self.stopped.wait, shutdown=self.stopped.set)},
+            'rclpy.exceptions': {'ParameterNotDeclaredException': undeclared},
+            'rclpy.qos': {'QoSProfile': SimpleNamespace, 'ReliabilityPolicy': reliability,
+                          'DurabilityPolicy': SimpleNamespace(TRANSIENT_LOCAL='transient local')},
+            'rcl_interfaces': {}, 'rcl_interfaces.msg': {'Log': SimpleNamespace},
+            'std_msgs': {}, 'std_msgs.msg': {'String': SimpleNamespace}})
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def publish(self, topic, msg, reliability):
+        for wanted, callback, queue, requested in self.subscriptions:
+            if wanted == topic and not (requested == 'reliable' and reliability == 'best effort'):
+                callback(msg)
+                queue.append((msg, {'publisher_gid': b''}))
+
+    def node(self, name, allow_undeclared_parameters=False):
+        def create_subscription(_type, topic, callback, qos):
+            queue = []
+            self.subscriptions.append((topic, callback, queue, getattr(qos, 'reliability', 'reliable')))
+            handle = nullcontext(SimpleNamespace(take_message=lambda _type, _raw: queue.pop(0) if queue else None))
+            handle.take_message = handle.enter_result.take_message
+            return SimpleNamespace(handle=handle, msg_type=_type, raw=False)
+
+        def create_publisher(_type, topic, qos):
+            reliability = getattr(qos, 'reliability', 'reliable')
+            return SimpleNamespace(publish=lambda msg: self.publish(topic, msg, reliability))
+
+        def get_parameter(parameter):
+            if not allow_undeclared_parameters:
+                raise self.undeclared(parameter)
+            return SimpleNamespace(value=None)
+
+        def info(text):
+            arrives = self.rosout(name, text)
+            if arrives:
+                self.publish('/rosout', SimpleNamespace(name=arrives[0], msg=arrives[1]), 'reliable')
+
+        return SimpleNamespace(
+            create_subscription=create_subscription, create_publisher=create_publisher,
+            get_parameter=get_parameter, get_logger=lambda: SimpleNamespace(info=info),
+            create_rate=lambda _frequency: SimpleNamespace(sleep=lambda: self.sleep(next(self.sleeps))),
+            get_publishers_info_by_topic=lambda _topic: [SimpleNamespace(endpoint_gid=bytes(16))],
+            count_publishers=lambda _topic: 3, destroy_node=lambda: None)
+
+
+def _as_logged(name, text):
+    return name, text
+
+
+@pytest.mark.parametrize('sleeps,rosout,failed', [
+    ([0.05] * 5, _as_logged, []),
+    ([0.0] * 5, _as_logged, ['rate-sleep-thread']),
+    ([1.1] + [0.05] * 4, _as_logged, ['rate-sleep-thread']),
+    ([0.05] * 5, lambda _name, _text: None, ['rosout']),
+    ([0.05] * 5, lambda _name, text: ('another_node', text), ['rosout']),
+    ([0.05] * 5, lambda name, _text: (name, 'another line'), ['rosout']),
+], ids=['as-documented', 'sleep-returns-at-once', 'one-sleep-hangs', 'rosout-endpoint-without-messages',
+        'rosout-line-of-another-node', 'another-rosout-line'])
+def test_5a_graph_needs_what_the_node_did_not_that_it_exists(monkeypatch, sleeps, rosout, failed):
+    gate, report = _gate_5a(monkeypatch, 'jazzy')
+    _Graph(monkeypatch, gate, sleeps, rosout)
+    monkeypatch.setattr(gate, 'package_version', lambda _name: (9, 1, 1))
+    gate.check_rclpy_graph(report)
+    assert report.failed == failed, report.lines
+    line = next(line for line in report.lines if ' rosout: ' in line)
+    assert ('missing' in line) is ('rosout' in failed), line
+
+
+@pytest.mark.parametrize('distro,library,printed,passes', [
+    ('humble', b'ROS_LOCALHOST_ONLY', '', True),
+    ('jazzy', b'ROS_LOCALHOST_ONLY', 'ROS_LOCALHOST_ONLY is deprecated', True),
+    ('kilted', b'ROS_AUTOMATIC_DISCOVERY_RANGE', '', True),
+    ('lyrical', b'ROS_LOCALHOST_ONLY', '', False),
+    ('humble', b'', '', False),
+    ('kilted', b'ROS_LOCALHOST_ONLY', 'ROS_LOCALHOST_ONLY is deprecated', False),
+], ids=['humble', 'jazzy', 'kilted', 'still-read-without-a-warning', 'no-longer-read-on-humble', 'still-warned'])
+def test_5a_localhost_only_asks_the_installed_library(monkeypatch, tmp_path, distro, library, printed, passes):
+    gate, report = _gate_5a(monkeypatch, distro)
+    (tmp_path / 'lib').mkdir()
+    (tmp_path / 'lib/librcl.so').write_bytes(b'\x7fELF\0' + library + b'\0')
+    _install(monkeypatch, {'ament_index_python': {},
+                           'ament_index_python.packages': {'get_package_prefix': lambda _name: str(tmp_path)}})
+    monkeypatch.setattr(gate, '_python', lambda *_args: subprocess.CompletedProcess([], 0, '', printed))
+    gate.check_localhost_only(report)
+    assert (report.failed == []) is passes, report.lines
+
+
+LOADER_ERROR = 'ERROR zenohc::config: Failed to read config from %s: No such file or directory (os error 2)\n'
+BRIDGED, ISOLATED = '/c5a_zenoh GOT\n', '/c5a_zenoh NONE\n/c5a_zenoh_local GOT\n'
+
+
+@pytest.mark.parametrize('router_says,router_exits,bridged_hears,isolated_hears,failed', [
+    (LOADER_ERROR, 1, BRIDGED, ISOLATED, []),
+    ('Error opening Session!\n', 1, BRIDGED, ISOLATED, ['zenoh-file-uri']),
+    (LOADER_ERROR, 0, BRIDGED, ISOLATED, ['zenoh-file-uri']),
+    (LOADER_ERROR, 1, '/c5a_zenoh NONE\n', ISOLATED, ['zenoh-bridged']),
+    (LOADER_ERROR, 1, BRIDGED, '/c5a_zenoh GOT\n/c5a_zenoh_local GOT\n', ['zenoh-isolated']),
+    (LOADER_ERROR, 1, BRIDGED, 'Unable to connect to a Zenoh router\n/c5a_zenoh NONE\n/c5a_zenoh_local NONE\n',
+     ['zenoh-isolated']),
+], ids=['as-documented', 'port-taken', 'router-exits-0', 'not-bridged', 'not-isolated', 'no-router-reached'])
+def test_5a_zenoh_needs_the_loader_error_and_a_live_router(monkeypatch, tmp_path, router_says, router_exits,
+                                                           bridged_hears, isolated_hears, failed):
+    gate, report = _gate_5a(monkeypatch, 'jazzy')
+    real = subprocess.Popen
+
+    class Process:
+        def __init__(self, command, env, **_kwargs):
+            router = env.get('ZENOH_ROUTER_CONFIG_URI', '')
+            self.returncode = router_exits if router.startswith('file://') else None if router else 0
+            listener = isolated_hears if 'session c' in env.get('ZENOH_SESSION_CONFIG_URI', '') else bridged_hears
+            self.output = router_says.replace('%s', router) if router else listener
+
+        def communicate(self, timeout):
+            return self.output, None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+    monkeypatch.setattr(gate.subprocess, 'Popen', lambda command, **kwargs:
+                        (real if command[0] == 'bash' else Process)(command, **kwargs))
+    monkeypatch.setattr(gate, 'time', SimpleNamespace(sleep=lambda _seconds: None))
+    (tmp_path / 'config').mkdir()
+    for role in ('ROUTER', 'SESSION'):
+        (tmp_path / f'config/DEFAULT_RMW_ZENOH_{role}_CONFIG.json5').write_text(
+            '{\n  connect: {\n    endpoints: [\n    ],\n  },\n  listen: {\n    endpoints: [\n    ],\n  },\n}\n')
+    _install(monkeypatch, {'ament_index_python': {}, 'ament_index_python.packages': {
+        'get_package_prefix': lambda _name: str(tmp_path),
+        'get_package_share_directory': lambda _name: str(tmp_path)}})
+    gate.check_zenoh(report, tmp_path / 'ws')
+    assert report.failed == failed, report.lines
+
+
+@pytest.mark.parametrize('error,exits,passes', [
+    ('  Unknown CMake command "ament_target_dependencies".', 1, True),
+    ('  Unknown CMake command "ament_target_dependencies".', 0, False),
+    ("  ament_target_dependencies() the passed package name 'rclcpp' was not found before", 1, False),
+], ids=['removed', 'configured', 'another-error-of-the-macro'])
+def test_5a_build_needs_the_command_to_be_unknown(tmp_path, error, exits, passes):
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    for name, body in {'python3': 'exit 0', 'colcon': 'exit 0',
+                       'cmake': f"cat <<'EOF'\nCMake Error at CMakeLists.txt:6 (ament_target_dependencies):\n{error}\n"
+                                f'EOF\nexit {exits}'}.items():
+        (binary / name).write_text('#!/bin/bash\n' + body + '\n')
+        (binary / name).chmod(0o755)
+    result = subprocess.run(['bash', str(ROOT / 'tests/check_5a_build.sh')], capture_output=True, text=True, timeout=30,
+                            env={**os.environ, 'PATH': f'{binary}{os.pathsep}{os.environ["PATH"]}',
+                                 'ROS_DISTRO': 'lyrical', 'C5A_WS': str(tmp_path / 'ws')})
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+    assert ('PASS' if passes else 'FAIL') + ' atd-configure' in result.stdout
+
+
+RAN = '<testsuites tests="1"><testsuite>\n<testcase name="Loads" status="run" result="completed" time="0"/>\n'
+
+
+@pytest.mark.parametrize('results,status', [
+    (dict.fromkeys(('test_cpp_pkg', 'test_component_pkg', 'test_hw_pkg'), RAN), 0),
+    ({}, 1),
+    (dict.fromkeys(('test_cpp_pkg', 'test_component_pkg'), RAN), 1),
+    ({'test_cpp_pkg': RAN, 'test_component_pkg': RAN, 'test_hw_pkg': '<testsuites tests="0"></testsuites>\n'}, 1),
+], ids=['all-run', 'no-result', 'hardware-test-gone', 'hardware-test-empty'])
+def test_core_suite_needs_the_result_of_every_generated_gtest(tmp_path, results, status):
+    """`colcon test-result` fails for a failed test, not for one that is not there."""
+    text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
+    block = text[text.index('test_pkgs=('):text.index('\nsource "$WS/install/setup.bash"')]
+    for package, content in results.items():
+        path = tmp_path / 'build' / package / 'test_results' / package / f'test_{package}.gtest.xml'
+        path.parent.mkdir(parents=True)
+        path.write_text(content)
+    result = subprocess.run(['bash', '-c', 'set -eo pipefail\ncolcon() { echo "colcon $1"; }\n' + block],
+                            env={**os.environ, 'ROS_DISTRO': 'jazzy', 'WS': str(tmp_path)},
+                            capture_output=True, text=True, timeout=30)
+    assert 'colcon test-result' in result.stdout
+    assert result.returncode == status, result.stdout + result.stderr

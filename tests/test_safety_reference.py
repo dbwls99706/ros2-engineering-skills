@@ -595,18 +595,18 @@ def isolation_setup(section=None):
     raise AssertionError('the isolation section runs no ros2 topic command')
 
 
+def publication(argv):
+    """(topic, type) of a `ros2 topic pub` command."""
+    words = argv[argv.index('topic') + 2:]
+    positional = [w for i, w in enumerate(words)
+                  if not w.startswith('-') and not (i and words[i - 1] in ('-w', '-r', '--times'))]
+    return positional[0], positional[1]
+
+
 def _topic_publications(section):
     """(topic, type, enclave) for each `ros2 topic pub` in the section's bash fences."""
-    found = []
-    for env, argv, _ in isolation_commands(section):
-        verb = argv.index('topic') + 1
-        if argv[verb] != 'pub':
-            continue
-        words = argv[verb + 1:]
-        positional = [w for i, w in enumerate(words)
-                      if not w.startswith('-') and not (i and words[i - 1] in ('-w', '-r', '--times'))]
-        found.append((positional[0], positional[1], env.get('ROS_SECURITY_ENCLAVE_OVERRIDE')))
-    return found
+    return [(*publication(argv), env.get('ROS_SECURITY_ENCLAVE_OVERRIDE'))
+            for env, argv, _ in isolation_commands(section) if argv[argv.index('topic') + 1] == 'pub']
 
 
 def test_isolation_commands_parse_and_select_an_enclave():
@@ -693,3 +693,15 @@ def test_denial_verdict_requires_positive_control():
             # Includes the timeout-only case and a failed positive control.
             expected = namespace['INCONCLUSIVE']
         assert result == expected, (control, same_env, valid, received, evidence, result)
+
+
+def test_isolation_evidence_names_the_probe_enclave_and_the_refused_topic():
+    """The log excerpt holds the two lines the runtime gate looks for, for the documented probe."""
+    section = _isolation_section()
+    excerpts = [b for b in _section_fences(section, 'text') if 'Error checking creation' in b]
+    assert len(excerpts) == 1, 'the isolation check does not show what an explicit refusal looks like'
+    from tests.sros2_evidence import local_refusal, security_directories
+    topic, _, enclave = _topic_publications(section)[-1]
+    assert local_refusal(excerpts[0], 'writer', 'rt' + topic)
+    (directory,) = security_directories(excerpts[0])
+    assert directory.endswith('/enclaves' + enclave)

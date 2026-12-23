@@ -545,11 +545,12 @@ def isolation_verdict(control_delivered, same_environment, security_valid,
                       probe_received, denial_evidence):
     """control_delivered: the authorized control reached the observer.
     same_environment: the probe used the control's domain, RMW, discovery, type and QoS.
-    security_valid: Enforce, a valid keystore and enclave; the probe initialised.
+    security_valid: Enforce, a valid keystore and enclave; the probe's own enclave
+        initialised. The control's success says nothing about it.
     probe_received: the observer received the probe's sample.
-    denial_evidence: the middleware refused this identity, topic and operation
-        explicitly (publisher creation failed with a permissions error, or an
-        access-control diagnostic from the security plugin).
+    denial_evidence: in the probe's own output, the access-control plugin refused the
+        operation and the topic by name. An exit code, or a word such as "security"
+        or "permission denied", is not that evidence.
     """
     if probe_received:
         return DELIVERED
@@ -557,6 +558,31 @@ def isolation_verdict(control_delivered, same_environment, security_valid,
         return DENIED
     return INCONCLUSIVE
 ```
+
+Take `security_valid` from the probe's enclave, not from the control: in the same
+environment, run the probe command on a mock topic its policy does allow (for example
+`/test/probe_allowed`, with `-w 0` because nothing subscribes). It must exit 0, and
+rcl's `Found security directory` line must name the probe's enclave in both runs.
+
+`denial_evidence` is the line in which the access-control plugin names the refused
+operation and topic. Fast DDS writes it to stdout on Humble and Jazzy and to stderr on
+Kilted and Lyrical, so keep both streams complete
+([endpoint check](https://github.com/eProsima/Fast-DDS/blob/v3.6.3/src/cpp/rtps/security/SecurityManager.cpp),
+[reasons](https://github.com/eProsima/Fast-DDS/blob/v3.6.3/src/cpp/security/accesscontrol/Permissions.cpp)):
+
+```text
+[rcl]: Found security directory: /tmp/test/keystore/enclaves/teleop
+[SECURITY Error] Error checking creation of local writer  (rt/test/motion_permit topic not found in allow rule. (./src/cpp/security/accesscontrol/Permissions.cpp:1212))
+Failed to create publisher: create_publisher() could not create data writer
+```
+
+`local writer` is a publisher (`local reader` is a subscription) and `rt/` is the DDS
+prefix of a ROS topic; for a DENY rule the reason reads `topic denied by deny rule`.
+These stay INCONCLUSIVE: the last line alone, a refusal of another topic or of a
+reader, `Not found topic access rule for topic ...` (the governance has no rule that
+covers it), `Grant is not valid at this time`, a missing security file, and
+`Permission denied` on a file. Another RMW words its refusal in its own way; without a
+line that names the topic, the probe is INCONCLUSIVE.
 
 A timeout alone is INCONCLUSIVE: a wrong domain, slow discovery, an RMW or keystore
 error, a probe that never initialised or an observer with different permissions all

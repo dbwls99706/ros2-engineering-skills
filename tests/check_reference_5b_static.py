@@ -162,8 +162,12 @@ def check_rotation_bundle():
         if bad.returncode == 0:
             print('FAIL: an enclave-only copy with dangling sros2 links passed check_bundle')
             return False
+        # A tool that is missing or a wrong mode fails too; the reason must be a dangling link.
+        if not any('missing ' + link.name in bad.stderr for link in old.iterdir() if link.is_symlink()):
+            print('FAIL: the enclave-only copy was rejected for another reason than its links:\n' + bad.stderr)
+            return False
         print('OK: rotation bundle (real sros2 %s keystore, openssl verify/smime) complete; '
-              'enclave-only copy rejected: %s' % (package_version('sros2'), bad.stderr.strip()[:200]))
+              'enclave-only copy rejected: %s' % (package_version('sros2'), bad.stderr.strip()))
         return True
     finally:
         shutil.rmtree(work, ignore_errors=True)

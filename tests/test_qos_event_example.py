@@ -39,8 +39,14 @@ class _Callbacks:
 
 
 class _Endpoint:
+    """As rclpy does it, an endpoint without callbacks gets the container with the default ones."""
+
     def __init__(self, event_callbacks):
-        self.event_handlers = [event_callbacks] if event_callbacks is not None else []
+        callback = event_callbacks.incompatible_qos if event_callbacks is not None else self.default_callback
+        self.event_handlers = [types.SimpleNamespace(callback=callback)]
+
+    def default_callback(self, event):
+        return None
 
 
 class _Node:
@@ -153,11 +159,18 @@ def test_a_wrong_example_fails_the_check(monkeypatch, wrong):
         check.check_static(wrong)
 
 
-def test_runtime_check_requires_attached_handlers(monkeypatch):
+@pytest.mark.parametrize('subscription,publisher', [
+    ('', ''),
+    (', event_callbacks=Callbacks(incompatible_qos=self.on_qos_event)', ''),
+    ('', ', event_callbacks=Callbacks(incompatible_qos=self.on_qos_event)'),
+    (', event_callbacks=Callbacks(incompatible_qos=print)', ', event_callbacks=Callbacks(incompatible_qos=print)'),
+], ids=['neither', 'subscription-only', 'publisher-only', 'other-callback'])
+def test_runtime_check_requires_attached_handlers(monkeypatch, subscription, publisher):
     install_rclpy(monkeypatch, 'rclpy.event_handler')
     detached = ('from rcl_interfaces.msg import Log\n'
-                'self.example_sub = self.create_subscription(Log, "t", None, 10)\n'
-                'self.example_pub = self.create_publisher(Log, "t", 10)\n')
+                'from rclpy.event_handler import SubscriptionEventCallbacks as Callbacks\n'
+                f'self.example_sub = self.create_subscription(Log, "t", None, 10{subscription})\n'
+                f'self.example_pub = self.create_publisher(Log, "t", 10{publisher})\n')
     with pytest.raises(AssertionError, match='no QoS event handler'):
         check.check_runtime(detached)
 

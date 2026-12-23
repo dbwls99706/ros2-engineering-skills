@@ -304,8 +304,8 @@ void terminal_exception_releases_busy()
   mock::hook = [](int) {return false;};
 }
 
-// The node is destroyed while a goal runs: no hang, and a result that reaches the
-// client is ABORTED.
+// The node is destroyed while a goal runs: no hang, the destructor ends the goal itself, and
+// a result that still reaches the client is ABORTED.
 void destroy_running()
 {
   mock::hook = [](int) {return false;};
@@ -315,7 +315,9 @@ void destroy_running()
   if (goal) {
     auto result = h.result(goal);
     expect(wait_until([]() {return mock::calls.load() >= 1;}), "worker did not start");
+    auto server_goal = h.active_handle();
     h.server.reset();
+    expect(server_goal && !server_goal->is_active(), "the destructor left the goal active");
     const auto outcome = code(result, 2000);
     expect(outcome == "ABORTED" || outcome == "TIMEOUT", "destroyed while running: got " + outcome);
     std::printf("INFO destroy_running result %s\n", outcome.c_str());

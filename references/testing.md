@@ -822,7 +822,7 @@ done
 
 # --delay: fixed grace for the system under test to discover the publishers
 # play creates before the first message is sent, not a bound
-ros2 bag play input_bag --clock --delay "${PLAY_DELAY_S:-2}" --wait-for-all-acked 5000
+ros2 bag play input_bag --clock --delay "${PLAY_DELAY_S:-5}" --wait-for-all-acked 5000
 sleep "${OUTPUT_DRAIN_S:-1}"   # fixed grace for in-flight output, not a bound
 stop_recorder || { echo "recorder exited with status $REC_RC" >&2; exit "$REC_RC"; }
 test -f test_output/metadata.yaml
