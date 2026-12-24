@@ -835,6 +835,9 @@ PS1_FLAGS = {'--force': '-Force', '--link': '-Link', '--dry-run': '-DryRun'}
 SHELL_INSTALLERS = ['sh', pytest.param('ps1', marks=needs_pwsh)]
 GIT_ENV = {**{key: value for key, value in os.environ.items() if not key.startswith('GIT_')},
            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+           # A recent git goes on in the background after a commit, and its lock comes and goes in
+           # a repository that the tests compare entry by entry.
+           'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'maintenance.auto', 'GIT_CONFIG_VALUE_0': 'false',
            'GIT_AUTHOR_NAME': 'test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
            'GIT_COMMITTER_NAME': 'test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid'}
 
