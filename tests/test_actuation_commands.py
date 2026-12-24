@@ -220,6 +220,18 @@ def test_wrappers_and_assignments_are_looked_through(command):
     "sh -xec '" + PUB.replace("'", '') + "'",
     "bash --norc --noprofile -c '" + PUB.replace("'", '') + "'",
     "bash -o pipefail -c '" + PUB.replace("'", '') + "'",
+    "bash -euo pipefail -c '" + PUB.replace("'", '') + "'",
+    "bash -euxo pipefail -c '" + PUB.replace("'", '') + "'",
+    "bash -eo pipefail -lc '" + PUB.replace("'", '') + "'",
+    "bash -euoO pipefail extglob -c '" + PUB.replace("'", '') + "'",
+    "bash +O extglob -co pipefail '" + PUB.replace("'", '') + "'",
+    "docker exec nav bash -euo pipefail -c '" + PUB.replace("'", '') + "'",
+    "docker exec nav bash -login -c '" + PUB.replace("'", '') + "'",
+    "zsh -opipefail -c '" + PUB.replace("'", '') + "'",
+    'bash -norc <<EOF\n' + PUB + '\nEOF',
+    'bash -norc -euo pipefail <<EOF\n' + PUB + '\nEOF',
+    'bash -euo pipefail - <<EOF\n' + PUB + '\nEOF',
+    'bash -euo pipefail <<EOF\n' + PUB + '\nEOF',
     'ssh robot "' + PUB.replace("'", '') + '"',
     'ssh -p 2222 -i key user@robot ros2 topic pub /cmd_vel ' + TWIST + ' {}',
     'docker exec -it nav ros2 topic pub /cmd_vel ' + TWIST + ' {}',
@@ -238,6 +250,10 @@ def test_strings_handed_to_another_shell_are_scanned(command):
 def test_shell_script_arguments_are_not_command_strings():
     # A script file's contents are not visible; its name is not a command.
     assert judged('bash ./drive.sh ros2') == NONE
+    assert judged('bash -euo pipefail ./drive.sh ros2') == NONE
+    assert judged('bash -login ./drive.sh <<EOF\n' + PUB + '\nEOF') == NONE
+    assert judged('ros2 topic list | bash -login ./drive.sh') == NONE
+    assert judged('ros2 topic list | bash -euo pipefail') == judged('ros2 topic list | bash') == UNREAD
     assert judged('bash -c "echo hi" ros2') == NONE
 
 
@@ -2013,6 +2029,23 @@ class _RosArguments(argparse.Action):
         setattr(namespace, 'argv', [option_string] + values)
 
 
+@pytest.mark.parametrize('command', [
+    "bash -euo pipefail <<EOF\necho 'x: $(" + PUB.replace("'", '') + ")'\nEOF",
+    "zsh -c -O \"it's\" '" + PUB.replace("'", '') + "'",
+    # What the first string queues does not use up the budget of the second.
+    ("bash -euo pipefail -c '" + 'unbuffer ros2 topic list; ' * 9 + "'; "
+     "bash -c \"env -S '" + PUB.replace("'", '') + "'\""),
+])
+def test_reading_the_options_exactly_only_adds_findings(command):
+    assert analyze(command)['status'] == 'detected'
+
+
+def test_an_unknown_launcher_of_a_shell_with_bundled_options_is_unread():
+    for shell in ('bash', 'bash -euo pipefail', 'zsh -opipefail'):
+        assert judged('unbuffer ' + shell + ' <<EOF\n' + PUB + '\nEOF') == UNREAD, shell
+        assert judged('unbuffer ' + shell + ' <<EOF\nros2 topic list\nEOF') == NONE, shell
+
+
 def _upstream_parser(name, ros_arguments):
     """The parser of the verb: reload_controller_libraries.py or load_controller.py,
     and api add_controller_mgr_parsers.
@@ -2120,6 +2153,7 @@ def test_an_activation_agrees_with_the_upstream_parsers(no_time_limit):
     (RELOAD_VERB + ' -c $CM', 'Skipped: actuation: whether `' + RELOAD_VERB),
     (_call('/cm/get_state', RELOAD) + ' -r $RATE',
      'Skipped: actuation: the request to /cm/get_state is not read: an argument is not literal'),
+    ("bash -euo pipefail -c '" + RELOAD_VERB + " --force-kill'", '`' + RELOAD_VERB + ' --force-kill`'),
     ('ros2 control load_controller jtc --set-state active --ros-args --log-level warn --help',
      '`ros2 control load_controller --set-state active`'),
     ('docker exec robot ' + RELOAD_VERB + ' --force-kill', '`' + RELOAD_VERB + ' --force-kill`'),

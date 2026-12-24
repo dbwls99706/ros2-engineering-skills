@@ -556,8 +556,8 @@ is let through.
   qualify, and a path such as `./grep` is not the known program.
 - Commands: every program that would run — inside `bash -c`, `ssh host '...'`,
   `$(...)`, a subshell, after `sudo` or `xargs` — is checked as program plus
-  arguments, so `bash -c 'rm -rf /'` and `rm -rf --no-preserve-root /` are
-  refused.
+  arguments, so `bash -c 'rm -rf /'`, `bash -euo pipefail -c 'rm -rf /'` and
+  `rm -rf --no-preserve-root /` are refused.
 - Echoed scripts: the output a literal `echo` or `printf` pipes into a shell,
   saves with `tee`, or redirects to a file is rendered and checked as a complete
   script. Rendering covers literal text, `%%`, `%s` with an optional `-`, width
@@ -714,14 +714,14 @@ seconds from the start of the hook process); past a bound the analysis keeps
 what it found and says so: `too many embedded commands are not inspected`,
 `embedded text beyond the analysis budget is not inspected`, or
 `the analysis stopped at its time budget`. The destructive-command check uses
-none of this, and its verdicts are unchanged.
+none of this, so no bound changes its verdicts.
 
 This is advice, not a safety function. It matches names, so a renamed topic, an
 alias, or a script that publishes is not seen, and a command without the literal
 text `ros2` is not analyzed at all. It reads POSIX shell syntax only: separators,
 quoting, command substitution, leading assignments (whose values may be dynamic),
 wrappers such as `sudo` and `timeout`, and strings handed to `bash -c` (including
-`-lc` and `--login -c`), `ssh`, `su -c`, `sg`, `eval`, the action of `trap`,
+`-lc`, `--login -c` and `-euo pipefail -c`), `ssh`, `su -c`, `sg`, `eval`, the action of `trap`,
 `watch`, and the `tmux` subcommands that type or run a command. A here-document
 is a script when it feeds a shell; otherwise only its `$(...)` runs, and only
 when the delimiter is unquoted.

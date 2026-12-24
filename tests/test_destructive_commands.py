@@ -115,7 +115,33 @@ NEWLY_BLOCKED = [
     'sudo rm -rf --no-preserve-root /',
     'rm -rf /tmp/x /',
     'rm -rf -- "/*"',
+    # The value of -o follows the options it is bundled with.
+    "bash -euo pipefail -c 'rm -rf /'",
+    "bash -eo pipefail -lc 'rm -rf /'",
+    "bash -co pipefail 'rm -rf /'",
+    "bash -euoO pipefail extglob -c 'rm -rf /'",
+    "sudo docker exec c bash -euxo pipefail -c 'rm -rf /'",
+    "ssh h \"bash -euo pipefail -c 'rm -rf /'\"",
+    "echo 'rm -rf /' | bash -euo pipefail",
+    "echo 'rm -rf /' | bash -o pipefail",
+    "bash -norc -euo pipefail -c 'rm -rf /'",
+    "zsh -O -c 'rm -rf /'",
 ]
+
+# How each shell reads its options: a long option of bash with one dash is a
+# whole word, and zsh and ksh take the rest of the word as the value of -o.
+SHELL_OPTIONS = [
+    'bash -login -c', 'bash -noprofile -norc -c', 'bash -posix -c', 'bash -noediting -c', 'bash -verbose -c',
+    'bash -rcfile f -c', 'bash -login -euo pipefail -c', 'bash -login -o pipefail -lc', 'bash --login -eo pipefail -c',
+    'bash --rcfile f -euo pipefail -c', 'bash -e -o pipefail -uc', 'bash -oc pipefail', 'bash -oOc pipefail extglob',
+    'bash -euo pipefail +O extglob -c', 'bash -e -verbose pipefail -c',
+    'bash -euo pipefail -c --', 'bash -euo pipefail -c -', 'bash -c -', 'dash -eu -c', 'sh -euc',
+    'zsh -oerrexit -c', 'zsh -opipefail -c', 'zsh -eopipefail -c', 'zsh -coerrexit', 'zsh -Oc', 'zsh -lO -c',
+    'zsh -euo pipefail -c', 'ksh -oerrexit -c', 'ksh -euo pipefail -c',
+]
+# Refused by bash, which runs nothing then; the refusal is older than the
+# reading of the values and stays.
+INVALID_SHELL_OPTIONS = ['bash -opipefail -c', 'bash -eo -c', 'bash -Oc']
 
 # Not interpreted: git runs `!...` aliases through a shell. Recorded so the
 # gap is visible; git is also not on the list of data-only programs.
@@ -152,6 +178,76 @@ def test_root_removal_inside_quotes_groups_and_pipes_is_blocked(command):
 @pytest.mark.parametrize('command', NOT_DETECTED)
 def test_documented_gap_git_shell_alias(command):
     assert not blocked(command), command
+
+
+@pytest.mark.parametrize('inner', ['rm -rf /', 'rm -rf build', 'grep "rm -rf /" notes.md', 'mkfs.ext4 /dev/sda1',
+                                   'echo ok', 'grep "mkfs.ext4 /dev/sda1" notes.md; rm -rf /'])
+def test_bundled_shell_options_change_no_verdict(inner):
+    verdict = blocked("bash -c '" + inner + "'")
+    for options in ('-o pipefail -c', '-euo pipefail -c', '-eux -o pipefail -c', '-ceuo pipefail',
+                    '-O extglob -euo pipefail -c', '-euo pipefail +O extglob -c'):
+        assert blocked('bash ' + options + " '" + inner + "'") == verdict, options
+    piped = blocked("echo '" + inner + "' | bash")
+    for options in ('-o pipefail', '-euo pipefail', '-eux -o pipefail', '-O extglob -euo pipefail'):
+        assert blocked("echo '" + inner + "' | bash " + options) == piped, options
+    assert not blocked("bash -euo pipefail ./clean.sh 'rm -rf /'")
+
+
+@pytest.mark.parametrize('shell', SHELL_OPTIONS + INVALID_SHELL_OPTIONS)
+def test_the_command_string_of_a_shell_is_found_after_its_options(shell):
+    assert blocked(shell + " 'rm -rf /'")
+    assert blocked('docker exec c ' + shell + " 'rm -rf /'")
+    assert not blocked(shell + " 'rm -rf build'")
+
+
+@pytest.mark.parametrize('command', [
+    # The calling shell runs the substitution, whatever quotes stand around it in the here-document.
+    "bash -euo pipefail <<EOF\necho 'x: $(rm -rf /)'\nEOF",
+    'bash -euo pipefail <<EOF\n# $(rm -rf /)\nEOF',
+    "bash - <<EOF\necho it's; `rm -rf /`\nEOF",
+    # A text that only the shell's own reading reaches, and that cannot be read.
+    "ssh robot 'rm -rf /'\nbash -euo pipefail <<'EOF'\ngit commit -m \"$(cat <<'M'\nit's done\nM\n)\"\nEOF",
+    "bash -c 'rm -rf /'\nbash -euo pipefail -c \"echo it's\"",
+    "bash -co 'rm -rf /' \"it's\"",
+    "zsh -c -O \"it's\" 'rm -rf /'",
+    # Refused for its text: the echoed script is given to a program that is not followed.
+    "echo flock f 'rm -rf / ' | bash -euo pipefail 3<<EOF\nls\nEOF",
+])
+def test_reading_the_options_exactly_only_adds_refusals(command):
+    assert blocked(command)
+
+
+def test_a_script_that_is_echoed_into_a_shell_is_read_the_same_way():
+    assert blocked("echo \"bash -euo pipefail -c 'rm -rf -- /'\" | sh")
+    assert blocked("echo \"zsh -oerrexit -c 'rm -rf -- /'\" | bash -euo pipefail")
+
+
+def test_a_command_that_is_data_stays_data_beside_bundled_options():
+    assert not blocked("echo 'rm -rf /' && bash -euo pipefail -c \"echo it's\"")
+    assert not blocked("echo 'rm -rf /' && bash -euo pipefail -c 'ls'")
+    assert not blocked("echo 'rm -rf /' && bash -euo pipefail ./clean.sh")
+
+
+def test_bash_finds_the_command_string_after_the_same_options():
+    bash = _bash()
+    if bash is None:
+        pytest.skip('needs bash 5 or later')
+    for shell in SHELL_OPTIONS + INVALID_SHELL_OPTIONS:
+        if shell.startswith('bash '):
+            # --noprofile: what a login shell reads first is up to the machine.
+            result = subprocess.run([bash, '--noprofile', *shell.split()[1:], 'echo ok'], capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL, timeout=20)
+            assert (result.stdout == 'ok\n') == (shell in SHELL_OPTIONS), (shell, result)
+
+
+@pytest.mark.parametrize('shell', [
+    'bash', 'bash -euo pipefail', 'bash -login', 'bash -posix', 'bash --posix', 'bash --norc', 'bash --login',
+    'bash -noprofile -e', 'bash -e -verbose errexit', 'zsh -opipefail',
+    'zsh -euo pipefail', 'zsh -f1', 'ksh -oerrexit'])
+def test_text_fed_to_a_script_file_is_data(shell):
+    assert not blocked("echo 'rm -rf /' | " + shell + ' ./clean.sh')
+    assert blocked("echo 'rm -rf /' | " + shell)
+    assert blocked("echo 'rm -rf /' | " + shell + ' -')
 
 
 def test_only_literal_arguments_are_treated_as_data():
@@ -199,7 +295,8 @@ def test_hook_lets_data_commands_through(command):
     assert result.returncode == 0 and json.loads(result.stdout) == {}, command
 
 
-@pytest.mark.parametrize('command', NEWLY_BLOCKED[:4] + NEWLY_BLOCKED[10:13] + STILL_BLOCKED[:2])
+@pytest.mark.parametrize('command', NEWLY_BLOCKED[:4] + NEWLY_BLOCKED[10:13] + NEWLY_BLOCKED[-10:]
+                         + STILL_BLOCKED[:2])
 def test_hook_refuses_commands_that_would_run(command):
     result = _hook(command)
     assert result.returncode == 2 and not result.stdout and result.stderr, command

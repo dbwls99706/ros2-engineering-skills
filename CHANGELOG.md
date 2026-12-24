@@ -13,25 +13,27 @@ hook-report contract stays at 1.10.0: no report key, type or field is added,
 removed or retyped. The Stop report's `file` is a display string that names
 one file: on POSIX a path with a backslash or a byte that is not UTF-8 is
 shown escaped, and `hook_contract.from_display` gives the path back. The
-meaning of `advise`, `ask` and `off` and the destructive-command refusals are
-unchanged. Tool versions: `launch_validator.py` 0.2.0, `workspace_checks.py`
-0.5.0, `qos_audit.py` 0.2.0, `qos_checker.py` and `rosbag2_qos_checker.py`
-0.2.1, `create_package.py` 0.2.0 and the installer 0.3.0, with provenance
-schema 1; `eval_runner.py` stays 1.2.0. Not run for this release: the
-preregistered model benchmark, the hooks in a real client session,
-`install.ps1` on a local Windows machine (its tests ran under PowerShell 7 on
-Linux) and `install.sh` on macOS, Gazebo itself, and any microcontroller. The
-ROS container gates run in CI, which reports each one as executed, skipped or
-excluded per distribution; a skipped or excluded distribution is not counted
-as passed. Every reference gate is executed on Humble, Jazzy, Kilted and
-Lyrical; on Rolling the gates that start nodes are excluded and the others are
-executed; none is skipped. Every step of the core suite is executed on Humble,
-Jazzy, Kilted and Lyrical; on Rolling the steps that create a node or load the
-DDS middleware are excluded (the DDS configuration examples, the tests of the
-generated C++, component and lifecycle packages and the node-creation test of
-the Python package, the QoS event, lifecycle, shutdown and fleet runtime
-checks, the lifecycle reference examples, live node discovery and the QoS
-round trip) and the others are executed.
+meaning of `advise`, `ask` and `off` is unchanged. No destructive-command
+refusal is lifted, and the refusals now also reach a shell with bundled
+options (`bash -euo pipefail -c`). Tool versions: `launch_validator.py` 0.2.0,
+`workspace_checks.py` 0.5.0, `qos_audit.py` 0.2.0, `qos_checker.py` and
+`rosbag2_qos_checker.py` 0.2.1, `create_package.py` 0.2.0 and the installer
+0.3.0, with provenance schema 1; `eval_runner.py` stays 1.2.0. Not run for
+this release: the preregistered model benchmark, the hooks in a real client
+session, `install.ps1` on a local Windows machine (its tests ran under
+PowerShell 7 on Linux) and `install.sh` on macOS, Gazebo itself, and any
+microcontroller. The ROS container gates run in CI, which reports each one as
+executed, skipped or excluded per distribution; a skipped or excluded
+distribution is not counted as passed. Every reference gate is executed on
+Humble, Jazzy, Kilted and Lyrical; on Rolling the gates that start nodes are
+excluded and the others are executed; none is skipped. Every step of the core
+suite is executed on Humble, Jazzy, Kilted and Lyrical; on Rolling the steps
+that create a node or load the DDS middleware are excluded (the DDS
+configuration examples, the tests of the generated C++, component and
+lifecycle packages and the node-creation test of the Python package, the QoS
+event, lifecycle, shutdown and fleet runtime checks, the lifecycle reference
+examples, live node discovery and the QoS round trip) and the others are
+executed.
 
 ### Fixed
 
@@ -59,6 +61,13 @@ Hardware actuation check (`scripts/skill_validate_hook.py`):
   signatures. `ros2 control` is read the same way (`load_controller --set
   active`, `ros2 control -- switch_controllers`), and a `--set-state` that is
   not literal is reported as not evaluated.
+- In `bash -euo pipefail -c '...'` the word `pipefail` was taken for a script
+  file, so the command string was not read: a command that can move hardware
+  was not reported and `rm -rf /` was not refused. The values of `-o` and `-O`
+  are now read as each shell reads them: from the words that follow in bash,
+  from the rest of the word in zsh and ksh (`-opipefail`). The same holds for
+  a shell that is fed by a pipe or a here-document (`echo '...' | bash -o
+  pipefail`). Users of `ask` are asked more often.
 - A very long parameter name in `ros2 param set`, or a few thousand blank
   lines in a row in any command, could keep the validator past the adapter's
   timeout, which dropped the actuation check and a destructive-command refusal
@@ -908,6 +917,28 @@ Hardware actuation check:
   known only at run time is not seen behind a launcher outside the hook's
   tables (`unbuffer "$PREFIX/bin/ros2" ...`), and neither is a command that
   GNU `sed` runs with its `e` command.
+- Words that a command receives only at run time are not looked for in these
+  places, and nothing says so: the words that `xargs` adds to a command, `ros2
+  $ARGS` with one word for the whole command, `\$VAR` in a here-document
+  without quotes, an option value (`-r $RATE`) or a further word of a service
+  call other than a reload, a word among the options of a shell before its
+  command string (`bash $OPTS -c '...'`), and in the `ros2 control` commands
+  other than a reload a `--set-state active` within such a word
+  (`load_controller jtc $OPTS`) or a `--help` after it (`-c $CM --help`).
+- A command is not followed, by this check or by the destructive-command
+  check, in `docker container exec` and `docker container run` (`docker exec`
+  and `docker run` are), in a string given to `ssh` through a pipe or a
+  here-string or to `su -lc` or `su --command=`, in a substitution inside
+  `${...}` or `$((...))`, and in a word written as `$"..."`. The input of `su
+  -`, `sudo -i` and `sudo -s` is not followed either; the text patterns still
+  refuse a plain `rm -rf /` in a here-document. A here-string given to a shell
+  (`bash <<< '...'`), a script piped to a shell in `docker exec`, and a
+  here-document for a shell named in an `ssh` command (`ssh host bash`) are
+  not followed either: this check reports them as not evaluated, and the
+  destructive-command check says nothing.
+- A command string after `+c` and a script that a shell reads from a path such
+  as `/dev/stdin` or `<(...)` are not read. The destructive-command check does
+  not read a script piped to `bash -s` with arguments.
 - `coproc` is followed by the actuation check only, not by the
   destructive-command check, and a job that `at` or `batch` reads from
   standard input is not followed. With a Humble ros2cli a `ros2 param set`

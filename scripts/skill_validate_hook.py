@@ -956,15 +956,62 @@ def _runs_a_program(name, words):
     return False
 
 
-def _reads_stdin_as_script(words):
+# Long options that bash also takes with one dash, as whole words before its
+# first short option (`bash --help` of 5.2.21, tried with `echo` as command).
+_BASH_LONG_OPTIONS = frozenset((
+    'debug', 'debugger', 'dump-po-strings', 'dump-strings', 'help', 'init-file', 'login', 'noediting',
+    'noprofile', 'norc', 'posix', 'pretty-print', 'rcfile', 'restricted', 'verbose', 'version'))
+
+
+def _shell_options(words, shell=None):
+    """(index of the first operand, short option letters) among the arguments *words* of a shell.
+
+    With a *shell* (its program name) the options are read as that shell reads
+    them. bash and dash take one of the words that follow for each o or O
+    (`-euo pipefail`); zsh and ksh take the rest of the word (`-opipefail`) or
+    else the next word, and know no value of -O. Without one only `-o` and
+    `-O` on their own take a value. See _Analysis.exact.
+    """
+    i, letters, short = 0, '', False
+    while i < len(words):
+        text, dynamic = words[i]
+        if dynamic:
+            break
+        if text == '--' or (shell and text == '-'):
+            i += 1
+            break
+        if (shell and shell not in ('zsh', 'ksh') and not short and text.startswith('-')
+                and text[1:] in _BASH_LONG_OPTIONS):
+            i += 2 if text in ('-rcfile', '-init-file') else 1
+        elif text.startswith('--'):
+            i += 2 if text in ('--rcfile', '--init-file') else 1
+        elif re.fullmatch(r'[-+][A-Za-z]+', text):
+            own, width, short = text[1:], 1, True
+            if not shell:
+                width += own in ('o', 'O')
+            elif shell in ('zsh', 'ksh'):
+                own, value, name = own.partition('o')
+                width += bool(value) and not name
+            else:
+                width += own.count('o') + own.count('O')
+            if text[0] == '-':
+                letters += own
+            i += width
+        else:
+            break
+    return i, letters
+
+
+def _reads_stdin_as_script(words, exact=False):
     """A shell with no command string and no script file: it runs its input."""
     words = _unwrapped(words)
     if not words or words[0][1] or os.path.basename(words[0][0]) not in _SHELLS:
         return False
-    for text, dynamic in words[1:]:
-        if dynamic or not text.startswith('-') or (not text.startswith('--') and 'c' in text):
-            return False
-    return True
+    if exact:
+        index, letters = _shell_options(words[1:], os.path.basename(words[0][0]))
+        return index >= len(words) - 1 and 'c' not in letters
+    return all(not dynamic and text.startswith('-') and (text.startswith('--') or 'c' not in text)
+               for text, dynamic in words[1:])
 
 
 def _top_level_pipelines(out):
@@ -1001,7 +1048,7 @@ def _mask_data_arguments(command, out):
                 # Kept, unless every shell's output is rendered: then those
                 # strings are what gets checked, and the separate arguments
                 # say nothing. One unrendered candidate keeps the pattern.
-                candidates = _written_output(pipeline, index)
+                candidates = _written_output(pipeline, index, out.exact)
                 if candidates is None or None in candidates:
                     continue
             for (text, dynamic), (start, end) in zip(words[1:], meta['spans'][1:]):
@@ -1304,7 +1351,7 @@ def _render_echo(args, dialect='bash'):
     return out.text() if out.add(text + ('\n' if newline else '')) else None
 
 
-def _written_output(pipeline, index):
+def _written_output(pipeline, index, exact=False):
     """Output of the literal echo or printf at *index* that is run or saved.
 
     Returns None when the command is something else, has an argument that is
@@ -1319,7 +1366,7 @@ def _written_output(pipeline, index):
     runnable = meta['redirect_out']
     for following, later in pipeline[index + 1:]:
         # Piped into a shell, or saved with tee or a redirection.
-        if (_reads_stdin_as_script(following) or later['redirect_out']
+        if (_reads_stdin_as_script(following, exact) or later['redirect_out']
                 or _plain_program(_unwrapped(following)) == 'tee'):
             runnable = True
             break
@@ -1342,17 +1389,17 @@ def _echoed_scripts(out):
     for pipeline in _top_level_pipelines(out):
         for index in range(len(pipeline)):
             seen = set()
-            for rendered in _written_output(pipeline, index) or ():
+            for rendered in _written_output(pipeline, index, out.exact) or ():
                 if rendered and rendered not in seen:
                     seen.add(rendered)
                     yield rendered
 
 
-def _command_shape(command):
+def _command_shape(command, exact=False):
     """The scanned command, or None when it is too long or cannot be read."""
     if len(command) > _ACTUATION_MAX_CHARS:
         return None
-    out = _Analysis()
+    out = _Analysis(exact=exact)
     try:
         _traverse(command, out)
     except (_Unparsed, RecursionError):
@@ -1360,6 +1407,13 @@ def _command_shape(command):
     except Exception:  # noqa: BLE001 - the pattern verdict stands; the hook must live to give it
         return None
     return out
+
+
+def _command_shapes(command):
+    """The scanned command, and once more where its shells read their options in another way."""
+    first = _command_shape(command)
+    second = _command_shape(command, exact=True) if first is not None and first.reread else None
+    return [shape for shape in (first, second) if shape is not None]
 
 
 def _check_dangerous_commands(command, tool_name='bash'):
@@ -1375,20 +1429,23 @@ def _check_dangerous_commands(command, tool_name='bash'):
         return baseline
     # No shortcut on the raw text: `printf '%s%s' r 'm -rf /' | sh` and
     # `r''m -rf /` name the program only once the words are put together.
-    out = _command_shape(command)
-    if out is None:
+    shapes = _command_shapes(command)
+    if not shapes:
         return baseline
-    issues, found = baseline, []
+    issues, found, scripts = baseline, [], set()
     try:
-        found.extend(_executed_issues(out))
-        for script in _echoed_scripts(out):
-            found.extend(_match_dangerous(script))
-            inner = _command_shape(script)
-            if inner is not None:
-                found.extend(_executed_issues(inner))
+        for out in shapes:
+            found.extend(_executed_issues(out))
+            for script in _echoed_scripts(out):
+                if script in scripts:
+                    continue  # judged with the first reading of the command
+                scripts.add(script)
+                found.extend(_match_dangerous(script))
+                for inner in _command_shapes(script):
+                    found.extend(_executed_issues(inner))
         # Last, so that nothing is removed before everything else is known.
         if baseline:
-            masked = _mask_data_arguments(command, out)
+            masked = _mask_data_arguments(command, shapes[0])
             if masked is not None:
                 issues = _match_dangerous(masked)
     except Exception:  # noqa: BLE001 - a failed refinement must not lift a refusal
@@ -1778,7 +1835,7 @@ class _Budget:
 
 
 class _Analysis:
-    def __init__(self, actuation=False, budget=None, embedded=False, fed=False):
+    def __init__(self, actuation=False, budget=None, embedded=False, fed=False, exact=False):
         # (words, here-documents, depth, meta); a word is (text, dynamic) and
         # meta holds the word spans in the scanned text, whether the command
         # redirects its output to a file, the separator that ended it, and
@@ -1808,6 +1865,13 @@ class _Analysis:
         # follows it in its text, outside any group or compound command.
         self.fed = fed
         self.last = True
+        # How the options of a shell are read (see _shell_options). The first
+        # analysis of a text takes only `-o` and `-O` on their own to have a
+        # value. Where the shell itself reads the options in another way it
+        # sets `reread`, and the text is analyzed once more, exactly. What
+        # either analysis finds counts, so the second only adds to the first.
+        self.exact = exact
+        self.reread = False
 
     def skip(self, reason):
         if reason not in self.reasons:
@@ -3256,32 +3320,19 @@ def _classify_ros2(args, out, depth=0):
         _ros2_param(sub, rest, out)
 
 
-def _inspect_shell(rest, heredocs, depth, out):
+def _inspect_shell(shell, rest, heredocs, depth, out):
     """A shell invocation; True when its here-documents were read as scripts."""
-    i, saw_c, reads_stdin = 0, False, False
-    while i < len(rest):
-        text, dynamic = rest[i]
-        if dynamic:
-            break
-        if text == '--':
-            i += 1
-            break
-        if text.startswith('--'):
-            i += 2 if text in ('--rcfile', '--init-file') else 1
-        elif text in ('-o', '+o', '-O', '+O'):
-            i += 2
-        elif re.fullmatch(r'[-+][A-Za-z]+', text):
-            if text[0] == '-':
-                saw_c = saw_c or 'c' in text
-                reads_stdin = reads_stdin or 's' in text
-            i += 1
-        else:
-            break
-    if saw_c:
+    i, letters = exact = _shell_options(rest, shell)
+    if not out.exact:
+        i, letters = _shell_options(rest)
+        words = [(shell, False), *rest]
+        out.reread = (out.reread or (i, letters) != exact
+                      or _reads_stdin_as_script(words) != _reads_stdin_as_script(words, exact=True))
+    if 'c' in letters:
         if i < len(rest):
             _scan_commands(rest[i][0], depth + 1, out)
         return False
-    if i < len(rest) and not reads_stdin:
+    if i < len(rest) and 's' not in letters:
         return False  # a script file: its contents are not visible here
     bodies = [doc['body'] for doc in heredocs if doc['body'] is not None]
     for body in bodies:
@@ -3454,7 +3505,7 @@ def _inspect_other(name, rest, heredocs, depth, out):
         size = len(value[0]) if kind == 'string' else sum(len(text) + 1 for text, _d in value)
         if not out.budget.spend(size, out):
             break
-        scratch = _Analysis(actuation=True, budget=out.budget, embedded=True, fed=out.fed)
+        scratch = _Analysis(actuation=True, budget=out.budget, embedded=True, fed=out.fed, exact=out.exact)
         try:
             if depth >= _ACTUATION_MAX_DEPTH:
                 scratch.skip('command nesting is deeper than the analysis follows')
@@ -3467,6 +3518,7 @@ def _inspect_other(name, rest, heredocs, depth, out):
             scratch.skip(str(exc))
         except RecursionError:
             scratch.skip('command nesting is deeper than the analysis follows')
+        out.reread = out.reread or scratch.reread
         for note in scratch.notes:
             if note in _BUDGET_NOTES:
                 out.abstain(note)
@@ -3593,7 +3645,7 @@ def _inspect_command(words, heredocs, depth, out):
         # `$CMD`, `$(which tool)` and `"$PREFIX"` are not known.
         if out.embedded and head in ('$SHELL', '${SHELL}'):
             # The user's shell: `xterm -e "ros2 topic echo /odom; exec $SHELL"`.
-            return _inspect_shell(rest, heredocs, depth, out)
+            return _inspect_shell('bash', rest, heredocs, depth, out)
         out.skip('the command name is a variable or substitution')
         return False
     out.executed.append((name, rest))
@@ -3603,7 +3655,7 @@ def _inspect_command(words, heredocs, depth, out):
         if len(out.reasons) + len(out.notes) != judged:
             out.unread_ros2 = True
     elif name in _SHELLS:
-        return _inspect_shell(rest, heredocs, depth, out)
+        return _inspect_shell(name, rest, heredocs, depth, out)
     elif name == 'ssh':
         i = 0
         while i < len(rest) and not rest[i][1] and rest[i][0].startswith('-'):
@@ -3683,6 +3735,18 @@ def _traverse(command, out):
     _drain(out)
 
 
+def _judge(command, out):
+    """_traverse for the actuation check: a command that cannot be read gives a reason."""
+    try:
+        _traverse(command, out)
+    except _Unparsed as exc:
+        out.skip(str(exc))
+    except RecursionError:
+        out.skip('command nesting is deeper than the analysis follows')
+    except Exception as exc:  # noqa: BLE001 - it must not end the hook: a refusal of the same command would go
+        out.skip('the analysis of the command failed (' + type(exc).__name__ + ')')
+
+
 def analyze_actuation(command, tool_name='bash'):
     """Classify what a shell command would do to a robot.
 
@@ -3703,14 +3767,13 @@ def analyze_actuation(command, tool_name='bash'):
     elif len(command) > _ACTUATION_MAX_CHARS:
         out.skip('the command is longer than the analysis reads')
     else:
-        try:
-            _traverse(command, out)
-        except _Unparsed as exc:
-            out.skip(str(exc))
-        except RecursionError:
-            out.skip('command nesting is deeper than the analysis follows')
-        except Exception as exc:  # noqa: BLE001 - it must not end the hook: a refusal of the same command would go
-            out.skip('the analysis of the command failed (' + type(exc).__name__ + ')')
+        _judge(command, out)
+        if out.reread:
+            again = _Analysis(actuation=True, budget=_Budget(), exact=True)
+            _judge(command, again)
+            out.issues += [issue for issue in again.issues if issue not in out.issues]
+            out.reasons += [reason for reason in again.reasons if reason not in out.reasons]
+            out.notes += [note for note in again.notes if note not in out.notes]
     result['issues'] = out.issues
     # The notes join the scanner's reasons: one list, in order, once each.
     result['reasons'] = out.reasons + [note for note in out.notes if note not in out.reasons]
