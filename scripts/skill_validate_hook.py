@@ -1688,8 +1688,9 @@ _VERB_OPTIONS = {
     # 4.50.0 (Jazzy), 5.21.0 (Kilted) and 6.14.0 (Lyrical, Rolling): the direct
     # node options, --set-state and api add_controller_mgr_parsers (-c,
     # --include-hidden-nodes, and from 4.50.0 --ros-args, an
-    # argparse.REMAINDER read here as taking one word, which can only
-    # over-report). docs/sources.json `ros2controlcli-load-controller-*` and
+    # argparse.REMAINDER, which this table reads as taking one word:
+    # _ros2_control also reads the words before it on their own).
+    # docs/sources.json `ros2controlcli-load-controller-*` and
     # `ros2controlcli-api-*`.
     ('control', 'load_controller'): (
         frozenset(('--set-state', '-c', '--controller-manager', '--ros-args')
@@ -3171,6 +3172,26 @@ def _ros2_control_reload(rest, out):
                  'told: an argument is not literal')
 
 
+def _ros2_control_load(words, out):
+    """`ros2 control load_controller`: a finding with --set-state active.
+
+    Read as the verb's parser reads it: `--set active` and `--set-s=active`
+    are unique prefixes of --set-state.
+    """
+    split = _verb_options(words, ('control', 'load_controller'), out)
+    if split is None:
+        return
+    positionals, values = split
+    state = values.get('--set-state')
+    if state is not None and not state[1] and state[0] in ('active', 'start'):
+        out.add('high', '`ros2 control load_controller --set-state active`')
+    elif (state is not None and state[1]) or any(
+            dynamic and text.startswith('-') for text, dynamic in positionals):
+        # `--set-state "$STATE"`; `--set-state=$STATE` is one dynamic word,
+        # which _verb_options keeps as a positional.
+        out.skip('ros2 control load_controller target is not literal')
+
+
 def _ros2_control(sub, rest, out):
     if sub == 'reload_controller_libraries':
         _ros2_control_reload(rest, out)
@@ -3178,20 +3199,13 @@ def _ros2_control(sub, rest, out):
         if not _asks_for_help(rest):
             out.add('high', '`ros2 control ' + sub + '`')
     elif sub == 'load_controller':
-        # Read as the verb's parser reads it: `--set active` and
-        # `--set-s=active` are unique prefixes of --set-state.
-        split = _verb_options(rest, ('control', 'load_controller'), out)
-        if split is None:
-            return
-        positionals, values = split
-        state = values.get('--set-state')
-        if state is not None and not state[1] and state[0] in ('active', 'start'):
-            out.add('high', '`ros2 control load_controller --set-state active`')
-        elif (state is not None and state[1]) or any(
-                dynamic and text.startswith('-') for text, dynamic in positionals):
-            # `--set-state "$STATE"`; `--set-state=$STATE` is one dynamic word,
-            # which _verb_options keeps as a positional.
-            out.skip('ros2 control load_controller target is not literal')
+        # The words after --ros-args are no options (see _own_words), so what
+        # stands there changes nothing before it. Reading them too can only
+        # add a finding.
+        own = _own_words(rest, sub)
+        _ros2_control_load(own, out)
+        if len(own) < len(rest):
+            _ros2_control_load(rest, out)
 
 
 def _classify_ros2(args, out, depth=0):

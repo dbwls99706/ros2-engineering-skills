@@ -2013,17 +2013,25 @@ class _RosArguments(argparse.Action):
         setattr(namespace, 'argv', [option_string] + values)
 
 
-def _upstream_reload_parser(ros_arguments):
-    """The parser of the verb: reload_controller_libraries.py and api add_controller_mgr_parsers.
+def _upstream_parser(name, ros_arguments):
+    """The parser of the verb: reload_controller_libraries.py or load_controller.py,
+    and api add_controller_mgr_parsers.
 
     ros2_control 2.54.4 (Humble) has no --ros-args; 4.50.0, 5.21.0 and 6.14.0 have it.
     """
     root = argparse.ArgumentParser(prog='ros2')
     control = root.add_subparsers(dest='_command').add_parser('control')
-    verb = control.add_subparsers(dest='_verb').add_parser('reload_controller_libraries')
+    verb = control.add_subparsers(dest='_verb').add_parser(name)
     verb.add_argument('--spin-time', type=float, default=0.5)
     verb.add_argument('-s', '--use-sim-time', action='store_true')
-    verb.add_argument('--force-kill', action='store_true')
+    if name == 'load_controller':
+        verb.add_argument('controller_name')
+        if ros_arguments:
+            verb.add_argument('param_file', nargs=argparse.OPTIONAL, default=None)
+        verb.add_argument('--set-state', default=None,
+                          choices=(['configured'] if not ros_arguments else []) + ['inactive', 'active'])
+    else:
+        verb.add_argument('--force-kill', action='store_true')
     verb.add_argument('-c', '--controller-manager', default='/controller_manager', required=False)
     verb.add_argument('--include-hidden-nodes', action='store_true')
     if ros_arguments:
@@ -2037,6 +2045,8 @@ def _upstream_outcome(parser, *words):
             arguments = parser.parse_args(['control', *words])
         except SystemExit as exc:
             return 'refused' if exc.code else 'help'
+    if words[0] == 'load_controller':
+        return 'activated' if arguments.set_state == 'active' else 'not activated'
     return 'forced' if arguments.force_kill else 'not forced'
 
 
@@ -2048,7 +2058,7 @@ def no_time_limit(monkeypatch):
 
 
 def test_a_reload_command_agrees_with_the_upstream_parsers(no_time_limit):
-    parsers = [_upstream_reload_parser(ros_arguments) for ros_arguments in (False, True)]
+    parsers = [_upstream_parser('reload_controller_libraries', ros_arguments) for ros_arguments in (False, True)]
     seen = {outcome: 0 for outcome in ('forced', 'not forced', 'help', 'refused')}
     words = ('--force-kill', '--force', '--help', '-sh', '-s', '-c', '/cm', '--controller-manager=/cm',
              '--ros-args', '--ros', '--ros-args=x', 'warn', '--')
@@ -2062,6 +2072,26 @@ def test_a_reload_command_agrees_with_the_upstream_parsers(no_time_limit):
                 assert verdict == HIGH, (chosen, outcomes)
             elif set(outcomes) != {'refused'}:
                 assert verdict == NONE, (chosen, outcomes)
+    assert all(seen.values()), seen
+
+
+def test_an_activation_agrees_with_the_upstream_parsers(no_time_limit):
+    parsers = [_upstream_parser('load_controller', ros_arguments) for ros_arguments in (False, True)]
+    seen = {outcome: 0 for outcome in ('activated', 'not activated', 'help', 'refused')}
+    words = ('--help', '-sh', '-s', '-c', '/cm', '--set-state=inactive', '--ros-args', '--ros', '--ros-args=x',
+             'warn', '--')
+    for base in (('jtc', '--set-state', 'active'), ('--set=active', 'jtc')):
+        for count in range(4):
+            for chosen in itertools.product(words, repeat=count):
+                for line in ((*base, *chosen), (*chosen, *base)):
+                    outcomes = [_upstream_outcome(parser, 'load_controller', *line) for parser in parsers]
+                    for outcome in outcomes:
+                        seen[outcome] += 1
+                    verdict = judged(' '.join(('ros2 control load_controller', *line)))
+                    if 'activated' in outcomes:
+                        assert verdict == HIGH, (line, outcomes)
+                    elif set(outcomes) == {'help'}:
+                        assert verdict == NONE, (line, outcomes)
     assert all(seen.values()), seen
 
 
@@ -2090,6 +2120,8 @@ def test_a_reload_command_agrees_with_the_upstream_parsers(no_time_limit):
     (RELOAD_VERB + ' -c $CM', 'Skipped: actuation: whether `' + RELOAD_VERB),
     (_call('/cm/get_state', RELOAD) + ' -r $RATE',
      'Skipped: actuation: the request to /cm/get_state is not read: an argument is not literal'),
+    ('ros2 control load_controller jtc --set-state active --ros-args --log-level warn --help',
+     '`ros2 control load_controller --set-state active`'),
     ('docker exec robot ' + RELOAD_VERB + ' --force-kill', '`' + RELOAD_VERB + ' --force-kill`'),
     ('ros2 control cleanup_controller jtc', '`ros2 control cleanup_controller`'),
     ('ros2 control unload_controller jtc', '`ros2 control unload_controller`'),
@@ -2437,6 +2469,17 @@ def test_new_actuation_atoms_never_crash_the_analysis():
     ('ros2 control load_controller -c /cm --set-state active jtc', HIGH, []),
     ('ros2 control load_controller jtc --set-state configured', NONE, []),
     ('ros2 control load_controller -h --set-state active jtc', NONE, []),
+    # --help after --ros-args is an argument of the node (Jazzy on).
+    ('ros2 control load_controller jtc --set-state active --ros-args --help', HIGH, []),
+    ('ros2 control load_controller jtc --set-state active --ros-args --log-level warn --help', HIGH, []),
+    ('ros2 control load_controller jtc --set-state active --ros x -h', HIGH, []),
+    ('ros2 control load_controller jtc --set-state active --ros-args x --set-state inactive', HIGH, []),
+    # Reported as before, although nothing after --ros-args is an option.
+    ('ros2 control load_controller jtc --ros-args x --set-state active', HIGH, []),
+    ('ros2 control load_controller jtc --set-state "$STATE" --ros-args --log-level warn --help', UNREAD,
+     ['ros2 control load_controller target is not literal']),
+    ('ros2 control load_controller jtc --ros-args --log-level warn --help', NONE, []),
+    ('ros2 control load_controller jtc --set-state active --help --ros-args --log-level warn', NONE, []),
     ('ros2 control load_controller --s active jtc', UNREAD,
      ['unrecognized option --s of ros2 control load_controller']),
     ('ros2 control switch_controllers --help', NONE, []),

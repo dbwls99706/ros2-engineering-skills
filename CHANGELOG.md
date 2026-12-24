@@ -587,7 +587,8 @@ Hardware actuation check:
 - A `--help` taken by a ROS parser (`ros2 run --help teleop_twist_keyboard`,
   `ros2 topic pub ... --help`, `ros2 control switch_controllers --help`) was a
   high-confidence finding and is now none; a `--help` passed on to the
-  executable keeps the finding. Affects users of `ask`.
+  executable, or after `--ros-args` in a `ros2 control` command, keeps the
+  finding. Affects users of `ask`.
 
 Stop hook and adapter:
 
@@ -898,9 +899,6 @@ Hardware actuation check:
 - A reload of the controller libraries without `force_kill` is no finding. The
   controller manager refuses it while a controller is active, but it unloads
   the inactive ones.
-- In `ros2 control load_controller` a second word after `--ros-args` is still
-  read as an option of the command, so a `--help` there hides `--set-state
-  active`.
 - The file given to `ros2 param load` is not read, and text that reads as a
   command that can move hardware is reported as not evaluated although nothing
   runs it, for example in `/bin/echo ros2 topic pub ...`, in an expression
