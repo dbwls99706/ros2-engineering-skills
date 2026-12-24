@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.test_skill_contract import bundle as contract_bundle  # noqa: F401
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_MD = ROOT / 'SKILL.md'
 PLUGIN_JSON = ROOT / '.claude-plugin' / 'plugin.json'
@@ -220,3 +222,49 @@ class TestSkillSizeBudget:
         )
         for command in required:
             assert command in debugging
+
+
+class TestFrontmatterValues:
+    """A value PyYAML fails to build is a validation error, not a traceback."""
+
+    @pytest.mark.parametrize('text,error', [
+        pytest.param('metadata:\n  version: !!bool maybe\n', 'KeyError', id='bool-maybe'),
+        pytest.param('reviewed: !!timestamp garbage\n', 'AttributeError', id='timestamp-garbage'),
+    ])
+    def test_frontmatter_value_that_cannot_build_is_a_value_error(self, text, error):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            import validate_skill
+        finally:
+            sys.path.pop(0)
+        with pytest.raises(ValueError) as raised:
+            validate_skill.yaml_object(text)
+        assert str(raised.value) == 'YAML value that cannot be read: ' + error
+
+    @pytest.mark.parametrize('text,message', [
+        ('a: 1\na: 2\n', 'YAML keys must be unique strings'),
+        ('? [a]\n: 1\n', 'YAML keys must be unique strings'),
+        ('a: [unclosed\n', 'Invalid YAML: '),
+    ])
+    def test_own_yaml_errors_keep_their_wording(self, text, message):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            import validate_skill
+        finally:
+            sys.path.pop(0)
+        with pytest.raises(ValueError) as raised:
+            validate_skill.yaml_object(text)
+        assert str(raised.value).startswith(message)
+
+    def test_validate_cli_reports_frontmatter_value_that_cannot_build(self, request):
+        root = request.getfixturevalue('contract_bundle')
+        skill = root / 'SKILL.md'
+        skill.write_text(skill.read_text(encoding='utf-8').replace(
+            'license: Apache-2.0', 'license: !!timestamp garbage'), encoding='utf-8')
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'scripts' / 'validate_skill.py'), '--root', str(root)],
+            capture_output=True, text=True, timeout=60)
+        assert result.returncode == 1 and 'Traceback' not in result.stderr
+        report = json.loads(result.stdout)
+        assert report['status'] == 'fail'
+        assert any('YAML value that cannot be read' in error for error in report['errors'])

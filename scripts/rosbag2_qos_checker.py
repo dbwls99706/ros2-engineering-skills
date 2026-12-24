@@ -60,8 +60,9 @@ from qos_checker import (  # noqa: E402
     NO_CONNECTION, QoSProfile, Reliability, Durability, History, Liveliness,
     check_compatibility,
 )
+import source_encoding  # noqa: E402
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # The numbers rmw gives each policy (rmw/types.h). They differ by policy:
 # 3 is UNKNOWN for reliability, durability and history but MANUAL_BY_TOPIC
@@ -363,6 +364,27 @@ _UNLOADABLE: tuple[type[BaseException], ...] = (
     (yaml.YAMLError, ValueError, RecursionError) if HAS_YAML else (ValueError, RecursionError))
 
 
+def _load(text: Any, whole: bool = False) -> Any:
+    """The YAML document of *text*, as yaml-cpp and PyYAML type it; raises _Unloadable.
+
+    Every exception PyYAML raises while it builds a value is caught by
+    source_encoding.load_yaml: an explicit `!!bool maybe` (KeyError) or
+    `!!timestamp x` (AttributeError) is a file or string that cannot be read,
+    never a traceback.
+    """
+    data, failure = source_encoding.load_yaml(text, "generic", single=True)
+    if failure is None:
+        return data
+    error = failure.error
+    if error is not None and isinstance(error, _UNLOADABLE):
+        raise _Unloadable(_why_unloadable(error, whole))
+    raise _Unloadable(str(failure))
+
+
+class _Unloadable(Exception):
+    """YAML that cannot be loaded; str() is the reason, as _why_unloadable() gives it."""
+
+
 def _why_unloadable(exc: BaseException, whole: bool = False) -> str:
     """Why YAML did not load. For the file as a whole the lines that say
     where are kept; for a QoS string of one topic the problem alone."""
@@ -386,10 +408,10 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         sys.exit(1)
 
     path = Path(metadata_path)
-    if path.is_dir():
+    if os.path.isdir(path):  # Path.is_dir() raises up to Python 3.13 when it cannot be told
         # `ros2 bag info` and `ros2 bag play` take the bag directory.
         path = path / "metadata.yaml"
-    if not path.is_file():
+    if not os.path.isfile(path):
         print(f"Error: File not found: {path}", file=sys.stderr)
         sys.exit(1)
 
@@ -408,10 +430,9 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         print(f"Error: cannot read {path}: {exc}", file=sys.stderr)
         sys.exit(1)
     try:
-        data = yaml.safe_load(content)
-    except _UNLOADABLE as exc:
-        print(f"Error: {path} is not valid YAML: {_why_unloadable(exc, whole=True)}",
-              file=sys.stderr)
+        data = _load(content, whole=True)
+    except _Unloadable as exc:
+        print(f"Error: {path} is not valid YAML: {exc}", file=sys.stderr)
         sys.exit(1)
 
     if data is None:
@@ -471,11 +492,10 @@ def parse_metadata(metadata_path: str) -> list[dict]:
             held = offered_qos
             if isinstance(offered_qos, str):
                 try:
-                    held = yaml.safe_load(offered_qos)
-                except _UNLOADABLE as exc:
+                    held = _load(offered_qos)
+                except _Unloadable as exc:
                     held = _ABSENT
-                    qos_error = ("offered_qos_profiles is not valid YAML: "
-                                 f"{_why_unloadable(exc)}")
+                    qos_error = f"offered_qos_profiles is not valid YAML: {exc}"
             if isinstance(held, list):
                 qos_profiles = held
             elif isinstance(held, dict):

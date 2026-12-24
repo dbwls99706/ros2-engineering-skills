@@ -13,6 +13,8 @@ import ast
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from create_package import (
     create_cpp_package, create_python_package,
@@ -244,6 +246,24 @@ class TestDDSVendorSpecificWarnings:
         warnings = check_vendor_specific(pub, sub, DDSVendor.FASTDDS)
         assert any("FastDDS" in w and "depth" in w for w in warnings)
 
+    def test_fastdds_large_depth_says_how_much_is_reserved_up_front(self):
+        deep = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 6000)
+        note, = [w for w in check_vendor_specific(deep, deep, DDSVendor.FASTDDS) if "depth (6000)" in w]
+        # DataWriterHistory.cpp takes the smaller of allocated_samples and the depth; allocated_samples is 100
+        # by default (ResourceLimitsQosPolicy) and rmw_fastrtps does not set it.
+        assert "reserves about allocated_samples samples up front (100 by default), not the full depth" in note
+        assert "allocates more as the history fills" in note
+        assert "the full depth is allocated up front" not in note
+
+    def test_fastdds_large_depth_does_not_tie_the_amount_to_the_memory_policy(self):
+        deep = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 6000)
+        note, = [w for w in check_vendor_specific(deep, deep, DDSVendor.FASTDDS) if "depth (6000)" in w]
+        # CacheChangePool reserves the same number for PREALLOCATED and PREALLOCATED_WITH_REALLOC. Only the
+        # shared memory of a data-sharing writer is sized by the depth, and rmw_fastrtps turns that off.
+        assert "PREALLOCATED and PREALLOCATED_WITH_REALLOC alike" in note
+        assert "historyMemoryPolicy" not in note and "Humble" not in note
+        assert "data sharing" in note
+
     def test_fastdds_reliable_depth1_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1)
@@ -261,6 +281,8 @@ class TestDDSVendorSpecificWarnings:
         assert any("TRANSIENT_LOCAL" in w for w in warnings)
 
     def test_fastdds_low_lease_warning(self):
+        # No Fast DDS source or document states a lower bound for a liveliness lease
+        # (searched: Fast-DDS-docs standardQosPolicies.rst, LivelinessManager.cpp, WLP.cpp).
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1,
                          liveliness=Liveliness.MANUAL_BY_TOPIC,
@@ -268,7 +290,7 @@ class TestDDSVendorSpecificWarnings:
         sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1)
         warnings = check_vendor_specific(pub, sub, DDSVendor.FASTDDS)
-        assert any("MANUAL_BY_TOPIC" in w and "50ms" in w for w in warnings)
+        assert not any("MANUAL_BY_TOPIC" in w or "lease" in w for w in warnings)
 
     def test_cyclonedds_keep_all_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
@@ -279,20 +301,46 @@ class TestDDSVendorSpecificWarnings:
         assert any("CycloneDDS" in w and "KEEP_ALL" in w for w in warnings)
 
     def test_cyclonedds_reliable_reliable_warning(self):
+        # A KEEP_LAST writer has no watermarks: ddsi_endpoint.c sets whc_low = whc_high =
+        # INT32_MAX for it, so it is never suspended for a slow reader.
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 10)
         sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 10)
-        warnings = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
-        assert any("CycloneDDS" in w and "RELIABLE" in w for w in warnings)
+        assert check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS) == []
+
+    def test_cyclonedds_keep_last_reliable_has_no_watermark_warning(self):
+        for depth in (1, 10, 1000):
+            pub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, depth)
+            sub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, depth)
+            warnings = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
+            assert not any("Whc" in w or "watermark" in w.lower() for w in warnings)
+
+    def test_cyclonedds_reliable_keep_all_names_the_watermarks(self):
+        pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_ALL, 0)
+        sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 10)
+        warning, = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
+        for name in ("WhcHighInit (30 kB)", "WhcHigh (500 kB)", "WhcAdaptive", "WhcLow (1 kB)",
+                     "resource_limits unlimited"):
+            assert name in warning
+        for wrong in ("high_watermark", "synchronous delivery", "256", "MaxSamples"):
+            assert wrong not in warning
+
+    def test_cyclonedds_best_effort_keep_all_has_no_watermark_note(self):
+        pub = QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_ALL, 0)
+        sub = QoSProfile(Reliability.BEST_EFFORT, Durability.VOLATILE, History.KEEP_LAST, 10)
+        warning, = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
+        assert "KEEP_ALL" in warning and "Whc" not in warning
 
     def test_cyclonedds_low_deadline_warning(self):
+        # No Cyclone DDS source states a resolution limit for deadline checks: ddsi_deadline.c
+        # schedules a timed event at the instance's deadline.
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1, deadline_ms=5)
         sub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
                          History.KEEP_LAST, 1, deadline_ms=10)
         warnings = check_vendor_specific(pub, sub, DDSVendor.CYCLONEDDS)
-        assert any("CycloneDDS" in w and "5ms" in w for w in warnings)
+        assert not any("5ms" in w or "eadline" in w for w in warnings)
 
     def test_connext_large_depth_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
@@ -309,6 +357,37 @@ class TestDDSVendorSpecificWarnings:
                          History.KEEP_LAST, 1)
         warnings = check_vendor_specific(pub, sub, DDSVendor.CONNEXT)
         assert any("Connext" in w and "TRANSIENT_LOCAL" in w for w in warnings)
+
+    def test_connext_transient_local_is_writer_held(self):
+        pub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        sub = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        warning, = check_vendor_specific(pub, sub, DDSVendor.CONNEXT)
+        assert "DataWriter itself keeps" in warning and "TRANSIENT/PERSISTENT" in warning
+        assert "built-in persistence service" not in warning.lower()
+        assert "DurabilityService" not in warning
+        volatile = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1)
+        assert check_vendor_specific(pub, volatile, DDSVendor.CONNEXT) == []
+
+    def test_vendor_notes_state_what_the_rmw_does(self):
+        def notes(vendor, pub, sub=None):
+            return " ".join(check_vendor_specific(pub, sub or pub, vendor))
+        reliable_one = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1)
+        assert "block" not in notes(DDSVendor.FASTDDS, reliable_one)
+        assert "a new sample replaces the previous one" in notes(DDSVendor.FASTDDS, reliable_one)
+        latched = QoSProfile(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL, History.KEEP_LAST, 1)
+        assert "fastdds shm" not in notes(DDSVendor.FASTDDS, latched)
+        deep = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 6000)
+        assert "RMW_FASTRTPS_USE_QOS_FROM_XML=1" in notes(DDSVendor.FASTDDS, deep)
+        deeper = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 15000)
+        assert "Default is 32" not in notes(DDSVendor.CONNEXT, deeper)
+        keep_all = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_ALL, 0)
+        said = notes(DDSVendor.CONNEXT, keep_all)
+        assert "(max_samples)" not in said and "RMW_CONNEXT_ENDPOINT_QOS_OVERRIDE_POLICY" in said
+        manual = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE, History.KEEP_LAST, 1,
+                            liveliness=Liveliness.MANUAL_BY_TOPIC)
+        said = notes(DDSVendor.ZENOH, manual)
+        assert "not supported" not in said and "only AUTOMATIC" not in said
+        assert "no liveliness-lost or liveliness-changed event" in said
 
     def test_connext_reliable_keep_all_warning(self):
         pub = QoSProfile(Reliability.RELIABLE, Durability.VOLATILE,
@@ -357,8 +436,12 @@ def generate_launch_description():
 """
         path = self._write_launch(tmp_path, "grp.launch.py", content)
         issues = validate_file(path)
-        warnings = [i for i in issues if i.severity == "warning"]
-        assert any("GroupAction" in i.message for i in warnings)
+        # actions has no default at the Humble to Rolling release tags, so
+        # building this launch description raises TypeError.
+        errors = [i.message for i in issues if i.severity == "error"]
+        assert errors == ["GroupAction() has no 'actions' argument; GroupAction requires it, "
+                          "so building the launch description raises TypeError."]
+        assert not [i for i in issues if i.severity == "warning"]
 
     def test_group_action_scoped_false_info(self, tmp_path):
         content = """from launch import LaunchDescription
@@ -830,6 +913,212 @@ class TestSROS2SecurityEnclave:
         assert "create_keystore" in readme
         assert "create_enclave" in readme
         assert "ROS_SECURITY_ENABLE" in readme
+
+    SROS2_VARIANTS = {
+        "python": ("--type", "python"),
+        "python_lifecycle_robots3": ("--type", "python", "--lifecycle", "--robots", "3"),
+        "cpp": ("--type", "cpp"),
+        "cpp_component_robots2": ("--type", "cpp", "--component", "--robots", "2"),
+    }
+
+    @staticmethod
+    def _generate_secure(tmp_path, variant):
+        import subprocess
+        script = os.path.join(os.path.dirname(__file__), "..", "scripts", "create_package.py")
+        result = subprocess.run(
+            [sys.executable, "-B", script, "sec_bot", "--dest", str(tmp_path), "--sros2",
+             *TestSROS2SecurityEnclave.SROS2_VARIANTS[variant]],
+            capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        return tmp_path / "sec_bot"
+
+    @staticmethod
+    def _policy_enclaves(pkg):
+        import xml.etree.ElementTree as ET
+        root = ET.parse(pkg / "security" / "policies.xml").getroot()
+        return [e.get("path") for e in root.find("enclaves").findall("enclave")]
+
+    @staticmethod
+    def _launched_nodes(pkg):
+        """(launch file, node name, --enclave value, override value) per launched node."""
+        found = []
+        for path in sorted((pkg / "launch").glob("*.launch.py")):
+            for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not (isinstance(call, ast.Call) and getattr(call.func, "id", "") in ("Node", "LifecycleNode")):
+                    continue
+                kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords
+                          if kw.arg in ("name", "ros_arguments", "additional_env")}
+                ros_arguments = kwargs.get("ros_arguments", [])
+                enclave = ros_arguments[ros_arguments.index("--enclave") + 1] if "--enclave" in ros_arguments else None
+                override = kwargs.get("additional_env", {}).get("ROS_SECURITY_ENCLAVE_OVERRIDE")
+                found.append((path.name, kwargs["name"], enclave, override))
+        return found
+
+    @staticmethod
+    def _readme_commands(pkg):
+        import shlex
+        from tests.doc_fences import fences
+        commands = []
+        for fence in fences("bash", files=["README.md"], references=pkg / "security"):
+            for line in fence.code.splitlines():
+                if line.strip() and not line.lstrip().startswith("#"):
+                    commands.append(shlex.split(line))
+        return commands
+
+    @pytest.mark.parametrize("variant", sorted(SROS2_VARIANTS))
+    def test_launch_nodes_select_distinct_enclaves(self, tmp_path, variant):
+        pkg = self._generate_secure(tmp_path, variant)
+        enclaves = self._policy_enclaves(pkg)
+        nodes = self._launched_nodes(pkg)
+        robots = int(self.SROS2_VARIANTS[variant][-1]) if "--robots" in self.SROS2_VARIANTS[variant] else 0
+        assert len(nodes) == 1 + robots
+        for launch_file, name, enclave, override in nodes:
+            assert enclave is not None and enclave == override, (launch_file, name)
+            assert enclave in enclaves, (launch_file, name)
+        node_enclaves = [enclave for _, _, enclave, _ in nodes]
+        assert len(set(node_enclaves)) == len(node_enclaves)
+        # Exactly one policy enclave is left for the launch process, and none
+        # for a test observer: those permissions belong to the tests only.
+        assert len(set(enclaves) - set(node_enclaves)) == 1
+        assert len(enclaves) == len(set(enclaves))
+        assert not any(path.startswith("/observer") for path in enclaves)
+        assert (pkg / "security" / "enclaves" / "sec_bot").is_dir()
+
+    @pytest.mark.parametrize("variant", sorted(SROS2_VARIANTS))
+    def test_readme_runs_launch_with_launch_enclave(self, tmp_path, variant):
+        pkg = self._generate_secure(tmp_path, variant)
+        enclaves = self._policy_enclaves(pkg)
+        node_enclaves = {enclave for _, _, enclave, _ in self._launched_nodes(pkg)}
+        (launch_enclave,) = set(enclaves) - node_enclaves
+        commands = self._readme_commands(pkg)
+        launches = [c for c in commands if "ros2" in c and c[c.index("ros2") + 1] == "launch"]
+        assert sorted(c[-1] for c in launches) == sorted(p.name for p in (pkg / "launch").glob("*.launch.py"))
+        for command in launches:
+            assert command[:command.index("ros2")] == [f"ROS_SECURITY_ENCLAVE_OVERRIDE={launch_enclave}"]
+            assert command[command.index("ros2") + 2] == "sec_bot"
+        # The keystore gets this governance before create_keystore signs one,
+        # and generate_artifacts reads the generated policy file.
+        order = [" ".join(c[:3]) for c in commands]
+        copy = next(i for i, c in enumerate(commands) if c[:2] == ["cp", "security/governance.xml"])
+        create = order.index("ros2 security create_keystore")
+        generate = order.index("ros2 security generate_artifacts")
+        assert copy < create < generate < commands.index(launches[0])
+        artifacts = commands[generate]
+        assert (pkg / artifacts[artifacts.index("-p") + 1]).is_file()
+        keystore = artifacts[artifacts.index("-k") + 1]
+        assert ["export", f"ROS_SECURITY_KEYSTORE={keystore}"] in commands
+        assert ["export", "ROS_SECURITY_ENABLE=true"] in commands
+        assert ["export", "ROS_SECURITY_STRATEGY=Enforce"] in commands
+        assert not any("ROS_SECURITY_ENCLAVE_OVERRIDE" in word for c in commands if c[0] in ("export", "unset")
+                       for word in c)
+        readme = (pkg / "security" / "README.md").read_text(encoding="utf-8")
+        bullets = [b for b in readme.split("\n- ")]
+        assert any("ROS_DOMAIN_ID" in b and "generate_artifacts" in b for b in bullets)
+        assert any("governance.p7s" in b and "create_keystore" in b for b in bullets)
+        if "--component" in self.SROS2_VARIANTS[variant]:
+            container = [c for c in bullets if "component_container" in c]
+            assert container and any(f"--enclave {e}`" in container[0] for e in node_enclaves)
+
+    @pytest.mark.parametrize("variant", sorted(SROS2_VARIANTS))
+    def test_readme_allow_all_alternative_creates_every_selected_enclave(self, tmp_path, variant):
+        import re
+        import subprocess
+        pkg = self._generate_secure(tmp_path, variant)
+        readme = (pkg / "security" / "README.md").read_text(encoding="utf-8")
+        (bullet,) = [b for b in readme.split("\n- ") if "ros2 security create_enclave" in b]
+        (command,) = [c for c in re.findall(r"`([^`]*)`", bullet) if "ros2 security create_enclave" in c]
+        # The documented command, run by bash with ros2 replaced by a recorder.
+        calls = tmp_path / "calls.txt"
+        script = 'ros2() { printf "%s\\n" "$*" >> "$CALLS"; }\nKEYSTORE=/keystore\n' + command + "\n"
+        done = subprocess.run(["bash", "-c", script], env={**os.environ, "CALLS": str(calls)},
+                              capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        created = [line.split() for line in calls.read_text(encoding="utf-8").splitlines()]
+        assert all(words[:3] == ["security", "create_enclave", "/keystore"] and len(words) == 4
+                   for words in created)
+        enclaves = [words[3] for words in created]
+        # Under Enforce a process whose enclave does not exist fails to start:
+        # every enclave a launch file or a README launch line selects is created.
+        selected = {enclave for _, _, enclave, _ in self._launched_nodes(pkg)}
+        launches = [c for c in self._readme_commands(pkg) if "ros2" in c and c[c.index("ros2") + 1] == "launch"]
+        selected |= {word.split("=", 1)[1] for c in launches for word in c[:c.index("ros2")]}
+        assert sorted(enclaves) == sorted(set(enclaves)) == sorted(selected) == sorted(self._policy_enclaves(pkg))
+
+    @pytest.mark.parametrize("kind", ["interfaces", "hardware_interface"])
+    def test_sros2_rejected_for_interfaces_and_hw(self, tmp_path, kind):
+        import subprocess
+        script = os.path.join(os.path.dirname(__file__), "..", "scripts", "create_package.py")
+        result = subprocess.run([sys.executable, "-B", script, "sec_bot", "--type", kind, "--sros2",
+                                 "--dest", str(tmp_path / "ws")], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 2
+        assert "--sros2" in result.stderr
+        assert not (tmp_path / "ws").exists()
+
+    def test_runtime_gate_counts_only_an_explicit_refusal_as_denied(self):
+        from tests import check_generated_sros2 as gate
+        # A client that could not be created proves nothing when no refusal was logged,
+        # and neither does a request that goes unanswered.
+        assert gate.classify_change_state(
+            {"change_state": {"created": False, "error": "RCLError: could not create client"}})[0] == "INCONCLUSIVE"
+        assert gate.classify_change_state(
+            {"change_state": {"created": True, "service_ready": True, "response": None}})[0] == "INCONCLUSIVE"
+        assert gate.classify_change_state(
+            {"change_state": {"created": True, "service_ready": False}})[0] == "INCONCLUSIVE"
+        assert gate.classify_change_state(
+            {"change_state": {"created": True, "service_ready": True, "response": False}})[0] == "DELIVERED"
+
+    def test_runtime_gate_takes_only_a_security_failure_as_diagnostic(self):
+        from tests import check_generated_sros2 as gate
+        # rcl logs this at INFO for every secured process, also one that keeps running.
+        assert gate.SECURITY_ERROR.search("[sros2_probe_node-1] [INFO] [1797850021.030893981] [rcl]: "
+                                          "Found security directory: /tmp/ks/enclaves/sros2_probe/robot_1") is None
+        for failure in (
+                "[sros2_probe_node-1]   'couldn't find all security files!, at ./src/participant.cpp:274, "
+                "at ./src/rcl/node.c:263'",
+                "rclpy._rclpy_pybind11.RCLError: error creating node: couldn't find all security files!, "
+                "at ./src/participant.cpp:360, at ./src/rcl/node.c:252",
+                "[ERROR] [launch]: Caught exception in launch (see debug for traceback): failed to initialize "
+                "rcl: SECURITY ERROR: directory '/ks/enclaves/demo/launch' does not exist., "
+                "at ./src/rcl/security.c:202"):
+            assert gate.SECURITY_ERROR.search(failure) is not None
+
+    def test_runtime_gate_names_the_endpoint_the_rmw_refuses_first(self):
+        # rmw_fastrtps creates a client's response DataReader before its
+        # request DataWriter, so the refusal the observer sees is the reader's.
+        from tests import check_generated_sros2 as gate
+        with open(gate.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        assert "response\n  DataReader before its request DataWriter" in gate.__doc__
+        assert "refuses the request writer" not in source
+        assert "refuses to create a local writer the permissions" not in gate.__doc__
+
+    def test_runtime_gate_names_the_release_tags_of_the_versions_it_cites(self):
+        # A fact cited at one version per distribution names the rosdistro
+        # release tags those versions come from; the ROS images the gate runs
+        # in can hold an earlier patch release.
+        from tests import check_generated_sros2 as gate
+        doc = " ".join(gate.__doc__.split())
+        for tag in ("humble/2026-11-23", "jazzy/2026-11-16", "kilted/2026-11-30", "lyrical/2026-12-17"):
+            assert tag in doc
+        assert "earlier patch release" in doc
+
+    def test_runtime_gate_observer_policy_grants_reads_only(self, tmp_path):
+        import xml.etree.ElementTree as ET
+        from tests import check_generated_sros2 as gate
+        endpoints = {"publish": ["/parameter_events", "/rosout"], "subscribe": [],
+                     "reply": ["/observer/get_parameters", "/observer/set_parameters"], "request": []}
+        gate.build_observer_policy(endpoints, ["/robot_1/bot_robot_1/get_state"], tmp_path / "observer.xml")
+        root = ET.parse(tmp_path / "observer.xml").getroot()
+        assert [e.get("path") for e in root.iter("enclave")] == ["/observer"]
+        granted = {(group.tag, rule): sorted(item.text for item in group)
+                   for group in root.iter() if group.tag in ("topics", "services")
+                   for rule in group.attrib}
+        assert granted == {("topics", "subscribe"): ["/rosout"],
+                           ("topics", "publish"): ["/parameter_events", "/rosout"],
+                           ("services", "reply"): ["/observer/get_parameters", "/observer/set_parameters"],
+                           ("services", "request"): ["/robot_1/bot_robot_1/get_state"]}
+        with pytest.raises(gate.GateFailure):
+            gate.build_observer_policy(endpoints, ["/robot_1/bot_robot_1/change_state"], tmp_path / "bad.xml")
 
 
 class TestQoSEventCallbacksInGeneratedCode:

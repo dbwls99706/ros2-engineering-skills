@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 class DDSVendor(Enum):
@@ -279,9 +279,10 @@ def check_compatibility(pub: QoSProfile, sub: QoSProfile) -> CompatibilityResult
 
     if pub.reliability == Reliability.RELIABLE and sub.reliability == Reliability.BEST_EFFORT:
         warnings.append(
-            "Publisher is RELIABLE but subscriber is BEST_EFFORT. This is compatible "
-            "but the subscriber won't benefit from the publisher's reliability "
-            "guarantees -- messages may still be dropped on the subscriber side."
+            "Publisher is RELIABLE but subscriber is BEST_EFFORT. This reliability pair "
+            "alone does not block the match, but the subscriber won't benefit from the "
+            "publisher's reliability guarantees -- messages may still be dropped on the "
+            "subscriber side."
         )
 
     # Durability compatibility
@@ -299,7 +300,8 @@ def check_compatibility(pub: QoSProfile, sub: QoSProfile) -> CompatibilityResult
     if (pub.durability == Durability.TRANSIENT_LOCAL and sub.durability == Durability.TRANSIENT_LOCAL
             and sub.reliability == Reliability.BEST_EFFORT):
         warnings.append(
-            "Subscriber is TRANSIENT_LOCAL but BEST_EFFORT. The connection is made, but "
+            "Subscriber is TRANSIENT_LOCAL but BEST_EFFORT. Durability and reliability "
+            "alone do not block the match, but even once the pair connects, "
             "Fast DDS and Cyclone DDS deliver the retained samples only to a RELIABLE "
             "subscriber of a RELIABLE publisher: a late-joining subscriber does not receive "
             "the last sample (a map, static TF, a latched plan). Request RELIABLE on the "
@@ -308,8 +310,9 @@ def check_compatibility(pub: QoSProfile, sub: QoSProfile) -> CompatibilityResult
 
     if pub.durability == Durability.TRANSIENT_LOCAL and sub.durability == Durability.VOLATILE:
         warnings.append(
-            "Publisher is TRANSIENT_LOCAL but subscriber is VOLATILE. The connection "
-            "is made, but a late-joining subscriber receives no retained history: "
+            "Publisher is TRANSIENT_LOCAL but subscriber is VOLATILE. Durability alone "
+            "does not block the match, but even once the pair connects a late-joining "
+            "subscriber receives no retained history: "
             "if it needs the last sample (a map, static TF, a latched plan), request "
             "TRANSIENT_LOCAL on the subscriber."
         )
@@ -441,82 +444,90 @@ def check_vendor_specific(pub: QoSProfile, sub: QoSProfile,
 
     if vendor == DDSVendor.FASTDDS:
         # FastDDS specific quirks
+        # The history starts with min(allocated_samples, depth) samples (DataWriterHistory.cpp),
+        # allocated_samples being 100 unless an XML profile sets it (ResourceLimitsQosPolicy), and
+        # CacheChangePool reserves that number under PREALLOCATED and PREALLOCATED_WITH_REALLOC
+        # alike: the depth is only the limit it grows to. A data-sharing writer sizes its shared
+        # memory by the limit instead (DataSharingPayloadPool::get_writer_pool); rmw_fastrtps turns
+        # data sharing off unless RMW_FASTRTPS_USE_QOS_FROM_XML=1 (publisher.cpp).
         if pub.history == History.KEEP_LAST and pub.depth > 5000:
             warnings.append(
-                f"[FastDDS] Publisher depth ({pub.depth}) is very large. "
-                f"FastDDS allocates history depth upfront in PREALLOCATED mode, "
-                f"causing high memory usage. Consider PREALLOCATED_WITH_REALLOC "
-                f"or reduce depth.")
+                f"[FastDDS] Publisher depth ({pub.depth}) is very large. Fast DDS "
+                f"reserves about allocated_samples samples up front (100 by default), not "
+                f"the full depth, under PREALLOCATED and PREALLOCATED_WITH_REALLOC alike, "
+                f"and allocates more as the history fills. A writer that uses data sharing, "
+                f"which needs RMW_FASTRTPS_USE_QOS_FROM_XML=1, reserves the whole history. "
+                f"Reduce the depth if memory matters.")
 
         if (pub.reliability == Reliability.RELIABLE
                 and pub.history == History.KEEP_LAST and pub.depth == 1):
+            # DataWriterHistory::prepare_change: a full KEEP_LAST history drops its
+            # oldest change (remove_min_change); only KEEP_ALL waits for it.
             warnings.append(
-                "[FastDDS] RELIABLE + KEEP_LAST(1): FastDDS may block the "
-                "publisher if the subscriber is slow to acknowledge. "
-                "Increase depth or use asynchronous publish mode.")
+                "[FastDDS] RELIABLE + KEEP_LAST(1): a new sample replaces the previous one "
+                "even if a slow reader has not acknowledged it, so that reader can miss "
+                "samples. Increase depth if every sample matters.")
 
         if pub.durability == Durability.TRANSIENT_LOCAL:
             warnings.append(
-                "[FastDDS] TRANSIENT_LOCAL durability: FastDDS stores samples "
-                "in the DataWriter history cache. With large messages, this "
-                "increases memory significantly. Monitor with 'fastdds shm'.")
-
-        if (pub.liveliness == Liveliness.MANUAL_BY_TOPIC
-                and pub.liveliness_lease_ms > 0
-                and pub.liveliness_lease_ms < 100):
-            warnings.append(
-                f"[FastDDS] MANUAL_BY_TOPIC with lease {pub.liveliness_lease_ms}ms: "
-                f"FastDDS liveliness assertion granularity can be coarse. "
-                f"Leases under 100ms may trigger false liveliness-lost events.")
+                "[FastDDS] TRANSIENT_LOCAL durability: the DataWriter keeps the samples "
+                "its HISTORY retains (the last depth for KEEP_LAST; everything not yet "
+                "removed for KEEP_ALL) for late joiners. With large messages, this "
+                "increases memory significantly.")
 
     elif vendor == DDSVendor.CYCLONEDDS:
         # CycloneDDS specific quirks
+        # rmw_cyclonedds_cpp sets no resource_limits (Cyclone's default is unlimited,
+        # ddsi_plist.c). Only a KEEP_ALL writer has watermarks: ddsi_endpoint.c sets
+        # whc_low = whc_high = INT32_MAX for KEEP_LAST.
         if pub.history == History.KEEP_ALL:
-            warnings.append(
-                "[CycloneDDS] KEEP_ALL history: CycloneDDS uses a shared memory "
-                "pool (max_samples). Default is 256 samples across ALL topics. "
-                "Set CYCLONEDDS_URI to increase MaxSamples for high-throughput "
-                "topics.")
-
-        if (pub.reliability == Reliability.RELIABLE
-                and sub.reliability == Reliability.RELIABLE):
-            warnings.append(
-                "[CycloneDDS] RELIABLE+RELIABLE: CycloneDDS uses a synchronous "
-                "delivery model. Large messages with RELIABLE can cause "
-                "head-of-line blocking. Set WHC (Writer History Cache) "
-                "high_watermark in CYCLONEDDS_URI for large payloads.")
-
-        if pub.deadline_ms > 0 and pub.deadline_ms < 10:
-            warnings.append(
-                f"[CycloneDDS] Deadline {pub.deadline_ms}ms: CycloneDDS deadline "
-                f"check resolution depends on the internal timer. Sub-10ms "
-                f"deadlines may not trigger missed-deadline events reliably.")
+            note = ("[CycloneDDS] KEEP_ALL history: rmw_cyclonedds_cpp leaves resource_limits "
+                    "unlimited, so the history grows until samples are acknowledged or taken.")
+            if pub.reliability == Reliability.RELIABLE:
+                note += (" A RELIABLE KEEP_ALL writer is suspended when its unacknowledged bytes "
+                         "exceed its current high-water mark, which starts at "
+                         "Internal/Watermarks/WhcHighInit (30 kB) and, with WhcAdaptive true "
+                         "(default), can grow up to WhcHigh (500 kB); it resumes once they "
+                         "shrink to WhcLow (1 kB).")
+            warnings.append(note)
 
     elif vendor == DDSVendor.CONNEXT:
         # RTI Connext specific quirks
         if pub.history == History.KEEP_LAST and pub.depth > 10000:
+            # rmw_connextdds ignores the rmw resource limits (UNUSED_ARG(resource_limits));
+            # Connext's max_samples_per_instance defaults to unlimited, initial_samples to 32.
             warnings.append(
-                f"[Connext] Publisher depth ({pub.depth}) exceeds typical "
-                f"Connext resource limits. Check max_samples_per_instance "
-                f"in QOS XML profile. Default is 32 in some configurations.")
+                f"[Connext] Publisher depth ({pub.depth}) is very large. Connext defaults "
+                f"are unlimited; if an XML profile sets "
+                f"resource_limits.max_samples_per_instance it must be >= the history depth.")
 
         if (pub.durability == Durability.TRANSIENT_LOCAL
                 and sub.durability == Durability.TRANSIENT_LOCAL):
             warnings.append(
-                "[Connext] Both TRANSIENT_LOCAL: Connext implements durable "
-                "subscriptions via a built-in persistence service. Ensure "
-                "DurabilityService.history_depth is configured in the XML "
-                "QoS profile.")
+                "[Connext] Both TRANSIENT_LOCAL: the DataWriter itself keeps the samples "
+                "its HISTORY and RESOURCE_LIMITS retain and sends them to late-joining "
+                "DataReaders only while it exists; RELIABLE is required. Persistence "
+                "Service and DURABILITY_SERVICE apply only to TRANSIENT/PERSISTENT, which "
+                "ROS 2 does not request.")
 
         if (pub.reliability == Reliability.RELIABLE
                 and pub.history == History.KEEP_ALL):
+            # rmw_impl.cpp sets max_blocking_time to infinite; dds_api_ndds.cpp adds the
+            # 40-sample send window (Jazzy and later) and reads an XML profile's QoS as
+            # is only under RMW_CONNEXT_ENDPOINT_QOS_OVERRIDE_POLICY never or dds_topics.
             warnings.append(
-                "[Connext] RELIABLE + KEEP_ALL: Connext will block the writer "
-                "when resource limits are reached (max_samples). Set "
-                "reliability.max_blocking_time in QoS XML to avoid "
-                "indefinite blocking.")
+                "[Connext] RELIABLE + KEEP_ALL: rmw_connextdds sets max_blocking_time to "
+                "infinite; on Jazzy and later RELIABLE writers also get a 40-sample send "
+                "window by default (RMW_CONNEXT_DISABLE_RELIABILITY_OPTIMIZATIONS turns it "
+                "off), so write() blocks while readers have not acknowledged; on Humble the "
+                "window is limited only for large bounded types. max_samples blocks only if "
+                "an XML profile sets it; an XML max_blocking_time takes effect only with "
+                "RMW_CONNEXT_ENDPOINT_QOS_OVERRIDE_POLICY=never or dds_topics:<regex>.")
 
     if vendor == DDSVendor.ZENOH:
+        # rmw_zenoh_cpp: rmw_qos_profile_check_compatible reports no incompatibility
+        # (rmw_qos.cpp), deadline and liveliness events are not raised (rmw_event.cpp),
+        # and lifespan is only given its default (detail/qos.cpp).
         warnings.append(
             "[Zenoh] rmw_zenoh_cpp has no incompatible QoS: this publisher and subscriber "
             "match whatever the verdict above says, and no incompatible-QoS event is raised.")
@@ -529,8 +540,8 @@ def check_vendor_specific(pub: QoSProfile, sub: QoSProfile,
                 "[Zenoh] LIFESPAN is not implemented in rmw_zenoh_cpp: samples do not expire.")
         if Liveliness.MANUAL_BY_TOPIC in (pub.liveliness, sub.liveliness):
             warnings.append(
-                "[Zenoh] MANUAL_BY_TOPIC liveliness is not supported by rmw_zenoh_cpp; only "
-                "AUTOMATIC is.")
+                "[Zenoh] MANUAL_BY_TOPIC liveliness: rmw_zenoh_cpp creates the endpoint but "
+                "raises no liveliness-lost or liveliness-changed event.")
 
     return warnings
 

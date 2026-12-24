@@ -24,9 +24,14 @@
 - systemd `WatchdogSec` alone is insufficient — the process was alive while the loop
   was deadlocked
 - Topic-level heartbeat published from inside the control loop (not a separate timer)
-- Monitor with QoS DEADLINE events (`deadline_callback` on the subscription) or
-  LIVELINESS `AUTOMATIC` with a lease duration — deadline missed triggers a safe stop
-  (zero velocity command)
+- Monitor with a steady-clock timeout on the last valid heartbeat, checked in a timer
+  and again in the heartbeat callback, so that a late heartbeat does not hide the gap
+- Healthy only after the first valid heartbeat; a fault latches, and a heartbeat that
+  comes back does not clear it
+- A fault holds the stop through the safety supervisor and its command gate — a single
+  zero velocity command is not a stop, because the next upstream command overrides it
+- QoS DEADLINE or LIVELINESS events only in addition: a deadline is armed by the first
+  sample, and rmw_zenoh delivers neither event
 
 ### Boot-Time Health Check
 - Verify at the ROS graph level: wait for required nodes in `ros2 node list` and

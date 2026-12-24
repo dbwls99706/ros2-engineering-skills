@@ -14,6 +14,8 @@ import sys
 
 import pytest
 
+from tests.timing import cpu_clock
+
 SCRIPTS_DIR = os.path.join(os.path.dirname(__file__), '..', 'scripts')
 
 sys.path.insert(0, SCRIPTS_DIR)
@@ -215,10 +217,16 @@ class TestStopHookNameMatchedNonLaunchFiles:
         issues = self._issues(tmp_path, 'launch/robot.launch.py',
                               '# 로봇\nfrom launch import LaunchDescription\n'.encode('cp949'))
         assert len(issues) == 1 and 'encoding' in issues[0]['message']
-        assert self._issues(tmp_path, 'launch/legacy.launch.py',
-                            '# -*- coding: cp949 -*-\n# 로봇\n'
-                            'def generate_launch_description():\n'
-                            '    return None\n'.encode('cp949')) == []
+        for header in ('# -*- coding: cp949 -*-\n# 로봇\n', '# 로봇\n# -*- coding: cp949 -*-\n'):
+            assert self._issues(tmp_path, 'launch/legacy.launch.py',
+                                (header + 'def generate_launch_description():\n'
+                                          '    return None\n').encode('cp949')) == []
+
+    def test_a_launch_file_too_deep_for_the_check_is_skipped(self, tmp_path):
+        source = ('def generate_launch_description():\n    return None\nif a == 0:\n    x = 0\n'
+                  + ''.join(f'elif a == {n}:\n    x = {n}\n' for n in range(1, 1500)))
+        issue, = self._issues(tmp_path, 'launch/robot.launch.py', source)
+        assert issue['severity'] == 'skipped' and 'nested too deeply' in issue['message']
 
     def test_plain_import_of_a_launch_package_counts(self, tmp_path):
         issues = self._issues(tmp_path, 'launch/robot_launch.py',
@@ -881,9 +889,11 @@ class TestValidateHookAntiPatterns:
         assert len(issues) == 0
 
     def test_deprecated_kwargs_flagged_in_underscore_launch_file(self):
-        code = "node_name='talker'\n"
+        code = "Node(node_name='talker')\n"
         issues = check_content(code, 'robot_launch.py')
         assert any('node_name' in i['message'] for i in issues)
+        # A module-level assignment is not a launch_ros keyword.
+        assert check_content("node_name='talker'\n", 'robot_launch.py') == []
 
     def test_check_file_returns_empty_for_non_checkable(self, tmp_path):
         f = tmp_path / 'test.yaml'
@@ -1052,11 +1062,11 @@ class TestDangerousCommandDetection:
                     'Get-ChildItem; Remove-Item -Recurse -Force C:/']:
             assert _check_dangerous_commands(cmd), cmd
 
+    @pytest.mark.no_cover
     def test_wrapper_prefix_stays_linear_on_long_input(self):
-        import time
-        start = time.monotonic()
+        used = cpu_clock()
         _check_dangerous_commands('sudo ' + '-a b ' * 20000 + 'true')
-        assert time.monotonic() - start < 2.0
+        assert used() < 2.0
 
 
 class TestPowerShellDangerousCommands:
@@ -2248,3 +2258,435 @@ class TestStopHookDiagnostics:
         assert entry['issue_summaries'][0].startswith('[error] ')
         assert any(s.startswith('[warning] ')
                    for s in entry['issue_summaries'])
+
+
+# --- global and the deprecated launch_ros keywords, read from the syntax tree
+
+def _pretool(monkeypatch, tool, tool_input, cwd=None):
+    """Issues of one PreToolUse event, run in this process."""
+    import io
+    import skill_validate_hook
+    payload = {'hook_event_name': 'PreToolUse', 'tool_name': tool, 'tool_input': tool_input}
+    if cwd is not None:
+        payload['cwd'] = str(cwd)
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(payload)))
+    monkeypatch.delenv('ROS_DISTRO', raising=False)
+    return skill_validate_hook._event_mode_issues()[0]
+
+
+_GLOBAL = 'Global variables break composition'
+_FALSE_POSITIVES = {
+    'controller_node_name': ('robot.launch.py', 'from launch_ros.actions import Node\n'
+                             "Node(executable='x', controller_node_name='cm')\n"),
+    'eq': ('robot.launch.py', "from launch_ros.actions import Node\nif node_name == 'x':\n    pass\n"),
+    'dict_kwarg': ('robot.launch.py', "from launch_ros.actions import Node\nparams = dict(node_namespace='/a')\n"),
+    'local_helper': ('robot.launch.py', 'from launch import LaunchDescription\n\n\ndef Node(**kw):\n'
+                     "    return kw\n\n\nNode(node_name='x')\n"),
+    'rclpy_node': ('robot_launch.py', "from launch import LaunchDescription\nfrom rclpy.node import Node\n"
+                   "Node('x', node_name='y')\n"),
+    'docstring_global': ('node.py', 'import rclpy\n\n\ndef publish():\n    """Publish the pose.\n\n'
+                         '    global frame: map\n    """\n'),
+    'cpp_block_comment': ('node.cpp', '#include <rclcpp/rclcpp.hpp>\n/*\n global frame\n*/\nint x;\n'),
+    'global_newline': ('node.py', 'import rclpy\nWORDS = """\nglobal\n    x\n"""\n'),
+    'unparsable_fragment': ('node.py', "import rclpy\n'''Frames.\n    global frame is map\n"),
+}
+
+
+class TestAstAntipatterns:
+    @pytest.mark.parametrize('case', sorted(_FALSE_POSITIVES))
+    def test_no_false_positive(self, monkeypatch, tmp_path, case):
+        name, content = _FALSE_POSITIVES[case]
+        assert check_content(content, name) == []
+        path = tmp_path / name
+        assert _pretool(monkeypatch, 'Write', {'file_path': str(path), 'content': content}) == []
+        # The same text as an Edit of a file that does not exist: the fragment decides.
+        edit = {'file_path': str(path), 'old_string': 'pass', 'new_string': content}
+        assert _pretool(monkeypatch, 'Edit', edit) == []
+
+    @pytest.mark.parametrize('content,line', [
+        ("from launch_ros.actions import Node\nNode(\n    node_name='talker')\n", 3),
+        ("import launch_ros.actions\nlaunch_ros.actions.Node(node_name='talker')\n", 2),
+        ("from launch_ros.actions import Node as RosNode\nRosNode(node_name='talker')\n", 2),
+        ("from launch_ros.actions import LifecycleNode\nLifecycleNode(node_name='talker')\n", 2),
+        ("from launch_ros.actions import *\nComposableNodeContainer(node_name='talker')\n", 2),
+        ("Node(node_name='talker')\n", 1),
+    ])
+    def test_launch_ros_node_keywords_are_reported(self, content, line):
+        issues = check_content(content, 'bringup.launch.py')
+        assert [(i['line'], i['message']) for i in issues] == [
+            (line, 'node_name is deprecated — use name instead')]
+
+    def test_composable_node_name_keywords_are_reported(self):
+        # ComposableNode takes name= and namespace= keyword-only with no
+        # **kwargs (launch_ros 0.19.14 to 0.29.11), so these raise TypeError.
+        content = ("from launch_ros.actions import ComposableNodeContainer\n"
+                   "from launch_ros.descriptions import ComposableNode\n"
+                   "ComposableNodeContainer(\n"
+                   "    name='c', namespace='', package='rclcpp_components', executable='component_container',\n"
+                   "    composable_node_descriptions=[ComposableNode(\n"
+                   "        package='demo', plugin='demo::Talker', node_name='talker', node_namespace='ns')])\n")
+        assert [(i['line'], i['message']) for i in check_content(content, 'bringup.launch.py')] == [
+            (6, 'node_name is deprecated — use name instead'),
+            (6, 'node_namespace is deprecated — use namespace instead')]
+
+    @pytest.mark.parametrize('kind', ['replace_all', 'overlapping', 'unparsable_file'])
+    def test_a_fragment_cut_out_of_a_call_is_read_as_its_keywords(self, monkeypatch, tmp_path, kind):
+        (tmp_path / 'package.xml').write_text('<package format="3"><name>demo</name></package>\n')
+        path = tmp_path / 'launch' / 'bringup.launch.py'
+        path.parent.mkdir()
+        text = ("from launch_ros.actions import Node\n"
+                "Node(package='demo_nodes_cpp', executable='talker', name='talker', output='screen')\n")
+        path.write_text(text + ('def (:\n' if kind == 'unparsable_file' else ''))
+        write = {'old_string': "name='talker'", 'new_string': "node_name='talker'"}
+        if kind == 'replace_all':
+            issues = _pretool(monkeypatch, 'Edit', {'file_path': str(path), **write, 'replace_all': True})
+        elif kind == 'overlapping':
+            issues = _pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': [
+                write, {'old_string': "node_name='talker', output", 'new_string': "node_name='talker', foo"}]})
+        else:
+            issues = _pretool(monkeypatch, 'Edit', {'file_path': str(path), **write})
+        # On its own the fragment parses as an assignment. The file as edited
+        # shows the call it stands in; without a syntax tree of that file the
+        # shape of a keyword cut out of a call decides.
+        assert [(i['line'], i['message']) for i in issues] == [(2, 'node_name is deprecated — use name instead')]
+        # A keyword the fragment shows in a call is still judged by the call.
+        edit = {'file_path': str(path), 'old_string': "name='talker'",
+                'new_string': "name=make_name(node_name='talker')", 'replace_all': True}
+        assert _pretool(monkeypatch, 'Edit', edit) == []
+
+    # Edit fragments, with the warnings they give when they are checked on
+    # their own and when the keyword arguments among them go into a Node call.
+    _FRAGMENTS = {
+        # Keyword arguments cut out of a call: one `name=value` per line, a
+        # comma after each but the last.
+        'keyword_lines': ("package='demo_nodes_cpp',\nnode_name='talker',\noutput='screen'\n",
+                          ['node_name is deprecated — use name instead']),
+        'indented_keyword_lines': ("    package='demo_nodes_cpp',\n    node_name='talker',\n"
+                                   "    node_namespace='ns',\n",
+                                   ['node_name is deprecated — use name instead',
+                                    'node_namespace is deprecated — use namespace instead']),
+        # Several on one line, with values Python can assign to, parse as one
+        # chained assignment: `output = (out, node_name) = name`.
+        'keywords_on_one_line': ("output=out, node_name=name\n",
+                                 ['node_name is deprecated — use name instead']),
+        'keywords_on_one_line_indented': ("    node_name=name, node_namespace=ns,\n",
+                                          ['node_name is deprecated — use name instead',
+                                           'node_namespace is deprecated — use namespace instead']),
+        'attribute_and_subscript_values': ("node_name=cfg.name, output=names[0], node_namespace=ns\n",
+                                           ['node_name is deprecated — use name instead',
+                                            'node_namespace is deprecated — use namespace instead']),
+        'keyword_line_then_keywords_on_one_line': ("node_name='talker',\nnamespace=ns, output=out\n",
+                                                   ['node_name is deprecated — use name instead']),
+        'keywords_on_one_line_then_keyword_line': ("package=pkg,\nexecutable=exe, name=name,\n"
+                                                   "node_namespace='ns',\n",
+                                                   ['node_namespace is deprecated — use namespace instead']),
+        # Text that does not parse is left to the pattern.
+        'unparsable': ("node_name='talker', output='screen'\n", ['node_name is deprecated — use name instead']),
+        # Code whose tree is complete: none of these can be cut out of a call.
+        'def_defaults': ("def make_node(node_name='talker', node_namespace=''):\n"
+                         "    return Node(package='demo_nodes_cpp', executable='talker',\n"
+                         "                name=node_name, namespace=node_namespace)\n", []),
+        'def_default': ("def node_args(node_name='talker'):\n    return {'name': node_name}\n", []),
+        'lambda_default': ("make = lambda node_namespace='ns': node_namespace\n", []),
+        'two_statements': ("node_name = LaunchConfiguration('node_name')\nrobot = node_name\n", []),
+        'tuple_statement': ("pair = (1, 2)\nnode_name = 'talker'\n", []),
+        'chained_assignment': ("a = node_name = 'x'\n", []),
+        # A starred element or a parenthesised tuple cannot come from
+        # `k1=v1, k2=v2`; a parenthesised value can.
+        'starred_target': ("head = *rest, node_name = values\n", []),
+        'parenthesised_tuple_target': ("pair = (first, node_name) = v\n", []),
+        'parenthesised_tuple_target_last': ("node_name = (x, y) = z\n", []),
+        'parenthesised_value': ("output=(out), node_name=name\n", ['node_name is deprecated — use name instead']),
+        'unpacking': ("ns, node_name = 'a', 'b'\n", []),
+        'tuple_target_first': ("(ns, node_name) = 'a', 'b'\nother = ns\n", []),
+    }
+
+    @pytest.mark.parametrize('kind', ['replace_all', 'unparsable_file'])
+    @pytest.mark.parametrize('case', sorted(_FRAGMENTS))
+    def test_only_a_fragment_shaped_as_cut_keywords_is_read_as_keywords(self, monkeypatch, tmp_path, kind, case):
+        (tmp_path / 'package.xml').write_text('<package format="3"><name>demo</name></package>\n')
+        path = tmp_path / 'launch' / 'bringup.launch.py'
+        path.parent.mkdir()
+        fragment, expected = self._FRAGMENTS[case]
+        # A file that parses once edited: keyword arguments stand in a call, code at the module level.
+        place = 'Node(\n# helpers\n)\n' if expected else '# helpers\n'
+        path.write_text('from launch_ros.actions import Node\n'
+                        + ('# helpers\nNode(\n' if kind == 'unparsable_file' else place))
+        edit = {'file_path': str(path), 'old_string': '# helpers\n', 'new_string': fragment,
+                'replace_all': kind == 'replace_all'}
+        assert [i['message'] for i in _pretool(monkeypatch, 'Edit', edit)] == expected
+        # The verdict does not depend on whether the file on disk parses.
+        assert [i['message'] for i in check_content(fragment, 'bringup.launch.py', fragment=True)] == expected
+
+    @staticmethod
+    def _bringup(tmp_path, text):
+        (tmp_path / 'package.xml').write_text('<package format="3"><name>demo</name></package>\n')
+        path = tmp_path / 'launch' / 'bringup.launch.py'
+        path.parent.mkdir()
+        path.write_text(text)
+        return path
+
+    @staticmethod
+    def _lines(issues):
+        assert {i['message'] for i in issues} <= {'node_name is deprecated — use name instead'}
+        return [i['line'] for i in issues]
+
+    # A statement, an edit of it that writes a deprecated keyword's name, and
+    # a later edit within that text. In the file as edited, no launch_ros call
+    # takes the keyword.
+    _NOT_NODE_KEYWORDS = {
+        # nav2_bringup slam_launch.py: nav2_common's HasNodeParams(source_file, node_name).
+        'other_call': ("HasNodeParams(source_file=params_file, node_name='slam_toolbox')\n",
+                       "source_file=params_file, node_name='slam_toolbox'",
+                       "source_file=configured_params, node_name='slam_toolbox'", 'configured', 'yaml'),
+        'variable': ("name = LaunchConfiguration('name')\n", "name = LaunchConfiguration('name')\n",
+                     "node_name = LaunchConfiguration('name')\n", "('name')", "('robot')"),
+        'chained_assignment': ('first = second\n', 'first = second\n', 'node_name = first, node_namespace = second\n',
+                               'second', 'third'),
+    }
+
+    @pytest.mark.parametrize('kind', ['replace_all', 'overlapping', 'plain'])
+    @pytest.mark.parametrize('case', sorted(_NOT_NODE_KEYWORDS))
+    def test_a_file_that_parses_as_edited_decides_whose_keyword_it_is(self, monkeypatch, tmp_path, kind, case):
+        text, old, new, within, after = self._NOT_NODE_KEYWORDS[case]
+        # The deprecated keyword the file already has, on a line no edit writes, stays unreported.
+        path = self._bringup(tmp_path, 'from nav2_common.launch import HasNodeParams\n'
+                                       'from launch_ros.actions import Node\n'
+                                       "Node(executable='kept', node_name='kept')\n" + text)
+        edits = [{'old_string': old, 'new_string': new, 'replace_all': kind == 'replace_all'}]
+        if kind == 'overlapping':
+            edits.append({'old_string': within, 'new_string': after})
+        assert _pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': edits}) == []
+        assert _pretool(monkeypatch, 'Write', {'file_path': str(path), 'content': path.read_text().replace(
+            old, new).replace("node_name='kept'", "name='kept'")}) == []
+
+    @pytest.mark.parametrize('ends', ['\r\n', '\n'], ids=['crlf', 'lf'])
+    def test_an_edit_is_read_with_either_line_end(self, monkeypatch, tmp_path, ends):
+        path = tmp_path / 'n.py'
+        text = ('import rclpy\nfrom rclpy.node import Node\n\n\nclass N(Node):\n    def read(self):\n'
+                '        value = 1\n        return value\n')
+        path.write_bytes(text.replace('\n', ends).encode())
+        old = '        value = 1\n        return value\n'
+        new = '        value = 1\n\n        global counter\n        counter = value\n'
+        issue, = _pretool(monkeypatch, 'Edit', {
+            'file_path': str(path), 'old_string': old.replace('\n', ends), 'new_string': new.replace('\n', ends)})
+        assert _GLOBAL in issue['message'] and issue['line'] == 9
+
+    def test_replace_all_reports_each_line_it_writes_in_the_edited_file(self, monkeypatch, tmp_path):
+        path = self._bringup(tmp_path, 'from launch_ros.actions import Node as RosNode\n'
+                                       "RosNode(executable='kept', node_name='kept')\n"
+                                       "RosNode(executable='a', name='a')\n"
+                                       "RosNode(executable='b',\n        name='a')\n"
+                                       "RosNode(executable='c', name='a')\n"
+                                       "make_node(name='a')\n")
+        write = {'old_string': "name='a'", 'new_string': "node_name='a'", 'replace_all': True}
+        assert self._lines(_pretool(monkeypatch, 'Edit', {'file_path': str(path), **write})) == [3, 5, 6]
+        # Edits after it move the lines, take one keyword back and cut into another.
+        edits = [write, {'old_string': 'as RosNode\n', 'new_string': 'as RosNode\n' + '# moved\n' * 20},
+                 {'old_string': "executable='a', node_name", 'new_string': 'name'},
+                 {'old_string': "\n        node_name='a')",
+                  'new_string': "\n        output='log',\n        node_name='b')"}]
+        assert self._lines(_pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': edits})) == [26, 27]
+
+    def test_a_keyword_left_by_removing_text_is_reported(self, monkeypatch, tmp_path):
+        # The first text removed is the start of the file; the keyword kept on line 4 is not written.
+        path = self._bringup(tmp_path, 'old_names = []\nfrom launch_ros.actions import Node\n'
+                                       "Node(executable='kept', node_name='kept')\n"
+                                       "Node(executable='a', old_node_name='a')\n"
+                                       "Node(executable='b',\n     old_node_name='b')\n")
+        edits = [{'old_string': 'old_', 'new_string': '', 'replace_all': True},
+                 {'old_string': 'import Node\n', 'new_string': 'import Node\n\n'}]
+        assert self._lines(_pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': edits})) == [5, 7]
+
+    def test_the_names_of_a_file_that_no_longer_parses_are_read_on_disk(self, monkeypatch, tmp_path):
+        # The first edit writes a complete call through an alias of the file;
+        # the second leaves a bracket open, so the file as edited has no
+        # syntax tree. What RosNode is, only the file on disk tells.
+        path = self._bringup(tmp_path, 'from launch_ros.actions import Node as RosNode\n'
+                                       "nodes = [\n    RosNode(executable='talker', name='talker'),\n]\n")
+        edits = [{'old_string': "    RosNode(executable='talker', name='talker'),\n",
+                  'new_string': "    RosNode(executable='talker', node_name='talker'),\n"},
+                 {'old_string': 'nodes = [\n', 'new_string': 'nodes = [GroupAction([\n'}]
+        assert self._lines(_pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': edits})) == [3]
+
+    def test_an_alias_that_the_same_edits_import_is_resolved(self, monkeypatch, tmp_path):
+        # Only the file as edited tells what RosNode is.
+        path = self._bringup(tmp_path, 'from launch_ros.actions import Node\n'
+                                       "Node(executable='a', name='n')\nNode(executable='b', name='n')\n")
+        edits = [{'old_string': 'import Node\n', 'new_string': 'import Node as RosNode\n'},
+                 {'old_string': "name='n'", 'new_string': "node_name='n'", 'replace_all': True},
+                 {'old_string': '\nNode(', 'new_string': '\nRosNode(', 'replace_all': True}]
+        assert self._lines(_pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': edits})) == [2, 3]
+
+    def test_keywords_cut_out_on_one_line_are_reported(self, monkeypatch, tmp_path):
+        (tmp_path / 'package.xml').write_text('<package format="3"><name>demo</name></package>\n')
+        path = tmp_path / 'launch' / 'bringup.launch.py'
+        path.parent.mkdir()
+        path.write_text("from launch_ros.actions import Node\nNode(executable='talker', output='log')\n")
+        edit = {'file_path': str(path), 'old_string': "output='log'", 'new_string': 'output=out, node_name=name',
+                'replace_all': True}
+        assert [i['message'] for i in _pretool(monkeypatch, 'Edit', edit)] == [
+            'node_name is deprecated — use name instead']
+
+    # Imports of the file an edit fragment goes into, fragments, and the
+    # warnings they give where the file has a syntax tree and where it has
+    # none (it does not parse, is missing or is too large to read).
+    _CALLS = {
+        'alias': ('from launch_ros.actions import Node as RosNode\n',
+                  "RosNode(package='p', executable='e', node_name='talker')\n", 1, 0),
+        'module_attribute': ('from launch_ros import actions\n',
+                             "actions.Node(package='p', executable='e', node_name='talker')\n", 1, 0),
+        'launch_spelling': ('from launch_ros import actions\n',
+                            "launch_ros.actions.Node(package='p', executable='e', node_name='talker')\n", 1, 1),
+        'bare_spelling': ('from launch_ros import actions\n',
+                          "Node(package='p', executable='e', node_name='talker')\n", 1, 1),
+        'builtin': ('from launch_ros.actions import Node\n', "params = dict(node_name='talker')\n", 0, 0),
+        'bound_in_fragment': ('from launch_ros.actions import Node\n',
+                              "import rclpy\nprobe = rclpy.create_node(node_name='probe')\n", 0, 0),
+        'bound_in_file': ('import rclpy\nfrom launch_ros.actions import Node\n',
+                          "probe = rclpy.create_node(node_name='probe')\n", 0, 0),
+        # Ordinary helpers nothing names as launch_ros: no judgement either way.
+        'helper': ('from launch_ros.actions import Node\n', "talker = make_node(node_name='talker')\n", 0, 0),
+        'method': ('from launch_ros.actions import Node\n', "talker = cfg.build(node_name='talker')\n", 0, 0),
+        'mapping_update': ('from launch_ros.actions import Node\n', "params.update(node_name='talker')\n", 0, 0),
+        'namespace': ('from types import SimpleNamespace\n', "ns = SimpleNamespace(node_name='talker')\n", 0, 0),
+        'ordered_dict': ('from collections import OrderedDict\n', "kw = OrderedDict(node_name='talker')\n", 0, 0),
+    }
+
+    @pytest.mark.parametrize('kind', ['replace_all', 'overlapping', 'unparsable_file', 'no_file', 'oversize_file'])
+    @pytest.mark.parametrize('case', sorted(_CALLS))
+    def test_a_fragment_resolves_its_calls_with_the_file(self, monkeypatch, tmp_path, kind, case):
+        import skill_validate_hook
+        header, fragment, parsed, unparsed = self._CALLS[case]
+        # A ROS package: the ROS context of an edit to a file that does not exist.
+        (tmp_path / 'package.xml').write_text('<package format="3"><name>demo</name>'
+                                              '<buildtool_depend>ament_python</buildtool_depend></package>\n')
+        path = tmp_path / 'launch' / 'bringup.launch.py'
+        path.parent.mkdir()
+        tail = {'unparsable_file': 'broken = (\n',
+                'oversize_file': '# pad\n' * (skill_validate_hook._EDIT_READ_MAX // 6)}.get(kind, '')
+        if kind != 'no_file':
+            path.write_text(header + '# helpers\nx = 1\n' + tail)
+        if kind == 'overlapping':
+            # The second edit rewrites the first one's text: it has no one place.
+            issues = _pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': [
+                {'old_string': '# helpers\n', 'new_string': '# helpers\n' + fragment},
+                {'old_string': '# helpers\n', 'new_string': '# actions\n'}]}, cwd=tmp_path)
+        else:
+            issues = _pretool(monkeypatch, 'Edit', {
+                'file_path': str(path), 'old_string': '# helpers\n', 'new_string': fragment,
+                'replace_all': kind == 'replace_all'}, cwd=tmp_path)
+        expected = parsed if kind in ('replace_all', 'overlapping') else unparsed
+        assert [i['message'] for i in issues] == ['node_name is deprecated — use name instead'] * expected
+
+    @pytest.mark.parametrize('parses', [True, False], ids=['as edited', 'only on disk'])
+    def test_the_file_is_read_for_its_names_once_per_edit(self, monkeypatch, tmp_path, parses):
+        # The calls are resolved with the file's names, which are built once
+        # however many fragments and keywords there are, whether the file as
+        # edited has a syntax tree or only the file on disk.
+        import skill_validate_hook
+        (tmp_path / 'package.xml').write_text('<package format="3"><name>demo</name></package>\n')
+        path = tmp_path / 'launch' / 'big.launch.py'
+        path.parent.mkdir()
+        statements = 400
+        path.write_text('from launch_ros.actions import Node\n'
+                        + ''.join("x%d = Node(package='p', executable='e')\n# slot %d\n" % (k, k)
+                                  for k in range(statements)))
+        built = []
+        init = skill_validate_hook.launch_validator.ImportNames.__init__
+
+        def counting_init(self, tree=None, *args, **kwargs):
+            built.append(len(getattr(tree, 'body', ())))
+            init(self, tree, *args, **kwargs)
+
+        monkeypatch.setattr(skill_validate_hook.launch_validator.ImportNames, '__init__', counting_init)
+        edits = [{'old_string': '# slot %d\n' % k,
+                  'new_string': "Node(package='p', executable='e', node_name='n%d', node_namespace='ns')\n" % k,
+                  'replace_all': True} for k in range(10)]
+        if not parses:
+            edits.append({'old_string': '# slot 399\n', 'new_string': 'broken = (\n'})
+        issues = _pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': edits}, cwd=tmp_path)
+        assert len(issues) == 20
+        assert len([size for size in built if size >= statements]) == 1
+
+    def test_global_statements_are_reported_where_python_has_them(self):
+        source = 'import rclpy\nglobal a\n\n\ndef f():\n    global b, c\n    x = "global d"\n'
+        assert [i['line'] for i in check_content(source, 'node.py')] == [2, 6]
+        # An indented fragment is dedented before it is parsed.
+        assert [i['line'] for i in check_content('    global state\n    state = 1\n', 'node.py')] == [1]
+        # Text that does not parse: one line in statement form.
+        broken = 'def f(:\n    global state  # shared\n    global\n    other\n'
+        assert [i['line'] for i in check_content(broken, 'node.py')] == [2]
+
+    def test_without_the_resolver_the_narrow_pattern_decides(self, monkeypatch, tmp_path):
+        import skill_validate_hook
+        monkeypatch.setattr(skill_validate_hook, 'launch_validator', None)
+        source = "Node(node_name='a', controller_node_name='b')\nif node_name == 1:\n    pass\n"
+        assert [i['line'] for i in check_content(source, 'bringup.launch.py')] == [1]
+        path = tmp_path / 'bringup.launch.py'
+        path.write_text('from launch_ros.actions import Node\nNode(executable="x")\n')
+        edit = {'file_path': str(path), 'old_string': 'executable="x"', 'new_string': 'node_name="x"'}
+        applied = skill_validate_hook._apply_edits(str(path), [edit])
+        assert applied is not None
+        assert skill_validate_hook.edit_antipatterns(str(path), applied) == ([], False)
+
+    def test_edit_reports_only_changed_lines(self, monkeypatch, tmp_path):
+        lines = ['import rclpy', '']
+        while len(lines) < 206:
+            n = len(lines) + 1
+            lines.append(f'def f{n}():' if n % 4 == 3 else f'    v{n} = {n}')
+        lines[9] = '    global x'      # line 10: already in the file
+        path = tmp_path / 'node.py'
+        path.write_text('\n'.join(lines) + '\n')
+        assert lines[49] == '    v50 = 50'
+        edit = {'file_path': str(path), 'old_string': '    v50 = 50\n', 'new_string': '    global y\n'}
+        issues = [i for i in _pretool(monkeypatch, 'Edit', edit) if _GLOBAL in i['message']]
+        assert [(i['file'], i['line']) for i in issues] == [(str(path), 50)]
+        # MultiEdit: an edit above shifts the lines of the one below.
+        multi = {'file_path': str(path), 'edits': [
+            {'old_string': '    v6 = 6\n', 'new_string': '    v6 = 6\n    v6b = 6\n    v6c = 6\n'},
+            {'old_string': '    v50 = 50\n', 'new_string': '    global y\n'}]}
+        issues = [i for i in _pretool(monkeypatch, 'MultiEdit', multi) if _GLOBAL in i['message']]
+        assert [i['line'] for i in issues] == [52]
+
+    def test_an_edit_that_cannot_be_rebuilt_checks_the_fragment(self, monkeypatch, tmp_path):
+        path = tmp_path / 'node.py'
+        path.write_text('import rclpy\nx = 1\nx = 1\n')
+        for edit in ({'old_string': 'x = 1\n', 'new_string': 'global x\n'},          # not unique
+                     {'old_string': 'missing', 'new_string': 'global x\n'}):         # not there
+            issues = _pretool(monkeypatch, 'Edit', {'file_path': str(path), **edit})
+            # The fragment has no place in the file: line 0, the file-level line.
+            assert [i['line'] for i in issues if _GLOBAL in i['message']] == [0]
+        # replace_all applies, and the file as edited shows both lines it writes.
+        edit = {'old_string': 'x = 1\n', 'new_string': 'global x\n', 'replace_all': True}
+        issues = _pretool(monkeypatch, 'Edit', {'file_path': str(path), **edit})
+        assert [i['line'] for i in issues if _GLOBAL in i['message']] == [2, 3]
+        # The rebuilt file does not parse: the fragment is checked on its own.
+        edit = {'old_string': 'import rclpy\n', 'new_string': 'import rclpy\nglobal y\ndef (:\n'}
+        issues = _pretool(monkeypatch, 'Edit', {'file_path': str(path), **edit})
+        assert [i['line'] for i in issues if _GLOBAL in i['message']] == [2]
+
+    @pytest.mark.no_cover
+    def test_a_one_mebibyte_edit_stays_within_the_hook_time(self, monkeypatch, tmp_path):
+        body = ''.join(f'def f{i}():\n    return {i}\n\n\n' for i in range(40000))
+        path = tmp_path / 'big.py'
+        path.write_text('import rclpy\n' + body[:1024 * 1024 - 200] + '\nMARK = 1\n')
+        assert path.stat().st_size <= 1024 * 1024
+        used = cpu_clock()
+        issues = _pretool(monkeypatch, 'Edit', {'file_path': str(path), 'old_string': 'MARK = 1',
+                                                'new_string': 'def g():\n    global MARK'})
+        assert used() < 4
+        assert [i['message'] for i in issues if _GLOBAL in i['message']]
+        # Every function of the file rewritten, then one line within them. The
+        # edited file is read as a whole up to the same size, else the fragment.
+        for size, line in ((1024 * 1024 - 40000, 31), (1024 * 1024 - 200, 0)):
+            path.write_text('import rclpy\n' + body[:size] + '\nMARK = 1\n')
+            used = cpu_clock()
+            issues = _pretool(monkeypatch, 'MultiEdit', {'file_path': str(path), 'edits': [
+                {'old_string': 'return ', 'new_string': 'return +', 'replace_all': True},
+                {'old_string': '    return +7\n', 'new_string': '    global seven\n    return seven\n'}]})
+            assert used() < 4
+            assert [i['line'] for i in issues if _GLOBAL in i['message']] == [line]
+        missing = _pretool(monkeypatch, 'Edit', {'file_path': str(path), 'old_string': 'absent',
+                                                 'new_string': 'global y'})
+        assert [i['line'] for i in missing if _GLOBAL in i['message']] == [0]

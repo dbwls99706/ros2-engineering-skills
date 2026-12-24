@@ -189,7 +189,7 @@ Both files are signed by the permissions CA and distributed as `.p7s` (PKCS#7) f
 
 ### How SROS2 configures the plugins
 
-The RMW reads `ROS_SECURITY_KEYSTORE` and `ROS_SECURITY_ENCLAVE_OVERRIDE` to locate all required files automatically. The enclave directory contains: `cert.pem`, `key.pem`, `governance.p7s`, `permissions.p7s`, `identity_ca.cert.pem`, `permissions_ca.cert.pem`. No manual DDS XML configuration is needed when using SROS2 environment variables.
+rcl, not the RMW, reads the environment. `ROS_SECURITY_ENABLE` and `ROS_SECURITY_STRATEGY` decide whether security is on and whether a missing enclave is fatal; `ROS_SECURITY_KEYSTORE` and the enclave name (`ROS_SECURITY_ENCLAVE_OVERRIDE`, else the `--enclave` argument) select `<keystore>/enclaves/<enclave>`. rcl passes that directory to the RMW as the security root path, and the RMW's DDS security plugins load the files in it. The enclave directory contains: `cert.pem`, `key.pem`, `governance.p7s`, `permissions.p7s`, `identity_ca.cert.pem`, `permissions_ca.cert.pem`. No manual DDS XML configuration is needed when using SROS2 environment variables.
 
 ---
 
@@ -239,6 +239,18 @@ the enclave directories required by each runtime participant.
 it leaves them unchanged. Issue replacements in a staging copy, prove that the
 certificate changed, and deploy only after every staged enclave validates.
 
+Each robot receives only its own enclaves. sros2 creates `identity_ca.cert.pem`,
+`permissions_ca.cert.pem` and `governance.p7s` in every enclave as *relative symlinks*
+into `public/` and `enclaves/`, so copying the enclave directories alone leaves those
+links dangling and Enforce fails at start-up. The script builds a per-robot bundle
+that keeps the keystore layout (`public/`, `enclaves/governance.p7s`, the allowed
+enclaves), checks it is complete, ships it as a new generation and switches an
+atomic symlink.
+
+The robot list says which enclaves those are: one line per robot, its hostname and then
+its enclaves. A list in the old form, with hostnames only, has to be extended before the
+first run: a line without an enclave stops the script before any robot is changed.
+
 ```bash
 #!/bin/bash
 # scripts/rotate_certs.sh: stage, verify, and distribute replacement certificates
@@ -246,10 +258,41 @@ set -euo pipefail
 
 KEYSTORE="$HOME/sros2_keystore"
 POLICY="$HOME/fleet_policy.xml"
-ROBOTS_FILE="$HOME/fleet_robots.txt"  # one hostname per line
-STAGING="$(mktemp -d)"
-trap 'rm -rf -- "$STAGING"' EXIT
+ROBOTS_FILE="$HOME/fleet_robots.txt"  # "<hostname> <enclave> [<enclave>...]" per line, at
+                                      # least one enclave; blank lines and # comments are skipped
+GEN="gen-$(date -u +%Y%m%dT%H%M%SZ)"
+SWITCHED="$HOME/sros2_rollout.$GEN.switched"  # hostnames on $GEN, "unconfirmed" while the
+                                      # link is being moved; kept, holds no keys
+# The work directory holds a copy of the CA private keys and every robot's key:
+# remove it on every exit, including failures and Ctrl-C. A second Ctrl-C does not
+# stop the cleanup, and a read-only private/ is made removable first.
+WORK="$(mktemp -d "$HOME/sros2_staging.XXXXXX")"
+trap 'trap "" INT TERM HUP; chmod -R u+w -- "$WORK" || true; rm -rf -- "$WORK"' EXIT
+STAGING="$WORK/keystore"              # the keystore copy with the replacement identities
+BUNDLES="$WORK/bundles"               # per-robot bundles, outside the keystore copy
 
+KEYSTORE_STATE="signing keystore unchanged"
+
+# stop <reason> [<status>]: report the robots already on $GEN and exit (the trap cleans up).
+stop() {
+    trap '' INT TERM HUP              # a second Ctrl-C neither cuts this short nor starts it again
+    set +e                            # a report that cannot be written does not end it early
+    echo "rollout stopped: $1; $KEYSTORE_STATE" >&2
+    if [ -e "$SWITCHED" ]; then
+        local switched
+        switched="$(sed '/ unconfirmed$/d' "$SWITCHED" | paste -sd ' ')"
+        echo "switched to $GEN so far: ${switched:-none} (listed in $SWITCHED)" >&2
+        sed -n 's| unconfirmed$|: the switch was not confirmed; check where its /opt/robot/keystore points|p' \
+          "$SWITCHED" >&2
+    fi
+    exit "${2:-1}"
+}
+trap 'stop interrupted 130' INT
+trap 'stop terminated 143' TERM
+trap 'stop "hung up" 129' HUP
+trap '' PIPE                          # "| tee" may have ended with the same Ctrl-C
+
+mkdir "$STAGING" "$BUNDLES"
 # Preserve the CAs and governance while replacing enclave identities off-line.
 cp -a "$KEYSTORE/." "$STAGING/"
 
@@ -273,18 +316,109 @@ while IFS= read -r enclave; do
 done < <(find "$KEYSTORE/enclaves" -name "cert.pem" -exec dirname {} \; \
          | sed "s|$KEYSTORE/enclaves||")
 
-# Distribute only after the complete staged set passes validation.
-while IFS= read -r robot; do
-    rsync -avz --delete "$STAGING/enclaves/" \
-      "robot@${robot}:/opt/robot/keystore/enclaves/"
-    ssh "robot@${robot}" 'sudo systemctl restart ros2-robot'
-    # Require the application's ROS health and command-path checks here before
-    # continuing to the next robot; service-active alone is not readiness proof.
+# check_bundle <bundle> <enclave>...: everything Enforce needs, nothing else.
+check_bundle() {
+    local bundle="$1" root enclave dir f link target
+    shift
+    root="$(realpath -e "$bundle")"
+    for enclave in "$@"; do
+        dir="$bundle/enclaves$enclave"
+        for f in cert.pem key.pem permissions.p7s \
+                 identity_ca.cert.pem permissions_ca.cert.pem governance.p7s; do
+            test -f "$dir/$f" || { echo "$enclave: missing $f" >&2; return 1; }
+        done
+        test "$(stat -c %a "$dir/key.pem")" = 600 || { echo "$enclave: key.pem not 0600" >&2; return 1; }
+        openssl verify -CAfile "$bundle/public/identity_ca.cert.pem" "$dir/cert.pem" >/dev/null
+        openssl smime -verify -in "$dir/permissions.p7s" \
+          -CAfile "$bundle/public/permissions_ca.cert.pem" -out /dev/null
+    done
+    openssl smime -verify -in "$bundle/enclaves/governance.p7s" \
+      -CAfile "$bundle/public/permissions_ca.cert.pem" -out /dev/null
+    # Every link must resolve, and only to a file inside the bundle.
+    while IFS= read -r -d '' link; do
+        target="$(realpath -e "$link")" || { echo "dangling link $link" >&2; return 1; }
+        [[ "$target" == "$root"/* ]] || { echo "$link leaves the bundle" >&2; return 1; }
+    done < <(find "$bundle" -type l -print0)
+    # No CA private key, and no private key beyond the allowed enclaves' own.
+    test ! -e "$bundle/private" || { echo 'private/ shipped' >&2; return 1; }
+    test -z "$(find "$bundle" -name '*.key.pem' -print -quit)" || { echo 'CA key shipped' >&2; return 1; }
+    test "$(find "$bundle" -name key.pem | wc -l)" -eq "$#" || { echo 'extra key.pem' >&2; return 1; }
+}
+
+# bundle_for_robot <bundle> <enclave>...: the keystore layout, reduced to one robot.
+bundle_for_robot() {
+    local bundle="$1" enclave
+    shift
+    test ! -e "$bundle" || { echo "${bundle##*/} is listed twice in $ROBOTS_FILE" >&2; return 1; }
+    test "$#" -gt 0 || { echo "${bundle##*/}: no enclave listed in $ROBOTS_FILE" >&2; return 1; }
+    mkdir -p "$bundle/enclaves"
+    cp -a "$STAGING/public" "$bundle/public"                 # certificates only
+    cp -a "$STAGING/enclaves/governance.p7s" "$bundle/enclaves/"
+    for enclave in "$@"; do
+        mkdir -p "$bundle/enclaves$enclave"
+        # Files and links of this enclave only: a nested enclave keeps its own key.
+        find "$STAGING/enclaves$enclave" -maxdepth 1 ! -type d \
+          -exec cp -a -t "$bundle/enclaves$enclave/" {} +
+        chmod 600 "$bundle/enclaves$enclave/key.pem"
+    done
+    check_bundle "$bundle" "$@"
+}
+
+# Build and check every robot's bundle before touching any robot.
+# "|| [ -n ... ]" keeps a last line that has no newline.
+while read -r robot enclaves || [ -n "$robot" ]; do
+    case "$robot" in ''|'#'*) continue ;; esac
+    # shellcheck disable=SC2086  # one word per enclave
+    bundle_for_robot "$BUNDLES/$robot" $enclaves
 done < "$ROBOTS_FILE"
 
+: > "$SWITCHED"
+# The list is read on fd 3: ssh reads stdin and would swallow the remaining robots.
+while read -r robot _ <&3 || [ -n "$robot" ]; do
+    case "$robot" in ''|'#'*) continue ;; esac
+    rsync -a --delete "$BUNDLES/$robot/" \
+      "robot@${robot}:/opt/robot/keystore.$GEN/" \
+      || stop "copy to $robot failed; it stays on its previous generation"
+    echo "$robot unconfirmed" >> "$SWITCHED"  # before its link moves: nothing may be reported back
+    ssh "robot@${robot}" "set -e
+        if [ -d /opt/robot/keystore ] && [ ! -L /opt/robot/keystore ]; then
+            mv -T /opt/robot/keystore /opt/robot/keystore.gen-0   # first migration only
+            chmod 700 /opt/robot/keystore.gen-0
+        fi
+        ln -sfn /opt/robot/keystore.$GEN /opt/robot/keystore.tmp
+        mv -T /opt/robot/keystore.tmp /opt/robot/keystore" \
+      || stop "switch on $robot failed"
+    sed -i '$ s/ unconfirmed$//' "$SWITCHED"  # its link points to $GEN
+    ssh "robot@${robot}" 'sudo systemctl restart ros2-robot' \
+      || stop "$robot switched to $GEN but its restart failed"
+    # Require the application's ROS health and command-path checks here before
+    # continuing to the next robot; service-active alone is not readiness proof.
+done 3< "$ROBOTS_FILE"
+
 # Keep the signing keystore aligned only after the fleet rollout succeeds.
-rsync -a --delete "$STAGING/" "$KEYSTORE/"
+KEYSTORE_STATE="signing keystore may be partly updated, run this script again"
+rsync -a --delete "$STAGING/" "$KEYSTORE/" || stop "the signing keystore sync failed"
+rm -f -- "$SWITCHED"
 ```
+
+If a robot fails, or the rollout is interrupted, the script stops without syncing
+`$KEYSTORE`; if the sync itself stops, it says so, and `$SWITCHED` then lists every
+robot. The trap deletes the work directory on every exit it can catch (not `SIGKILL` or
+a power loss), because it holds a copy of the CA private keys and every robot's key; the
+only file kept is `$SWITCHED`, the hostnames whose link already points to the new
+generation (a robot stays listed even when its restart then failed). It is written as
+the rollout goes, so it holds even when the report is lost with the terminal or with a
+`| tee`. The other robots stay on their previous generation. The one exception is a
+robot marked `unconfirmed`: its switch failed or its connection ended while the link was
+being moved, so check the link. Roll the listed robots back deliberately, or finish by
+running the script again: it issues a fresh generation for every robot. The previous
+`keystore.gen-*` directories on each robot are the rollback generations, apart from one
+whose copy failed, which is incomplete: point the symlink back the same atomic way and
+restart. `keystore.gen-0` is different: it is the pre-migration directory, which still
+holds every private key the old full-copy deployment placed on that robot, including
+other robots' and roles' keys. Keep it out of the rollback rotation, restrict it to
+root, and have an operator delete it once the new generation is proven; the script never
+deletes key material on the robot.
 
 This keeps the CA identities stable. Rotating a CA is a separate trust-migration
 operation and requires an overlap plan for every participant. The source behavior
@@ -664,16 +798,26 @@ deployment topology does not provide.
 
 ### Docker deployment
 
-```dockerfile
-# Copy only enclaves — NEVER bake the CA private key into images
-COPY keystore/enclaves/ /opt/robot/keystore/enclaves/
-COPY keystore/public/ /opt/robot/keystore/public/
-# The CA key stays on the build server
+Keep every private key out of the image — the CA key and the enclave `key.pem` files
+alike. Bind-mount the robot's bundle (built as in section 4) read-only at run time.
 
+```dockerfile
+# No COPY of keystore material: the image carries no private key
 ENV ROS_SECURITY_KEYSTORE=/opt/robot/keystore
 ENV ROS_SECURITY_ENABLE=true
 ENV ROS_SECURITY_STRATEGY=Enforce
 ```
+
+```bash
+docker run --rm \
+  --mount type=bind,source=/opt/robot/keystore,target=/opt/robot/keystore,readonly \
+  my_robot_image ros2 launch my_robot bringup.launch.py
+```
+
+The bind mount resolves the `/opt/robot/keystore` symlink when the container starts,
+so restart the container after a rotation switches generations. Without the mount,
+Enforce makes `rcl_init` fail for every node (fail-closed) instead of running
+unsecured.
 
 ---
 

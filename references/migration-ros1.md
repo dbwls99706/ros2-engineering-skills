@@ -60,42 +60,54 @@ with good test coverage. High risk, not recommended for production systems.
 
 ## 2. ros1_bridge setup and configuration
 
-**Important:** `ros1_bridge` is available only for Humble. It was NOT ported to Jazzy or later. If migrating to Jazzy, use Humble as an intermediate step or build the bridge from source.
+**Important:** `ros1_bridge` needs ROS 1 and ROS 2 on the same machine, and ROS 1
+Noetic reached end of life in May 2025. There is no `ros-humble-ros1-bridge`
+apt package (the Humble release entry has never had a released version), so the
+bridge is built from source. The upstream support table lists Ubuntu 20.04
+(Noetic with Humble) as supported, Ubuntu 22.04 (Jammy, Humble) as
+build-from-source only with unofficial ROS 1, and Ubuntu 24.04 (Noble: Jazzy and
+later) as not supported. If the target is Jazzy or later, run the bridge on
+Humble and treat Humble → Jazzy as a separate ROS 2 upgrade step.
 
-### Installation
+### Installation (source build)
 
 ```bash
-# ros1_bridge requires BOTH ROS 1 and ROS 2 sourced
-# Use a dedicated machine or Docker container
+# ros1_bridge requires BOTH ROS 1 and ROS 2. Use a dedicated machine or container.
+# ROS1_INSTALL_PATH is /opt/ros/noetic for the Focal binaries; on Jammy it
+# depends on how ROS 1 was installed. ROS2_INSTALL_PATH is the install space of
+# the ROS 2 workspace that contains ros1_bridge.
+export ROS1_INSTALL_PATH=/opt/ros/noetic
+export ROS2_INSTALL_PATH=~/ros2_humble/install
 
-# Source ROS 1 first
-source /opt/ros/noetic/setup.bash
+# 1. Build everything except the bridge, without ROS 1 sourced
+colcon build --symlink-install --packages-skip ros1_bridge
 
-# Source ROS 2 overlay
-source /opt/ros/humble/setup.bash
-
-# Install bridge
-sudo apt install ros-humble-ros1-bridge
+# 2. Source ROS 1 first, then ROS 2, then build only the bridge
+source ${ROS1_INSTALL_PATH}/setup.bash
+source ${ROS2_INSTALL_PATH}/setup.bash
+colcon build --symlink-install --packages-select ros1_bridge --cmake-force-configure
 ```
 
 ### Running the bridge
 
 ```bash
-# Dynamic bridge — bridges all matching topics automatically
+# Dynamic bridge — bridges a topic while a publisher/subscriber pair exists across the bridge
 ros2 run ros1_bridge dynamic_bridge
+# ...or every topic, with or without a matching pair
+ros2 run ros1_bridge dynamic_bridge --bridge-all-topics
 
-# Static bridge — bridges only specified topics (lower overhead)
+# Static bridge — parameter_bridge reads its configuration from the ROS 1
+# parameter server, not from ROS 2 parameters: load the YAML into ROS 1 first
+rosparam load bridge_config.yaml   # shell with ROS 1 sourced, roscore running
 ros2 run ros1_bridge parameter_bridge
-
-# With specific topic mappings
-ros2 run ros1_bridge parameter_bridge --ros-args \
-  -p topics:="[{topic: '/scan', type: 'sensor_msgs/msg/LaserScan', queue_size: 10}]"
+# Optional positional arguments 1-3 replace the parameter names it reads
+# (defaults: topics, services_1_to_2, services_2_to_1)
 ```
 
 ### Bridge configuration (YAML)
 
 ```yaml
-# bridge_config.yaml
+# bridge_config.yaml — for `rosparam load` (ROS 1 parameter server)
 topics:
   -
     topic: /scan
@@ -110,38 +122,40 @@ topics:
     type: nav_msgs/msg/Odometry
     queue_size: 10
 
-services:
+# Services are bridged in one direction per entry.
+services_2_to_1:          # ROS 2 clients call a ROS 1 server
   -
     service: /set_mode
-    type: std_srvs/srv/SetBool
+    type: std_srvs/SetBool          # ROS 1 type name
+# services_1_to_2:        # ROS 1 clients call a ROS 2 server
+#   -
+#     service: /reset
+#     type: std_srvs/srv/Empty      # ROS 2 type name
+# ros1_bridge:            # optional, seconds (default 5), used by services_1_to_2
+#   parameter_bridge:
+#     service_execution_timeout: 5
 ```
 
 ### Docker-based bridge setup
 
+The following is an outline, not a buildable file: the ROS 2 source build of
+Humble and ros1_bridge depends on the host setup and is not shown.
+
 ```dockerfile
-# Dockerfile.bridge — multi-stage: build bridge in Focal (Noetic+Humble coexist)
-# NOTE: Noetic packages only exist for Ubuntu 20.04 (Focal), NOT 22.04 (Jammy).
-# The recommended approach is to build ros1_bridge from source in a Focal container
-# that has both Noetic and Humble installed from source or mixed repos.
-FROM ros:noetic AS ros1_stage
-
-# Use Focal-based image where both Noetic (binary) and Humble (source) coexist
-FROM ubuntu:20.04 AS bridge
-RUN apt-get update && apt-get install -y \
-    ros-noetic-ros-base && \
-    rm -rf /var/lib/apt/lists/*
-# Build Humble and ros1_bridge from source in this container
-# See: https://github.com/ros2/ros1_bridge for detailed build instructions
-
+# Dockerfile.bridge — outline. Noetic binaries exist for Ubuntu 20.04 (Focal);
+# ROS 1 Noetic is end of life (May 2025). Build ROS 2 Humble and ros1_bridge
+# from source in this image, following the source-build steps above.
+FROM ros:noetic-ros-base-focal
+# ... ROS 2 Humble source build into /opt/ros2_ws/install, then ros1_bridge ...
 COPY bridge_entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 ```
 
 ```bash
-# bridge_entrypoint.sh
 #!/bin/bash
+# bridge_entrypoint.sh — the shebang must be the first line
 source /opt/ros/noetic/setup.bash
-source /opt/ros/humble/setup.bash
+source /opt/ros2_ws/install/setup.bash   # the ROS 2 install space built above
 ros2 run ros1_bridge dynamic_bridge --bridge-all-topics
 ```
 
@@ -350,7 +364,7 @@ def generate_launch_description():
 | `$(arg x)/sub` | `$(var x)/sub` | `[LaunchConfiguration('x'), '/sub']` |
 
 Source: [Humble migration guide](https://docs.ros.org/en/humble/How-To-Guides/Migrating-from-ROS1/Migrating-Launch-Files.html),
-[Rolling migration guide](https://github.com/ros2/ros2_documentation/blob/rolling/source/Migration-and-Upgrades/Migrating-from-ROS1/Migrating-Launch-Files.rst).
+[Lyrical migration guide](https://docs.ros.org/en/lyrical/Migration-and-Upgrades/Migrating-from-ROS1/Migrating-Launch-Files.html).
 
 ## 5. API mapping (rospy → rclpy, roscpp → rclcpp)
 
@@ -364,7 +378,7 @@ Source: [Humble migration guide](https://docs.ros.org/en/humble/How-To-Guides/Mi
 | `rospy.Service('srv', Type, cb)` | `node.create_service(Type, 'srv', cb)` |
 | `rospy.ServiceProxy('srv', Type)` | `node.create_client(Type, 'srv')` |
 | `rospy.Timer(Duration(0.1), cb)` | `node.create_timer(0.1, cb)` |
-| `rospy.Rate(10); rate.sleep()` | `node.create_timer(0.1, cb)` (no rate.sleep pattern) |
+| `rospy.Rate(10); rate.sleep()` | `rate = node.create_rate(10); rate.sleep()` only in a thread other than the executor's (an executor must service the rate's timer); for periodic work prefer `node.create_timer(0.1, cb)` |
 | `rospy.get_param('~param', default)` | `node.declare_parameter('param', default)` |
 | `rospy.loginfo('msg')` | `node.get_logger().info('msg')` |
 | `rospy.spin()` | `rclpy.spin(node)` |
@@ -392,11 +406,11 @@ Source: [Humble migration guide](https://docs.ros.org/en/humble/How-To-Guides/Mi
 ### Key behavioral differences
 
 - **No global state:** ROS 2 nodes are objects, not global singletons
-- **No `rospy.Rate().sleep()`:** Use timers instead (executor-friendly)
-- **Parameters must be declared:** No undeclared parameter access
+- **`Rate.sleep()` needs a spinning executor:** `node.create_rate()` exists, but `sleep()` waits for a timer that an executor services; call it from a separate thread, never from a callback. Prefer timers for periodic work
+- **Parameters must be declared by default:** undeclared access fails unless the node is created with `allow_undeclared_parameters=True`
 - **QoS is explicit:** Must choose QoS for every publisher/subscriber
 - **Services are async:** Never call services synchronously in callbacks
-- **No global `/rosout`:** Each node has its own logger
+- **`/rosout` without a rosout node:** each node's logger publishes to the `/rosout` topic itself (on by default, `enable_rosout`)
 
 ## 6. tf → tf2 migration
 
@@ -491,7 +505,9 @@ add_library(${PROJECT_NAME} src/my_lib.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
-ament_target_dependencies(${PROJECT_NAME} rclcpp sensor_msgs)
+# ament_target_dependencies() is deprecated in Kilted and removed in Lyrical
+# and Rolling; modern targets work on Humble through Rolling.
+target_link_libraries(${PROJECT_NAME} PUBLIC rclcpp::rclcpp ${sensor_msgs_TARGETS})
 
 add_executable(my_node src/main.cpp)
 target_link_libraries(my_node ${PROJECT_NAME})
@@ -541,7 +557,7 @@ ament_package()
 # Convert ROS 1 bag to ROS 2 format
 # Option 1: Use rosbags (pure Python, no ROS installation needed)
 pip install rosbags
-rosbags-convert ros1_recording.bag --dst ros2_recording/
+rosbags-convert --src ros1_recording.bag --dst ros2_recording/
 
 # Option 2: Use ros1_bridge replay (requires Humble + ROS 1 sourced)
 # Play ROS 1 bag → bridge → record as ROS 2 bag
@@ -573,7 +589,7 @@ self.add_on_set_parameters_callback(parameter_callback)
 |---|---|---|
 | ros1_bridge crashes on startup | ROS 1 and ROS 2 env conflict | Source ROS 1 first, then ROS 2; use dedicated Docker container |
 | Custom messages not bridged | Bridge doesn't know the mapping | Build bridge from source with both message packages in workspace |
-| `rospy.Rate().sleep()` equivalent | No direct equivalent in ROS 2 | Use `create_timer()` callbacks instead of sleep loops |
+| `rate.sleep()` never returns | `node.create_rate()` sleeps on a timer that only a spinning executor services; called inside a callback of a single-threaded executor, nothing services it | Use `create_timer()` for periodic work; call `rate.sleep()` only from a separate thread while the node spins |
 | Global parameters not accessible | ROS 2 has no global param server | Pass shared YAML config to all nodes that need it |
 | `Header` field error in custom msg | Must be `std_msgs/Header` in ROS 2 | Fully qualify the type in .msg file |
 | `catkin_make` doesn't build ROS 2 | Wrong build system | Use `colcon build` for ROS 2 packages |

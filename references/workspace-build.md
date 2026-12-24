@@ -136,19 +136,20 @@ colcon list --topological-order
 
 ### CMake linking: distro comparison
 
-| Feature | Humble (2022.05) | Jazzy (2024.05) | Kilted (2025.05) |
-|---|---|---|---|
-| `ament_target_dependencies()` | Primary method | Works, but modern CMake preferred | **Deprecated** (emits warning) |
-| `target_link_libraries()` with CMake targets | Not available for most ROS pkgs | **Primary method** (`rclcpp::rclcpp`, `${msg_TARGETS}`) | Primary method (same as Jazzy) |
-| `${pkg_TARGETS}` for message packages | Not available | Available (`${sensor_msgs_TARGETS}`) | Available |
-| `pkg::pkg` for non-message packages | Not available | Available (`rclcpp::rclcpp`) | Available |
-| rosbag2 default storage | SQLite3 | MCAP | MCAP |
+| Feature | Humble (2022.05) | Jazzy (2024.05) | Kilted (2025.05, end of life) | Lyrical (2026.05) | Rolling |
+|---|---|---|---|---|---|
+| `ament_target_dependencies()` | Available | Available; modern CMake preferred | **Deprecated** (emits warning) | **Removed** | **Removed** |
+| `target_link_libraries()` with CMake targets | Available (`rclcpp::rclcpp`, `${msg_TARGETS}`) | **Primary method** | Primary method | Only method | Only method |
+| `${pkg_TARGETS}` for message packages | Available (`${sensor_msgs_TARGETS}`) | Available | Available | Available | Available |
+| `pkg::pkg` for non-message packages | Available (`rclcpp::rclcpp`) | Available | Available | Available | Available |
+| rosbag2 default storage | SQLite3 | MCAP | MCAP | MCAP | MCAP |
 
 **Migration path:**
 
 - **Humble → Jazzy**: Replace `ament_target_dependencies(target dep1 dep2)` with `target_link_libraries(target PUBLIC dep1::dep1 ${dep2_TARGETS})`
 - **Jazzy → Kilted**: Same syntax; if you haven't migrated yet, the build will now emit deprecation warnings
-- **Cross-distro code**: `target_link_libraries()` with modern targets works on Jazzy+ only. For Humble compatibility, keep `ament_target_dependencies()` behind a version guard or maintain separate branches.
+- **Jazzy → Lyrical**: `ament_target_dependencies()` is gone (Lyrical and Rolling no longer ship `ament_target_dependencies.cmake`), so an unmigrated `CMakeLists.txt` fails to configure
+- **Cross-distro code**: `target_link_libraries()` with modern targets works on Humble through Rolling, so use it everywhere; no version guard is needed.
 
 ### Minimal CMakeLists.txt for a library + node
 
@@ -177,8 +178,7 @@ target_include_directories(${PROJECT_NAME}_lib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>
 )
-# Modern CMake (Jazzy+ primary, forward-compatible with Kilted)
-# Use target_link_libraries with imported CMake targets
+# Modern CMake: imported targets work on Humble through Rolling
 target_link_libraries(${PROJECT_NAME}_lib PUBLIC
   rclcpp::rclcpp
   rclcpp_lifecycle::rclcpp_lifecycle
@@ -186,10 +186,11 @@ target_link_libraries(${PROJECT_NAME}_lib PUBLIC
   ${my_robot_interfaces_TARGETS}
 )
 
-# ament_target_dependencies() is deprecated in Kilted (2025.05) and must be
-# migrated to target_link_libraries() with modern CMake targets as shown above.
-# target_link_libraries works on all active distros (Humble+).
-# Only fall back to ament_target_dependencies() for deps that lack CMake target exports (rare).
+# ament_target_dependencies() is deprecated in Kilted (2025.05) and removed in
+# Lyrical and Rolling: use target_link_libraries() with modern CMake targets as
+# shown above (works on Humble through Rolling). For a dependency without
+# exported targets, link its variables directly (target_include_directories /
+# target_link_libraries with <pkg>_INCLUDE_DIRS and <pkg>_LIBRARIES).
 
 # Executable (thin wrapper around library)
 add_executable(driver_node src/driver_node_main.cpp)
@@ -236,9 +237,9 @@ target_link_libraries(driver_component
   rclcpp::rclcpp
   rclcpp_components::component
 )
-# NOTE: ament_target_dependencies() is deprecated in Kilted (2025.05) and will
-# be removed in a future distro. Migrate to target_link_libraries() with modern
-# CMake targets (e.g. rclcpp::rclcpp) as shown above.
+# NOTE: ament_target_dependencies() is deprecated in Kilted (2025.05) and
+# removed in Lyrical and Rolling. Use target_link_libraries() with modern CMake
+# targets (e.g. rclcpp::rclcpp) as shown above.
 
 rclcpp_components_register_nodes(driver_component "my_robot_driver::DriverComponent")
 
@@ -421,9 +422,17 @@ MAKEFLAGS="-j2" colcon build
 ### Selective builds in CI
 
 ```bash
-# Only build packages that contain changed files (and their dependents)
-CHANGED_DIRS=$(git diff --name-only HEAD~1 | xargs -I{} dirname {} | sort -u)
-CHANGED_PKGS=$(colcon list -n --base-paths $CHANGED_DIRS 2>/dev/null | tr '\n' ' ')
+# Build the packages that contain changed files (and their dependents).
+# Run from the workspace root, which is also the git repository root.
+# Each changed file belongs to the package whose path prefixes it, so changes
+# in package subdirectories (src/, include/) count. colcon does not look for
+# packages inside a package, so only packages that `colcon list` shows match.
+PKG_TABLE=$(colcon list)  # name<TAB>path<TAB>(type)
+CHANGED_PKGS=$(git diff --name-only HEAD~1 | while read -r file; do
+  printf '%s\n' "$PKG_TABLE" | awk -F'\t' -v f="$file" '
+    index(f, $2 "/") == 1 && length($2) > best { best = length($2); name = $1 }
+    END { if (name != "") print name }'
+done | sort -u | tr '\n' ' ')
 if [ -n "$CHANGED_PKGS" ]; then
   colcon build --packages-above $CHANGED_PKGS
 fi
@@ -450,11 +459,13 @@ ros2 run performance_test perf_test -c CycloneDDS -m Array1k -r 1000 -p 1 -s 1 -
 The ultimate tool for pipeline latency. It profiles the exact microseconds it takes for your message to go from the UDP socket into your callback.
 
 ```bash
-sudo apt install ros-jazzy-ros2trace ros-jazzy-tracetools-launch
-# Start tracing with full ROS 2 instrumentation
+sudo apt install ros-${ROS_DISTRO}-ros2trace ros-${ROS_DISTRO}-tracetools-launch
+# Jazzy+: start and stop take the session name.
+# (Humble has no start/stop verbs: `ros2 trace -s my_trace` runs interactively
+# and waits for Enter to start and to stop.)
 ros2 trace start my_trace
 # Run your nodes...
-ros2 trace stop
+ros2 trace stop my_trace
 ```
 
 *Analysis:* Use the `tracetools_analysis` Jupyter notebooks to generate flame graphs and callback duration histograms.
@@ -524,7 +535,7 @@ vcs pull src
 | Symptom | Cause | Fix |
 |---|---|---|
 | `Could not find package X` in CMake | Missing `find_package()` or `package.xml` dep | Add both `find_package(X REQUIRED)` and `<depend>X</depend>` |
-| Header not found despite package installed | Missing `target_include_directories` or `target_link_libraries` | Use `target_link_libraries` with modern CMake targets (e.g. `rclcpp::rclcpp`), which handles include paths automatically. `ament_target_dependencies` is deprecated in Kilted (2025.05). |
+| Header not found despite package installed | Missing `target_include_directories` or `target_link_libraries` | Use `target_link_libraries` with modern CMake targets (e.g. `rclcpp::rclcpp`), which handles include paths automatically. `ament_target_dependencies` is deprecated in Kilted (2025.05) and removed in Lyrical and Rolling. |
 | `setup.py` changes not reflected | Built without `--symlink-install` | Rebuild with `colcon build --symlink-install` |
 | "Package not found" after build | Forgot to source `install/setup.bash` | Source after every build, or use `direnv` |
 | Circular dependency error | Package A depends on B and B depends on A | Extract shared interfaces into a third package |

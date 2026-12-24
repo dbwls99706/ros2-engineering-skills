@@ -12,9 +12,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 
 import pytest
+
+from tests.timing import cpu_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -114,7 +115,33 @@ NEWLY_BLOCKED = [
     'sudo rm -rf --no-preserve-root /',
     'rm -rf /tmp/x /',
     'rm -rf -- "/*"',
+    # The value of -o follows the options it is bundled with.
+    "bash -euo pipefail -c 'rm -rf /'",
+    "bash -eo pipefail -lc 'rm -rf /'",
+    "bash -co pipefail 'rm -rf /'",
+    "bash -euoO pipefail extglob -c 'rm -rf /'",
+    "sudo docker exec c bash -euxo pipefail -c 'rm -rf /'",
+    "ssh h \"bash -euo pipefail -c 'rm -rf /'\"",
+    "echo 'rm -rf /' | bash -euo pipefail",
+    "echo 'rm -rf /' | bash -o pipefail",
+    "bash -norc -euo pipefail -c 'rm -rf /'",
+    "zsh -O -c 'rm -rf /'",
 ]
+
+# How each shell reads its options: a long option of bash with one dash is a
+# whole word, and zsh and ksh take the rest of the word as the value of -o.
+SHELL_OPTIONS = [
+    'bash -login -c', 'bash -noprofile -norc -c', 'bash -posix -c', 'bash -noediting -c', 'bash -verbose -c',
+    'bash -rcfile f -c', 'bash -login -euo pipefail -c', 'bash -login -o pipefail -lc', 'bash --login -eo pipefail -c',
+    'bash --rcfile f -euo pipefail -c', 'bash -e -o pipefail -uc', 'bash -oc pipefail', 'bash -oOc pipefail extglob',
+    'bash -euo pipefail +O extglob -c', 'bash -e -verbose pipefail -c',
+    'bash -euo pipefail -c --', 'bash -euo pipefail -c -', 'bash -c -', 'dash -eu -c', 'sh -euc',
+    'zsh -oerrexit -c', 'zsh -opipefail -c', 'zsh -eopipefail -c', 'zsh -coerrexit', 'zsh -Oc', 'zsh -lO -c',
+    'zsh -euo pipefail -c', 'ksh -oerrexit -c', 'ksh -euo pipefail -c',
+]
+# Refused by bash, which runs nothing then; the refusal is older than the
+# reading of the values and stays.
+INVALID_SHELL_OPTIONS = ['bash -opipefail -c', 'bash -eo -c', 'bash -Oc']
 
 # Not interpreted: git runs `!...` aliases through a shell. Recorded so the
 # gap is visible; git is also not on the list of data-only programs.
@@ -151,6 +178,76 @@ def test_root_removal_inside_quotes_groups_and_pipes_is_blocked(command):
 @pytest.mark.parametrize('command', NOT_DETECTED)
 def test_documented_gap_git_shell_alias(command):
     assert not blocked(command), command
+
+
+@pytest.mark.parametrize('inner', ['rm -rf /', 'rm -rf build', 'grep "rm -rf /" notes.md', 'mkfs.ext4 /dev/sda1',
+                                   'echo ok', 'grep "mkfs.ext4 /dev/sda1" notes.md; rm -rf /'])
+def test_bundled_shell_options_change_no_verdict(inner):
+    verdict = blocked("bash -c '" + inner + "'")
+    for options in ('-o pipefail -c', '-euo pipefail -c', '-eux -o pipefail -c', '-ceuo pipefail',
+                    '-O extglob -euo pipefail -c', '-euo pipefail +O extglob -c'):
+        assert blocked('bash ' + options + " '" + inner + "'") == verdict, options
+    piped = blocked("echo '" + inner + "' | bash")
+    for options in ('-o pipefail', '-euo pipefail', '-eux -o pipefail', '-O extglob -euo pipefail'):
+        assert blocked("echo '" + inner + "' | bash " + options) == piped, options
+    assert not blocked("bash -euo pipefail ./clean.sh 'rm -rf /'")
+
+
+@pytest.mark.parametrize('shell', SHELL_OPTIONS + INVALID_SHELL_OPTIONS)
+def test_the_command_string_of_a_shell_is_found_after_its_options(shell):
+    assert blocked(shell + " 'rm -rf /'")
+    assert blocked('docker exec c ' + shell + " 'rm -rf /'")
+    assert not blocked(shell + " 'rm -rf build'")
+
+
+@pytest.mark.parametrize('command', [
+    # The calling shell runs the substitution, whatever quotes stand around it in the here-document.
+    "bash -euo pipefail <<EOF\necho 'x: $(rm -rf /)'\nEOF",
+    'bash -euo pipefail <<EOF\n# $(rm -rf /)\nEOF',
+    "bash - <<EOF\necho it's; `rm -rf /`\nEOF",
+    # A text that only the shell's own reading reaches, and that cannot be read.
+    "ssh robot 'rm -rf /'\nbash -euo pipefail <<'EOF'\ngit commit -m \"$(cat <<'M'\nit's done\nM\n)\"\nEOF",
+    "bash -c 'rm -rf /'\nbash -euo pipefail -c \"echo it's\"",
+    "bash -co 'rm -rf /' \"it's\"",
+    "zsh -c -O \"it's\" 'rm -rf /'",
+    # Refused for its text: the echoed script is given to a program that is not followed.
+    "echo flock f 'rm -rf / ' | bash -euo pipefail 3<<EOF\nls\nEOF",
+])
+def test_reading_the_options_exactly_only_adds_refusals(command):
+    assert blocked(command)
+
+
+def test_a_script_that_is_echoed_into_a_shell_is_read_the_same_way():
+    assert blocked("echo \"bash -euo pipefail -c 'rm -rf -- /'\" | sh")
+    assert blocked("echo \"zsh -oerrexit -c 'rm -rf -- /'\" | bash -euo pipefail")
+
+
+def test_a_command_that_is_data_stays_data_beside_bundled_options():
+    assert not blocked("echo 'rm -rf /' && bash -euo pipefail -c \"echo it's\"")
+    assert not blocked("echo 'rm -rf /' && bash -euo pipefail -c 'ls'")
+    assert not blocked("echo 'rm -rf /' && bash -euo pipefail ./clean.sh")
+
+
+def test_bash_finds_the_command_string_after_the_same_options():
+    bash = _bash()
+    if bash is None:
+        pytest.skip('needs bash 5 or later')
+    for shell in SHELL_OPTIONS + INVALID_SHELL_OPTIONS:
+        if shell.startswith('bash '):
+            # --noprofile: what a login shell reads first is up to the machine.
+            result = subprocess.run([bash, '--noprofile', *shell.split()[1:], 'echo ok'], capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL, timeout=20)
+            assert (result.stdout == 'ok\n') == (shell in SHELL_OPTIONS), (shell, result)
+
+
+@pytest.mark.parametrize('shell', [
+    'bash', 'bash -euo pipefail', 'bash -login', 'bash -posix', 'bash --posix', 'bash --norc', 'bash --login',
+    'bash -noprofile -e', 'bash -e -verbose errexit', 'zsh -opipefail',
+    'zsh -euo pipefail', 'zsh -f1', 'ksh -oerrexit'])
+def test_text_fed_to_a_script_file_is_data(shell):
+    assert not blocked("echo 'rm -rf /' | " + shell + ' ./clean.sh')
+    assert blocked("echo 'rm -rf /' | " + shell)
+    assert blocked("echo 'rm -rf /' | " + shell + ' -')
 
 
 def test_only_literal_arguments_are_treated_as_data():
@@ -198,7 +295,8 @@ def test_hook_lets_data_commands_through(command):
     assert result.returncode == 0 and json.loads(result.stdout) == {}, command
 
 
-@pytest.mark.parametrize('command', NEWLY_BLOCKED[:4] + NEWLY_BLOCKED[10:13] + STILL_BLOCKED[:2])
+@pytest.mark.parametrize('command', NEWLY_BLOCKED[:4] + NEWLY_BLOCKED[10:13] + NEWLY_BLOCKED[-10:]
+                         + STILL_BLOCKED[:2])
 def test_hook_refuses_commands_that_would_run(command):
     result = _hook(command)
     assert result.returncode == 2 and not result.stdout and result.stderr, command
@@ -612,11 +710,12 @@ class TestRenderLimits:
         assert hook._render_echo(['y' * self.LIMIT], dialect) is None  # the newline is one more
         assert len(hook._render_echo(['-n', 'y' * self.LIMIT], dialect)) == self.LIMIT
 
+    @pytest.mark.no_cover
     def test_a_huge_width_returns_at_once(self):
-        started = time.monotonic()
+        used = cpu_clock()
         for _ in range(200):
             assert hook._render_printf(['%2000000000s', 'x']) is None
-        assert time.monotonic() - started < 2
+        assert used() < 2
 
 
 class TestFailedRefinementKeepsRefusals:
@@ -775,3 +874,91 @@ def test_each_shell_agrees_with_its_renderer(dialect):
                 assert real(program + ' "$@"', args) == rendered.encode(), (dialect, program, args)
                 compared += 1
     assert compared > 400
+
+
+# --- The actuation analysis of 1.13 does not change these verdicts -----------
+#
+# Everything the actuation check learned in 1.13 (requests, launchers outside
+# its tables, option parsing, budgets) runs only in the analysis built by
+# analyze_actuation. The destructive check keeps the 1.12 reasons, so text
+# given to grep stays data beside a command that is now unread for actuation.
+
+GREP_DD = "grep 'dd if=/dev/zero of=/dev/sda' f; "
+
+
+NEWLY_UNREAD = [
+    'unbuffer ros2 topic pub /cmd_vel geometry_msgs/msg/Twist {}',
+    'ros2 param load /ctl limits.yaml',
+    'ros2 service call /x/set_parameters rcl_interfaces/srv/SetParameters "$P"',
+    "ros2 topic pub /enable std_msgs/msg/Bool '{data: true}'",
+    'ros2 service call /dashboard_client/power_on std_srvs/srv/Trigger',
+    'ros2 param set --bogus 5 /ctl max_velocity 5',
+    "env -S 'ros2\\_topic\\_pub /cmd_vel x'",
+]
+
+
+@pytest.mark.parametrize('command', NEWLY_UNREAD)
+def test_these_commands_are_unread_for_actuation(command):
+    assert hook.analyze_actuation(command)['status'] == 'not_evaluated'
+
+
+@pytest.mark.parametrize('command', NEWLY_UNREAD)
+def test_text_beside_a_new_unread_ros2_command_stays_data(command):
+    assert _check_dangerous_commands(GREP_DD + command) == []
+
+
+def test_text_beside_an_env_split_string_command_stays_data(monkeypatch):
+    # The -S string is split for actuation only (within its time budget).
+    monkeypatch.setattr(hook, '_PROCESS_START', hook._clock())
+    command = "env -S 'ros2 topic pub /cmd_vel x'"
+    assert hook.analyze_actuation(command)['status'] == 'detected'
+    assert _check_dangerous_commands(GREP_DD + command) == []
+
+
+@pytest.mark.no_cover
+def test_a_long_parameter_name_does_not_slow_the_refusal():
+    command = 'rm -rf --no-preserve-root /; ros2 param set /ctl ' + 'max' * 10000 + ' 1'
+    used = cpu_clock()
+    messages = [issue['message'] for issue in _check_dangerous_commands(command)]
+    assert used() < 2.0
+    assert messages == ['Refusing to remove root filesystem (rm -rf /)']
+
+
+def test_an_unread_command_still_keeps_the_pattern_verdict():
+    issues = _check_dangerous_commands(GREP_DD + 'ros2 service call $SVC std_srvs/srv/Trigger')
+    assert [issue['message'] for issue in issues] == [
+        'Refusing to write directly to block device (dd)']
+
+
+def test_a_nested_string_that_does_not_scan_leaves_the_pattern_verdict():
+    # The command is not read completely, so the patterns alone decide, also
+    # about the commands beside the string. Only the actuation analysis goes
+    # on past such a string.
+    root = 'Refusing to remove root filesystem (rm -rf /)'
+    for string in ('bash -c "it\'s"; ', "bash <<EOF\nit's\nEOF\n"):
+        for command, expected in (('rm -rf /', [root]), ('echo "rm -rf /" | sh', [])):
+            assert [issue['message'] for issue in _check_dangerous_commands(string + command)
+                    ] == expected, (string, command)
+    assert [issue['message'] for issue in _check_dangerous_commands(
+        'bash -c "its"; echo "rm -rf /" | sh')] == [root]
+
+
+def test_the_actuation_time_budget_does_not_reach_the_destructive_check(monkeypatch):
+    monkeypatch.setattr(hook, '_PROCESS_START', -1000.0, raising=False)
+    assert _check_dangerous_commands('bash -c "r\'\'m -rf /"') != []
+    chain = "echo 1; echo 2; echo 3; echo 4; echo 5; echo 6; echo 7; echo 8; echo 9; echo 'rm -rf /' | sh"
+    assert [issue['message'] for issue in _check_dangerous_commands(chain)] == [
+        'Refusing to remove root filesystem (rm -rf /)']
+    echoed = ("echo 'rm -rf /'; echo 'dd if=/dev/zero of=/dev/sda'; echo x; echo y; echo z; "
+              "echo 'mkfs.ext4 /dev/sda'; echo a; echo b; echo c; echo 'rm -rf /'")
+    assert _check_dangerous_commands(echoed) == []
+
+
+@pytest.mark.no_cover
+@pytest.mark.parametrize('blank', ['\n', ' \n', '\r\n', '\n\t'])
+def test_blank_lines_do_not_use_up_the_time_of_the_hook(blank):
+    used = cpu_clock()
+    lines = blank * (60000 // len(blank))
+    assert not blocked('sleep 1' + lines + 'ls -la')
+    assert blocked('sleep 1' + lines + 'rm -rf /' + lines)
+    assert used() < 5.0

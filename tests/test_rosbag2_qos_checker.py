@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from tests.timing import cpu_clock
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from rosbag2_qos_checker import (
     _parse_yaml_qos, parse_metadata, check_playback_compatibility,
@@ -524,6 +526,10 @@ rosbag2_bagfile_information:
 
 
 class TestCLI:
+    def test_a_path_longer_than_a_file_name_is_not_found(self, tmp_path):
+        result = subprocess.run([sys.executable, SCRIPT, str(tmp_path / ("a" * 300))], capture_output=True, text=True)
+        assert result.returncode == 1 and result.stderr.startswith("Error: File not found"), result.stderr
+
     def test_basic_run(self, tmp_path):
         path = _write_yaml(tmp_path, "metadata.yaml", SAMPLE_METADATA)
         result = subprocess.run(
@@ -560,7 +566,8 @@ class TestCLI:
             capture_output=True, text=True,
         )
         assert result.returncode == 0
-        assert "0.2.0" in result.stdout
+        import rosbag2_qos_checker
+        assert result.stdout.split() == ["rosbag2_qos_checker.py", rosbag2_qos_checker.__version__]
 
     def test_shorthand_subscriber_qos(self, tmp_path):
         """Test that --sub accepts shorthand like 'reliable'."""
@@ -978,6 +985,13 @@ class TestParseMetadataKeepsTheReason:
         assert topic["qos_profiles"] == []
         assert topic["qos_error"].startswith("offered_qos_profiles is not valid YAML")
 
+    @pytest.mark.parametrize("line", ['"- reliability: !!bool maybe"', '"- deadline: !!timestamp x"'])
+    def test_offered_qos_string_value_cannot_build_sets_qos_error(self, tmp_path, line):
+        topic = self.parse(tmp_path, line)
+        assert topic["qos_profiles"] == []
+        assert topic["qos_error"].startswith(
+            "offered_qos_profiles is not valid YAML: YAML value that cannot be read (line 1): ")
+
     @pytest.mark.parametrize("line", ['"reliable"', "5", "true", '"5"'])
     def test_a_value_that_holds_no_profile(self, tmp_path, line):
         topic = self.parse(tmp_path, line)
@@ -1253,22 +1267,22 @@ class TestAValueThatIsNotQoSDoesNotEndTheReport:
         assert code == 1 and topic["verdict"] == "incompatible"
         assert topic["profiles"][0]["deadline"].endswith("...")
 
+    @pytest.mark.no_cover
     def test_a_structure_that_aliases_repeat_is_not_expanded(self, tmp_path, monkeypatch, capsys):
-        import time
         # Twelve levels of ten references each: 10**13 leaves when written out.
         levels = "  a: &a [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
             f"  {chr(98 + i)}: &{chr(98 + i)} [{', '.join(['*' + chr(97 + i)] * 10)}]\n"
             for i in range(12))
         path = _bag(tmp_path, "anchors:\n" + levels + HEAD + _entry(
             "*m", "{reliability: best_effort, deadline: *m, depth: *m}", kind="*m"))
-        started = time.monotonic()
+        used = cpu_clock()
         code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING, "--json")
         topic = json.loads(out)["topics"][0]
         assert code == 1 and topic["verdict"] == "incompatible"
         assert len(topic["topic"]) <= 60 and len(topic["type"]) <= 60
         code, out, err = _main(monkeypatch, capsys, path, "--sub", EVERYTHING)
         assert "[ERROR] INCOMPATIBLE RELIABILITY" in out
-        assert time.monotonic() - started < 10
+        assert used() < 10
 
     def test_what_is_shown_is_cut_while_it_is_walked(self):
         from rosbag2_qos_checker import _show, _spell_text
@@ -1299,6 +1313,11 @@ class TestMetadataThatCannotBeRead:
         pytest.param("a: " + BIG_DECIMAL, "is not valid YAML", id="long-decimal",
                      marks=needs_int_limit),
         pytest.param("a: " + DEEP, "nested too deeply", id="nested-too-deeply"),
+        # PyYAML fails to build these values with KeyError and AttributeError, not a YAML error.
+        pytest.param("a: !!bool maybe", "is not valid YAML: YAML value that cannot be read (line 1): KeyError",
+                     id="bool-maybe"),
+        pytest.param("a: !!timestamp x", "is not valid YAML: YAML value that cannot be read (line 1): "
+                     "AttributeError", id="timestamp-garbage"),
         pytest.param(HEAD.replace("topics_with_message_count:", "topics_with_message_count: 5"),
                      "is not rosbag2 metadata", id="structure"),
         pytest.param("- a\n- b\n", "is not rosbag2 metadata", id="not-a-mapping"),

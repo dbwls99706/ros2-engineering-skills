@@ -1,0 +1,154 @@
+{
+  "description": "INSTALL_PROVENANCE.json contents and the identity verdict that install.sh, install.ps1 and the identity rule of scripts/install_skill.py (identity_errors, applied first by --verify) must give. accept: the manifest allows --force to replace the directory. ps1_accept overrides accept for install.ps1 where a difference is documented. kind defaults to text; a runner skips the kinds its platform cannot create. Read by tests/test_installers.py, tests/test_portable_installer.py and the windows-installer job of .github/workflows/test.yml.",
+  "cases": [
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": true,
+      "note": "the two identity fields; install.sh and install.ps1 need nothing else"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"other\"}",
+      "accept": false,
+      "note": "another skill"
+    },
+    {
+      "text": "{\"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "schema_version missing"
+    },
+    {
+      "text": "{\"schema_version\": 2, \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "unsupported schema"
+    },
+    {
+      "text": "{\"schema_version\": \"1\", \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "string \"1\" is not the integer 1"
+    },
+    {
+      "text": "{\"schema_version\": true, \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "JSON true is not the integer 1"
+    },
+    {
+      "text": "{\"schema_version\": 1.0, \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "1.0 is not the integer 1"
+    },
+    {
+      "text": "[{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\"}]",
+      "accept": false,
+      "note": "not one object; ConvertFrom-Json would unroll the one-element array"
+    },
+    {
+      "text": "[]",
+      "accept": false,
+      "note": "not an object"
+    },
+    {
+      "text": "{not json",
+      "accept": false,
+      "note": "not JSON"
+    },
+    {
+      "text": "",
+      "accept": false,
+      "note": "empty file"
+    },
+    {
+      "text": "{\"schema_version\": 1}",
+      "accept": false,
+      "note": "skill_name missing"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": null}",
+      "accept": false,
+      "note": "skill_name null"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ROS2-Engineering-Skills\"}",
+      "accept": false,
+      "note": "the name is compared exactly, without case folding"
+    },
+    {
+      "text": "{\"Schema_Version\": 1, \"SKILL_NAME\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "identity keys in other letter case; PowerShell member access would match them"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"Skill_Name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "skill_name key in other letter case"
+    },
+    {
+      "text": "{\"\": 1, \"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": false,
+      "note": "top-level empty key; ConvertFrom-Json refuses it"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"Skill_Name\": \"other\"}",
+      "accept": false,
+      "note": "top-level keys that differ only in case; ConvertFrom-Json refuses them"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"other\", \"skill_name\": \"ros2-engineering-skills\"}",
+      "accept": true,
+      "note": "an exactly repeated key keeps its last value in Python and PowerShell"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"files\": {\"A.md\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"a.md\": \"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+      "accept": true,
+      "note": "file-table keys that differ only in case are valid POSIX paths; install.ps1 refuses them because ConvertFrom-Json does (documented limitation)",
+      "ps1_accept": false
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"files\": {\"\": \"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+      "accept": true,
+      "note": "an empty key in the file table; install.ps1 refuses it because ConvertFrom-Json does (documented limitation)",
+      "ps1_accept": false
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"meta\": {\"\": 1}}",
+      "accept": true,
+      "note": "an empty key in another nested object; install.ps1 refuses it because ConvertFrom-Json does (documented limitation)",
+      "ps1_accept": false
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"meta\": {\"A\": 1, \"a\": 2}}",
+      "accept": true,
+      "note": "keys that differ only in case in another nested object; install.ps1 refuses them because ConvertFrom-Json does (documented limitation)",
+      "ps1_accept": false
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"ß\": 1, \"SS\": 2}",
+      "accept": true,
+      "note": "top-level keys related only by full case mapping (ß upper-cases to SS); ConvertFrom-Json compares keys by simple upper-casing of each character, so both shell installers accept them"
+    },
+    {
+      "text": "{\"schema_version\": 1, \"skill_name\": \"ros2-engineering-skills\", \"\\u212a\": 1, \"k\": 2}",
+      "accept": true,
+      "note": "the Kelvin sign and k at the top level: case folding relates them, simple upper-casing of each character does not, so both shell installers accept them"
+    },
+    {
+      "kind": "directory",
+      "accept": false,
+      "note": "a directory at the manifest path"
+    },
+    {
+      "kind": "symlink",
+      "accept": false,
+      "note": "a symbolic link to a valid manifest (POSIX tests; never followed)"
+    },
+    {
+      "kind": "dangling-symlink",
+      "accept": false,
+      "note": "a dangling symbolic link (POSIX tests)"
+    },
+    {
+      "kind": "junction",
+      "accept": false,
+      "note": "a directory junction at the manifest path (Windows installer job)"
+    }
+  ]
+}

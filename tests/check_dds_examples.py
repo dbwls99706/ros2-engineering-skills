@@ -16,10 +16,15 @@ What depends on the machine is replaced before loading: interface names become
 generation of the middleware ("Fast DDS 2.x", "Fast DDS 3.x", "CycloneDDS
 0.10") is skipped where that generation is not installed.
 
+A node also starts when the middleware never opens the file. So a malformed
+file goes through the same loading first, for each middleware: an example
+counts as loaded only where that one was rejected.
+
 Exit status 1 on Humble, Jazzy, Kilted or Lyrical, where every example has
 been loaded, when an example is rejected or does not load, when Fast DDS or
-CycloneDDS is not installed or cannot be loaded, or when no example of one of
-them loaded: a run that checked nothing is not a pass. On another
+CycloneDDS is not installed or cannot be loaded, when one of them does not
+reject the malformed file, or when no example of one of them loaded: a run
+that checked nothing is not a pass. On another
 distribution the result is printed and the status stays 0. An example that
 needs a kernel limit or a privilege the machine does not grant is reported as
 a precondition and does not fail the check.
@@ -32,6 +37,11 @@ import re
 import subprocess
 import sys
 import tempfile
+
+try:
+    from tests.doc_fences import fences
+except ImportError:  # run as a script: python3 tests/check_dds_examples.py
+    from doc_fences import fences
 
 ROOT = Path(__file__).resolve().parent.parent
 ENFORCED = ('humble', 'jazzy', 'kilted', 'lyrical')
@@ -46,24 +56,32 @@ PROBE = (
     "rclpy.shutdown()\n")
 NOT_PROFILES = re.compile(r'<policy|governance|domain_access_rules|<enclave|permissions')
 INLINE = re.compile(r"CYCLONEDDS_URI='(<CycloneDDS>.*?</CycloneDDS>)'")
+# One file per middleware that it has to reject, loaded like an example.
+MALFORMED = {
+    'cyclonedds': '<CycloneDDS><Domain><NoSuchElement/></Domain></CycloneDDS>\n',
+    'fastdds': '<?xml version="1.0" encoding="UTF-8" ?>\n'
+               '<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">\n'
+               '  <data_writer profile_name="malformed_control" is_default_profile="true">\n'
+               '    <qos><reliability><kind>NOT_A_KIND</kind></reliability></qos>\n'
+               '  </data_writer>\n'
+               '</profiles>\n'}
 GENERATION = re.compile(r'(Fast DDS \d\.x|CycloneDDS\s+\d+\.\d+)')
 
 
 def examples(references=None):
     """[(source, kind, text)] for every CycloneDDS or Fast DDS configuration in the references."""
     found = []
-    for path in sorted(Path(references or ROOT / 'references').glob('*.md')):
-        text = path.read_text(encoding='utf-8')
-        for match in re.finditer(r'```(\w*)\n(.*?)```', text, re.S):
-            language, body = match.group(1), match.group(2)
-            source = '%s:%d' % (path.name, text[:match.start()].count('\n') + 1)
-            if language in ('xml', '') and '<CycloneDDS' in body:
-                found.append((source, 'cyclonedds', body))
-            elif (language in ('xml', '') and re.search(r'<profiles|<dds[ >]', body)
-                  and not NOT_PROFILES.search(body)):
-                found.append((source, 'fastdds', body))
-            for inline in INLINE.finditer(body):
-                found.append((source, 'cyclonedds', inline.group(1)))
+    for fence in fences(references=references or ROOT / 'references'):
+        language, body = fence.lang, fence.code
+        # The source names the opening fence line, one above the first body line.
+        source = '%s:%d' % (fence.path.name, fence.line - 1)
+        if language in ('xml', '') and '<CycloneDDS' in body:
+            found.append((source, 'cyclonedds', body))
+        elif (language in ('xml', '') and re.search(r'<profiles|<dds[ >]', body)
+              and not NOT_PROFILES.search(body)):
+            found.append((source, 'fastdds', body))
+        for inline in INLINE.finditer(body):
+            found.append((source, 'cyclonedds', inline.group(1)))
     return found
 
 
@@ -170,6 +188,16 @@ def main(argv=None):
         distro or '(unset)', have['fastdds'] or 'not installed', have['cyclonedds'] or 'not installed'))
     results = []
     with tempfile.TemporaryDirectory() as scratch:
+        for kind, text in MALFORMED.items():
+            if have[kind] is None:
+                continue
+            path = Path(scratch) / ('malformed-%s.xml' % kind)
+            path.write_text(text, encoding='utf-8')
+            verdict, lines = load(kind, path, have[kind])
+            if verdict != 'rejected':
+                results.append((kind, 'unread'))
+            print('%-24s %-10s %s%s' % ('malformed control', kind, verdict,
+                                        ''.join('\n    ' + line[:300] for line in lines)))
         for index, (source, kind, text) in enumerate(found):
             if have[kind] is None:
                 results.append((kind, 'missing'))
@@ -200,8 +228,9 @@ def unmet(results):
     """What keeps the run from being a check of both middlewares: [] when every example was decided.
 
     An example that was rejected or did not load is a failure. So is a
-    middleware that is not installed or cannot be loaded, and one of which no
-    example loaded: a run that looked at nothing has shown nothing.
+    middleware that is not installed or cannot be loaded, one that did not
+    reject the malformed control, and one of which no example loaded: a run
+    that looked at nothing has shown nothing.
     """
     problems = []
     bad = sum(verdict in ('rejected', 'failed') for _kind, verdict in results)
@@ -213,6 +242,9 @@ def unmet(results):
             problems.append('%s: the middleware is not installed, its examples were not checked' % kind)
         elif 'unavailable' in verdicts:
             problems.append('%s: the middleware cannot be loaded, its examples were not checked' % kind)
+        elif 'unread' in verdicts:
+            problems.append('%s: the malformed control was not rejected, so a started node does not show that '
+                            'its examples were read' % kind)
         elif 'loaded' not in verdicts:
             problems.append('%s: no example was loaded' % kind)
     return problems

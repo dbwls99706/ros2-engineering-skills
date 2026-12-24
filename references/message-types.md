@@ -202,9 +202,10 @@ float64[] velocity        # rad/s or m/s
 float64[] effort          # Nm or N
 ```
 
-- **Array alignment:** `position`, `velocity`, and `effort` arrays MUST have
-  the same length as `name`, and the indices correspond 1:1.
-  `position[i]` is the position of `name[i]`.
+- **Array alignment:** each of `position`, `velocity`, and `effort` is either
+  empty or has the same length as `name` (the message definition: "All arrays in
+  this message should have the same size, or be empty"), and the indices
+  correspond 1:1: `position[i]` is the position of `name[i]`.
 - **Partial data allowed:** If velocity or effort data is unavailable, the
   array MAY be empty (length 0). But if it has any elements, it must have
   ALL elements (same length as `name`). No partial arrays.
@@ -212,9 +213,15 @@ float64[] effort          # Nm or N
   look up by name, never assume index order.
 
 ```cpp
-// GOOD — look up by name
+// GOOD — look up by name, and check the array before indexing it. An empty
+// position array means "no position provided", which is not the same as 0.0.
+if (!msg->position.empty() && msg->position.size() != msg->name.size()) {
+  RCLCPP_WARN(get_logger(), "JointState: %zu names but %zu positions; message ignored",
+              msg->name.size(), msg->position.size());
+  return;
+}
 for (size_t i = 0; i < msg->name.size(); ++i) {
-  if (msg->name[i] == "joint_1") {
+  if (msg->name[i] == "joint_1" && !msg->position.empty()) {
     double pos = msg->position[i];
   }
 }
@@ -504,15 +511,22 @@ geometry_msgs/TransformStamped[] transforms
 - **Static transforms are latched:** Late-subscribing nodes immediately receive
   all previously published static transforms thanks to TRANSIENT_LOCAL durability.
 - **Dynamic transforms need continuous publishing.** If a broadcaster stops,
-  the transform becomes stale and `lookupTransform` will eventually fail
-  with extrapolation errors.
+  its last samples stay in the buffer: a latest (time 0) lookup of that edge
+  alone keeps succeeding with an old `header.stamp`, while a lookup through a
+  chain that also contains a live edge fails with an extrapolation error after
+  about the cache time (10 s by default). Check the stamp's age instead of
+  waiting for a failure (`references/runtime-provenance.md` §7).
 
 ### Transform conventions
 
 - **Each parent→child pair must have exactly ONE publisher.** Two nodes
-  publishing the same transform creates flickering and "multiple authority" warnings.
-- **Timestamps must be monotonically increasing.** Publishing a transform with
-  an older timestamp than the last one causes "TF_OLD_DATA" warnings.
+  publishing the same transform interleave their samples in one history, so
+  lookups flicker between them. ROS 2 tf2 prints no warning for this; find the
+  publishers with `ros2 topic info /tf -v`.
+- **Keep timestamps increasing per edge.** tf2 drops a sample older than the
+  edge's newest stamp minus the cache time (10 s by default) with a
+  `TF_OLD_DATA` warning; an older sample inside that window is inserted into
+  the history in time order without any warning.
 - **`tf2::TimePointZero`** (C++) or **`rclpy.time.Time()`** (Python) means
   "get the latest available transform" — use this for most lookups.
 

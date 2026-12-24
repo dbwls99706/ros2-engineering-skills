@@ -151,7 +151,7 @@ verifies resolved parameter values or runtime behavior.
 This bundle ships no static validator for XML or YAML launch files. Runtime
 behavior is established by the verification levels in `references/testing.md`.
 
-**Technical sources:** [Rolling migration guide](https://github.com/ros2/ros2_documentation/blob/rolling/source/Migration-and-Upgrades/Migrating-from-ROS1/Migrating-Launch-Files.rst),
+**Technical sources:** [Lyrical migration guide](https://docs.ros.org/en/lyrical/Migration-and-Upgrades/Migrating-from-ROS1/Migrating-Launch-Files.html),
 [Humble migration guide](https://docs.ros.org/en/humble/How-To-Guides/Migrating-from-ROS1/Migrating-Launch-Files.html),
 [Jazzy launch format guide](https://docs.ros.org/en/jazzy/How-To-Guides/Launch-file-different-formats.html),
 [roslaunch XML design](https://design.ros2.org/articles/roslaunch_xml.html),
@@ -231,7 +231,7 @@ ros2 launch my_robot_bringup robot.launch.xml use_sim_time:=true robot_name:=arm
 | `LaunchConfiguration('arg')` | `$(var arg)` | Read a launch argument |
 | `FindPackageShare('pkg')` | `$(find-pkg-share pkg)` | Package share directory |
 | `PathJoinSubstitution([...])` | `$(find-pkg-share pkg)/config/params.yaml` | Build file paths |
-| `Command(['cmd', 'args'])` | `$(command 'cmd args')` | Run a command and use its output (`xacro`) |
+| `Command(['cmd', ' ', 'args'])` | `$(command 'cmd args')` | Run a command and use its output (`xacro`); list items are joined without separators before the shell-style split, so spaces must be explicit |
 | `EnvironmentVariable('VAR')` | `$(env VAR default)` | Read an environment variable |
 | `EqualsSubstitution(a, b)` and the boolean substitutions | `$(equals a b)`, `$(and a b)`, ... | Conditions without Python expressions (section 3) |
 | `PythonExpression(['expr'])` | `$(eval 'expr')` | Evaluate a Python expression when no dedicated substitution exists or would be less clear |

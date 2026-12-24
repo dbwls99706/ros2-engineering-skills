@@ -2,10 +2,15 @@
 
 from datetime import date
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 
 import pytest
 
+from scripts import hook_contract
 from scripts import validate_skill as contract
 
 TODAY = date(2026, 9, 7)
@@ -155,6 +160,13 @@ def test_escaping_symlink(bundle):
     (bundle / 'references/link.md').symlink_to(outside)
     with pytest.raises(ValueError):
         contract.bundled_file(bundle, 'references/link.md')
+
+
+def test_a_root_that_is_a_link_to_itself_is_reported(tmp_path):
+    root = tmp_path / 'loop'
+    root.symlink_to(root.name)
+    report = contract.validate(root)
+    assert report['status'] == 'fail' and report['errors']
 
 
 def test_broken_router_link(bundle):
@@ -320,3 +332,388 @@ def test_cli_report(bundle, capsys):
 def test_cli_missing_bundle(tmp_path, capsys):
     assert contract.main(['--root', str(tmp_path)]) == 1
     assert json.loads(capsys.readouterr().out)['errors']
+
+
+# --- PreToolUse matcher coverage ----------------------------------------------
+
+def _pre_tool_use(bundle, *matchers):
+    def update(document):
+        group = document['hooks']['PreToolUse'][0]
+        groups = []
+        for matcher in matchers:
+            groups.append(dict(group, matcher=matcher) if matcher is not None else dict(group))
+        document['hooks']['PreToolUse'] = groups
+    change(bundle, 'hooks/hooks.json', update)
+    return contract.validate(bundle)
+
+
+def _matcher_warnings(report):
+    return [warning for warning in report['warnings'] if warning.startswith('PreToolUse matcher')]
+
+
+@pytest.mark.parametrize('matcher, missing', [
+    ('Edit|Write', 'Bash, NotebookEdit, PowerShell'),
+    ('Bash', 'Edit, Write, NotebookEdit, PowerShell'),
+    ('Edit, Write, Bash', 'NotebookEdit, PowerShell'),
+    ('^Edit$|^Write$|^Bash$', 'NotebookEdit, PowerShell'),
+    # Unanchored: Edit.* also selects NotebookEdit.
+    ('Edit.*|Bash', 'Write, PowerShell'),
+    ('Read', 'Bash, Edit, Write, NotebookEdit, PowerShell'),
+    ('Edit|Write|NotebookEdit|Bash', 'PowerShell'),
+])
+def test_pretooluse_matcher_must_cover_required_tools(bundle, matcher, missing):
+    report = _pre_tool_use(bundle, matcher)
+    assert report['status'] == 'fail'
+    assert report['errors'] == ['PreToolUse matcher does not cover: ' + missing]
+
+
+@pytest.mark.parametrize('matchers', [
+    (None,), ('*',), ('',), ('.*',),
+    ('Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|cmd',),
+    ('Notebook.*|Bash|Edit|Write|PowerShell',),
+    ('Edit,Write,NotebookEdit,Bash,PowerShell',),
+    ('Bash|PowerShell', 'Edit|Write|NotebookEdit'),
+    ('Read', None),
+])
+def test_matchers_that_cover_every_required_tool_pass(bundle, matchers):
+    report = _pre_tool_use(bundle, *matchers)
+    assert report['status'] == 'pass' and report['errors'] == []
+    assert _matcher_warnings(report) == []
+
+
+@pytest.mark.parametrize('matchers', [
+    # JavaScript named groups, an invalid pattern and a value that is not a
+    # string: Python cannot tell what the client selects.
+    ('(?<t>Bash)|Edit|Write|NotebookEdit|PowerShell',), ('[',), ('Bash', '['), (5,),
+    # Python reads these its own way: the client's RegExp.prototype.test
+    # selects none of the tools (`\\Z` is the letter Z), or throws.
+    ('^(Bash|Edit|Write|NotebookEdit|PowerShell)\\Z',),
+    ('\\A(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(?i)bash|edit|write|notebookedit|powershell',),
+    ('(?P<t>Bash)|Edit|Write|NotebookEdit|PowerShell',),
+    ('(?>Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(Bash|Edit|Write|NotebookEdit|PowerShell)*+',),
+    ('x{,1}(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('[]Bash]|Edit|Write|NotebookEdit|PowerShell',),
+    # A quantified lookbehind is an error in JavaScript; a quantified
+    # lookahead is accepted there only by its web-compatibility grammar.
+    ('(?<=^)*(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(?<!x){2}(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+    ('(?=[A-Z])+(Bash|Edit|Write|NotebookEdit|PowerShell)',),
+])
+def test_matchers_python_cannot_evaluate_are_warned_not_failed(bundle, matchers):
+    report = _pre_tool_use(bundle, *matchers)
+    assert report['status'] == 'pass' and report['errors'] == []
+    assert _matcher_warnings(report) == [
+        'PreToolUse matcher is not evaluable in Python; tool coverage not checked']
+
+
+def test_an_unevaluable_group_beside_full_coverage_is_not_warned(bundle):
+    report = _pre_tool_use(bundle, '[', 'Bash|Edit|Write|NotebookEdit|PowerShell')
+    assert report['status'] == 'pass' and _matcher_warnings(report) == []
+
+
+@pytest.mark.parametrize('pattern', [
+    '\\\\Z|Bash', '\\+\\+', '(?:Bash)+|(?=E)Edit', 'Ba+?sh', 'x{2,3}|[\\]]+', '[a]{}', '(?<=B)ash',
+    # A quantifier after a group that holds a lookaround, or after text that
+    # only looks like one.
+    '((?=B)B)+ash', '\\(?=x\\)+', '[(?=]*Bash',
+])
+def test_regular_expressions_both_engines_read_alike_are_evaluated(pattern):
+    assert not contract.python_only_syntax(pattern)
+
+
+@pytest.mark.parametrize('event,field', [
+    # `if` narrows a PreToolUse handler to one permission rule and turns a
+    # Stop or SessionStart handler off; `async` cannot block; `args` runs
+    # another command.
+    ('PreToolUse', {'if': 'Edit(*.ts)'}),
+    ('Stop', {'if': 'Bash(true)'}),
+    ('SessionStart', {'if': 'Bash(true)'}),
+    ('PreToolUse', {'async': True}),
+    ('PreToolUse', {'args': ['-c', 'exit 0']}),
+])
+def test_hook_handler_fields_beyond_the_command_are_rejected(bundle, event, field):
+    change(bundle, 'hooks/hooks.json', lambda d: d['hooks'][event][0]['hooks'][0].update(field))
+    report = contract.validate(bundle)
+    assert report['status'] == 'fail'
+    assert report['errors'] == ['Unexpected hook command: ' + event]
+
+
+def _adapter_event(tool, tool_input):
+    payload = {'hook_event_name': 'PreToolUse', 'tool_name': tool, 'tool_input': tool_input,
+               'cwd': '/ws'}
+    return subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/claude_hook.py'), 'PreToolUse'],
+                          input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+
+
+def test_every_required_tool_reaches_a_check_through_the_adapter():
+    # A required tool that no check reads would make the coverage rule empty.
+    source = 'import rclpy\ntime.sleep(5)\n'
+    inputs = {
+        'Bash': {'command': 'rm -rf /'},
+        'PowerShell': {'command': 'rm -rf /'},
+        'Edit': {'file_path': '/ws/src/p/p/node.py', 'old_string': 'x', 'new_string': source},
+        'Write': {'file_path': '/ws/src/p/p/node.py', 'content': source},
+        'NotebookEdit': {'notebook_path': '/ws/node.ipynb', 'new_source': source},
+    }
+    assert set(inputs) == set(hook_contract.PRE_TOOL_USE_TOOLS)
+    for tool, tool_input in inputs.items():
+        result = _adapter_event(tool, tool_input)
+        if tool in ('Bash', 'PowerShell'):
+            assert result.returncode == 2 and 'rm -rf /' in result.stderr, tool
+        else:
+            assert result.returncode == 0, tool
+            context = json.loads(result.stdout)['hookSpecificOutput']['additionalContext']
+            # An Edit of a file that cannot be read has no file line to point at,
+            # so it is reported at line 0 (the file-level convention).
+            line = ':0: ' if tool == 'Edit' else ':2: '
+            assert any(row.startswith('[') and line in row for row in context.splitlines()), tool
+
+
+def _backticked(sentence):
+    return set(sentence.split('`')[1::2])
+
+
+def test_shipped_matcher_and_client_compatibility_agree():
+    hooks = json.loads((ROOT / 'hooks/hooks.json').read_text(encoding='utf-8'))['hooks']
+    names = set()
+    for group in hooks['PreToolUse']:
+        names |= set(re.split(r'[|,]', group['matcher']))
+    required = set(hook_contract.PRE_TOOL_USE_TOOLS)
+    assert required <= names
+    text = ' '.join((ROOT / 'docs/CLIENT_COMPATIBILITY.md').read_text(encoding='utf-8').split())
+    sentences = text.split('. ')
+    aliases = [s for s in sentences if 'compatibility aliases' in s]
+    cover = [s for s in sentences if 'must cover' in s]
+    assert len(aliases) == 1 and len(cover) == 1
+    assert _backticked(aliases[0]) == names - required
+    assert _backticked(cover[0].split('must cover', 1)[1].split(';', 1)[0]) == required
+
+
+# The hook-report contract (CONTRACT_VERSION) is the set of report keys, their
+# types and the actuation states. These pins hold on 1.12.1 as well: a key
+# added, removed or retyped here is a contract change and moves the version.
+STOP_REPORT_KEYS = {'bundle_version', 'checks_skipped', 'hook', 'issues', 'issues_count', 'status', 'version'}
+VALIDATE_REPORT_KEYS = STOP_REPORT_KEYS | {'actuation', 'mode'}
+ACTUATION_KEYS = {'status', 'confidence', 'reasons'}
+ACTUATION_STATES = {'none', 'detected', 'not_evaluated', 'off'}
+
+
+def _hook_report(script, *args, stdin=None, env=None):
+    result = subprocess.run([sys.executable, str(ROOT / 'scripts' / script), *args], input=stdin,
+                            capture_output=True, text=True, timeout=60, env={**os.environ, **(env or {})})
+    return json.loads(result.stdout)
+
+
+def _common_fields(report, hook):
+    assert report['hook'] == hook and hook.startswith('ros2-engineering-skills:')
+    assert report['version'] == hook_contract.CONTRACT_VERSION
+    assert report['bundle_version'] is None or isinstance(report['bundle_version'], str)
+    assert report['status'] in ('pass', 'fail')
+    assert isinstance(report['issues'], list) and isinstance(report['issues_count'], int)
+    assert isinstance(report['checks_skipped'], list)
+    assert all(isinstance(note, str) for note in report['checks_skipped'])
+
+
+@pytest.mark.parametrize('broken', [False, True])
+def test_stop_report_keys_are_the_contract(tmp_path, broken):
+    if broken:
+        (tmp_path / 'launch').mkdir()
+        (tmp_path / 'launch' / 'bad.launch.py').write_text('def wrong_name():\n    return None\n', encoding='utf-8')
+    report = _hook_report('skill_stop_hook.py', env={'SKILL_WORKSPACE': str(tmp_path)})
+    assert set(report) == STOP_REPORT_KEYS
+    _common_fields(report, 'ros2-engineering-skills:stop')
+    assert report['status'] == ('fail' if broken else 'pass')
+    assert bool(report['issues']) is broken
+
+
+def test_validate_report_keys_are_the_contract(tmp_path):
+    def event(command):
+        payload = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
+                   'tool_input': {'command': command}, 'cwd': str(tmp_path)}
+        return _hook_report('skill_validate_hook.py', stdin=json.dumps(payload))
+
+    reports = [
+        event("ros2 topic pub /cmd_vel geometry_msgs/msg/Twist '{}'"),
+        event('ros2 topic list'),
+        event('ros2 service call $SRV std_srvs/srv/Trigger'),
+        _hook_report('skill_validate_hook.py', '--command', 'ros2 lifecycle set /driver activate'),
+        _hook_report('skill_validate_hook.py', '--command', "ros2 topic pub /cmd_vel geometry_msgs/msg/Twist '{}'",
+                     env={'ROS2_SKILL_ACTUATION': 'off'}),
+    ]
+    seen = set()
+    for report in reports:
+        assert set(report) == VALIDATE_REPORT_KEYS
+        _common_fields(report, report['hook'])
+        assert report['mode'] in ('manual', 'event')
+        actuation = report['actuation']
+        assert set(actuation) == ACTUATION_KEYS
+        assert actuation['status'] in ACTUATION_STATES
+        assert actuation['confidence'] in (None, 'high', 'low')
+        assert (actuation['confidence'] is not None) is (actuation['status'] == 'detected')
+        assert isinstance(actuation['reasons'], list)
+        seen.add(actuation['status'])
+    assert seen == ACTUATION_STATES
+    assert [report['mode'] for report in reports] == ['event'] * 3 + ['manual'] * 2
+
+
+# ------------------------------------------------------------ release notes
+
+def _latest_release():
+    """(summary, section) of the newest CHANGELOG release; the summary with whitespace normalized."""
+    text = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+    section = re.search(r'^## \d+\.\d+\.\d+ - \d{4}-\d{2}-\d{2}\n(.*?)(?=^## )', text, re.M | re.S).group(1)
+    return ' '.join(section.strip().split('\n\n', 1)[0].split()), section
+
+
+def _excluded_by_runner():
+    """{suite: distributions on which its runner excludes steps}, read from the runners.
+
+    The reference suite excludes every gate of kind `node` on the distributions
+    gate_or_skip names (tests/ros2_gate_lib.sh); the core suite leaves out the
+    steps it guards with `!= <distro>` and those an `== <distro>` block marks
+    `[EXCLUDED]` (tests/run_ros2_container_tests.sh).
+    """
+    tests = ROOT / 'tests'
+    library = (tests / 'ros2_gate_lib.sh').read_text(encoding='utf-8')
+    reference = set(re.findall(r'if \[\[ "\$kind" == node && "\$ROS_DISTRO" == (\w+) \]\]; then\s*\n'
+                               r'\s*gate_record EXCLUDED\b', library))
+    runner = (tests / 'run_ros2_container_tests.sh').read_text(encoding='utf-8')
+    core = set(re.findall(r'^\s*if \[\[ "\$ROS_DISTRO" != (\w+) \]\]; then$', runner, re.M))
+    for distro, block in re.findall(r'^\s*if \[\[ "\$ROS_DISTRO" == (\w+) \]\]; then$(.*?)^\s*fi$',
+                                    runner, re.M | re.S):
+        if '[EXCLUDED]' in block:
+            core.add(distro)
+    return {'core': core, 'reference': reference}
+
+
+def test_release_summary_names_the_container_gate_result_of_every_distribution():
+    # docs/RELEASING.md step 1: the summary names, for the ROS container gates,
+    # the distributions executed, skipped and excluded. Each suite's sentence
+    # names every distribution of its CI job once, in a clause that says what
+    # the suite's runner does there: the steps that create a node excluded and
+    # the others executed, or every step executed.
+    import yaml
+    workflow = yaml.safe_load((ROOT / '.github' / 'workflows' / 'test.yml').read_text(encoding='utf-8'))
+    distros = set()
+    suites = {}
+    for job in workflow['jobs'].values():
+        matrix = ((job.get('strategy') or {}).get('matrix') or {}).get('ros_distro') or ()
+        distros.update(matrix)
+        for step in job.get('steps', ()):
+            if matrix and 'tests/run_ros2_tests.sh' in step.get('run', ''):
+                suites[(step.get('env') or {}).get('ROS_TEST_SUITE', 'core')] = set(matrix)
+    summary, _section = _latest_release()
+    assert distros
+    assert sorted(name for name in distros if name.capitalize() not in summary) == []
+    assert all(status in summary for status in ('executed', 'skipped', 'excluded'))
+    excluded = _excluded_by_runner()
+    assert set(suites) == set(excluded) == {'core', 'reference'}
+    sentences = re.split(r'(?<=\.)\s+(?=[A-Z])', summary)
+    for suite, phrase in (('core', 'core suite'), ('reference', 'reference gate')):
+        assert excluded[suite] and excluded[suite] <= suites[suite], (suite, excluded[suite])
+        found = [sentence for sentence in sentences if phrase in sentence]
+        assert len(found) == 1, (phrase, found)
+        clauses = found[0].split(';')
+        for distro in sorted(suites[suite]):
+            claims = [clause for clause in clauses if re.search(r'\b%s\b' % distro.capitalize(), clause)]
+            assert len(claims) == 1, (suite, distro, claims)
+            claim = claims[0]
+            if distro in excluded[suite]:
+                assert 'exclud' in claim and 'node' in claim and 'executed' in claim, (suite, distro, claim)
+            else:
+                assert 'executed' in claim and 'exclud' not in claim, (suite, distro, claim)
+
+
+def _installer_passages():
+    """(file, text) of each bullet of the newest release and each paragraph of the installer docs."""
+    _summary, section = _latest_release()
+    passages = [('CHANGELOG.md', ' '.join(item.split())) for item in re.split(r'^- ', section, flags=re.M)[1:]]
+    for name in ('README.md', 'docs/CLIENT_COMPATIBILITY.md'):
+        text = (ROOT / name).read_text(encoding='utf-8')
+        passages += [(name, ' '.join(paragraph.split())) for paragraph in re.split(r'\n\s*\n', text)]
+    return passages
+
+
+def test_installer_docs_say_the_runtime_check_uses_the_python3_the_hooks_run():
+    # install.sh and install.ps1 check a copy with python3, the interpreter of
+    # every hook command, and warn that the hooks skip some or all of their
+    # checks with an older one, which is not supported.
+    hooks = json.loads((ROOT / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
+    assert {handler['command'].split()[0] for groups in hooks.values() for group in groups
+            for handler in group['hooks']} == {'python3'}
+    found = [(name, text) for name, text in _installer_passages()
+             if '`install.ps1`' in text and 'Python 3.10' in text
+             and ('the runtime check' in text or '`--help`' in text)]
+    assert {name for name, _text in found} == {'CHANGELOG.md', 'README.md', 'docs/CLIENT_COMPATIBILITY.md'}
+    for name, text in found:
+        assert 'with `python3`' in text and 'not supported' in text, (name, text)
+        assert 'hooks skip some or all of their checks with it' in text, (name, text)
+        assert '`python3`, then `python`' not in text, (name, text)
+
+
+def test_installer_docs_say_what_verify_does_with_the_keys_convertfrom_json_refuses():
+    # tests/test_portable_installer.py: --verify accepts them in a field it does
+    # not check, and refuses an empty path or an object where a string or a
+    # digest belongs (`"installer": {"": 1}`, a file-table value `{"": 1}`).
+    found = [(name, text) for name, text in _installer_passages()
+             if 'ConvertFrom-Json' in text and '`--verify`' in text]
+    assert {name for name, _text in found} == {'CHANGELOG.md', 'docs/CLIENT_COMPATIBILITY.md'}
+    for name, text in found:
+        assert 'a field it does not check' in text and 'where it expects a string or a digest' in text, (name, text)
+        assert 'unless the file table has an empty path' not in text, (name, text)
+
+
+def test_release_notes_and_the_reference_agree_on_the_runtime_image_build_tools():
+    from tests.test_reference_examples_5d import _BASE_HAS_BUILD_TOOLS, _dockerfiles, _image_variant, _stages
+    stages = [_stages(block.code) for block in _dockerfiles('deployment.md')]
+    has_tools = {_BASE_HAS_BUILD_TOOLS.get(_image_variant(found[-1]['image'])) for found in stages if len(found) >= 2}
+    assert has_tools
+    _summary, section = _latest_release()
+    for bullet in (' '.join(item.split()) for item in re.split(r'^- ', section, flags=re.M)[1:]):
+        if 'runtime image' not in bullet:
+            continue
+        if re.search(r'\bno build tools\b', bullet):
+            assert has_tools == {False}, bullet
+        if re.search(r'\b(?:contains|has) build tools\b', bullet):
+            assert True in has_tools, bullet
+
+
+# Kinds of command that 1.12.1 passed and that are reported as not evaluated
+# since 1.13.0, so that `ask` asks for them, with the words that name each kind
+# in docs/CLIENT_COMPATIBILITY.md.
+NEWLY_ASKED = (
+    ("launch-helper ros2 topic pub /cmd_vel geometry_msgs/msg/Twist '{}'", "a program outside the hook's tables"),
+    ('ros2 service call /ctl/set_parameters rcl_interfaces/srv/SetParameters "$REQ"',
+     'a service request that cannot be read'),
+    ('ros2 service call --stdin /test/get_config rcl_interfaces/srv/SetParameters',
+     'a service request that cannot be read'),
+    ('ros2 service call /dashboard_client/power_on std_srvs/srv/Trigger',
+     'a service call whose name has an action verb'),
+    ('ros2 param load /ctl params.yaml', '`ros2 param load`'),
+    ("ros2 topic pub /enable std_msgs/msg/Bool '{data: true}'", 'a `Bool` published to a name with an action verb'),
+    ("ros2 topic pub --frobnicate /chatter std_msgs/msg/String '{}'", 'an unrecognized ros2 option'),
+    ('trap "$CLEANUP" EXIT; ros2 topic echo /odom --once',
+     'a `trap` action or a `coproc` whose command name is known only at run time'),
+    ('coproc "$CMD"; ros2 topic list',
+     'a `trap` action or a `coproc` whose command name is known only at run time'),
+    ('sg dialout -c "$CMD"; ros2 topic list', 'where `sg` reads its group or its command'),
+    ('sg "$GROUP" -c \'ros2 topic list\'', 'where `sg` reads its group or its command'),
+    ('env -S "python3 $NODE"; ros2 topic list', 'an `env -S` string that holds a run-time part or a backslash'),
+    ("env -S 'python3 \\_node'; ros2 topic list", 'an `env -S` string that holds a run-time part or a backslash'),
+    ('ros2 run --prefix "$DEBUGGER" my_pkg my_node', 'a `ros2 run --prefix` with a run-time part'),
+    ('ros2 control load_controller --set-state "$STATE" jtc', 'a `--set-state` of `ros2 control load_controller`'),
+)
+
+
+@pytest.mark.parametrize('command,kind', NEWLY_ASKED)
+def test_client_compatibility_lists_each_kind_of_command_ask_now_asks(command, kind):
+    report = _hook_report('skill_validate_hook.py', '--command', command, env={'ROS2_SKILL_ACTUATION': 'ask'})
+    assert report['actuation']['status'] == 'not_evaluated', report['actuation']
+    paragraphs = [' '.join(p.split()) for p in
+                  (ROOT / 'docs' / 'CLIENT_COMPATIBILITY.md').read_text(encoding='utf-8').split('\n\n')]
+    found = [p for p in paragraphs if 'also asks where these commands used to pass' in p]
+    assert len(found) == 1
+    listed = re.split(r'(?<=\.) (?=[A-Z])', found[0])[0]
+    assert kind in listed, listed

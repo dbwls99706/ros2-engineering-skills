@@ -2,7 +2,7 @@
 
 ![ros2-engineering-skills cover](docs/assets/cover.svg)
 
-Source version: **1.12.1**. See [release notes](CHANGELOG.md#1121---2026-12-19) and
+Source version: **1.13.0**. See [release notes](CHANGELOG.md#1130---2026-12-24) and
 [release procedure](docs/RELEASING.md).
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
@@ -187,21 +187,35 @@ python3 scripts/install_skill.py --client codex
 ```
 
 Use a virtual environment as required by your Python installation. The installer
-copies a validated bundle, not client settings. Existing skills need `--force`;
-it stages the replacement before touching the old installation. It excludes
-Claude plugin manifests and hook registration intentionally. The portable files
-and manual validators do not require the Claude plugin.
+copies a validated bundle, not client settings, and excludes Claude plugin
+manifests and hook registration intentionally. Existing skills need `--force`.
+This installer, `install.sh` and `install.ps1` all build the new copy next to
+the target and check it first; a copy is also checked by importing every bundled
+script and starting each command-line tool with `--help`. Both shell installers
+run that check with `python3`, the interpreter the hooks run; when it is older
+than Python 3.10, which is not supported, they warn that the hooks skip some or
+all of their checks with it and install the copy without the check. When
+`python3` is missing or does not run, `install.ps1` warns that the hooks need it
+and checks the copy with `python` 3.10 or later if it finds one. The old
+installation is replaced only after the checks pass, so a failed run keeps it.
+The portable files and manual validators do not require the Claude plugin.
 
 Every installation records `INSTALL_PROVENANCE.json`: the source version and
 Git commit, the installer version, and a SHA-256 digest of each installed file.
-`python3 scripts/install_skill.py --verify --client codex` reports whether the
-installation still matches that manifest (exit 0 only when clean). `--force`
-refuses to replace an installation that differs from its manifest or has none;
-add `--force --discard-local-changes` to replace it anyway. The manifest is an
-installation snapshot for detecting accidental or local drift, not a signed
-attestation: it cannot prove the absence of deliberate tampering, because the
-manifest and the files can be edited together. The installer never searches for
-custom installation locations; name them with `--target`.
+`python3 scripts/install_skill.py --verify --client codex` exits 0 only when
+the installation is `clean`: the manifest is a valid schema-1 record of this
+skill and the files match it. `drifted` means installed files changed under a
+valid manifest. `unverified` means nothing could be compared: the manifest is
+missing or invalid (each problem listed under `manifest_errors`), or the target
+is missing or a symbolic link. `--force` refuses to replace an installation
+that is not clean; add `--force --discard-local-changes` to replace it anyway.
+Two exceptions remain: a Git checkout is never replaced (see below), and a
+directory whose manifest is a valid record of another skill has to be removed by
+hand. The manifest is an installation snapshot for detecting accidental or local
+drift, not a signed attestation: it cannot prove the absence of deliberate
+tampering, because the manifest and the files can be edited together. The
+installer never searches for custom installation locations; name them with
+`--target`.
 
 Codex's optional display and invocation policy live in `agents/openai.yaml`.
 Supported discovery paths, explicit invocation, remote-environment caveats, and
@@ -213,9 +227,23 @@ The original `./install.sh` and `.\install.ps1` still support full-checkout
 copy/link installation, force replacement, and dry-run. They write no provenance
 manifest, and they refuse to replace a target that is a symbolic link or reparse
 point, so a link shared by several clients is never split into a separate copy;
-pass the resolved path instead. A full checkout includes the Claude plugin
+pass the resolved path of a copied installation instead, or update a linked
+checkout with `git pull`. A full checkout includes the Claude plugin
 manifest; it is not necessarily a knowledge-only installation when placed in
 Claude's skill directories. Prefer the new installer for that use.
+
+No installer replaces a Git checkout, even with `--force`: a copy leaves `.git`
+out and the replaced directory is deleted, so a target that holds a `.git` entry
+(a clone or a linked worktree) is refused. Update that checkout with `git pull`
+or choose another target. The source checkout itself, a directory inside it and
+one that contains it (or its repository, for a linked worktree or a `.git` that
+is a link) are refused as a target too, also when a link hides that, or a mount
+of the checkout, of its repository or of a directory above them. Three cases are
+not recognised: a target below a mount of a directory inside the checkout, an
+old installation below which such a directory is mounted (replacing it deletes
+the files of that directory), and a network share of the same Windows computer.
+On a file system that reports no inode numbers `install_skill.py` does not
+recognise a mount or another letter case either.
 
 ### Verify installation and run tools
 
@@ -261,7 +289,7 @@ permission boundaries, protocol behavior, and context-budget limitations.
 
 | Utility | Purpose | Boundary |
 |---|---|---|
-| `create_package.py` | Generate package scaffolds | Build in the target distribution |
+| `create_package.py` | Generate package scaffolds, with one SROS2 enclave per launched process for C++ and Python packages | Build in the target distribution; rejects names it can show will not build or import, prints a note when a host-dependent name check cannot decide, and `--force` never deletes files and stops when files generated with other options would remain |
 | `qos_checker.py` | Compare offered/requested QoS | Compatibility is not delivery quality |
 | `qos_audit.py` | Pair QoS declarations across a package by topic and type | Static; unresolved values are never guessed, and a Python profile modified after construction is not judged from its constructor |
 | `rosbag2_qos_checker.py` | Compare the QoS recorded in a bag with a subscriber's | The recorded publishers, not what the player offers; a policy the metadata does not establish makes the topic inconclusive and is never guessed |

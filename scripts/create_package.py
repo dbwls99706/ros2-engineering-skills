@@ -9,14 +9,32 @@ Usage:
     python create_package.py my_arm_hw --type hardware_interface
     python create_package.py my_robot --type cpp --robots 3
     python create_package.py my_robot --type cpp --sros2
+    python create_package.py my_robot --type cpp --force  # stops if older generated files would remain
 """
 
+import _imp
 import argparse
+import ast
+import contextlib
+import importlib.util
+import itertools
+import keyword
+import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quoteattr
+import xml.etree.ElementTree as ET
+
+__version__ = "0.2.0"
+
+_KINDS = ("cpp", "python", "interfaces", "hardware_interface")
 
 
 def _package_path(name: str, dest: Path) -> Path:
@@ -37,12 +55,73 @@ def _validate_maintainer_name(name: str) -> None:
         raise ValueError('Maintainer name must be nonempty and contain no control characters')
 
 
+# --- Rendering ---------------------------------------------------------------
+# Every generator writes through _write/_mkdir/_read/_say. While a _Sink is
+# active they record into memory instead, so the same code renders a package
+# tree without touching the disk or stdout (name checks and --force use that).
+
+class _Sink:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.files: Dict[str, str] = {}
+        self.dirs: Set[str] = set()
+        self.messages: List[str] = []
+
+    def _add_dir(self, rel: str) -> None:
+        while rel not in ('', '.'):
+            self.dirs.add(rel)
+            rel = Path(rel).parent.as_posix()
+
+    def add_file(self, path: Path, text: str) -> None:
+        rel = Path(path).relative_to(self.root).as_posix()
+        self.files[rel] = text
+        self._add_dir(Path(rel).parent.as_posix())
+
+    def add_dir(self, path: Path) -> None:
+        self._add_dir(Path(path).relative_to(self.root).as_posix())
+
+
+_SINK: Optional[_Sink] = None
+_RENDER_ROOT = Path(os.sep, '__create_package_render__')
+
+
+@contextlib.contextmanager
+def _capture(root: Path) -> Iterator[_Sink]:
+    global _SINK
+    previous, _SINK = _SINK, _Sink(root)
+    try:
+        yield _SINK
+    finally:
+        _SINK = previous
+
+
 def _write(path: Path, text: str) -> None:
     """Write text to a file with explicit UTF-8 encoding (Windows safe)."""
+    if _SINK is not None:
+        _SINK.add_file(path, text)
+        return
     path.write_text(text, encoding='utf-8')
 
 
-__version__ = "0.1.0"
+def _mkdir(path: Path) -> None:
+    if _SINK is not None:
+        _SINK.add_dir(path)
+        return
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def _read(path: Path) -> str:
+    if _SINK is not None:
+        return _SINK.files[Path(path).relative_to(_SINK.root).as_posix()]
+    return path.read_text(encoding='utf-8')
+
+
+def _say(message: str) -> None:
+    if _SINK is not None:
+        _SINK.messages.append(message)
+        return
+    print(message)
+
 
 # Apache-2.0 copyright/license headers for generated files
 _APACHE2_PY = """# Copyright 2024 {maintainer}
@@ -201,8 +280,23 @@ _LIFECYCLE_ACTIVATION = """async def _activate_when_configured(context, node, ac
 """
 
 
+def _enclave_arguments(enclave: Optional[str], indent: str) -> str:
+    """Launch arguments that start one node in its own SROS2 enclave.
+
+    rcl reads ROS_SECURITY_ENCLAVE_OVERRIDE before --enclave, and a launched
+    process inherits the launch process environment (which selects the
+    launch enclave), so both are set to this node's enclave. Sources: the
+    rcl, launch, launch_ros and sros2 entries in docs/sources.json.
+    """
+    if enclave is None:
+        return ""
+    return (f"{indent}ros_arguments=['--enclave', '{enclave}'],\n"
+            f"{indent}additional_env={{'ROS_SECURITY_ENCLAVE_OVERRIDE': '{enclave}'}},\n")
+
+
 def _generate_launch_file(name: str, lifecycle: bool = False,
-                          maintainer_name: str = "TODO") -> str:
+                          maintainer_name: str = "TODO", *,
+                          enclave: Optional[str] = None) -> str:
     """Generate a basic bringup.launch.py file for the package."""
     header = _copyright_py(maintainer_name)
     if lifecycle:
@@ -233,7 +327,7 @@ import lifecycle_msgs.srv
         namespace='',
         parameters=[config],
         output='screen',
-    )
+{_enclave_arguments(enclave, '        ')}    )
     # Auto-configure on launch. The matcher MUST target this specific node;
     # a truthy-on-anything matcher would fire ChangeState against every
     # lifecycle node in the graph (broken in multi-node launches).
@@ -272,7 +366,7 @@ def generate_launch_description():
             name='{name}',
             parameters=[config],
             output='screen',
-        ),
+{_enclave_arguments(enclave, '            ')}        ),
     ])
 """
 
@@ -298,7 +392,12 @@ See `config/params.yaml` for default parameters.
 def create_cpp_package(name: str, dest: Path, component: bool = False,
                        maintainer_name: str = "TODO",
                        maintainer_email: str = "todo@todo.com") -> None:
-    pkg = _package_path(name, dest)
+    _create(name, dest, "cpp", component=component,
+            maintainer_name=maintainer_name, maintainer_email=maintainer_email)
+
+
+def _cpp_files(pkg: Path, name: str, component: bool, maintainer_name: str,
+               maintainer_email: str, enclave: Optional[str]) -> None:
     dirs = [
         pkg / "include" / name,
         pkg / "src",
@@ -307,7 +406,7 @@ def create_cpp_package(name: str, dest: Path, component: bool = False,
         pkg / "test",
     ]
     for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+        _mkdir(d)
 
     cpp_header = _copyright_cpp(maintainer_name)
 
@@ -493,7 +592,7 @@ int main(int argc, char ** argv)
 }}
 """)
 
-    _write(pkg / "config" / "params.yaml", f"""{name}:
+    _write(pkg / "config" / "params.yaml", f"""{_yaml_key(name)}:
   ros__parameters:
     # Add parameters here
     publish_rate: 50.0
@@ -549,7 +648,7 @@ TEST_F({class_name}Test, ManagedPublisherTransitions)
 
     # Generate launch file (lifecycle=True since C++ template uses LifecycleNode)
     launch_content = _generate_launch_file(
-        name, lifecycle=True, maintainer_name=maintainer_name)
+        name, lifecycle=True, maintainer_name=maintainer_name, enclave=enclave)
     _write(pkg / "launch" / "bringup.launch.py", launch_content)
 
     # Generate README
@@ -564,7 +663,7 @@ TEST_F({class_name}Test, ManagedPublisherTransitions)
                        maintainer_email=maintainer_email,
                        extra_exec=["launch", "launch_ros", "lifecycle_msgs", "rclpy"],
                        extra_test=["std_msgs"])
-    print(f"Created C++ package: {pkg}")
+    _say(f"Created C++ package: {pkg}")
 
 
 def _generate_python_lifecycle_node(name: str, class_name: str,
@@ -661,7 +760,12 @@ def create_python_package(name: str, dest: Path,
                           maintainer_name: str = "TODO",
                           maintainer_email: str = "todo@todo.com",
                           lifecycle: bool = False) -> None:
-    pkg = _package_path(name, dest)
+    _create(name, dest, "python", lifecycle=lifecycle,
+            maintainer_name=maintainer_name, maintainer_email=maintainer_email)
+
+
+def _python_files(pkg: Path, name: str, lifecycle: bool, maintainer_name: str,
+                  maintainer_email: str, enclave: Optional[str]) -> None:
     dirs = [
         pkg / name,
         pkg / "launch",
@@ -670,7 +774,7 @@ def create_python_package(name: str, dest: Path,
         pkg / "resource",
     ]
     for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+        _mkdir(d)
 
     py_header = _copyright_py(maintainer_name)
 
@@ -778,7 +882,7 @@ script_dir=$base/lib/{name}
 install_scripts=$base/lib/{name}
 """)
 
-    _write(pkg / "config" / "params.yaml", f"""{name}:
+    _write(pkg / "config" / "params.yaml", f"""{_yaml_key(name)}:
   ros__parameters:
     publish_rate: 50.0
 """)
@@ -880,7 +984,7 @@ def test_pep257():
 
     # Generate launch file (lifecycle=True if Python lifecycle package)
     launch_content = _generate_launch_file(
-        name, lifecycle=lifecycle, maintainer_name=maintainer_name)
+        name, lifecycle=lifecycle, maintainer_name=maintainer_name, enclave=enclave)
     _write(pkg / "launch" / "bringup.launch.py", launch_content)
 
     # Generate README
@@ -896,16 +1000,21 @@ def test_pep257():
                        extra_exec=["launch", "launch_ros"],
                        extra_test=["ament_copyright", "ament_flake8",
                                    "ament_pep257", "python3-pytest"])
-    print(f"Created Python package: {pkg}")
+    _say(f"Created Python package: {pkg}")
 
 
 def create_interfaces_package(name: str, dest: Path,
                               maintainer_name: str = "TODO",
                               maintainer_email: str = "todo@todo.com") -> None:
-    pkg = _package_path(name, dest)
+    _create(name, dest, "interfaces",
+            maintainer_name=maintainer_name, maintainer_email=maintainer_email)
+
+
+def _interfaces_files(pkg: Path, name: str, maintainer_name: str,
+                      maintainer_email: str) -> None:
     dirs = [pkg / "msg", pkg / "srv", pkg / "action"]
     for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+        _mkdir(d)
 
     _write(pkg / "msg" / "Status.msg", """std_msgs/Header header
 uint8 mode
@@ -952,7 +1061,7 @@ ament_package()
                        extra_buildtool=["rosidl_default_generators"],
                        extra_exec=["rosidl_default_runtime"],
                        extra_member=["rosidl_interface_packages"])
-    print(f"Created interfaces package: {pkg}")
+    _say(f"Created interfaces package: {pkg}")
 
 
 # ros2_control hardware component API probe. The generated CMakeLists.txt
@@ -1156,7 +1265,12 @@ def create_hardware_interface_package(
     maintainer_email: str = "todo@todo.com",
 ) -> None:
     """Generate a ros2_control hardware_interface package (C++)."""
-    pkg = _package_path(name, dest)
+    _create(name, dest, "hardware_interface",
+            maintainer_name=maintainer_name, maintainer_email=maintainer_email)
+
+
+def _hardware_files(pkg: Path, name: str, maintainer_name: str,
+                    maintainer_email: str) -> None:
     dirs = [
         pkg / "include" / name,
         pkg / "src",
@@ -1165,7 +1279,7 @@ def create_hardware_interface_package(
         pkg / "cmake" / "hw_api_probe",
     ]
     for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+        _mkdir(d)
 
     cpp_header = _copyright_cpp(maintainer_name)
     class_name = _class_name(name)
@@ -1560,12 +1674,13 @@ ros2 control load_controller joint_state_broadcaster --set-state active
         ["hardware_interface", "pluginlib", "rclcpp", "rclcpp_lifecycle"],
         maintainer_name=maintainer_name,
         maintainer_email=maintainer_email)
-    print(f"Created hardware_interface package: {pkg}")
+    _say(f"Created hardware_interface package: {pkg}")
 
 
 def _generate_fleet_launch(name: str, num_robots: int,
                            lifecycle: bool = False,
-                           maintainer_name: str = "TODO") -> str:
+                           maintainer_name: str = "TODO", *,
+                           sros2: bool = False) -> str:
     """Generate isolated nodes with one-shot, observed-state lifecycle startup."""
     header = _copyright_py(maintainer_name)
     node_type = "LifecycleNode" if lifecycle else "Node"
@@ -1593,7 +1708,7 @@ def _generate_fleet_launch(name: str, num_robots: int,
         namespace='',
         parameters=[config],
         output='screen',
-    )
+{_enclave_arguments(_enclave_path(name, f'robot_{i}') if sros2 else None, '        ')}    )
 """)
         startup = ""
         if lifecycle:
@@ -1631,19 +1746,12 @@ def _generate_fleet_launch(name: str, num_robots: int,
 """
 
 
-def _generate_sros2_enclave(name: str, dest: Path,
-                            maintainer_name: str = "TODO") -> None:
-    """Generate SROS2 security enclave directory and policy files."""
-    enclave = dest / name / "security" / "enclaves" / name
-    enclave.mkdir(parents=True, exist_ok=True)
+def _enclave_path(name: str, sub: Optional[str] = None) -> str:
+    """SROS2 enclave of one process that the generated launch files start."""
+    return f"/{name}" if sub is None else f"/{name}/{sub}"
 
-    _write(dest / name / "security" / "policies.xml", f"""<?xml version="1.0" encoding="UTF-8"?>
-<policy version="0.2.0">
-  <enclaves>
-    <enclave path="/{name}">
-      <profiles>
-        <profile ns="/" node="{name}">
-          <topics publish="ALLOW" subscribe="ALLOW">
+
+_ALLOW_ALL_PROFILE = """          <topics publish="ALLOW" subscribe="ALLOW">
             <topic>/*</topic>
           </topics>
           <services reply="ALLOW" request="ALLOW">
@@ -1652,10 +1760,43 @@ def _generate_sros2_enclave(name: str, dest: Path,
           <actions call="ALLOW" execute="ALLOW">
             <action>/*</action>
           </actions>
-        </profile>
+"""
+
+
+def _generate_sros2_enclave(name: str, dest: Path,
+                            maintainer_name: str = "TODO", *,
+                            robots: int = 0, component: bool = False,
+                            launch_files: Optional[Sequence[str]] = None) -> None:
+    """Generate SROS2 policy files with one enclave per launched process.
+
+    Permissions are granted per enclave (sros2 policy schema 0.2.0); the
+    profile ns/node attributes only label the process, because every rule
+    below uses an absolute name.
+    """
+    if launch_files is None:
+        launch_files = ["bringup.launch.py"] + (["fleet.launch.py"] if robots else [])
+    _mkdir(dest / name / "security" / "enclaves" / name)
+    # (enclave, profile ns, profile node, process started by the launch files)
+    enclaves = [
+        (_enclave_path(name, "launch"), "/", "launch_ros",
+         "the `ros2 launch` process itself"),
+        (_enclave_path(name), "/", name, f"`{name}_node` in `bringup.launch.py`"),
+    ] + [
+        (_enclave_path(name, f"robot_{i}"), f"/robot_{i}", f"{name}_robot_{i}",
+         f"`{name}_robot_{i}` (namespace `/robot_{i}`) in `fleet.launch.py`")
+        for i in range(1, robots + 1)
+    ]
+    policy = "".join(f"""    <enclave path="{path}">
+      <profiles>
+        <profile ns="{ns}" node="{node}">
+{_ALLOW_ALL_PROFILE}        </profile>
       </profiles>
     </enclave>
-  </enclaves>
+""" for path, ns, node, _ in enclaves)
+    _write(dest / name / "security" / "policies.xml", f"""<?xml version="1.0" encoding="UTF-8"?>
+<policy version="0.2.0">
+  <enclaves>
+{policy}  </enclaves>
 </policy>
 """)
 
@@ -1691,33 +1832,72 @@ def _generate_sros2_enclave(name: str, dest: Path,
 </dds>
 """)
 
+    table = "".join(f"| `{path}` | {process} |\n" for path, _, _, process in enclaves)
+    # create_enclave signs allow-all permissions for one enclave only: the
+    # alternative to policies.xml must create every enclave a process selects.
+    create_every_enclave = ("for enclave in " + " ".join(path for path, _, _, _ in enclaves)
+                            + '; do ros2 security create_enclave "$KEYSTORE" "$enclave"; done')
+    launch_lines = "".join(
+        f"ROS_SECURITY_ENCLAVE_OVERRIDE={_enclave_path(name, 'launch')} ros2 launch {name} {launch}\n"
+        for launch in launch_files)
+    component_note = ""
+    if component:
+        component_note = f"""- Composable nodes run in their container's process and share its enclave
+  (one participant per container). Start a container in an enclave from
+  `policies.xml`, for example
+  `ros2 run rclcpp_components component_container --ros-args --enclave {_enclave_path(name)}`.
+"""
     _write(dest / name / "security" / "README.md", f"""# SROS2 Security Configuration for {name}
 
+`policies.xml` gives every process that the launch files start its own
+enclave. Permissions are granted per enclave, not per node name.
+
+| Enclave | Process |
+| --- | --- |
+{table}
 ## Quick Start
 
+Run from this package's source directory, with the workspace sourced:
+
 ```bash
-# Create a keystore
-ros2 security create_keystore ~/sros2_keystore
+export KEYSTORE=~/sros2_keystore
 
-# Generate keys for this enclave
-ros2 security create_enclave ~/sros2_keystore /{name}
+# create_keystore keeps an existing enclaves/governance.xml, so it signs this
+# package's governance rules instead of the default ones.
+mkdir -p "$KEYSTORE/enclaves"
+cp security/governance.xml "$KEYSTORE/enclaves/governance.xml"
+ros2 security create_keystore "$KEYSTORE"
 
-# Generate permissions from policies
-ros2 security create_permission ~/sros2_keystore /{name} \
-  security/policies.xml
+# Create every enclave in policies.xml and sign its permissions
+ros2 security generate_artifacts -k "$KEYSTORE" -p security/policies.xml
 
 # Run with security enabled
-export ROS_SECURITY_KEYSTORE=~/sros2_keystore
+export ROS_SECURITY_KEYSTORE="$KEYSTORE"
 export ROS_SECURITY_ENABLE=true
 export ROS_SECURITY_STRATEGY=Enforce
-ros2 launch {name} bringup.launch.py
-```
+{launch_lines}```
 
+- `ros2 launch` starts without `--ros-args`, so `ROS_SECURITY_ENCLAVE_OVERRIDE`
+  is the only way to select its enclave. Every node in the launch files sets
+  `ROS_SECURITY_ENCLAVE_OVERRIDE` and `--enclave` to its own enclave, so no
+  node inherits the launch enclave.
+- `generate_artifacts` writes the current `ROS_DOMAIN_ID` into every
+  permissions file. After changing `ROS_DOMAIN_ID`, run it again.
+- `create_keystore` signs `enclaves/governance.xml` only when
+  `enclaves/governance.p7s` does not exist yet. After editing `governance.xml`,
+  use a new keystore, or copy the file again, delete
+  `$KEYSTORE/enclaves/governance.p7s` and run `create_keystore` again.
+- Allow-all permissions without `policies.xml`: `create_enclave` signs
+  permissions that allow every topic, service and action for one enclave.
+  Instead of `generate_artifacts`, create every enclave in the table:
+  `{create_every_enclave}`
+{component_note}
 ## Files
 
-- `policies.xml` — Node-level access control policies
-- `governance.xml` — Domain-level security governance rules
-- `enclaves/{name}/` — Generated keys and certificates (after `create_enclave`)
+- `policies.xml` — one enclave per launched process, for `generate_artifacts`
+- `governance.xml` — domain-level security governance rules
+- `enclaves/{name}/` — stays empty: keys and certificates are created in the
+  keystore (`$KEYSTORE/enclaves/`), not in this package
 """)
 
 
@@ -1774,14 +1954,598 @@ def _write_package_xml(pkg: Path, name: str, build_type: str,
 """)
 
 
-def main():
+# --- Option combinations and generation ---------------------------------------
+
+def _option_problem(kind: str, component: bool = False, lifecycle: bool = False,
+                    robots: int = 0, sros2: bool = False) -> Optional[str]:
+    """Why the CLI rejects an option combination, or None when it accepts it."""
+    if component and kind != "cpp":
+        return f"--component only applies to --type cpp (got --type {kind})"
+    if lifecycle and kind not in ("cpp", "python"):
+        return f"--lifecycle only applies to --type cpp or python (got --type {kind})"
+    if robots and kind not in ("cpp", "python"):
+        return f"--robots only applies to --type cpp or python (got --type {kind})"
+    if robots < 0:
+        return f"--robots must be >= 0 (got {robots})"
+    if sros2 and kind not in ("cpp", "python"):
+        return (f"--sros2 only applies to --type cpp or python (got --type {kind}): "
+                "only those packages have launch files that select the enclaves")
+    return None
+
+
+def _yaml_key(name: str) -> str:
+    """The params.yaml key for a node named after the package.
+
+    PyYAML resolves these plain scalars to bool or None (YAML 1.1 implicit
+    resolvers in yaml/resolver.py: bool yes|no|true|false|on|off and null,
+    lowercase forms). REP 144 names are lowercase and start with a letter, so
+    no other implicit tag applies; quoting keeps the key a string for tools
+    that read params.yaml with PyYAML.
+    """
+    return f'"{name}"' if name in _YAML11_NON_STRING_WORDS else name
+
+
+_YAML11_NON_STRING_WORDS = frozenset({"yes", "no", "true", "false", "on", "off", "null"})
+
+
+def _render_tree(name: str, kind: str, *, dest: Optional[Path] = None,
+                 component: bool = False, lifecycle: bool = False, robots: int = 0,
+                 sros2: bool = False, maintainer_name: str = "TODO",
+                 maintainer_email: str = "todo@todo.com") -> _Sink:
+    """Render one package in memory: no disk access and no output.
+
+    Flags that a package type ignores are ignored here as well, so every
+    combination renders; the CLI rejects invalid ones with _option_problem.
+    """
+    root = _RENDER_ROOT if dest is None else Path(dest)
+    pkg = root / name
+    with _capture(pkg) as sink:
+        enclave = _enclave_path(name) if sros2 else None
+        if kind == "cpp":
+            _cpp_files(pkg, name, component, maintainer_name, maintainer_email, enclave)
+        elif kind == "python":
+            _python_files(pkg, name, lifecycle, maintainer_name, maintainer_email, enclave)
+        elif kind == "interfaces":
+            _interfaces_files(pkg, name, maintainer_name, maintainer_email)
+        elif kind == "hardware_interface":
+            _hardware_files(pkg, name, maintainer_name, maintainer_email)
+        else:
+            raise ValueError(f"Unknown package type {kind!r}")
+        launch_files = ["bringup.launch.py"] if kind in ("cpp", "python") else []
+        fleet = robots > 0 and kind in ("cpp", "python")
+        if fleet:
+            fleet_path = pkg / "launch" / "fleet.launch.py"
+            _write(fleet_path, _generate_fleet_launch(
+                name, robots, lifecycle=lifecycle or kind == "cpp",
+                maintainer_name=maintainer_name, sros2=sros2))
+            launch_files.append("fleet.launch.py")
+            # This private config is passed explicitly to each generated fleet node.
+            # Their remapped names/namespaces cannot match the single-node YAML key.
+            config_path = pkg / "config" / "params.yaml"
+            _write(config_path, _read(config_path).replace(_yaml_key(name) + ':', '/**:', 1))
+            _say(f"  + fleet launch for {robots} robots: {fleet_path}")
+        if sros2:
+            _generate_sros2_enclave(name, root, maintainer_name=maintainer_name,
+                                    robots=robots if fleet else 0,
+                                    component=component and kind == "cpp",
+                                    launch_files=launch_files)
+            _say(f"  + SROS2 security enclave: {pkg / 'security'}")
+    return sink
+
+
+def _render(name: str, kind: str, **options) -> Dict[str, str]:
+    """Rendered files of one package, {relative path: text}."""
+    return dict(_render_tree(name, kind, **options).files)
+
+
+def _materialize(sink: _Sink, pkg: Path) -> None:
+    _mkdir(pkg)
+    for rel in sorted(sink.dirs):
+        _mkdir(pkg / rel)
+    for rel, text in sink.files.items():
+        _write(pkg / rel, text)
+
+
+def _generate(name: str, dest: Path, kind: str, **options) -> None:
+    """Write a rendered package. Callers validate the name and destination."""
+    sink = _render_tree(name, kind, dest=Path(dest), **options)
+    _materialize(sink, Path(dest) / name)
+    for message in sink.messages:
+        print(message)
+
+
+def _create(name: str, dest: Path, kind: str, **options) -> None:
+    """Library entry: reject unusable names before anything is written."""
+    errors, notes = _name_findings(
+        name, kind, **{k: v for k, v in options.items()
+                       if k in ("component", "lifecycle", "robots", "sros2")})
+    for note in notes:
+        print(f"Note: {note}", file=sys.stderr)
+    if errors:
+        raise ValueError(f"Package name '{name}' is invalid: " + "; ".join(errors))
+    _package_path(name, dest)
+    _generate(name, dest, kind, **options)
+
+
+# --- Package name checks -------------------------------------------------------
+# Each rule comes from a consumer of the generated tree; a check that cannot be
+# decided on this host abstains (Note or silence), it never guesses. The
+# upstream files and tags are listed in docs/sources.json (covers this script).
+
+# rosidl_adapter parser.py VALID_PACKAGE_NAME_PATTERN (same on Humble..Rolling).
+_ROSIDL_PACKAGE_NAME = re.compile('^(?!.*__)(?!.*_$)[a-z][a-z0-9_]*$')
+
+# C++ keywords: ISO C++ working draft N4950 [lex.key] Table 5 and the
+# alternative representations in [lex.key] Table 6 (cplusplus/draft tag n4950,
+# source/lex.tex). The C++20 additions are listed in [diff.cpp17.lex]
+# (source/compatibility.tex); every other entry is a keyword in C++17 too.
+_CXX20_NEW_KEYWORDS = frozenset({
+    "char8_t", "concept", "consteval", "constinit", "co_await", "co_return",
+    "co_yield", "requires"})
+_CXX_KEYWORDS = frozenset({
+    "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char",
+    "char8_t", "char16_t", "char32_t", "class", "concept", "const", "consteval",
+    "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return",
+    "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+    "else", "enum", "explicit", "export", "extern", "false", "float", "for",
+    "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new",
+    "noexcept", "nullptr", "operator", "private", "protected", "public", "register",
+    "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+    "static_assert", "static_cast", "struct", "switch", "template", "this",
+    "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union",
+    "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while",
+    "and", "and_eq", "bitand", "bitor", "compl", "not", "not_eq", "or", "or_eq",
+    "xor", "xor_eq"})
+
+# CMake policy CMP0037: add_library, add_executable and add_custom_target reject
+# the names in cmGlobalGenerator::IsReservedTarget for every generator (the same
+# list in Kitware/CMake v3.22.1, v3.28.3 and v4.1.2 Source/cmGlobalGenerator.cxx;
+# only the lowercase ones are REP 144 names). The test target is reserved once
+# testing is enabled, which ament_cmake_test does unconditionally
+# (ament_cmake_test-extras.cmake: enable_testing()).
+_CMAKE_RESERVED_TARGETS = frozenset({
+    "all", "ALL_BUILD", "help", "install", "INSTALL", "preinstall", "clean",
+    "edit_cache", "rebuild_cache", "ZERO_CHECK"})
+_CMAKE_TESTING_TARGETS = frozenset({"test"})
+_CMAKE_TARGET_COMMAND = re.compile(
+    r'\b(add_library|add_executable|add_custom_target|rosidl_generate_interfaces)\(\s*([^\s)]+)')
+_CMAKE_TARGET_REF = re.compile(r'\b([A-Za-z][A-Za-z0-9_]*)::([A-Za-z0-9_.+-]+)')
+_CMAKE_EXPORT_PACKAGES = 64
+_CMAKE_EXPORT_FILE_BYTES = 1 << 20
+
+_PROBE_NAME = "zz_probe_pkg"
+_CONTROL_NAME = "zz_control_pkg"
+_SUBPROCESS_TIMEOUT = 15.0
+_SHADOW_PROBE_BUDGET = 30.0
+_COMPILER_TIMEOUT = 10.0
+
+Runner = Callable[[Sequence[str], Optional[Path], float], Optional[Tuple[int, str]]]
+
+
+def _run(argv: Sequence[str], cwd: Optional[Path], timeout: float) -> Optional[Tuple[int, str]]:
+    """Run a probe; None when it cannot start or does not finish in time."""
+    try:
+        done = subprocess.run(list(argv), cwd=cwd, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace",
+                              timeout=timeout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return done.returncode, done.stdout
+
+
+_PROBE_CACHE: Dict[Tuple[str, ...], Optional[Tuple[int, str]]] = {}
+
+
+def _cached(runner: Runner, argv: Sequence[str], timeout: float) -> Optional[Tuple[int, str]]:
+    if runner is not _run:
+        return runner(argv, None, timeout)
+    key = tuple(argv)
+    if key not in _PROBE_CACHE:
+        _PROBE_CACHE[key] = _run(argv, None, timeout)
+    return _PROBE_CACHE[key]
+
+
+def _cmake_target_properties(text: str) -> Dict[str, Tuple[List[str], List[str]]]:
+    """{imported target: (compile features, linked ns::targets)} of an export file."""
+    found: Dict[str, Tuple[List[str], List[str]]] = {}
+    token = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+)|(\)))', re.S)
+    for match in re.finditer(r'set_target_properties\(\s*([^\s)]+)\s+PROPERTIES\b', text):
+        position, values = match.end(), []
+        while True:
+            item = token.match(text, position)
+            if item is None or item.group(3):
+                break
+            position = item.end()
+            values.append(item.group(1) if item.group(1) is not None else item.group(2))
+        properties = dict(zip(values[0::2], values[1::2]))
+        features, links = found.setdefault(match.group(1), ([], []))
+        features.extend(re.findall(r'cxx_std_\d+', properties.get("INTERFACE_COMPILE_FEATURES", "")))
+        links.extend(f"{ns}::{target}" for ns, target in
+                     _CMAKE_TARGET_REF.findall(properties.get("INTERFACE_LINK_LIBRARIES", "")))
+    return found
+
+
+def _package_exports(package: str, prefixes: Sequence[str]) -> Dict[str, Tuple[List[str], List[str]]]:
+    # ament_export_targets installs <export>Export.cmake into share/<package>/cmake
+    # with the namespace "<package>::" (ament_cmake_export_targets).
+    for prefix in prefixes:
+        directory = Path(prefix) / "share" / package / "cmake"
+        if not os.path.isdir(directory):  # Path.is_dir() raises up to Python 3.13 in a closed prefix
+            continue
+        found: Dict[str, Tuple[List[str], List[str]]] = {}
+        for path in sorted(directory.glob("*.cmake")):
+            try:
+                if path.stat().st_size > _CMAKE_EXPORT_FILE_BYTES:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for target, (features, links) in _cmake_target_properties(text).items():
+                entry = found.setdefault(target, ([], []))
+                entry[0].extend(features)
+                entry[1].extend(links)
+        return found
+    return {}
+
+
+def _required_cxx_standard(cmakelists: str, environ: Dict[str, str]) -> Tuple[int, str]:
+    """Highest C++ standard that the rendered CMakeLists.txt or a linked target requires.
+
+    Follows the namespaced targets it links through the export files of the
+    sourced workspace (AMENT_PREFIX_PATH); an INTERFACE cxx_std_N feature is a
+    floor for every consumer. Returns (standard, evidence); 0 when nothing
+    states a standard.
+    """
+    standard, evidence = 0, ""
+    explicit = re.search(r'set\(CMAKE_CXX_STANDARD\s+(\d+)\)', cmakelists)
+    if explicit:
+        standard, evidence = int(explicit.group(1)), "CMAKE_CXX_STANDARD in CMakeLists.txt"
+    prefixes = [p for p in environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep) if p]
+    if not prefixes:
+        return standard, evidence
+    queue = [(f"{ns}::{target}", "") for ns, target in sorted(set(_CMAKE_TARGET_REF.findall(cmakelists)))]
+    seen: Set[str] = set()
+    packages: Dict[str, Dict[str, Tuple[List[str], List[str]]]] = {}
+    while queue:
+        target, via = queue.pop(0)
+        if target in seen:
+            continue
+        seen.add(target)
+        package = target.split("::", 1)[0]
+        if package not in packages:
+            if len(packages) >= _CMAKE_EXPORT_PACKAGES:
+                continue
+            packages[package] = _package_exports(package, prefixes)
+        features, links = packages[package].get(target, ([], []))
+        chain = f"{via} -> {target}" if via else target
+        for feature in features:
+            level = int(feature[len("cxx_std_"):])
+            if level > standard:
+                standard, evidence = level, f"{chain} requires {feature} (package {package})"
+        queue.extend((link, chain) for link in links)
+    return standard, evidence
+
+
+def _predefined_macros(standard: int, environ: Dict[str, str], runner: Runner) -> Tuple[Set[str], str]:
+    """Object-like macros the host C++ compiler predefines in GNU mode.
+
+    CMake builds with extensions on by default (CMAKE_CXX_EXTENSIONS), and GNU
+    mode predefines plain names such as `linux`. Empty when no compiler runs.
+    """
+    command = shlex.split(environ.get("CXX") or "c++")
+    compiler = shutil.which(command[0]) if command else None
+    if compiler is None:
+        return set(), ""
+    result = _cached(runner, [compiler, *command[1:], f"-std=gnu++{max(standard, 17)}",
+                              "-dM", "-E", "-x", "c++", os.devnull], _COMPILER_TIMEOUT)
+    if result is None or result[0] != 0:
+        return set(), compiler
+    return set(re.findall(r'^#define ([A-Za-z_][A-Za-z0-9_]*)(?=\s|$)', result[1], re.M)), compiler
+
+
+def _startup_modules(runner: Runner) -> Optional[Set[str]]:
+    result = _cached(runner, [sys.executable, "-I", "-c",
+                              "import sys; print('\\n'.join(sorted(sys.modules)))"],
+                     _SUBPROCESS_TIMEOUT)
+    if result is None or result[0] != 0:
+        return None
+    return set(result[1].split())
+
+
+def _module_location(name: str) -> Optional[str]:
+    """'built-in', 'frozen', 'path' or None for a top-level module name."""
+    if name in sys.builtin_module_names:
+        return "built-in"
+    if _imp.is_frozen(name):
+        return "frozen"
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return "path"
+    return None if spec is None else "path"
+
+
+def _python_imports(files: Dict[str, str]) -> Dict[str, str]:
+    """{top-level module: first rendered file} of every absolute import."""
+    imports: Dict[str, str] = {}
+    for rel in sorted(files):
+        if not rel.endswith(".py"):
+            continue
+        for node in ast.walk(ast.parse(files[rel])):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            else:
+                continue
+            for module in names:
+                imports.setdefault(module.split(".")[0], rel)
+    return imports
+
+
+def _excluded_packages(setup_py: str) -> Set[str]:
+    excluded: Set[str] = set()
+    for node in ast.walk(ast.parse(setup_py)):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "find_packages":
+            for kw in node.keywords:
+                if kw.arg == "exclude" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                    excluded.update(e.value for e in kw.value.elts
+                                    if isinstance(e, ast.Constant) and isinstance(e.value, str))
+    return excluded
+
+
+def _shadowing_evidence(name: str, options: Dict[str, Any], runner: Runner) -> Tuple[Optional[str], Optional[str]]:
+    """Run setup.py (and pytest) the way colcon does: from the package directory.
+
+    Python puts that directory first on sys.path, so a package directory named
+    like a standard library module hides it. Returns (error, note); an error
+    needs the candidate to fail where a neutral name passes.
+    """
+    commands = [[sys.executable, "-B", "setup.py", "--name"]]
+    if importlib.util.find_spec("pytest") is not None:
+        commands.append([sys.executable, "-B", "-m", "pytest", "--version"])
+    abstain = (f"could not decide on this host whether '{name}' hides the standard library "
+               "module for setup.py and pytest, which colcon runs from the package directory")
+    with tempfile.TemporaryDirectory(prefix="create_package_probe_") as tmp:
+        trees = {}
+        for label, probe_name in (("candidate", name), ("control", _CONTROL_NAME)):
+            pkg = Path(tmp) / label / probe_name
+            _materialize(_render_tree(probe_name, "python", **options), pkg)
+            trees[label] = pkg
+        budget = _SHADOW_PROBE_BUDGET
+        for command in commands:
+            outcome = {}
+            for label in ("candidate", "control"):
+                if budget <= 0:
+                    return None, abstain
+                timeout = min(_SUBPROCESS_TIMEOUT, budget)
+                started = time.monotonic()
+                outcome[label] = runner(command, trees[label], timeout)
+                budget -= time.monotonic() - started
+            if outcome["candidate"] is None or outcome["control"] is None or outcome["control"][0] != 0:
+                return None, abstain
+            if outcome["candidate"][0] != 0:
+                shown = " ".join(["python3", *command[1:]])
+                return (f"'{shown}' fails in the generated package directory (exit "
+                        f"{outcome['candidate'][0]}) and passes for a neutral name: the "
+                        f"package directory hides the standard library module '{name}' "
+                        f"from Python {sys.version.split()[0]}, and colcon runs setup.py "
+                        "and pytest from there"), None
+    return None, None
+
+
+def _name_findings(name: str, kind: str, *, component: bool = False, lifecycle: bool = False,
+                   robots: int = 0, sros2: bool = False, runner: Optional[Runner] = None,
+                   environ: Optional[Dict[str, str]] = None) -> Tuple[List[str], List[str]]:
+    """(errors, notes) for a package name; an error means the package cannot be used."""
+    run = _run if runner is None else runner
+    env = dict(os.environ) if environ is None else environ
+    if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+        return ["use snake_case (lowercase letters, digits, underscores; must start with "
+                "a letter, REP 144)"], []
+    errors: List[str] = []
+    notes: List[str] = []
+    options: Dict[str, Any] = dict(component=component, lifecycle=lifecycle, robots=robots, sros2=sros2)
+    if "__" in name:
+        errors.append("it contains consecutive underscores, which REP 144 reserves as a "
+                      "separator for generated symbols")
+    if len(name) < 2:
+        errors.append("REP 144 requires at least two characters")
+    if kind == "interfaces" and "__" not in name and not _ROSIDL_PACKAGE_NAME.match(name):
+        errors.append("rosidl rejects interface package names that end with an underscore")
+    python_module = kind in ("python", "interfaces")
+    cxx_namespace = kind in ("cpp", "hardware_interface", "interfaces")
+    if python_module and keyword.iskeyword(name):
+        errors.append(f"'{name}' is a Python keyword, so the generated Python module "
+                      "cannot be imported")
+    candidate = _render_tree(name, kind, **options)
+    standard, evidence = 0, ""
+    if cxx_namespace and name in _CXX_KEYWORDS - _CXX20_NEW_KEYWORDS:
+        errors.append(f"'{name}' is a C++ keyword, so the generated C++ namespace "
+                      "does not compile")
+    elif cxx_namespace and name in _CXX20_NEW_KEYWORDS:
+        if kind != "interfaces":
+            standard, evidence = _required_cxx_standard(candidate.files.get("CMakeLists.txt", ""), env)
+        if standard >= 20:
+            errors.append(f"'{name}' is a C++20 keyword and {evidence}, so the generated "
+                          "C++ namespace does not compile")
+        else:
+            notes.append(f"'{name}' is a C++20 keyword: the generated C++ namespace builds "
+                         "in C++17 mode but fails where rclcpp requires C++20 (Lyrical and "
+                         "newer) or where the compiler defaults to C++20 (GCC 16)")
+    if cxx_namespace and not errors:
+        macros, compiler = _predefined_macros(standard, env, run)
+        if name in macros:
+            errors.append(f"the C++ compiler {compiler} predefines the macro '{name}' in "
+                          "the GNU mode that CMake uses by default, so the generated C++ "
+                          "namespace does not compile")
+    if kind == "python":
+        excluded = _excluded_packages(candidate.files["setup.py"])
+        if name in excluded:
+            errors.append(f"the generated setup.py excludes '{name}' from find_packages(), "
+                          "so the package module would not be installed")
+    probe = _render_tree(_PROBE_NAME, kind, **options)
+    for element in ET.fromstring(probe.files["package.xml"]):
+        if element.tag.endswith("depend") and (element.text or "").strip() == name:
+            errors.append(f"the generated package.xml has <{element.tag}>{name}</{element.tag}>, "
+                          "and colcon and catkin_pkg reject a package that depends on itself")
+    targets = {target.replace("${PROJECT_NAME}", name)
+               for _, target in _CMAKE_TARGET_COMMAND.findall(candidate.files.get("CMakeLists.txt", ""))}
+    reserved = set(_CMAKE_RESERVED_TARGETS)
+    if "find_package(ament_cmake REQUIRED)" in candidate.files.get("CMakeLists.txt", ""):
+        reserved |= _CMAKE_TESTING_TARGETS
+    if targets & reserved:
+        errors.append(f"CMake reserves the target name '{name}' (policy CMP0037), and the "
+                      "generated CMakeLists.txt creates a target named after the package")
+    if not python_module:
+        return errors, notes
+    location = _module_location(name)
+    if location in ("built-in", "frozen"):
+        errors.append(f"'{name}' is a {location} module of this Python, which import "
+                      "resolves before any package, so the generated package cannot be imported")
+    elif location == "path":
+        loaded = _startup_modules(run)
+        if loaded is not None and name in loaded:
+            errors.append(f"every Python process imports '{name}' at startup, before any "
+                          "package path, so the generated package cannot be imported")
+    if kind == "python":
+        imported = _python_imports(probe.files)
+        imported.pop(_PROBE_NAME, None)
+        if name in imported and location not in ("built-in", "frozen"):
+            errors.append(f"the generated {imported[name]} imports '{name}', which would "
+                          "resolve to this package instead")
+    stdlib = name in getattr(sys, "stdlib_module_names", ()) and location == "path"
+    if stdlib and not errors and kind == "python":
+        error, note = _shadowing_evidence(name, options, run)
+        if error:
+            errors.append(error)
+        if note:
+            notes.append(note)
+    if stdlib and not errors:
+        notes.append(f"'{name}' is also a standard library module: any process with this "
+                     "package's install space on PYTHONPATH imports this package instead "
+                     "of the standard library module")
+    return errors, notes
+
+
+# --- --force precheck ----------------------------------------------------------
+# A path belongs to an earlier generation only when a whole option combination
+# explains it: every file that combination writes beyond the requested ones
+# exists. Directories are no evidence: git keeps no empty directory, so a
+# clone of a generated package lacks them. Paths of a partly deleted earlier
+# generation, user files and files that another package type happens to share
+# are left alone.
+
+class _Combo(NamedTuple):
+    kind: str
+    component: bool
+    lifecycle: bool
+    robots: int
+    sros2: bool
+
+
+# The evidence space: robots in {0, 1} is enough because the set of written
+# paths does not depend on the robot count (pinned by a test).
+_EVIDENCE = [_Combo(*axes) for axes in itertools.product(
+    _KINDS, (False, True), (False, True), (0, 1), (False, True))]
+
+
+def _combo_flags(combo: _Combo, robots: str = "N") -> str:
+    flags = ["--type", combo.kind]
+    flags += ["--component"] if combo.component else []
+    flags += ["--lifecycle"] if combo.lifecycle else []
+    flags += ["--robots", robots] if combo.robots else []
+    flags += ["--sros2"] if combo.sros2 else []
+    return " ".join(flags)
+
+
+def _combo_paths(sink: _Sink) -> Set[str]:
+    return set(sink.files) | sink.dirs
+
+
+def _stale_generation(name: str, pkg: Path, request: _Combo, maintainer_name: str,
+                      maintainer_email: str) -> Tuple[Dict[str, List[Tuple[_Combo, _Sink]]], List[Tuple[str, str]]]:
+    """Paths an earlier generation left that the request would not write, and kind collisions."""
+    people: Dict[str, Any] = dict(maintainer_name=maintainer_name, maintainer_email=maintainer_email)
+    new = _render_tree(name, request.kind, component=request.component,
+                       lifecycle=request.lifecycle, robots=request.robots,
+                       sros2=request.sros2, **people)
+    wanted = _combo_paths(new)
+    # Combinations that write the same paths form one candidate generation;
+    # each keeps its own render for the content comparison.
+    renders: Dict[frozenset, List[Tuple[_Combo, _Sink]]] = {}
+    for combo in _EVIDENCE:
+        sink = _render_tree(name, combo.kind, component=combo.component,
+                            lifecycle=combo.lifecycle, robots=combo.robots,
+                            sros2=combo.sros2, **people)
+        key = frozenset([("f", p) for p in sink.files] + [("d", p) for p in sink.dirs])
+        renders.setdefault(key, []).append((combo, sink))
+    stale: Dict[str, List[Tuple[_Combo, _Sink]]] = {}
+    for group in renders.values():
+        render = group[0][1]
+        extra_files = set(render.files) - wanted
+        if extra_files and all(os.path.lexists(pkg / rel) for rel in extra_files):
+            extra_dirs = {rel for rel in render.dirs - wanted if os.path.lexists(pkg / rel)}
+            for rel in extra_files | extra_dirs:
+                stale.setdefault(rel, []).extend(group)
+    collisions = [(rel, "a directory where the generator writes a file")
+                  for rel in sorted(new.files) if (pkg / rel).is_dir()]
+    collisions += [(rel, "a file where the generator needs a directory")
+                   for rel in sorted(new.dirs)
+                   if os.path.lexists(pkg / rel) and not (pkg / rel).is_dir()]
+    return stale, collisions
+
+
+def _force_refusal(name: str, pkg: Path, request: _Combo, maintainer_name: str,
+                   maintainer_email: str) -> Optional[str]:
+    stale, collisions = _stale_generation(name, pkg, request, maintainer_name, maintainer_email)
+    if not stale and not collisions:
+        return None
+    lines = [f"Error: --force would keep files of an earlier generation in '{pkg}' "
+             "or cannot write the package there. Nothing was written."]
+    if stale:
+        lines.append(f"These paths were generated with other options and "
+                     f"'{_combo_flags(request, str(request.robots))}' would not write them:")
+        listed = [rel for rel in sorted(stale)
+                  if not any(other.startswith(rel + "/") for other in stale)]
+        target = request._replace(robots=min(request.robots, 1))
+        for rel in listed:
+            entries = stale[rel]
+            valid = [combo for combo, _ in entries if _option_problem(*combo) is None]
+            pool = valid or [combo for combo, _ in entries]
+            best = min(pool, key=lambda c: (sum(a != b for a, b in zip(c, target)),
+                                            len(_combo_flags(c)), _combo_flags(c)))
+            if rel not in {r for _, sink in entries for r in sink.files}:
+                label = "directory"
+            else:
+                try:
+                    current: Optional[bytes] = (pkg / rel).read_bytes() if (pkg / rel).is_file() else None
+                except OSError:
+                    current = None
+                same = any(sink.files.get(rel, "").encode("utf-8") == current for _, sink in entries)
+                label = "same as generated" if same else "cannot tell whether it was modified"
+            shown = rel + "/" if label == "directory" else rel
+            if valid:
+                lines.append(f"  {shown}  [{label}]  generated by: {_combo_flags(best)}")
+            else:
+                lines.append(f"  {shown}  [{label}]  generated by an option combination the "
+                             f"current CLI does not accept ({_option_problem(*best)}); "
+                             "move or delete it")
+    if collisions:
+        lines.append("These paths have the wrong type for the requested package:")
+        lines.extend(f"  {rel}  [{problem}]" for rel, problem in collisions)
+    lines.append("This tool never deletes files. Move or delete the listed paths and run "
+                 "the command again, or generate the package into an empty directory.")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         description="Scaffold a ROS 2 package with best-practice structure")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("name", help="Package name (snake_case)")
     parser.add_argument("--type",
-                        choices=["cpp", "python", "interfaces",
-                                 "hardware_interface"],
+                        choices=list(_KINDS),
                         default="cpp", help="Package type")
     parser.add_argument("--dest", default=".", help="Destination directory")
     parser.add_argument("--component", action="store_true", default=False,
@@ -1796,28 +2560,26 @@ def main():
     parser.add_argument("--robots", type=int, default=0, metavar="N",
                         help="Generate multi-robot fleet launch for N robots")
     parser.add_argument("--sros2", action="store_true", default=False,
-                        help="Generate SROS2 security enclave and policy files")
+                        help="Generate SROS2 enclaves and policy files (cpp and python only)")
     parser.add_argument("--force", action="store_true", default=False,
-                        help="Overwrite existing package directory")
-    args = parser.parse_args()
+                        help="Overwrite the files this package type writes in an existing "
+                             "package directory; stops without writing if files from other "
+                             "options would remain (it never deletes files)")
+    args = parser.parse_args(argv)
 
     # Reject flag combinations that would otherwise be silently ignored
-    if args.component and args.type != "cpp":
-        parser.error(f"--component only applies to --type cpp "
-                     f"(got --type {args.type})")
-    if args.lifecycle and args.type not in ("cpp", "python"):
-        parser.error(f"--lifecycle only applies to --type cpp or python "
-                     f"(got --type {args.type})")
-    if args.robots and args.type not in ("cpp", "python"):
-        parser.error(f"--robots only applies to --type cpp or python "
-                     f"(got --type {args.type})")
-    if args.robots < 0:
-        parser.error(f"--robots must be >= 0 (got {args.robots})")
+    problem = _option_problem(args.type, args.component, args.lifecycle, args.robots, args.sros2)
+    if problem:
+        parser.error(problem)
+    options = dict(component=args.component, lifecycle=args.lifecycle,
+                   robots=args.robots, sros2=args.sros2)
 
-    if not re.fullmatch(r'[a-z][a-z0-9_]*', args.name):
-        print(f"Error: Package name '{args.name}' is invalid. "
-              "Use snake_case (lowercase letters, digits, underscores; "
-              "must start with a letter).", file=sys.stderr)
+    errors, notes = _name_findings(args.name, args.type, **options)
+    for error in errors:
+        print(f"Error: Package name '{args.name}' is invalid: {error}.", file=sys.stderr)
+    for note in notes:
+        print(f"Note: {note}.", file=sys.stderr)
+    if errors:
         sys.exit(1)
 
     # Lightweight email check: just reject whitespace and characters that
@@ -1845,39 +2607,16 @@ def main():
         print(f"Warning: Package directory '{pkg_dir}' already exists. "
               f"Use --force to overwrite.", file=sys.stderr)
         sys.exit(1)
+    if pkg_dir.exists():
+        refusal = _force_refusal(args.name, pkg_dir, _Combo(args.type, args.component, args.lifecycle,
+                                                            args.robots, args.sros2),
+                                 args.maintainer_name, args.maintainer_email)
+        if refusal:
+            print(refusal, file=sys.stderr)
+            sys.exit(1)
 
-    m_name = args.maintainer_name
-    m_email = args.maintainer_email
-    creators = {
-        "cpp": lambda n, d: create_cpp_package(
-            n, d, args.component, m_name, m_email),
-        "python": lambda n, d: create_python_package(
-            n, d, m_name, m_email, lifecycle=args.lifecycle),
-        "interfaces": lambda n, d: create_interfaces_package(
-            n, d, m_name, m_email),
-        "hardware_interface": lambda n, d: create_hardware_interface_package(
-            n, d, m_name, m_email),
-    }
-    creators[args.type](args.name, dest)
-
-    # Post-creation extras
-    if args.robots > 0 and args.type in ("cpp", "python"):
-        lifecycle = args.lifecycle or args.type == "cpp"
-        fleet_content = _generate_fleet_launch(
-            args.name, args.robots, lifecycle=lifecycle,
-            maintainer_name=m_name)
-        fleet_path = dest / args.name / "launch" / "fleet.launch.py"
-        _write(fleet_path, fleet_content)
-        # This private config is passed explicitly to each generated fleet node.
-        # Their remapped names/namespaces cannot match the single-node YAML key.
-        config_path = dest / args.name / "config" / "params.yaml"
-        config = config_path.read_text(encoding='utf-8')
-        _write(config_path, config.replace(args.name + ':', '/**:', 1))
-        print(f"  + fleet launch for {args.robots} robots: {fleet_path}")
-
-    if args.sros2:
-        _generate_sros2_enclave(args.name, dest, maintainer_name=m_name)
-        print(f"  + SROS2 security enclave: {dest / args.name / 'security'}")
+    _generate(args.name, dest, args.type, maintainer_name=args.maintainer_name,
+              maintainer_email=args.maintainer_email, **options)
 
 
 if __name__ == "__main__":

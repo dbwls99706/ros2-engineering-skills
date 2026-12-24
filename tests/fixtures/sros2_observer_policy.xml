@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Test-only SROS2 policy (sros2 policy schema 0.2.0) for the observer of
+     tests/check_generated_sros2.py; never part of a generated package. The
+     checker adds the endpoints the observer node creates by itself, measured
+     with security off, and GetState requests to the generated nodes. It never
+     grants a ChangeState request. -->
+<policy version="0.2.0">
+  <enclaves>
+    <enclave path="/observer">
+      <profiles>
+        <profile ns="/" node="observer">
+          <topics subscribe="ALLOW">
+            <topic>/rosout</topic>
+          </topics>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

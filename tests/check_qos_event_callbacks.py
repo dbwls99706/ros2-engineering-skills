@@ -111,8 +111,10 @@ def check_runtime(code):
             created = (node.example_sub, node.example_pub)
             if any(endpoint is None for endpoint in created):
                 raise AssertionError('example did not create both endpoints')
-            if not node.example_sub.event_handlers or not node.example_pub.event_handlers:
-                raise AssertionError('no QoS event handler was attached')
+            # rclpy attaches handlers of its own to an endpoint made without callbacks.
+            if not all(any(handler.callback == node.on_qos_event for handler in endpoint.event_handlers)
+                       for endpoint in created):
+                raise AssertionError('no QoS event handler was attached for the callback of the example')
         finally:
             node.destroy_node()
     finally:

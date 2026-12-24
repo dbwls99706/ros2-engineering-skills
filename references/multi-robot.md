@@ -30,7 +30,7 @@ export ROS_DOMAIN_ID=1  # Robot A
 export ROS_DOMAIN_ID=2  # Robot B
 ```
 
-Limitation: ROS 2 restricts domain IDs to 0-101 on Linux and 0-166 on macOS/Windows (the raw DDS maximum is 232, but ROS 2 uses additional port offsets per participant that overflow the 16-bit port range earlier). In practice, keep domain IDs below 100. For fleets > 100 robots, use namespacing or Zenoh instead of domain IDs.
+Limitation: the domain ID selects UDP ports, and 232 is the highest ID whose ports fit the 16-bit port range. Within that, the IDs that stay clear of the operating system's default ephemeral ports are 0-101 and 215-232 on Linux (ephemeral range 32768-60999) and 0-166 on macOS and Windows (49152-65535); 0-101 is safe everywhere. Each ROS 2 process adds a participant that takes two more ports, so many processes on one host with a high domain ID still reach the ephemeral range (with domain 101 on Linux, at most 54 processes). For fleets > 100 robots, use namespacing or Zenoh instead of domain IDs.
 
 ### Namespace strategy (recommended for most cases)
 
@@ -98,7 +98,7 @@ Node(
 )
 ```
 
-This produces frames: `robot_01/base_link`, `robot_01/odom`, etc. Without `frame_prefix`, all robots publish identically-named frames, causing TF to oscillate between conflicting transforms.
+This produces `robot_01/base_link` and the other URDF frames. `frame_prefix` applies only to the frames robot_state_publisher broadcasts from the URDF; frames published by other nodes (odometry's `odom`, localization's `map → odom`) are named by those nodes' own parameters (for example the odometry node's frame id parameters set to `robot_01/odom`). Without per-robot frame names, all robots publish identically-named frames, causing TF to oscillate between conflicting transforms.
 
 ### Nav2 with namespace
 
@@ -117,7 +117,19 @@ global_costmap:
       global_frame: map  # Shared map frame across all robots
 ```
 
-Shared topics (`/tf`, `/tf_static`, `/map`) remain global. Per-robot topics (`/cmd_vel`, `/scan`, `/amcl_pose`) are isolated via namespace.
+Pick one TF layout per system:
+
+- **Shared `/tf` with per-robot frame names** (above). tf2 broadcasters publish on the
+  absolute `/tf` and `/tf_static`, so a pushed namespace does not move them.
+- **Per-robot TF topics.** Nav2's `bringup_launch.py` and `navigation_launch.py`
+  remap `/tf` → `tf` and `/tf_static` → `tf_static` (Humble through Lyrical), so a
+  namespaced Nav2 stack uses `/robot_01/tf`. Every TF publisher of that robot then
+  needs the same remap.
+
+Relative names follow the namespace: `cmd_vel`, `scan`, and map_server's default
+`topic_name` (`map`) become `/robot_01/...`. Absolute names do not: Humble's and
+Jazzy's stock `nav2_params.yaml` set bt_navigator `odom_topic: /odom` (Kilted and
+Lyrical use `odom`), so drop the leading slash in a namespaced setup.
 
 ---
 
@@ -433,13 +445,25 @@ export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file:///path/to/cyclonedds.xml
 ```
 
-### Zenoh (best for scale)
+### Zenoh (router-based)
 
-Router-based discovery that scales linearly. For WAN, chain routers across sites.
+With the default configuration every `rmw_zenoh_cpp` node connects to the
+router on its own host (`tcp/localhost:7447`), so one central router plus
+`RMW_IMPLEMENTATION=rmw_zenoh_cpp` on each robot leaves the robots without a
+path to each other. Run a router on every robot and make it connect to the
+central router (routers can be chained the same way across sites), or put the
+robot's nodes in client mode pointing at the central router
+(`references/communication.md` §"Zenoh as an alternative middleware").
 
 ```bash
-ros2 run rmw_zenoh_cpp rmw_zenohd          # central router
-export RMW_IMPLEMENTATION=rmw_zenoh_cpp     # on each robot
+# Central host
+ros2 run rmw_zenoh_cpp rmw_zenohd
+
+# Each robot: a copy of DEFAULT_RMW_ZENOH_ROUTER_CONFIG.json5 with
+#   connect: { endpoints: ["tcp/<central-host-ip>:7447"] }
+export ZENOH_ROUTER_CONFIG_URI="$HOME/zenoh_router_config.json5"
+ros2 run rmw_zenoh_cpp rmw_zenohd
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp     # every node on the robot
 ```
 
 Regardless of DDS implementation, stagger robot startup by 1-2 seconds each to reduce discovery storm peaks.

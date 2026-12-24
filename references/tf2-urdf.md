@@ -530,9 +530,14 @@ ros2 run tf2_ros tf2_echo map base_link
 ### Common debugging patterns
 
 ```bash
-# List all frames
-ros2 topic echo /tf --field transforms[0].header.frame_id | sort -u
-ros2 topic echo /tf_static --field transforms[0].header.frame_id | sort -u
+# List every parent -> child pair seen in 5 s. A message can carry several
+# transforms, and sort prints nothing until its input ends, hence the timeout.
+# -s INT stops ros2 as Ctrl-C does, so it exits cleanly and flushes its output.
+timeout -s INT 5 ros2 topic echo /tf \
+  | awk '$1 == "frame_id:" {p = $2} $1 == "child_frame_id:" {print p " -> " $2}' | sort -u
+# /tf_static is latched (transient_local): request that durability to get the stored set
+timeout -s INT 5 ros2 topic echo /tf_static --qos-durability transient_local --qos-reliability reliable \
+  | awk '$1 == "frame_id:" {p = $2} $1 == "child_frame_id:" {print p " -> " $2}' | sort -u
 
 # Check transform rate and delay
 ros2 run tf2_ros tf2_monitor base_link laser_link
@@ -583,11 +588,11 @@ map
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| "Lookup would require extrapolation into the future" | Publisher clock skew or insufficient TF buffer | Use `tf2::TimePointZero` for latest, or increase buffer timeout |
+| "Lookup would require extrapolation into the future" | Publisher clock skew, or the lookup ran before the transform for that stamp arrived | Look up at the data's stamp and wait for it: `tf2_ros::MessageFilter` (C++) or `can_transform()` with a timeout/retry before `lookup_transform()` (`references/sensor-integration.md` §4). Use `tf2::TimePointZero` (latest) only when the data's time does not matter; fix clock skew at the source |
 | "Could not find a connection between X and Y" | Missing link in the TF chain | Run `ros2 run tf2_tools view_frames`, check for broken chain |
 | TF tree has two separate trees | No transform connecting subtrees | Ensure localization publishes `map → odom` and odometry publishes `odom → base_link` |
 | Frames appear at wrong position in RViz | Wrong URDF origin or joint axis | Check `<origin>` xyz/rpy values; test with `joint_state_publisher_gui` |
-| "Multiple authority errors" for same transform | Two nodes publishing the same transform | Only one node should own each parent → child transform |
+| One edge flickers between two poses (ROS 2 tf2 prints no warning for this) | Two nodes publishing the same transform | Find the publishers with `ros2 topic info /tf -v`; only one node should own each parent → child transform |
 | Camera data appears rotated | Optical frame convention not followed | Add optical frame child with `rpy="-π/2 0 -π/2"` rotation |
 | Transform delay causes stale data | High-latency TF publisher | Increase TF buffer duration, check publisher rate |
 | `frame_prefix` not applied | Using wrong RSP version or missing parameter | Verify `frame_prefix` parameter is set in robot_state_publisher |

@@ -43,12 +43,13 @@ import json
 import os
 import sys
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 try:
-    import yaml  # type: ignore[import-untyped]
+    import yaml  # type: ignore[import-untyped]  # noqa: F401 - read through source_encoding.load_yaml
     HAS_YAML = True
 except ImportError:  # pragma: no cover - PyYAML is a declared runtime dependency
     HAS_YAML = False
@@ -61,7 +62,7 @@ from qos_checker import (  # noqa: E402
 )
 import source_encoding  # noqa: E402
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 MAX_FILE_BYTES = 1024 * 1024
 EXCLUDED_DIRS = {"build", "install", "log", ".git", "__pycache__", "node_modules"}
@@ -225,6 +226,9 @@ class Endpoint:
     notes: list = field(default_factory=list)
     # Why runtime QoS overrides may replace the declared profile, if they may.
     override_reason: Optional[str] = None
+    # The QoSPolicyKind names those overrides may replace, when the call
+    # states them; None when they are not known. Not part of the report.
+    override_kinds: Optional[frozenset] = field(default=None, repr=False, compare=False)
 
     @property
     def location(self) -> str:
@@ -368,6 +372,16 @@ def evaluate(pub: AuditProfile, sub: AuditProfile) -> Evaluation:
 # Python extraction (ast)
 # ---------------------------------------------------------------------------
 
+def _from_rclpy(dotted: str) -> bool:
+    """True when an expanded dotted name is reached through the rclpy package.
+
+    A profile, preset or policy class is known by what rclpy defines under that
+    name (rclpy qos.py, and its re-exports in rclpy/__init__.py and node.py); a
+    module of the user's own may define the same name with other values.
+    """
+    return dotted.split(".")[0] == "rclpy"
+
+
 def _dotted(node: ast.AST) -> Optional[str]:
     parts = []
     while isinstance(node, ast.Attribute):
@@ -392,6 +406,7 @@ class _Scope:
         # name -> [(target or None, line)] for imports that are direct body
         # statements; imports nested in if/try/for/with are conditional.
         self.direct_imports: dict = {}
+        self.imports: dict = {}  # the same for every import of the scope, the conditional ones too
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             for arg in args.posonlyargs + args.args + args.kwonlyargs:
@@ -416,6 +431,9 @@ class _Scope:
                 self.assign_counts[name] = self.assign_counts.get(name, 0) + 1
             if isinstance(child, (ast.Global, ast.Nonlocal)):
                 self.declared.update(child.names)
+            elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                for name, target in _import_bindings(child):
+                    self.imports.setdefault(name, []).append((target, child.lineno))
 
     def import_target(self, name: str, line: int) -> Optional[str]:
         """Return the module path a name is bound to by an import, or None.
@@ -437,6 +455,23 @@ class _Scope:
         if min(import_line for _, import_line in entries) >= line:
             return None
         return next(iter(targets))
+
+    def rclpy_target(self, name: str, line: int) -> Optional[str]:
+        """Return the rclpy path every import of a name binds it to, conditional ones too, or None.
+
+        Whichever import runs, the name is then the same class: an import in a
+        try may take it by its older name (QoSReliabilityPolicy, which rclpy
+        keeps for ReliabilityPolicy) or from another module of rclpy.
+        """
+        if name in self.params or name in self.declared:
+            return None
+        count = self.assign_counts.get(name, 0)
+        if count == 0:
+            return self.parent.rclpy_target(name, line) if self.parent is not None else None
+        targets = [target for target, import_line in self.imports.get(name, [])
+                   if import_line < line and _from_rclpy(target or "")]
+        classes = {target.split(".")[-1].removeprefix("QoS") for target in targets}
+        return targets[0] if len(targets) == count and len(classes) == 1 else None
 
     def owner(self, name: str) -> "_Scope":
         """The scope whose binding lookup() returns for *name*."""
@@ -688,6 +723,8 @@ class PythonExtractor:
             return keys
         head, _, rest = dotted.partition(".")
         for target in self._imports.get(head, ()):
+            if not _from_rclpy(target):
+                continue  # a module of the user's own: not one of rclpy's shared objects
             parts = (target + ("." + rest if rest else "")).split(".")
             if parts[-1] in PY_STANDARD_PROFILES:
                 keys.add(("profile", PY_STANDARD_PROFILES[parts[-1]]))
@@ -844,6 +881,7 @@ class PythonExtractor:
         overriding = args.get("qos_overriding_options")
         if overriding is not None and not (isinstance(overriding, ast.Constant) and overriding.value is None):
             endpoint.override_reason = f"runtime QoS override enabled on {kind} {endpoint.location}"
+            endpoint.override_kinds = self._override_kinds(overriding, scope, call.lineno)
 
         type_node = args.get("msg_type")
         endpoint.msg_type = self._msg_type(type_node, scope, call.lineno) if type_node is not None else None
@@ -870,11 +908,62 @@ class PythonExtractor:
         except Unresolved as exc:
             endpoint.reasons.append(f"QoS: {exc}")
 
+    def _override_kinds(self, node: ast.AST, scope: _Scope, line: int) -> Optional[frozenset]:
+        """The policy kinds an options object written in the call lets overrides replace.
+
+        Only rclpy's QoSOverridingOptions written in the call, without a
+        callback, states them: with_default_policies() declares HISTORY, DEPTH
+        and RELIABILITY (rclpy qos_overriding_options.py, Humble to Rolling),
+        and the constructor declares the kinds listed in policy_kinds. Any
+        other options object leaves them unknown.
+        """
+        if not isinstance(node, ast.Call):
+            return None
+        written = _dotted(node.func)
+        if written is None:
+            return None
+        expanded = self._expand(written, scope, line)
+        if not _from_rclpy(expanded):
+            return None
+        if expanded.split(".")[-2:] == ["QoSOverridingOptions", "with_default_policies"]:
+            return None if node.args or node.keywords else frozenset({"HISTORY", "DEPTH", "RELIABILITY"})
+        if expanded.split(".")[-1] != "QoSOverridingOptions":
+            return None
+        given = list(node.args) + [k.value for k in node.keywords if k.arg == "policy_kinds"]
+        if len(given) != 1 or len(node.args) + len(node.keywords) != 1:
+            return None  # a callback, an entity id or ** arguments: not followed
+        listed = given[0]
+        if not isinstance(listed, (ast.List, ast.Tuple, ast.Set)):
+            return None
+        kinds = set()
+        for element in listed.elts:
+            name = _dotted(element)
+            if name is None or "." not in name:
+                return None
+            parts = self._expand(name, scope, line).split(".")
+            if not _from_rclpy(parts[0]) or parts[-2] != "QoSPolicyKind":
+                return None
+            kinds.add(parts[-1])
+        return frozenset(kinds)
+
+    def _not_from_rclpy(self, written: str, expanded: str) -> str:
+        """Why a name of rclpy's QoS vocabulary is not taken as rclpy's own.
+
+        A name no import binds by name (a star import, or a definition in the
+        module), or whose imports do not agree, has an origin this reading does
+        not follow.
+        """
+        if written != expanded:
+            return f"{expanded} is not imported from rclpy"
+        if written.partition(".")[0] in self._imports:
+            return f"which import binds {written} is not known"
+        return f"{written} is not imported by name from rclpy"
+
     @staticmethod
     def _expand(dotted: str, scope: _Scope, line: int) -> str:
         """Replace an imported name at the head of a dotted name."""
         head, _, rest = dotted.partition(".")
-        target = scope.import_target(head, line)
+        target = scope.import_target(head, line) or scope.rclpy_target(head, line)
         if target is None:
             return dotted
         return target + ("." + rest if rest else "")
@@ -928,13 +1017,17 @@ class PythonExtractor:
                    for source in self._shared_taint().get(key, ())):
                 raise Unresolved(f"shared profile {dotted} is modified, aliased or passed to "
                                  "another call in this module")
-            dotted = self._expand(dotted, scope, line)
+            written, dotted = dotted, self._expand(dotted, scope, line)
             last = dotted.split(".")[-1]
+            parts = dotted.split(".")
+            known = (last in PY_STANDARD_PROFILES or last == "qos_profile_best_available"
+                     or (len(parts) >= 3 and parts[-3] == "QoSPresetProfiles"))
+            if known and not _from_rclpy(dotted):
+                raise Unresolved(self._not_from_rclpy(written, dotted))
             if last in PY_STANDARD_PROFILES:
                 return _standard(PY_STANDARD_PROFILES[last])
             if last == "qos_profile_best_available":
                 raise Unresolved(f"{DISTRO_SENSITIVE}: {last}")
-            parts = dotted.split(".")
             if len(parts) >= 3 and parts[-3] == "QoSPresetProfiles" and parts[-1] == "value":
                 if parts[-2] in PY_PRESET_KEYS:
                     return _standard(PY_PRESET_KEYS[parts[-2]])
@@ -942,8 +1035,11 @@ class PythonExtractor:
                     raise Unresolved(f"{DISTRO_SENSITIVE}: QoSPresetProfiles.{parts[-2]}")
             raise Unresolved(f"unrecognized QoS expression {dotted}")
         if isinstance(node, ast.Call) and _dotted(node.func) is not None:
-            func = self._expand(_dotted(node.func) or "", scope, line).split(".")[-1]
-            if func == "QoSProfile":
+            written = _dotted(node.func) or ""
+            expanded = self._expand(written, scope, line)
+            if expanded.split(".")[-1] == "QoSProfile":
+                if not _from_rclpy(expanded):
+                    raise Unresolved(self._not_from_rclpy(written, expanded))
                 return self._qos_profile_call(node, scope, line)
         raise Unresolved("QoS expression is not statically resolvable")
 
@@ -981,10 +1077,12 @@ class PythonExtractor:
         dotted = _dotted(node)
         if dotted is None or "." not in dotted:
             raise Unresolved(f"{policy} is not an enum member")
-        dotted = self._expand(dotted, scope, line)
+        written, dotted = dotted, self._expand(dotted, scope, line)
         cls, member = dotted.split(".")[-2:]
         if cls not in PY_POLICY_CLASSES[policy]:
             raise Unresolved(f"{policy} uses {dotted}")
+        if not _from_rclpy(dotted):
+            raise Unresolved(f"{policy}: {self._not_from_rclpy(written, dotted)}")
         return _policy_member(policy, member)
 
 
@@ -1357,34 +1455,94 @@ class CppExtractor:
 # YAML override candidates
 # ---------------------------------------------------------------------------
 
+# How many parts (mappings, sequences, scalars) of one YAML file the audit
+# visits. An alias is a reference, so a few lines can stand for millions of
+# parts once expanded; past this the file is skipped, not read for minutes.
+YAML_VISIT_BUDGET = 200_000
+_CANDIDATE = object()  # marks a found candidate among the parts still to walk
+
+
+class YamlUnread(Exception):
+    """A YAML file the audit could not read; str() is the reason it gives."""
+
+    def __init__(self, reason: str, syntax: bool = False, line: Optional[int] = None):
+        super().__init__(reason)
+        self.syntax, self.line = syntax, line
+
+
 def find_yaml_candidates(path: str, text: str) -> list:
     """List qos_overrides keys. They are candidates only: whether a launch file
-    loads the file and the node allows the override is not established."""
-    documents = list(yaml.safe_load_all(text))  # YAMLError is handled by scan()
+    loads the file and the node allows the override is not established.
+
+    The file is read as rcl reads a parameter file (keys as written, an
+    unquoted date as text; source_encoding.load_yaml). A policy value JSON
+    cannot hold (an explicit !!timestamp, !!binary or !!set, .inf, .nan) is
+    converted, and the candidate names what was converted under "converted".
+    Raises YamlUnread when the file does not parse, a value cannot be built,
+    a value refers to itself or the file has more than YAML_VISIT_BUDGET parts.
+    """
+    documents, failure = source_encoding.load_yaml(text, "ros_params")
+    if failure is not None:
+        raise YamlUnread(failure, failure.syntax, failure.line)
     candidates: list = []
+    budget = [YAML_VISIT_BUDGET]
 
-    def walk(node: Any, trail: list) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == "qos_overrides" and isinstance(value, dict):
-                    for topic, entities in value.items():
-                        if not isinstance(entities, dict):
-                            continue
-                        for entity, policies in entities.items():
-                            if isinstance(policies, dict):
-                                candidates.append({
-                                    "file": path, "node": ".".join(str(t) for t in trail) or None,
-                                    "topic": str(topic), "entity": str(entity),
-                                    "policies": {str(k): v for k, v in policies.items()},
-                                })
-                else:
-                    walk(value, trail + [key])
-        elif isinstance(node, list):
-            for item in node:
-                walk(item, trail)
+    def entry(trail: list, topic: Any, entity: Any, policies: dict) -> dict:
+        found: dict = {}
+        converted: dict = {}
+        for key, value in policies.items():
+            found[str(key)], types = source_encoding.json_value(value, budget)
+            if types:
+                converted[str(key)] = ", ".join(types)
+        candidate = {"file": path, "node": ".".join(str(t) for t in trail) or None,
+                     "topic": str(topic), "entity": str(entity), "policies": found}
+        if converted:
+            candidate["converted"] = converted
+        return candidate
 
-    for document in documents:
-        walk(document, [])
+    def walk(document: Any) -> None:
+        # Depth first in document order, as a recursive walk would go, without
+        # the recursion: the ancestors of each part are known, so a value that
+        # contains itself is found instead of followed for ever.
+        stack: list = [(document, [], frozenset())]
+        while stack:
+            item = stack.pop()
+            if item[0] is _CANDIDATE:
+                candidates.append(entry(*item[1:]))
+                continue
+            node, trail, ancestors = item
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise source_encoding.ValueBudgetExceeded(
+                    f"it has more than {YAML_VISIT_BUDGET} parts once its aliases are expanded")
+            if not isinstance(node, (dict, list)):
+                continue
+            if id(node) in ancestors:
+                raise source_encoding.ValueBudgetExceeded("a value refers to itself (a recursive alias)")
+            inside = ancestors | {id(node)}
+            later: list = []
+            if isinstance(node, list):
+                later = [(item, trail, inside) for item in node]
+            else:
+                for key, value in node.items():
+                    if key == "qos_overrides" and isinstance(value, dict):
+                        for topic, entities in value.items():
+                            if not isinstance(entities, dict):
+                                continue
+                            for entity, policies in entities.items():
+                                if isinstance(policies, dict):
+                                    # Kept in its place among the keys: listed after what
+                                    # the keys before it hold, as a recursive walk lists it.
+                                    later.append((_CANDIDATE, trail, topic, entity, policies))
+                    else:
+                        later.append((value, trail + [key], inside))
+            stack.extend(reversed(later))
+
+    try:
+        for document in documents:
+            walk(document)
+    except source_encoding.ValueBudgetExceeded as exc:
+        raise YamlUnread(f"{source_encoding.YAML_VALUE_FAILURE}: {exc}") from exc
     return candidates
 
 
@@ -1524,10 +1682,12 @@ def scan(root: Path, paths=None, deadline: Optional[float] = None,
                 continue
             try:
                 report.yaml_candidates.extend(find_yaml_candidates(display, text))
-            except yaml.YAMLError as exc:
-                mark = getattr(exc, "problem_mark", None)
-                line = mark.line + 1 if mark is not None else None
-                report.skipped.append({"file": display, "reason": f"YAML parse error (line {line})"})
+            except YamlUnread as exc:
+                # Not YAML: the parse error as before. A value that cannot be
+                # built, refers to itself or is too large: said as such. Either
+                # way the other files and their candidates are kept.
+                reason = f"YAML parse error (line {exc.line})" if exc.syntax else str(exc)
+                report.skipped.append({"file": display, "reason": reason})
     pair_endpoints(report, deadline)
     return report
 
@@ -1731,6 +1891,7 @@ def print_report(report: AuditReport, strict: bool) -> None:
 
 
 def main(argv: Optional[list] = None) -> int:
+    warnings.filterwarnings("ignore", category=SyntaxWarning)  # what Python says about the files under check
     parser = argparse.ArgumentParser(
         description="Statically audit ROS 2 QoS declarations across a package or workspace",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1756,7 +1917,7 @@ YAML qos_overrides are listed as candidates and never applied.
     args = parser.parse_args(argv)
 
     root = Path(args.path)
-    if not root.exists():
+    if not os.path.exists(root):  # Path.exists() raises up to Python 3.13 when it cannot be told
         print(f"Error: path not found: {args.path}", file=sys.stderr)
         return 2
     # The root the user named must be readable; only files found beneath a
@@ -1771,7 +1932,8 @@ YAML qos_overrides are listed as candidates and never applied.
         print(f"warning: no files scanned under {root}; the audit established nothing",
               file=sys.stderr)
     if args.json:
-        print(json.dumps(report_to_dict(report, args.strict), indent=2))
+        # Strict JSON: a value JSON cannot hold was converted when it was read.
+        print(json.dumps(report_to_dict(report, args.strict), indent=2, allow_nan=False))
     else:
         print_report(report, args.strict)
     return report.exit_code(args.strict)

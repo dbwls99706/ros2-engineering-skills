@@ -244,29 +244,43 @@ next_pose.position.x += 0.2;        // Move forward 20cm
 waypoints.push_back(next_pose);
 
 moveit_msgs::msg::RobotTrajectory trajectory;
-double fraction = move_group.computeCartesianPath(
+// Jazzy and later (MoveIt 2.12+): jump_threshold is no longer an argument (the
+// overload that still takes it is [[deprecated]]). Humble (MoveIt 2.5) has only
+// the form with it: computeCartesianPath(waypoints, 0.01, 0.0, trajectory).
+const double fraction = move_group.computeCartesianPath(
   waypoints,
   0.01,          // eef_step: max step size in meters
-  0.0,           // jump_threshold: 0 = disabled
   trajectory);
 
-if (fraction > 0.95) {  // Successfully planned >95% of the path
+// -1.0 means the call failed; a value below 1.0 is a path that stops short of the
+// last waypoint. Execute only the complete path, unless your application has an
+// explicit policy for partial paths (verify it in simulation first).
+if (fraction >= 1.0) {
   move_group.execute(trajectory);
 }
 ```
 
 ### Trajectory processing
 
-Trajectory time-parameterization now uses factory methods that return `std::optional`
-instead of raw constructors. Check the return value before using the result:
+`TimeOptimalTrajectoryGeneration` is constructed directly (Humble and later);
+`computeTimeStamps()` works on a `robot_trajectory::RobotTrajectory` and returns
+`false` on failure. Only the lower-level `Path::create()` and `Trajectory::create()`
+return `std::optional` (Jazzy and later). Check the return value before executing:
 
 ```cpp
-// New API pattern for trajectory processing
-auto time_param = trajectory_processing::TimeOptimalTrajectoryGeneration::create(
-    path_tolerance);
-if (time_param) {
-  time_param->computeTimeStamps(trajectory, max_velocity_scaling, max_acceleration_scaling);
+// Humble has only the .h headers; Jazzy+ prefers .hpp (its .h files forward to them)
+#include <moveit/robot_trajectory/robot_trajectory.h>
+#include <moveit/trajectory_processing/time_optimal_trajectory_generation.h>
+
+robot_trajectory::RobotTrajectory robot_trajectory(
+  move_group.getRobotModel(), move_group.getName());
+robot_trajectory.setRobotTrajectoryMsg(*move_group.getCurrentState(), trajectory);
+
+trajectory_processing::TimeOptimalTrajectoryGeneration totg(path_tolerance);
+if (!totg.computeTimeStamps(robot_trajectory, max_velocity_scaling, max_acceleration_scaling)) {
+  return;  // no valid timing: do not execute
 }
+robot_trajectory.getRobotTrajectoryMsg(trajectory);
 ```
 
 ## 4. Motion planning pipeline
@@ -337,10 +351,13 @@ void pick(moveit::planning_interface::MoveGroupInterface & arm,
   arm.setPoseTarget(pre_grasp);
   arm.move();
 
-  // 3. Approach (Cartesian down)
+  // 3. Approach (Cartesian down). Jazzy+ signature; Humble takes jump_threshold
+  // before traj (see the Cartesian path example above). Execute only a complete path.
   std::vector<geometry_msgs::msg::Pose> approach = {pre_grasp, object_pose};
   moveit_msgs::msg::RobotTrajectory traj;
-  arm.computeCartesianPath(approach, 0.01, 0.0, traj);
+  if (arm.computeCartesianPath(approach, 0.01, traj) < 1.0) {
+    return;  // partial path or error (-1.0): do not move toward the object
+  }
   arm.execute(traj);
 
   // 4. Close gripper
@@ -352,7 +369,9 @@ void pick(moveit::planning_interface::MoveGroupInterface & arm,
 
   // 6. Retreat (Cartesian up)
   std::vector<geometry_msgs::msg::Pose> retreat = {object_pose, pre_grasp};
-  arm.computeCartesianPath(retreat, 0.01, 0.0, traj);
+  if (arm.computeCartesianPath(retreat, 0.01, traj) < 1.0) {
+    return;  // object attached but no complete retreat path: recover explicitly
+  }
   arm.execute(traj);
 }
 ```
@@ -430,33 +449,34 @@ useful for teleoperation, visual servoing, and force-guided motions.
 ### Configuration
 
 ```yaml
-# servo_params.yaml — Humble (Servo API changed significantly in Jazzy)
-# Jazzy+ uses a redesigned parameter structure; check the MoveIt Servo
-# migration guide when upgrading.
-moveit_servo:
+# servo_params.yaml — Humble (MoveIt 2.5). Humble declares every Servo
+# parameter under the "moveit_servo." prefix on the servo node, so nest the keys
+# under moveit_servo inside that node's ros__parameters.
+servo_node:
   ros__parameters:
-    ## Humble parameters:
-    use_gazebo: false
-    planning_frame: "base_link"
-    ee_frame_name: "tool0"
-    robot_link_command_frame: "base_link"
-    command_in_type: "speed_units"  # or "unitless"
-    scale:
-      linear: 0.3      # m/s per unit
-      rotational: 0.5   # rad/s per unit
-      joint: 0.5        # rad/s per unit
-    publish_period: 0.01  # 100 Hz
-    check_collisions: true
-    collision_check_rate: 50.0
-    self_collision_proximity_threshold: 0.01
-    scene_collision_proximity_threshold: 0.02
-    joint_limit_margin: 0.1  # radians from limit
+    moveit_servo:
+      ## Humble parameters:
+      use_gazebo: false
+      planning_frame: "base_link"
+      ee_frame_name: "tool0"
+      robot_link_command_frame: "base_link"
+      command_in_type: "speed_units"  # or "unitless"
+      scale:
+        linear: 0.3      # m/s per unit
+        rotational: 0.5   # rad/s per unit
+        joint: 0.5        # rad/s per unit
+      publish_period: 0.01  # 100 Hz
+      check_collisions: true
+      collision_check_rate: 50.0
+      self_collision_proximity_threshold: 0.01
+      scene_collision_proximity_threshold: 0.02
+      joint_limit_margin: 0.1  # radians from limit
 
-    ## Jazzy+ key differences:
-    #  - `use_gazebo` removed
-    #  - `publish_period` → `publish_frequency: 100.0`
-    #  - `command_in_type` removed; use topic type directly
-    #  - See moveit2/moveit_servo/config/ for current defaults
+      ## Jazzy+ (MoveIt 2.12 and later) defines the parameters in
+      ## moveit_servo/config/servo_parameters.yaml (top-level key `servo`):
+      #  - `use_gazebo`, `planning_frame`, `ee_frame_name`, `robot_link_command_frame` removed
+      #  - `joint_limit_margin` → `joint_limit_margins` (one value per joint)
+      #  - `publish_period`, `command_in_type`, `scale` kept
 ```
 
 ### Sending Servo commands

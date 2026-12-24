@@ -145,12 +145,27 @@ def load_eval_config(eval_dir):
     try:
         if config_path is None:
             raise ValueError('eval.yaml escapes eval directory')
-        config = yaml.load(_read_text(config_path), Loader=UniqueLoader)
+        config = _load_config(yaml, _read_text(config_path), UniqueLoader)
         _validate_config_shape(config)
     except (OSError, UnicodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         print(f'Error: invalid eval.yaml: {exc}', file=sys.stderr)
         raise SystemExit(2) from exc
     return config
+
+
+def _load_config(yaml, text, loader):
+    """yaml.load() of eval.yaml; a value PyYAML cannot build is a ValueError, not a traceback.
+
+    Only the load is inside this boundary: a defect of the shape check below
+    must still surface. The words are those of source_encoding.load_yaml
+    (tests/test_workspace_units.py), which this module does not import.
+    """
+    try:
+        return yaml.load(text, Loader=loader)
+    except (yaml.YAMLError, ValueError):
+        raise  # 'invalid eval.yaml' with the parser's or this loader's own words
+    except Exception as exc:  # noqa: BLE001 - PyYAML building a value (!!bool maybe: KeyError)
+        raise ValueError('YAML value that cannot be read: ' + type(exc).__name__) from exc
 
 
 def _validate_config_shape(config):
