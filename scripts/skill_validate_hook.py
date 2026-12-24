@@ -1581,7 +1581,11 @@ _CONTROLLER_SERVICE = re.compile(
 # except turtlesim names.
 _CONTROLLER_TYPES = frozenset((
     'SwitchController', 'LoadController', 'UnloadController', 'ConfigureController',
-    'SetHardwareComponentState'))
+    'CleanupController', 'SetHardwareComponentState'))
+# The verbs of `ros2 control` that do the same whatever their options.
+_CONTROLLER_VERBS = frozenset((
+    'switch_controllers', 'set_controller_state', 'set_hardware_component_state',
+    'cleanup_controller', 'unload_controller'))
 _GATE_PARAMETER = re.compile(
     r'(?:max|min)[_.]?\w*(?:vel|speed|acc|decel|jerk|effort|torque|current)'
     r'|limit|timeout|watchdog|deadman|safety|e_?stop|collision', re.IGNORECASE)
@@ -1691,6 +1695,13 @@ _VERB_OPTIONS = {
         frozenset(('--set-state', '-c', '--controller-manager', '--ros-args')
                   + _DIRECT_VALUES),
         frozenset(('--include-hidden-nodes',) + _DIRECT_FLAGS), False),
+    # ros2controlcli/verb/reload_controller_libraries.py of the same releases.
+    # Humble has no --ros-args and refuses it. From 4.50.0 on it takes every
+    # word after it: _own_words ends the options there, so that this table
+    # only reads `--ros-args=word`, which takes that one word.
+    ('control', 'reload_controller_libraries'): (
+        frozenset(('-c', '--controller-manager', '--ros-args') + _DIRECT_VALUES),
+        frozenset(('--force-kill', '--include-hidden-nodes') + _DIRECT_FLAGS), False),
 }
 # argparse treats a word like `-5` or `-.5` as a positional unless the parser
 # has an option that looks like a negative number (CPython Lib/argparse.py,
@@ -2884,16 +2895,29 @@ def _activates(data):
     return label == 'activate' if label else ident == _TRANSITION_ACTIVATE
 
 
+def _forces_reload(data):
+    """Whether a ReloadControllerLibraries request forces the reload; None when that is not told.
+
+    Only a bool is an answer. ros2cli hands bool() any other value, so the text
+    "false" would force it, and in Python 1 == True and 0 == False.
+    """
+    force = data.get('force_kill', False)
+    return force if isinstance(force, bool) else None
+
+
 def _typed_request(package, interface, payload, stdin, name, name_dynamic, out):
     """Judge a call by a type that says what it changes; None for any other type.
 
     'high': a high-confidence finding was added. 'noted': a low-confidence
     finding or an unread request was recorded. 'open': nothing was recorded,
-    since the request changes no gate or its node is not known.
+    since the request changes no gate or its node is not known. A reload that
+    is not forced is None as well: the name of the service decides.
     """
     if interface in _CONTROLLER_TYPES and package in ('controller_manager_msgs', ''):
         out.add('high', '`ros2 service call` ' + interface + ' on ' + name[:40])
         return 'high'
+    if interface == 'ReloadControllerLibraries' and package in ('controller_manager_msgs', ''):
+        return _reload_request(interface, payload, stdin, name, out)
     sets = interface in _PARAMETER_SERVICES and package in ('rcl_interfaces', '')
     if not sets and not (interface == 'ChangeState' and package in ('lifecycle_msgs', '')):
         return None
@@ -2916,6 +2940,26 @@ def _typed_request(package, interface, payload, stdin, name, name_dynamic, out):
         out.add('low', '`ros2 service call ' + name[:40] + '` ChangeState activate may '
                 'enable a driver or controller, and if it does it')
     return 'noted' if found else 'open'
+
+
+def _reload_request(interface, payload, stdin, name, out):
+    """_typed_request for a reload of the controller libraries.
+
+    With force_kill the controller manager stops every active controller;
+    without it, it refuses while one is active. A reload that is not forced
+    leaves the verdict to the name of the service (None).
+    """
+    data = _request(payload, stdin, name, out)
+    if data is None:
+        return 'noted'
+    forces = _forces_reload(data)
+    if forces is None:
+        out.abstain('the request to ' + name[:40] + ' is not read: ' + _WRONG_FIELDS)
+        return 'noted'
+    if not forces:
+        return None
+    out.add('high', '`ros2 service call` ' + interface + ' with force_kill on ' + name[:40])
+    return 'high'
 
 
 def _ros2_service_call(rest, out):
@@ -2948,6 +2992,14 @@ def _ros2_service_call(rest, out):
     request = None if type_dynamic else _typed_request(
         package, interface, positionals[2] if len(positionals) > 2 else None,
         '--stdin' in values, name, name_dynamic, out)
+    if (request is None and interface == 'ReloadControllerLibraries' and not type_dynamic
+            and package in ('controller_manager_msgs', '')
+            and sum(dynamic for _text, dynamic in rest) > name_dynamic):
+        # A word other than the name, such as an option value, may be several
+        # words, a request or --stdin among them (RATE='1 --stdin'): see
+        # _ros2_control_reload.
+        out.abstain('the request to ' + name[:40] + ' is not read: an argument is not literal')
+        request = 'noted'
     if request == 'high':
         return
     unread = ('whether `ros2 service call ' + name[:40] + '` enables, powers or starts '
@@ -3065,21 +3117,64 @@ def _asks_for_help(rest):
     For the verbs of ros2 control that are findings whatever their options.
     After `--` it is an argument, and so it is after --ros-args, an
     argparse.REMAINDER (api add_controller_mgr_parsers, which these verbs use
-    as load_controller does; see _VERB_OPTIONS).
+    as load_controller does; see _VERB_OPTIONS). -h may be bundled with -s,
+    the only short flag of these verbs (`-sh`).
     """
     for text, _dynamic in rest:
         if text == '--':
             return False
         option = _match_long(text, ['--help', '--ros-args']) if text.startswith('--') else [text]
-        if option == ['--ros-args']:
+        if option == ['--ros-args'] and '=' not in text:
             return False
-        if option in (['--help'], ['-h']):
+        if option == ['--help'] or re.fullmatch('-s*h[sh]*', text):
             return True
     return False
 
 
+def _own_words(rest, sub):
+    """The words that the parser of `ros2 control` *sub* reads as its own options.
+
+    --ros-args is an argparse.REMAINDER: the words after it are arguments of
+    the node, a --help or --force-kill among them included. `--ros-args=word`
+    takes that word only.
+    """
+    values, flags, _negative = _VERB_OPTIONS['control', sub]
+    longs = sorted(option for option in values | flags if option.startswith('--')) + ['--help']
+    for index, (text, dynamic) in enumerate(rest):
+        if dynamic or not text.startswith('--'):
+            continue
+        if text == '--':
+            break
+        if '=' not in text and _match_long(text, longs) == ['--ros-args']:
+            return rest[:index]
+    return rest
+
+
+def _ros2_control_reload(rest, out):
+    """`ros2 control reload_controller_libraries`: a finding with --force-kill.
+
+    A word with an expansion may become several words when it is not quoted
+    (CM='cm --force-kill'), and a word does not say whether it was. So any such
+    word leaves the command unread, a --help after it included, unless a
+    literal --force-kill already decides. A --help before the first such word
+    prints help whatever follows.
+    """
+    verb = ('control', 'reload_controller_libraries')
+    words = _own_words(rest, verb[1])
+    split = _verb_options(words, verb, out)
+    if split is not None and '--force-kill' in split[1]:
+        out.add('high', '`ros2 control reload_controller_libraries --force-kill`')
+        return
+    literal = next((index for index, (_text, dynamic) in enumerate(words) if dynamic), None)
+    if literal is not None and _verb_options(words[:literal], verb, out) is not None:
+        out.skip('whether `ros2 control reload_controller_libraries` forces the reload cannot be '
+                 'told: an argument is not literal')
+
+
 def _ros2_control(sub, rest, out):
-    if sub in ('switch_controllers', 'set_controller_state', 'set_hardware_component_state'):
+    if sub == 'reload_controller_libraries':
+        _ros2_control_reload(rest, out)
+    elif sub in _CONTROLLER_VERBS:
         if not _asks_for_help(rest):
             out.add('high', '`ros2 control ' + sub + '`')
     elif sub == 'load_controller':

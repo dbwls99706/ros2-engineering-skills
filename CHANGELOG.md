@@ -564,8 +564,18 @@ Hardware actuation check:
 - `SwitchController`, `LoadController`, `UnloadController`,
   `ConfigureController` and `SetHardwareComponentState` of
   `controller_manager_msgs` were a finding only when the name of the service
-  said so. A call of one is now a high-confidence finding whatever the service
-  is called, except for turtlesim names. Users of `ask` are asked more often.
+  said so, and `CleanupController` was not looked for. A call of one is now a
+  high-confidence finding whatever the service is called, except for turtlesim
+  names. So are `ros2 control cleanup_controller` and `unload_controller`,
+  which were no finding. Users of `ask` are asked more often.
+- A forced reload of the controller libraries, which stops every active
+  controller, was no finding: `ros2 control reload_controller_libraries
+  --force-kill`, and a `ReloadControllerLibraries` request with `force_kill:
+  true` under any service name. It is now a high-confidence finding. When it
+  is not literally forced, it is not evaluated if the request cannot be read,
+  if `force_kill` is not a bool, or if an argument of the call (`-r $RATE`) or
+  a word of the command (`-c "$CM"`) is known only at run time, quoted or not;
+  words after `--ros-args` do not count. Users of `ask` are asked more often.
 - A `ros2 service call` whose name has an action verb that cannot be judged
   from its name and type, such as `/dashboard_client/power_on`, passed without
   a finding. It is now reported as not evaluated. Users of `ask` are asked
@@ -883,9 +893,14 @@ Hardware actuation check:
   `claim`) are not detected; `Empty` topics used as enable switches are not
   checked, and a `Bool` topic is never a high-confidence finding.
 - A `SetBool`, or a type of a driver's own, called under a query name
-  (`/driver/get_power`) is not detected, and neither are `CleanupController`
-  and `ReloadControllerLibraries` of `controller_manager_msgs`. Turtlesim
-  names (`/turtle1/...`) are exempt whatever the type.
+  (`/driver/get_power`) is not detected. Turtlesim names (`/turtle1/...`) are
+  exempt whatever the type.
+- A reload of the controller libraries without `force_kill` is no finding. The
+  controller manager refuses it while a controller is active, but it unloads
+  the inactive ones.
+- In `ros2 control load_controller` a second word after `--ros-args` is still
+  read as an option of the command, so a `--help` there hides `--set-state
+  active`.
 - The file given to `ros2 param load` is not read, and text that reads as a
   command that can move hardware is reported as not evaluated although nothing
   runs it, for example in `/bin/echo ros2 topic pub ...`, in an expression

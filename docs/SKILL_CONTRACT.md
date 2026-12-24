@@ -623,14 +623,30 @@ A service can be remapped to any name, so a literal type that says what the call
 changes is judged before a name that reports nothing (`/test/get_config`) or
 cannot be judged (`/enable`), except turtlesim names (`/turtle1/...`), which
 stay exempt whatever the type. `SwitchController`, `LoadController`,
-`UnloadController`, `ConfigureController` and `SetHardwareComponentState` of
-`controller_manager_msgs` are high-confidence whatever the service is called and
-whatever the request holds.
+`UnloadController`, `ConfigureController`, `CleanupController` and
+`SetHardwareComponentState` of `controller_manager_msgs` are high-confidence
+whatever the service is called and whatever the request holds. So are the
+commands `switch_controllers`, `set_controller_state`,
+`set_hardware_component_state`, `cleanup_controller` and `unload_controller` of
+`ros2 control`.
 
-The request of `SetParameters`, `SetParametersAtomically` and `ChangeState`
-is read as ros2cli reads it, with `yaml.safe_load`: the first two are
-high-confidence when they set a limit, timeout or safety parameter, and
-`ChangeState` is low-confidence for `activate`, by label or by id 3, as
+A reload of the controller libraries is high-confidence when it is forced, which
+stops every active controller: a `ReloadControllerLibraries` request with
+`force_kill: true`, or `ros2 control reload_controller_libraries --force-kill`.
+Only a bool answers: any other value of `force_kill` (`1`, `0`, `null`,
+`"false"`) is not evaluated. An unquoted expansion may become several words
+(`CM='cm --force-kill'`), and the scanner does not keep the quotes. So a reload
+that is not literally forced is also not evaluated when a word of the command
+(`-c $CM`, `--controller-manager="$CM"`) or a word of the service call other than
+its name (`-r $RATE`) is known only at run time. A literal `--help` prints help:
+anywhere in the service call, and in the command before such a word. The words
+after `--ros-args` are not options of the command. A reload that is not forced
+leaves the verdict to the name of the service.
+
+The request of `SetParameters`, `SetParametersAtomically`, `ChangeState` and
+`ReloadControllerLibraries` is read as ros2cli reads it, with `yaml.safe_load`.
+The first two are high-confidence when they set a limit, timeout or safety
+parameter, and `ChangeState` is low-confidence for `activate`, by label or by id 3, as
 `ros2 lifecycle set` is; to a name that is not literal it is not evaluated.
 A name that cannot be judged stays not evaluated when the request sets no
 such parameter, and it is reported beside a low-confidence `activate`, so

@@ -6,6 +6,10 @@ that is reported as not evaluated instead of clean, and the three delivery
 modes of the Claude adapter.
 """
 
+import argparse
+import contextlib
+import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1728,7 +1732,9 @@ ACTIVATE = '"{transition: {id: 3}}"'
 DEACTIVATE = '"{transition: {id: 4}}"'
 SWITCH_CONTROLLER = 'controller_manager_msgs/srv/SwitchController'
 CONTROLLER_TYPES = ('SwitchController', 'LoadController', 'UnloadController', 'ConfigureController',
-                    'SetHardwareComponentState')
+                    'CleanupController', 'SetHardwareComponentState')
+RELOAD = 'controller_manager_msgs/srv/ReloadControllerLibraries'
+FORCED = "'{force_kill: true}'"
 
 
 @pytest.mark.parametrize('command,expected,reasons', [
@@ -1809,6 +1815,11 @@ def test_a_request_never_clears_or_lowers_the_verdict_of_a_name(command, expecte
     # A type of the same name in another package says nothing.
     _call('/test/get_config', 'my_msgs/srv/SetParameters', GATE),
     _call('/test/get_config', 'my_msgs/srv/SwitchController'),
+    _call('/test/get_config', 'my_msgs/srv/CleanupController'),
+    _call('/cm/cleanup_controller', 'my_msgs/srv/CleanupController'),
+    _call('/cm/get_state', 'my_msgs/srv/ReloadControllerLibraries', FORCED),
+    _call('/cm/reload_controller_libraries', 'my_msgs/srv/ReloadControllerLibraries', FORCED),
+    _call('/cm/get_state', RELOAD, FORCED) + ' --help',
     _call('/driver/get_state', 'my_msgs/srv/ChangeState', ACTIVATE),
     _call('/test/get_config', SET_PARAMETERS, GATE) + ' --help',
     _call('/test/get_config', SWITCH_CONTROLLER) + ' --help',
@@ -1838,13 +1849,220 @@ def test_the_controller_names_and_types_that_are_not_literal_keep_their_results(
 
 
 @pytest.mark.parametrize('type_name,payload', [
-    (SET_PARAMETERS, GATE), (SET_ATOMICALLY, GATE), (CHANGE_STATE, ACTIVATE), (SWITCH_CONTROLLER, '')])
+    (SET_PARAMETERS, GATE), (SET_ATOMICALLY, GATE), (CHANGE_STATE, ACTIVATE), (SWITCH_CONTROLLER, ''),
+    (RELOAD, FORCED)])
 def test_turtlesim_names_are_an_exemption_from_every_service_type(type_name, payload):
     # A documented exemption by name (/turtle1/...), not a judgement that the
     # call is harmless. The node itself (/turtlesim) is outside it.
     for name in ('/turtle1/get_config', '/turtle1/set_parameters', '/turtle2/controller_server/get_state'):
         assert judged(_call(name, type_name, payload)) == NONE, name
     assert judged(_call('/turtlesim/set_parameters', SET_PARAMETERS, GATE)) == HIGH
+
+
+# --- 1.13: a reload of the controller libraries --------------------------------
+# With force_kill it stops every active controller and unloads all of them;
+# without it the controller manager refuses while a controller is active.
+
+WRONG_FIELDS = 'it does not have the fields of the request'
+
+
+@pytest.mark.parametrize('payload,expected,why', [
+    (FORCED, HIGH, None),
+    ("'{force_kill: yes}'", HIGH, None),  # a bool of YAML 1.1
+    ("'force_kill: true'", HIGH, None),
+    # Only a bool is one. 1 == True and 0 == False in Python, and ros2cli hands
+    # bool() what it is given, so the text "false" would force the reload.
+    ("'{force_kill: 1}'", UNREAD, WRONG_FIELDS),
+    ("'{force_kill: \"true\"}'", UNREAD, WRONG_FIELDS),
+    ("'{force_kill: \"false\"}'", UNREAD, WRONG_FIELDS),
+    ("'{force_kill: 0}'", UNREAD, WRONG_FIELDS),
+    ("'{force_kill: null}'", UNREAD, WRONG_FIELDS),
+    ("'{force_kill: [true]}'", UNREAD, WRONG_FIELDS),
+    ("'[true]'", UNREAD, WRONG_FIELDS),
+    ('"$REQUEST"', UNREAD, 'it is not literal'),
+    ('"{force_kill: $FORCE}"', UNREAD, 'it is not literal'),
+    ("'{force_kill: ['", UNREAD, 'it is not valid YAML'),
+    ('--stdin', UNREAD, 'it comes from standard input'),
+    ("'{force_kill: false}'", NONE, None),
+    ("'{}'", NONE, None),
+    ('', NONE, None),
+])
+def test_a_reload_is_judged_by_its_request_whatever_the_service_is_called(payload, expected, why):
+    for type_name in (RELOAD, 'controller_manager_msgs/ReloadControllerLibraries', 'ReloadControllerLibraries'):
+        for name in ('/cm/reload_controller_libraries', '/cm/get_state', '/cm/swap'):
+            result = analyze(_call(name, type_name, payload))
+            assert (result['status'], result['confidence']) == expected, (name, type_name, result)
+            assert result['reasons'] == (['the request to ' + name + ' is not read: ' + why] if why else [])
+            if expected == HIGH:
+                assert 'ReloadControllerLibraries with force_kill on ' + name in result['issues'][0]['message']
+
+
+# RATE='1 --stdin' becomes two words when it is not quoted.
+@pytest.mark.parametrize('option', ['-r $RATE', '-r "$RATE"', '--rate $RATE', '--qos-depth $DEPTH', '--timeout "$T"'])
+def test_an_option_value_known_at_run_time_leaves_a_reload_unread(option):
+    why = 'the request to /cm/get_state is not read: an argument is not literal'
+    for payload in ('', "'{force_kill: false}'"):
+        for command in (_call('/cm/get_state', RELOAD, payload) + ' ' + option,
+                        'ros2 service call ' + option + ' /cm/get_state ' + RELOAD + ' ' + payload):
+            result = analyze(command)
+            assert (result['status'], result['reasons']) == ('not_evaluated', [why]), (command, result)
+    assert judged(_call('/cm/get_state', RELOAD, FORCED) + ' ' + option) == HIGH
+    assert judged(_call('/cm/get_state', 'ReloadControllerLibraries') + ' ' + option) == UNREAD
+    # The verdict of the other calls is as it was.
+    for command in (_call('/cm/get_state', RELOAD) + ' -r 3',
+                    _call('/cm/get_state', 'controller_manager_msgs/srv/ListControllers') + ' ' + option,
+                    _call('/cm/get_state', 'Trigger') + ' ' + option,
+                    _call('/cm/get_state', 'my_msgs/srv/ReloadControllerLibraries') + ' ' + option,
+                    _call('/driver/get_config', 'std_srvs/srv/Trigger') + ' ' + option):
+        assert judged(command) == NONE, command
+
+
+@pytest.mark.parametrize('arguments', [
+    '-r $RATE -r 3', '-r 3 -r $RATE', '-r$RATE', '--rate=$RATE', "'{force_kill: false}' --rate=$RATE",
+    "'{force_kill: false}' -r$RATE", "'{}' $MORE"])
+def test_a_reload_is_unread_wherever_the_word_known_at_run_time_stands(arguments):
+    assert judged(_call('/cm/get_state', RELOAD, arguments)) == UNREAD, arguments
+
+
+@pytest.mark.parametrize('payload,why', [('--stdin', 'it comes from standard input'),
+                                         ("'{force_kill: 1}'", WRONG_FIELDS)])
+def test_an_unread_reload_is_noted_once_whatever_its_name_says(payload, why):
+    for name in ('/cm/start_reload', '/enable_reload', '/cm/reload'):
+        assert analyze(_call(name, RELOAD, payload))['reasons'] == [
+            'the request to ' + name + ' is not read: ' + why], name
+
+
+@pytest.mark.parametrize('verb', sorted(hook._QUERY))
+def test_a_query_verb_in_the_name_never_changes_the_verdict_of_a_reload(verb):
+    for payload in ('', FORCED, "'{force_kill: false}'", "'{force_kill: 1}'", '"$P"', '--stdin'):
+        command = _call('/x/' + verb + '_state', RELOAD, payload)
+        assert judged(command) == judged(_call('/x/config', RELOAD, payload)), command
+
+
+@pytest.mark.parametrize('payload', ['', "'{force_kill: false}'"])
+def test_a_reload_that_is_not_forced_keeps_the_verdict_of_the_name(payload):
+    for name, expected in (('/cm/start_reload', UNREAD), ('/enable', UNREAD), ('/$NS/reload', UNREAD),
+                           ('"$SERVICE"', UNREAD), ('/robot/enable', HIGH), ('/cm/get_state', NONE)):
+        command = _call(name, RELOAD, payload)
+        assert judged(command) == expected, (command, analyze(command))
+        assert judged(_call(name, RELOAD, FORCED)) == HIGH, name
+
+
+RELOAD_VERB = 'ros2 control reload_controller_libraries'
+RELOAD_UNREAD = ['whether `' + RELOAD_VERB + '` forces the reload cannot be told: an argument is not literal']
+
+
+@pytest.mark.parametrize('arguments,expected,reasons', [
+    ('--force-kill', HIGH, []),
+    ('--force', HIGH, []),  # a unique prefix
+    ('-c /cm --force-kill', HIGH, []),
+    ('-s --spin-time 3 --force-kill --include-hidden-nodes', HIGH, []),
+    ('', NONE, []),
+    ('-c /cm', NONE, []),
+    ('--controller-manager=/cm --spin-time 3', NONE, []),
+    ('--help', NONE, []),
+    ('--force-kill --help', NONE, []),
+    ('--force-kill -sh', NONE, []),
+    # An unquoted expansion may become several words (CM='cm --force-kill'),
+    # and nothing here tells a quoted one from it.
+    ('$OPTIONS', UNREAD, RELOAD_UNREAD),
+    ('"$OPTIONS"', UNREAD, RELOAD_UNREAD),
+    ('--controller-manager=$CM', UNREAD, RELOAD_UNREAD),
+    ('--controller-manager="$CM"', UNREAD, RELOAD_UNREAD),
+    ('--controller-manager $CM', UNREAD, RELOAD_UNREAD),
+    ('-c $CM', UNREAD, RELOAD_UNREAD),
+    ('-c "$CM"', UNREAD, RELOAD_UNREAD),
+    ('-c$CM', UNREAD, RELOAD_UNREAD),
+    ('-c /$NS/cm', UNREAD, RELOAD_UNREAD),
+    ('-c $(cat cm.txt)', UNREAD, RELOAD_UNREAD),
+    ('--spin-time $T', UNREAD, RELOAD_UNREAD),
+    ('--spin-time=${T}', UNREAD, RELOAD_UNREAD),
+    # It may even hold --force-kill --ros-args, which takes the --help.
+    ('-c $CM --help', UNREAD, RELOAD_UNREAD),
+    ('$OPTIONS --help', UNREAD, RELOAD_UNREAD),
+    ('--force-kill -c $CM --help', UNREAD, RELOAD_UNREAD),
+    # argparse prints help as soon as it reads a --help before such a word.
+    ('--help "$X"', NONE, []),
+    ('-h $X', NONE, []),
+    ('--help -c $CM', NONE, []),
+    ('-sh --controller-manager=$CM', NONE, []),
+    ('--force-kill --help $X', NONE, []),
+    ('-c --help $X', UNREAD, RELOAD_UNREAD),  # the value of -c, not an option
+    # What is literal is judged first.
+    ('-c $CM --force-kill', HIGH, []),
+    ('--force-kill -c "$CM"', HIGH, []),
+    # --ros-args takes every word after it (Jazzy on); with `=` it takes one.
+    ('--force-kill --ros-args --log-level warn --help', HIGH, []),
+    ('--force-kill --ros --help', HIGH, []),
+    ('--ros-args --log-level warn --force-kill', NONE, []),
+    ('--ros-args --log-level $LEVEL', NONE, []),
+    ('-c $CM --ros-args --log-level warn', UNREAD, RELOAD_UNREAD),
+    ('--ros-args=x --force-kill', HIGH, []),
+    ('--ros-args=$X', UNREAD, RELOAD_UNREAD),
+    ('--ros-args --help', NONE, []),
+    # After `--` it is an argument, which argparse refuses.
+    ('-- --ros-args "$X"', UNREAD, RELOAD_UNREAD),
+])
+def test_a_reload_command_is_read_as_its_parser_reads_it(arguments, expected, reasons):
+    result = analyze(RELOAD_VERB + ' ' + arguments)
+    assert (result['status'], result['confidence'], result['reasons']) == (*expected, reasons), result
+
+
+class _RosArguments(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, 'argv', [option_string] + values)
+
+
+def _upstream_reload_parser(ros_arguments):
+    """The parser of the verb: reload_controller_libraries.py and api add_controller_mgr_parsers.
+
+    ros2_control 2.54.4 (Humble) has no --ros-args; 4.50.0, 5.21.0 and 6.14.0 have it.
+    """
+    root = argparse.ArgumentParser(prog='ros2')
+    control = root.add_subparsers(dest='_command').add_parser('control')
+    verb = control.add_subparsers(dest='_verb').add_parser('reload_controller_libraries')
+    verb.add_argument('--spin-time', type=float, default=0.5)
+    verb.add_argument('-s', '--use-sim-time', action='store_true')
+    verb.add_argument('--force-kill', action='store_true')
+    verb.add_argument('-c', '--controller-manager', default='/controller_manager', required=False)
+    verb.add_argument('--include-hidden-nodes', action='store_true')
+    if ros_arguments:
+        verb.add_argument('--ros-args', nargs=argparse.REMAINDER, action=_RosArguments)
+    return root
+
+
+def _upstream_outcome(parser, *words):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            arguments = parser.parse_args(['control', *words])
+        except SystemExit as exc:
+            return 'refused' if exc.code else 'help'
+    return 'forced' if arguments.force_kill else 'not forced'
+
+
+@pytest.fixture
+def no_time_limit(monkeypatch):
+    # Thousands of commands in one test: a busy machine would use up the time
+    # of one process, and the rest would be reported as not evaluated.
+    monkeypatch.setattr(hook, '_ACTUATION_SECONDS', float('inf'))
+
+
+def test_a_reload_command_agrees_with_the_upstream_parsers(no_time_limit):
+    parsers = [_upstream_reload_parser(ros_arguments) for ros_arguments in (False, True)]
+    seen = {outcome: 0 for outcome in ('forced', 'not forced', 'help', 'refused')}
+    words = ('--force-kill', '--force', '--help', '-sh', '-s', '-c', '/cm', '--controller-manager=/cm',
+             '--ros-args', '--ros', '--ros-args=x', 'warn', '--')
+    for count in range(4):
+        for chosen in itertools.product(words, repeat=count):
+            outcomes = [_upstream_outcome(parser, 'reload_controller_libraries', *chosen) for parser in parsers]
+            for outcome in outcomes:
+                seen[outcome] += 1
+            verdict = judged(' '.join((RELOAD_VERB, *chosen)))
+            if 'forced' in outcomes:
+                assert verdict == HIGH, (chosen, outcomes)
+            elif set(outcomes) != {'refused'}:
+                assert verdict == NONE, (chosen, outcomes)
+    assert all(seen.values()), seen
 
 
 @pytest.mark.parametrize('command,text', [
@@ -1859,11 +2077,29 @@ def test_turtlesim_names_are_an_exemption_from_every_service_type(type_name, pay
      'SwitchController on /test/get_config'),
     (_call('/cm/get_hw', 'controller_manager_msgs/srv/SetHardwareComponentState'),
      'SetHardwareComponentState on /cm/get_hw'),
+    (_call('/cm/get_state', RELOAD, FORCED), 'ReloadControllerLibraries with force_kill on /cm/get_state'),
+    (_call('/cm/get_state', RELOAD, '"$REQUEST"'),
+     'Skipped: actuation: the request to /cm/get_state is not read'),
+    (_call('/cm/get_state', RELOAD, "'{force_kill: \"false\"}'"),
+     'Skipped: actuation: the request to /cm/get_state is not read'),
+    (_call('/cm/get_state', 'controller_manager_msgs/srv/CleanupController', "'{name: jtc}'"),
+     'CleanupController on /cm/get_state'),
+    (RELOAD_VERB + ' --force-kill', '`' + RELOAD_VERB + ' --force-kill`'),
+    (RELOAD_VERB + ' --force-kill --ros-args --log-level warn --help', '`' + RELOAD_VERB + ' --force-kill`'),
+    (RELOAD_VERB + ' --controller-manager=$CM', 'Skipped: actuation: whether `' + RELOAD_VERB),
+    (RELOAD_VERB + ' -c $CM', 'Skipped: actuation: whether `' + RELOAD_VERB),
+    (_call('/cm/get_state', RELOAD) + ' -r $RATE',
+     'Skipped: actuation: the request to /cm/get_state is not read: an argument is not literal'),
+    ('docker exec robot ' + RELOAD_VERB + ' --force-kill', '`' + RELOAD_VERB + ' --force-kill`'),
+    ('ros2 control cleanup_controller jtc', '`ros2 control cleanup_controller`'),
+    ('ros2 control unload_controller jtc', '`ros2 control unload_controller`'),
 ])
 def test_a_change_behind_a_query_name_asks_through_the_adapter(command, text):
     output = json.loads(_adapter(command, 'ask').stdout).get('hookSpecificOutput', {})
     assert output.get('permissionDecision') == 'ask', output
     assert text in output['permissionDecisionReason']
+    advice = json.loads(_adapter(command).stdout).get('hookSpecificOutput', {})
+    assert 'permissionDecision' not in advice and text in advice['additionalContext']
     assert json.loads(_adapter(command, 'off').stdout) == {}
 
 
@@ -1881,6 +2117,17 @@ def test_an_activation_behind_a_query_name_is_advised_through_the_adapter():
     (_call('/test/get_config', 'rcl_interfaces/srv/GetParameters', '"{names: [safety_limit]}"'), False),
     (_call('/driver/get_state', 'lifecycle_msgs/srv/GetState'), False),
     (_call('/test/get_config', 'controller_manager_msgs/srv/ListControllers'), False),
+    (_call('/cm/get_state', RELOAD, "'{force_kill: false}'"), False),
+    (_call('/cm/get_state', 'my_msgs/srv/ReloadControllerLibraries', FORCED), False),
+    (RELOAD_VERB, False),
+    (RELOAD_VERB + ' --force-kill --help', False),
+    (RELOAD_VERB + ' --help "$X"', False),
+    (RELOAD_VERB + ' --ros-args --log-level warn --force-kill', False),
+    ('ros2 control list_controllers', False),
+    ('ros2 control cleanup_controller --help', False),
+    ('ros2 control unload_controller -sh', False),
+    ('ros2 control load_controller jtc --set-state active --help', False),
+    ('ros2 control load_controller jtc', False),
 ])
 def test_calls_that_asked_or_stayed_silent_still_do_through_the_adapter(command, asks):
     answer = json.loads(_adapter(command, 'ask').stdout)
@@ -1891,7 +2138,8 @@ def test_calls_that_asked_or_stayed_silent_still_do_through_the_adapter(command,
 
 
 @pytest.mark.parametrize('command', [
-    _call('/test/get_config', SET_PARAMETERS, GATE), _call('/test/get_config', SWITCH_CONTROLLER)])
+    _call('/test/get_config', SET_PARAMETERS, GATE), _call('/test/get_config', SWITCH_CONTROLLER),
+    _call('/cm/get_state', RELOAD, FORCED), RELOAD_VERB + ' --force-kill'])
 def test_a_change_behind_a_query_name_reaches_the_report(command):
     report = json.loads(_validator('--command', command).stdout)
     assert report['actuation'] == {'status': 'detected', 'confidence': 'high', 'reasons': []}
@@ -2196,6 +2444,25 @@ def test_new_actuation_atoms_never_crash_the_analysis():
     ('ros2 control set_controller_state -h', NONE, []),
     ('ros2 control set_controller_state jtc active --he', NONE, []),
     ('ros2 control set_hardware_component_state --help', NONE, []),
+    ('ros2 control cleanup_controller jtc', HIGH, []),
+    ('ros2 control cleanup_controller -c /cm "$CTRL"', HIGH, []),
+    ('ros2 control cleanup_controller --help', NONE, []),
+    ('ros2 control cleanup_controller jtc --ros-args --help', HIGH, []),
+    ('ros2 control unload_controller jtc', HIGH, []),
+    ('ros2 control unload_controller --all-inactive', HIGH, []),
+    ('ros2 control unload_controller -h', NONE, []),
+    ('ros2 control unload_controller -sh', NONE, []),
+    ('ros2 control cleanup_controller jtc -hs', NONE, []),
+    ('ros2 control switch_controllers --activate jtc -sh', NONE, []),
+    ('ros2 control unload_controller jtc -s', HIGH, []),
+    ('ros2 control unload_controller jtc -c h', HIGH, []),
+    ('ros2 control unload_controller jtc -ch', HIGH, []),  # -c h
+    ('ros2 control unload_controller jtc --ros-args -sh', HIGH, []),
+    ('ros2 control unload_controller jtc --ros-args=x --help', NONE, []),  # `=` takes one word
+    ('ros2 control cleanup_controller jtc --ros-args x --help', HIGH, []),
+    ('ros2 control list_controllers', NONE, []),
+    ('ros2 control list_controllers -c "$CM"', NONE, []),
+    ('ros2 control list_hardware_components --ros-args --log-level warn', NONE, []),
     # After `--` and after --ros-args, whose arguments are an
     # argparse.REMAINDER, --help is an argument.
     ('ros2 control set_controller_state jtc active -- --help', HIGH, []),

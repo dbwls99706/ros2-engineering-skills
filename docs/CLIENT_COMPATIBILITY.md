@@ -340,9 +340,13 @@ the [skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware) says
 which arguments are searched. A `--help` that a ROS parser takes, and a literal
 read-only service type such as `GetState` under a hardware namespace, no longer
 ask. A call of `SwitchController`, `LoadController`, `UnloadController`,
-`ConfigureController` or `SetHardwareComponentState` of
+`ConfigureController`, `CleanupController` or `SetHardwareComponentState` of
 `controller_manager_msgs` is now a high-confidence finding whatever the service
-is called, so `ask` asks for it too.
+is called, so `ask` asks for it too. It also asks for `cleanup_controller` and
+`unload_controller` of `ros2 control`, for a forced reload of the controller
+libraries, for a `ReloadControllerLibraries` request that cannot be read, and for
+a reload with an argument, or a word before `--ros-args`, that is known only at
+run time.
 
 Record the client version with each observation before describing `ask` as
 verified. Until the first row is observed, treat `ask` as untested in a client:
