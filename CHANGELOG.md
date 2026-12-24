@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## 1.13.0 - 2026-12-23
+## 1.13.0 - 2026-12-24
 
 Source bundle version 1.13.0. An audit of 1.12.1, and the reviews that
 followed it, tracked defects and intended changes in the hooks, the workspace
