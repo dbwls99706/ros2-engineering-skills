@@ -6,6 +6,7 @@ counted here, not timed. Where a check now looks at fewer candidates, it is
 held against the plain comparison of all of them.
 """
 
+import ast
 import errno
 import os
 import random
@@ -412,6 +413,89 @@ def test_every_comment_keeps_its_line(source, line, expected):
         expected = [token.string for token in tokenize.generate_tokens(iter([source, ""]).__next__)
                     if token.type == tokenize.COMMENT]
     assert checks._comments(source).get(line, []) == expected
+
+
+def parameter_workspace(root, nodes, yaml_text, source, **node):
+    launch = "".join("        Node(package='demo', executable='driver', name='%s', parameters=['config/p.yaml'], "
+                     "remappings=%r),\n" % (name, node.get("remappings", [])) for name in nodes)
+    make_package(root, installed=("launch", "config"), files={
+        "launch/demo.launch.py": "from launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n\n"
+                                 "def generate_launch_description():\n    return LaunchDescription([\n" + launch
+                                 + "    ])\n", "config/p.yaml": yaml_text, "demo/driver.py": source})
+
+
+DRIVER = ("import rclpy\nfrom rclpy.node import Node\nfrom std_msgs.msg import String\n\n\nclass Driver(Node):\n"
+          "    def __init__(self):\n        super().__init__('driver')\n{body}\n\ndef main():\n    rclpy.init()\n"
+          "    rclpy.spin(Driver())\n")
+
+
+def test_a_node_is_held_against_the_sections_that_can_be_its(tmp_path, count):
+    names = [f"n{number}" for number in range(25)]
+    section = "{}:\n  ros__parameters:\n    rate: 1\n"
+    parameter_workspace(tmp_path, names[1:] + ["other"], "".join(section.format(f"'{name}'") for name in names),
+                        DRIVER.format(body="        self.declare_parameter('rate', 1)"))
+    matched, declared = count(checks, "_section_matches"), count(checks, "_program_parameters")
+    read = count(checks, "_sections")
+    issue, = found(tmp_path, "parameter-section")
+    assert f"node 'other' is given config/p.yaml, which has no section for that name (sections: "\
+           f"{', '.join(sorted(names))})" in issue["message"]
+    assert (len(matched), len(declared), len(read)) == (2 * 24, 1, 1)
+
+
+def test_the_sections_that_match_are_those_of_the_comparison_with_all():
+    pick = random.Random(3)
+    tokens = ["a", "b", "demo", "*", "**", "", "ns", "a.b", "demo*"]
+    applied = 0
+    for _ in range(3000):
+        keys = ["/".join(pick.choice(tokens) for _ in range(pick.randint(1, 5))) for _ in range(pick.randint(1, 8))]
+        sections = checks._Sections("", {key: {"ros__parameters": {}} for key in keys})
+        name = pick.choice(["a", "b", "demo", "ns", "a/b", "", "*", "**"])
+        namespace = pick.choice([None, "", "/", "ns", "/ns", "/a/b", "a/b", "//"])
+        expected = [key for key in sections.values if checks._section_matches(key, name, namespace)]
+        assert sections.matching(name, namespace) == expected
+        applied += bool(expected)
+    assert applied > 500
+
+
+def test_the_line_of_a_key_is_the_one_a_search_for_it_finds():
+    pick = random.Random(5)
+    keys = ["a", "b", "a b", "'a'", "a:b", " a", "a ", "", "\u00e9", "a\r", "\x0ba", "1", "on", "a\nb", ".*", "\u2028b"]
+    for _ in range(3000):
+        text = "".join(pick.choice(["", " ", "\t", "\r", "- "]) + pick.choice(keys + ["# a", '"b"'])
+                       + pick.choice([":", " :", "\t:", ": 1", "", ": {a: 1}", "::"])
+                       + pick.choice(["\n", "\n", "\r\n", "", "\u2028", "\x0c"]) for _ in range(pick.randint(0, 9)))
+        sections = checks._Sections(text, {})
+        for key in keys:
+            assert sections.line_of(key) == checks._line_of(text, key), (text, key)
+
+
+def test_undeclared_parameters_of_a_file_are_placed_together(tmp_path, count):
+    listed = "".join(f"    p{number:02}: 1\n" for number in range(30))
+    parameter_workspace(tmp_path, ["driver"], f"driver:\n  ros__parameters:\n{listed}    use_sim_time: true\n",
+                        DRIVER.format(body="        self.declare_parameter('p03', 1)\n"
+                                           "        self.declare_parameter('b', 1)\n"
+                                           "        self.declare_parameters(self.ns, [('a.p04', 1)])"))
+    searched, together = count(checks, "_line_of"), count(checks, "_key_lines")
+    issues = found(tmp_path, "parameter-name")
+    assert (len(searched), len(together)) == (0, 1)
+    assert [issue["line"] for issue in issues] == [number + 3 for number in range(30) if number != 3]
+    # What the program declares, and not what every node accepts besides.
+    assert all("does not declare (it declares: *.a.p04, a.p04, b, p03); the value" in issue["message"]
+               for issue in issues)
+
+
+def test_what_a_program_declares_is_told_apart_from_what_every_node_accepts():
+    program = checks._Program([(Path("x.py"), "", ast.parse("node.declare_parameters(ns, [('gain', 1)])"))],
+                              [], False, False)
+    declared = checks._Declared(program)
+    assert declared.names == {"gain", "*.gain"} and declared.listed == "*.gain, gain"
+    assert [declared.holds(key) for key in ("gain", "arm.gain", "use_sim_time", "again", "*.gain", "rate")] == [
+        True, True, True, False, True, False]
+    nothing = checks._Declared(checks._Program([(Path("x.py"), "", ast.parse(""))], [], False, False))
+    assert nothing.names == set() and nothing.listed == "nothing" and nothing.holds("use_sim_time")
+    unknown = checks._Declared(checks._Program(
+        [(Path("x.py"), "", ast.parse("node.declare_parameter(name)"))], [], False, False))
+    assert unknown.names is None
 
 
 def test_a_file_is_shown_once_for_all_its_qos_findings(tmp_path, count):

@@ -2758,6 +2758,49 @@ def _line_of(text: str, key: str) -> int:
     return text.count("\n", 0, match.start()) + 1 if match else 1
 
 
+def _key_lines(text: str) -> dict:
+    """key -> the first line of *text* on which it is a key, as _line_of() finds it, for all the keys at once."""
+    lines: dict = {}
+    for number, line in enumerate(text.split("\n"), 1):
+        head, colon, _rest = line.partition(":")
+        if colon:
+            lines.setdefault(head.strip(" \t"), number)
+    return lines
+
+
+class _Sections:
+    """The node sections of one parameter file, looked up for every node that is given the file."""
+
+    def __init__(self, text: Optional[str], data: dict):
+        self.text = text or ""
+        self.values = _sections(data)
+        # A substitution in a section name is resolved when the launch runs.
+        self.decided = bool(self.values) and not any("$(" in key for key in self.values)
+        # The last token of a section stands for the last of the node's path,
+        # which is its name: last token -> [(place in the file, section)].
+        self._by_last: dict = {}
+        for place, key in enumerate(self.values):
+            last = key.rstrip("/").rpartition("/")[2]
+            self._by_last.setdefault("*" if last == "**" else last, []).append((place, key))
+        self._lines: Optional[dict] = None
+
+    def matching(self, name: str, namespace: Optional[str]) -> list:
+        """The sections that can apply to the node, in the order of the file."""
+        places = self._by_last.get(name, []) + (self._by_last.get("*", []) if name != "*" else [])
+        return [key for _place, key in sorted(places) if _section_matches(key, name, namespace)]
+
+    @functools.cached_property
+    def listed(self) -> str:
+        return ", ".join(sorted(self.values))
+
+    def line_of(self, key: str) -> int:
+        if ":" in key or "\n" in key or key != key.strip(" \t"):
+            return _line_of(self.text, key)
+        if self._lines is None:
+            self._lines = _key_lines(self.text)
+        return self._lines.get(key, 1)
+
+
 def check_parameter_files(package: Package, nodes: list) -> tuple:
     """A parameter file must have a section for the node it is given to."""
     issues, skipped = [], []
@@ -2765,7 +2808,8 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
     for path in package.files:
         if path.suffix in (".yaml", ".yml"):
             by_name.setdefault(path.name, []).append(path)
-    loaded: dict = {}
+    loaded: dict = {}  # path -> _Sections, or None for a file that holds none
+    declared_by: dict = {}  # entry module -> _Declared
     for node in nodes:
         source_path = node_source(package, node)
         source, tree = _source_tree(source_path)
@@ -2788,27 +2832,28 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                     skipped.append("parameter files: PyYAML is not installed")
                     continue
                 if path not in loaded:
-                    loaded[path] = _parameter_file(path)
-                text, data = loaded[path]
-                if not isinstance(data, dict):
+                    text, data = _parameter_file(path)
+                    loaded[path] = _Sections(text, data) if isinstance(data, dict) else None
+                sections = loaded[path]
+                if sections is None or not sections.decided:
                     continue
-                sections = _sections(data)
-                if not sections or any("$(" in key for key in sections):
-                    continue  # a substitution in a section name is resolved when the launch runs
-                matching = [key for key in sections if _section_matches(key, name, node.namespace)]
+                matching = sections.matching(name, node.namespace)
                 if not matching:
                     argument = _configuration(element, node.names)
                     origin = f" (the default of the launch argument '{argument}')" if argument else ""
                     issues.append(_issue(
                         package, node.file, node.line, "warning", "parameter-section",
                         f"node '{name}' is given {path.relative_to(package.root)}{origin}, which has no "
-                        f"section for that name (sections: {', '.join(sorted(sections))}); its "
+                        f"section for that name (sections: {sections.listed}); its "
                         "parameters stay at the defaults in the code."))
                     continue
                 program = _node_program(package, source_path)
-                declared = _program_parameters(program) if (
-                    program is not None and not program.escapes and program.constructors) else None
-                if declared is None or program is None:
+                if program is None or program.escapes or not program.constructors:
+                    continue
+                declared = declared_by.get(source_path)
+                if declared is None or declared.program is not program:  # past the deadline each is read anew
+                    declared = declared_by[source_path] = _Declared(program)
+                if declared.names is None:
                     continue
                 read = [str(path.relative_to(package.root)) for path, _text, _tree in program.files]
                 shown = read[:3] + ([f"{len(read) - 3} more"] if len(read) > 3 else [])
@@ -2818,18 +2863,17 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                 # another robot that runs a node of this name: its parameters are not
                 # held against this node.
                 for key in [key for key in matching if _section_matches(key, name, node.namespace, 0)]:
-                    values = sections[key]["ros__parameters"]
+                    values = sections.values[key]["ros__parameters"]
                     if not isinstance(values, dict):
                         continue
                     unknown = sorted(str(param) for param, value in values.items()
-                                     if not _declares(declared | IMPLICIT_PARAMETERS, str(param))
-                                     and not isinstance(value, dict))
+                                     if not declared.holds(str(param)) and not isinstance(value, dict))
                     for param in unknown:
                         issues.append(_issue(
-                            package, path, _line_of(text or "", param), "warning",
+                            package, path, sections.line_of(param), "warning",
                             "parameter-name",
                             f"section '{key}' sets '{param}', which {readers}: "
-                            f"{', '.join(sorted(declared)) or 'nothing'}); the value is ignored."))
+                            f"{declared.listed}); the value is ignored."))
     return issues, sorted(set(skipped))
 
 
@@ -3816,6 +3860,25 @@ def _program_parameters(program: _Program) -> Optional[set]:
     return declared
 
 
+class _Declared:
+    """The parameters one program declares (None: not known), read once for all the nodes that run it."""
+
+    def __init__(self, program: _Program):
+        self.program = program
+        self.names = _program_parameters(program)
+        accepted = (self.names or set()) | IMPLICIT_PARAMETERS
+        self._accepted = accepted
+        self._any_namespace = tuple(entry[1:] for entry in accepted if entry.startswith("*."))
+
+    @functools.cached_property
+    def listed(self) -> str:
+        return ", ".join(sorted(self.names or ())) or "nothing"
+
+    def holds(self, key: str) -> bool:
+        """*key* names one of them; '*.name' stands for name under any namespace."""
+        return key in self._accepted or key.endswith(self._any_namespace)
+
+
 # Endpoints rclpy and rcl create for every node, with the constructor flag that
 # turns each off and its default (rclpy node.py, lifecycle/node.py,
 # parameter_service.py, logging_service.py, type_description_service.py,
@@ -3842,11 +3905,6 @@ _INTRINSIC_ENDPOINTS = (
     ("service", "~/get_transition_graph", "enable_communication_interface", True, "humble", True),
     ("topic", "~/transition_event", "enable_communication_interface", True, "humble", True),
 )
-
-
-def _declares(declared: set, key: str) -> bool:
-    """*key* names a declared parameter; '*.name' stands for name under any namespace."""
-    return key in declared or any(entry.startswith("*.") and key.endswith(entry[1:]) for entry in declared)
 
 
 def _flag(program: _Program, flag: str, default: bool) -> Optional[bool]:
