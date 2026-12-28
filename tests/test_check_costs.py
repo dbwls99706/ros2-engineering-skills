@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import tokenize
 from pathlib import Path
 
 import pytest
@@ -390,6 +391,27 @@ def test_a_shared_callback_and_its_definition_are_read_once(tmp_path, count):
     issues = found(tmp_path, "interface-field")
     assert [issue["line"] for issue in issues] == [31] * 20  # a finding for each subscription, as before
     assert (len(uses), len(read)) == (2, 1)  # the second callback binds its parameter again: nothing is said
+
+
+def test_the_comments_of_a_file_are_read_once_for_all_its_timers(tmp_path, count):
+    make_package(tmp_path, files={
+        "demo/driver.py": module(f"node.create_timer(5, print)  # {rate} Hz" for rate in range(1, 31)),
+        "demo/quiet.py": module(["node.create_timer(node.period, print)  # 3 Hz"])})
+    read = count(checks.tokenize, "generate_tokens")
+    issues = found(tmp_path, "timer-period")
+    assert len(read) == 1 and [issue["line"] for issue in issues] == list(range(6, 36))
+    assert "says 30 Hz" in issues[-1]["message"]
+
+
+@pytest.mark.parametrize("source, line, expected", [
+    ("a = (1,  # one\n     2)  # two\n", 2, ["# two"]), ("x = '# no'  # yes\n", 1, ["# yes"]),
+    ("x = 1  # a\r\ny = 2  # b\r\n", 2, ["# b"]), ("x = 1  # a\ry = 2  # b\n", 1, ["# a", "# b"]),
+    ("x = (  # open\n", 1, []), ("  x\n y  # z\n", 2, [])])
+def test_every_comment_keeps_its_line(source, line, expected):
+    if "\r" in source and "\r\n" not in source:  # how many comments it is depends on the release of Python
+        expected = [token.string for token in tokenize.generate_tokens(iter([source, ""]).__next__)
+                    if token.type == tokenize.COMMENT]
+    assert checks._comments(source).get(line, []) == expected
 
 
 def test_a_file_is_shown_once_for_all_its_qos_findings(tmp_path, count):

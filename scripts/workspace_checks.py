@@ -3101,16 +3101,20 @@ def check_dependencies(package: Package) -> list:
     return issues
 
 
-def _comment(source: str, first: int, last: int) -> str:
-    """Comment text on source lines *first*..*last* (1-based, inclusive)."""
-    parts = []
+def _comments(source: str) -> dict:
+    """line (1-based) -> the comments on it; none at all when the source cannot be read as tokens.
+
+    A line can hold two: the tokenizer counts lines by their line feeds, and a
+    lone carriage return ends a comment too.
+    """
+    found: dict = {}
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.COMMENT and first <= token.start[0] <= last:
-                parts.append(token.string)
+            if token.type == tokenize.COMMENT:
+                found.setdefault(token.start[0], []).append(token.string)
     except (tokenize.TokenError, IndentationError, SyntaxError):
-        return ""
-    return " ".join(parts)
+        return {}
+    return found
 
 
 def _self_attribute(node: Optional[ast.AST]) -> Optional[str]:
@@ -3898,6 +3902,7 @@ def check_node_source(package: Package, path: Path) -> list:
     if tree is None or source is None or "rclpy" not in source:
         return []
     issues = []
+    comments: Optional[dict] = None  # of the whole file, read for its first timer
 
     def add(node, severity, check, message):
         issues.append(_issue(package, path, node.lineno, severity, check, message))
@@ -3931,7 +3936,9 @@ def check_node_source(package: Package, path: Path) -> list:
             period = call.args[0]
             if isinstance(period, ast.Constant) and isinstance(period.value, (int, float)) and not isinstance(
                     period.value, bool):
-                issue = _timer_period(call, float(period.value), source)
+                if comments is None:
+                    comments = _comments(source)
+                issue = _timer_period(call, float(period.value), comments)
                 if issue:
                     add(call, "warning", "timer-period", issue)
 
@@ -4951,9 +4958,10 @@ def _callback_signatures(package: Package, path: Path, tree: ast.AST) -> list:
     return issues
 
 
-def _timer_period(call: ast.Call, period: float, source: str) -> Optional[str]:
-    """A period that contradicts the rate written next to it."""
-    comment = _comment(source, call.lineno, getattr(call, "end_lineno", call.lineno) or call.lineno)
+def _timer_period(call: ast.Call, period: float, comments: dict) -> Optional[str]:
+    """A period that contradicts the rate written next to it, in the _comments() on the lines of the call."""
+    last = getattr(call, "end_lineno", call.lineno) or call.lineno
+    comment = " ".join(text for line in range(call.lineno, last + 1) for text in comments.get(line, ()))
     match = re.search(r"(\d+(?:\.\d+)?)\s*(hz|ms)\b", comment, re.I)
     if match is None:
         return None
