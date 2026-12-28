@@ -8,6 +8,12 @@ over the lifecycle services, then signals the node process: right after the acti
 response, or after the node has been observed Active for 0.2 s. A final trial sends
 SIGTERM. No hardware or motion commands are involved.
 
+When a transition gets no response within 5 s, the state of the node decides whether it
+was made; it is never requested twice, and the summary counts these lost responses.
+rmw_fastrtps drops a response when the client is not matched within 100 ms, which can
+happen to the first request to a new node. If the activate response is lost, the signal
+follows at least 5 s after activation, also in an 'immediate' trial.
+
 When a C compiler is available, tests/segv_backtrace.c is preloaded so a node killed
 by SIGSEGV, SIGBUS, or SIGABRT prints a best-effort backtrace before dying from the
 same signal. The exit status is never changed by the shim, and a missing backtrace
@@ -90,10 +96,11 @@ def summarize(records, require_sigterm):
 
 
 def run_trial(executable, shim, scenario, signum, executor, observer, interfaces):
-    from check_generated_fleet import call_service, read_service
+    from check_generated_fleet import FleetServiceTimeout, call_service, read_service
     from smoke_test_nodes import terminate_group
 
     ChangeState, GetState, Transition, State = interfaces
+    lost_responses, finished = 0, False
     namespace = '/cpp_shutdown_' + uuid.uuid4().hex[:12]
     env = dict(os.environ)
     if shim is not None:
@@ -112,10 +119,20 @@ def run_trial(executable, shim, scenario, signum, executor, observer, interfaces
                 if time.monotonic() >= deadline:
                     raise RuntimeError('Lifecycle services were not discovered within 15 s')
                 executor.spin_once(timeout_sec=0.05)
-            for transition in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
+            for transition, goal in ((Transition.TRANSITION_CONFIGURE, State.PRIMARY_STATE_INACTIVE),
+                                     (Transition.TRANSITION_ACTIVATE, State.PRIMARY_STATE_ACTIVE)):
                 request = ChangeState.Request()
                 request.transition.id = transition
-                if not call_service(change, request, executor, timeout=5.0).success:
+                try:
+                    accepted = call_service(change, request, executor, timeout=5.0).success
+                except FleetServiceTimeout:
+                    current = read_service(state, GetState.Request(), executor).current_state
+                    if current.id != goal:
+                        raise RuntimeError(f'Lifecycle transition {transition} was not answered '
+                                           f'and left the node {current.label}')
+                    lost_responses += 1
+                    continue
+                if not accepted:
                     raise RuntimeError(f'Lifecycle transition {transition} was rejected')
             if scenario == 'settled':
                 current = read_service(state, GetState.Request(), executor).current_state
@@ -124,6 +141,7 @@ def run_trial(executable, shim, scenario, signum, executor, observer, interfaces
                 time.sleep(0.2)
             os.kill(process.pid, signum)
             returncode = process.wait(timeout=10.0)
+            finished = True
         finally:
             observer.destroy_client(change)
             observer.destroy_client(state)
@@ -131,7 +149,10 @@ def run_trial(executable, shim, scenario, signum, executor, observer, interfaces
                 terminate_group(process)
             output.seek(0)
             log = output.read().decode('utf-8', errors='replace')
-    return returncode, log
+            if not finished:
+                print(f'--- node log of the unfinished trial ({scenario}) ---', flush=True)
+                print(log[-16384:], flush=True)
+    return returncode, log, lost_responses
 
 
 def main(argv=None):
@@ -164,10 +185,12 @@ def main(argv=None):
             executor = SingleThreadedExecutor(context=context)
             executor.add_node(observer)
             for trial, (scenario, signum) in enumerate(plan(args.iterations), start=1):
-                returncode, log = run_trial(executable, shim, scenario, signum, executor, observer,
-                                            (ChangeState, GetState, Transition, State))
+                returncode, log, lost_responses = run_trial(
+                    executable, shim, scenario, signum, executor, observer,
+                    (ChangeState, GetState, Transition, State))
                 record = {'trial': trial, 'scenario': scenario, 'signal': signum.name,
-                          'returncode': returncode, 'outcome': classify(returncode)}
+                          'returncode': returncode, 'outcome': classify(returncode),
+                          'lost_responses': lost_responses}
                 records.append(record)
                 if record['outcome'] != 'clean' and len(logs) < MAX_REPORTED_LOGS:
                     logs.append((record, demangle(log)))
@@ -187,6 +210,7 @@ def main(argv=None):
         print(log[-16384:], flush=True)
     summary = summarize(records, args.require_sigterm)
     summary.update({'distro': os.environ.get('ROS_DISTRO'), 'backtrace_shim': shim is not None,
+                    'lost_responses': sum(r['lost_responses'] for r in records),
                     'elapsed_s': round(time.monotonic() - started, 1),
                     'scope': 'Installed generated C++ lifecycle node, direct executable'})
     print(json.dumps(summary, indent=2), flush=True)

@@ -11,7 +11,7 @@
 ### Memory Management
 - Use `micro_ros_utilities_create_static_message_memory()` or equivalent
 - Pre-allocate message buffers at init (no malloc in publish loop)
-- Configure `MICRO_ROS_MAX_NODES`, `MICRO_ROS_MAX_PUBLISHERS` at build time
+- Configure `RMW_UXRCE_MAX_NODES`, `RMW_UXRCE_MAX_PUBLISHERS` (rmw_microxrcedds build options, e.g. in colcon.meta) at build time
 
 ### XRCE-DDS Agent
 - Launch command: `ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200`

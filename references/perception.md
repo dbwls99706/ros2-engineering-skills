@@ -27,7 +27,11 @@ latency/copy constraints require a different path.
 
 ```cpp
 #include <image_transport/image_transport.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
 #include <opencv2/opencv.hpp>
 
 class CameraDriver : public rclcpp::Node
@@ -77,7 +81,11 @@ private:
 
 ```cpp
 #include <image_transport/image_transport.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
 
 class ImageProcessor : public rclcpp::Node
 {
@@ -106,11 +114,18 @@ private:
 ### Compression parameters
 
 ```bash
-# Set JPEG quality dynamically
-ros2 param set /camera_driver /camera/image/compressed/jpeg_quality 50
+# The parameters live on the publishing node and use "." separators, built from
+# the topic name relative to the node's namespace. List them first: in a
+# namespaced node the generated name can differ from the examples below.
+ros2 param list /camera_driver | grep -E 'jpeg_quality|png_level'
 
-# Set PNG compression level
-ros2 param set /camera_driver /camera/image/compressed/png_level 3
+# Humble (compressed_image_transport 2.5): <topic>.<parameter>
+ros2 param set /camera_driver camera.image.jpeg_quality 50
+
+# Jazzy and later: <topic>.compressed.<parameter>
+# (Jazzy and Kilted also keep the Humble-style name as a deprecated alias)
+ros2 param set /camera_driver camera.image.compressed.jpeg_quality 50
+ros2 param set /camera_driver camera.image.compressed.png_level 3
 ```
 
 ## 2. cv_bridge for OpenCV integration
@@ -118,7 +133,11 @@ ros2 param set /camera_driver /camera/image/compressed/png_level 3
 ### ROS message ↔ OpenCV conversion
 
 ```cpp
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
 
 // ROS Image → OpenCV Mat (zero-copy if possible)
 void callback(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
@@ -184,7 +203,11 @@ normally serialize data.
 ```cpp
 #include <rclcpp/type_adapter.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
 
 template<>
 struct rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>
@@ -390,25 +413,96 @@ Z-up). The rotation above converts between them.
 # Install
 sudo apt install ros-jazzy-apriltag-ros
 
-# Launch detector
+# Launch detector. It expects a rectified image (e.g. from image_proc) plus the
+# matching CameraInfo with the same stamp; the raw image is not rectified.
 ros2 run apriltag_ros apriltag_node --ros-args \
-  -r image_rect:=/camera/image_raw \
+  -r image_rect:=/camera/image_rect \
   -r camera_info:=/camera/camera_info \
   -p family:=36h11 \
   -p size:=0.05  # Tag size in meters
 ```
 
+QoS: the detector's *input* image subscription uses the `qos_profile` parameter
+(default `default`, i.e. reliable) in apriltag_ros 3.4 (Humble, Jazzy, Lyrical,
+Rolling) and the fixed sensor-data profile (best effort) in 3.2 (Kilted); match the
+camera publisher. The `detections` *output* is published with `QoS(1)` (reliable,
+keep last 1) in both.
+
 ### Using detected tags for localization
 
-```python
-from apriltag_msgs.msg import AprilTagDetectionArray
+`AprilTagDetection` has no pose field (its fields: family, id, hamming, goodness,
+decision_margin, centre, corners, homography). The pose goes to TF, with the image's
+stamp and a child frame named by the `tag.frames` parameter or, by default,
+`<family>:<id>` (for example `tag36h11:0`). In apriltag_ros 3.3 and later (Humble,
+Jazzy, Lyrical, Rolling) a transform is sent only when pose estimation is on
+(`pose_estimation_method` names a known method) and the camera is calibrated (the
+CameraInfo has a size and non-zero `P` intrinsics). 3.2 (Kilted) sends one for every
+detection it publishes: pose estimation cannot be turned off there, and the pose is
+computed from the CameraInfo `P` matrix even when that matrix is unset, so check the
+calibration before using the pose.
+The detector publishes `detections` first and sends the transforms afterwards, so a
+lookup inside the detections callback races the TF message. Record the detection and
+resolve it from a timer instead:
 
-def tag_callback(msg: AprilTagDetectionArray):
-    for detection in msg.detections:
-        tag_id = detection.id
-        # Pose is in camera_optical_frame
-        pose = detection.pose.pose.pose
-        # Use TF2 to transform to base_link or map frame
+```python
+from collections import deque
+
+from apriltag_msgs.msg import AprilTagDetectionArray
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
+
+TAG_FRAMES = {}  # mirror the detector's tag.ids -> tag.frames, e.g. {0: 'dock'}
+MAX_PENDING = 50  # bounded queue: the oldest detection is dropped beyond this
+MAX_AGE = Duration(seconds=1.0)  # give up on a detection whose TF never arrives
+
+
+def tag_frame(family, tag_id):
+    # A configured tag.frames name wins over the default "<family>:<id>"
+    return TAG_FRAMES.get(tag_id, f'{family}:{tag_id}')
+
+
+class TagLocalizer(Node):
+    def __init__(self):
+        super().__init__('tag_localizer')
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.pending = deque(maxlen=MAX_PENDING)  # (child frame, stamp)
+        self.create_subscription(AprilTagDetectionArray, 'detections', self.on_detections, 10)
+        self.create_timer(0.05, self.resolve_pending)
+
+    def on_detections(self, msg):
+        stamp = Time.from_msg(msg.header.stamp)
+        if stamp.nanoseconds == 0:
+            # TF reads time 0 as "latest": refuse instead of pairing the detection
+            # with a transform from another time
+            self.get_logger().warn('detections without a stamp ignored')
+            return
+        for det in msg.detections:
+            self.pending.append((tag_frame(det.family, det.id), stamp))
+
+    def resolve_pending(self):
+        now = self.get_clock().now()
+        waiting = deque(maxlen=MAX_PENDING)
+        for child, stamp in self.pending:
+            if now - stamp > MAX_AGE:
+                self.get_logger().warn(f'no transform map -> {child} for this stamp; dropped')
+                continue
+            # No timeout here: the timer retries, and blocking would stall the executor
+            if not self.buffer.can_transform('map', child, stamp):
+                waiting.append((child, stamp))
+                continue
+            try:
+                tf = self.buffer.lookup_transform('map', child, stamp)
+            except TransformException as exc:  # the buffer can change between the calls
+                self.get_logger().warn(f'{child}: {exc}')
+                continue
+            self.on_tag_pose(child, tf)
+        self.pending = waiting
+
+    def on_tag_pose(self, child, tf):
+        pass  # tf.transform: the tag pose in 'map' at the detection's stamp
 ```
 
 ## 7. Sensor fusion
@@ -416,9 +510,20 @@ def tag_callback(msg: AprilTagDetectionArray):
 ### Time synchronization for multi-sensor
 
 ```cpp
-#include <message_filters/subscriber.h>
-#include <message_filters/sync_policies/approximate_time.h>
-#include <message_filters/synchronizer.h>
+#include <functional>
+#include <memory>
+
+#include <message_filters/subscriber.hpp>
+#include <message_filters/sync_policies/approximate_time.hpp>
+#include <message_filters/synchronizer.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp/version.h>
+#include <sensor_msgs/msg/image.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
+#include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
 
 using SyncPolicy = message_filters::sync_policies::ApproximateTime<
   sensor_msgs::msg::Image,
@@ -429,8 +534,16 @@ class RGBDProcessor : public rclcpp::Node
 public:
   RGBDProcessor() : Node("rgbd_processor")
   {
-    rgb_sub_.subscribe(this, "camera/color/image_raw");
-    depth_sub_.subscribe(this, "camera/depth/image_rect_raw");
+    // Sensor-data QoS (best effort) also matches best-effort camera publishers;
+    // the Humble/Jazzy default is reliable. message_filters takes rmw_qos_profile_t
+    // on Humble/Jazzy and rclcpp::QoS from Kilted (required on Lyrical/Rolling).
+#if RCLCPP_VERSION_MAJOR >= 29
+    const rclcpp::QoS qos = rclcpp::SensorDataQoS();
+#else
+    const rmw_qos_profile_t qos = rmw_qos_profile_sensor_data;
+#endif
+    rgb_sub_.subscribe(this, "camera/color/image_raw", qos);
+    depth_sub_.subscribe(this, "camera/depth/image_rect_raw", qos);
 
     sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(
       SyncPolicy(10), rgb_sub_, depth_sub_);

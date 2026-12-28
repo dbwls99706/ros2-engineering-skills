@@ -386,9 +386,14 @@ find_package(rclcpp_components REQUIRED)
 add_library(lidar_processor_component SHARED
   src/lidar_processor.cpp
 )
-target_link_libraries(lidar_processor_component ${PROJECT_NAME}_lib)
-ament_target_dependencies(lidar_processor_component
-  rclcpp rclcpp_lifecycle rclcpp_components sensor_msgs)
+# Modern targets work on Humble through Rolling; ament_target_dependencies() is
+# deprecated in Kilted and removed in Lyrical and Rolling.
+target_link_libraries(lidar_processor_component
+  ${PROJECT_NAME}_lib
+  rclcpp::rclcpp
+  rclcpp_lifecycle::rclcpp_lifecycle
+  rclcpp_components::component
+  ${sensor_msgs_TARGETS})
 
 # Register the component — this creates a .so that component_container can dlopen
 rclcpp_components_register_nodes(lidar_processor_component
@@ -481,23 +486,32 @@ ros2 component unload /my_container 1
 
 ## 6. Container types and selection
 
-| Container executable | Threading | Use case |
-|---|---|---|
-| `component_container` | Single-threaded executor | Simple pipelines, no concurrency needed |
-| `component_container_mt` | Multi-threaded executor | Components with slow callbacks or independent data paths |
-| `component_container_isolated` | Per-component executor, still one process | A slow callback in one component must not block another. Not crash isolation: a SIGSEGV in any component ends the whole container. Not available on Foxy |
+The installed executables differ by release (`rclcpp_components` install list):
 
-**Selection guide:**
+| Container executable | Distributions | Threading | Use case |
+|---|---|---|---|
+| `component_container` | Humble, Jazzy, Kilted, Lyrical, Rolling | Single-threaded executor; on Lyrical and Rolling `--executor-type <single-threaded\|multi-threaded\|events-cbg>` and `--isolated` select the others | Simple pipelines, no concurrency needed |
+| `component_container_mt` | Humble, Jazzy, Kilted; Lyrical (deprecated wrapper) | Multi-threaded executor | Components with slow callbacks or independent data paths |
+| `component_container_isolated` | Humble, Jazzy, Kilted; Lyrical (deprecated wrapper) | Per-component executor, still one process | A slow callback in one component must not block another. Not crash isolation: a SIGSEGV in any component ends the whole container |
+| `component_container_events_cbg` | Jazzy (rclcpp 28.1.20+), Kilted (29.5.9+) | `EventsCBGExecutor` | Event-driven executor with callback-group threads |
+| `component_container_event` | Lyrical (deprecated wrapper) | Experimental `EventsExecutor` | Kept for compatibility; use `--executor-type events-cbg` |
 
-- Default to `component_container_mt` — most flexible
-- Use `component_container_isolated` when one component's slow callback
+The Lyrical wrappers log that they are deprecated and will be removed in the
+next release; Rolling installs only `component_container`, so there use
+`component_container --executor-type multi-threaded` (or `--isolated`). The
+examples in this file use the Humble–Lyrical names.
+
+**Selection guide** (names as in the table above):
+
+- Default to the multi-threaded container — most flexible
+- Use the isolated container when one component's slow callback
   must not block others (e.g., ML inference alongside control)
 - Executor isolation is not fault isolation. Every container type is one
   process: a crash in a vendor codec or GPU library (one field case: NVJPEG
   SIGSEGV in a camera component, twice) takes every component with it. Run
   crash-prone work in a child process or in a separate container process, and
   keep the components that own actuators out of that process
-- Use `component_container` only for trivial pipelines with lightweight callbacks
+- Use the single-threaded container only for trivial pipelines with lightweight callbacks
 
 ### `component_container_isolated` launch example
 
@@ -534,6 +548,7 @@ container = ComposableNodeContainer(
 from launch import LaunchDescription
 from launch.actions import EmitEvent, RegisterEventHandler
 from launch.event_handlers import OnProcessStart
+from launch.events import matches_action
 from launch_ros.actions import LifecycleNode
 from launch_ros.events.lifecycle import ChangeState
 import lifecycle_msgs.msg
@@ -553,7 +568,9 @@ def generate_launch_description():
             target_action=lidar_node,
             on_start=[
                 EmitEvent(event=ChangeState(
-                    lifecycle_node_matcher=lambda node: True,
+                    # Target this node only; `lambda node: True` would match every
+                    # lifecycle node in the launch description.
+                    lifecycle_node_matcher=matches_action(lidar_node),
                     transition_id=lifecycle_msgs.msg.Transition.TRANSITION_CONFIGURE,
                 )),
             ],
@@ -567,7 +584,8 @@ def generate_launch_description():
 
 ```python
 from launch.actions import RegisterEventHandler, EmitEvent
-from launch.event_handlers import OnProcessStart
+from launch.events import matches_action
+from launch_ros.actions import LifecycleNode
 from launch_ros.events.lifecycle import ChangeState
 from launch_ros.event_handlers import OnStateTransition
 import lifecycle_msgs.msg
@@ -577,13 +595,23 @@ import lifecycle_msgs.msg
 # 3. When both are Inactive, activate driver
 # 4. When driver is Active, activate processor
 
+processor_node = LifecycleNode(
+    package='my_robot_perception',
+    executable='lidar_processor_node',
+    name='lidar_processor',
+    namespace='',
+)
+
 activate_processor = RegisterEventHandler(
     OnStateTransition(
         target_lifecycle_node=driver_node,
+        # activating -> active only: the activation succeeded. A failed
+        # deactivation also ends in 'active'.
+        start_state='activating',
         goal_state='active',
         entities=[
             EmitEvent(event=ChangeState(
-                lifecycle_node_matcher=lambda node: node.node_name == 'lidar_processor',
+                lifecycle_node_matcher=matches_action(processor_node),
                 transition_id=lifecycle_msgs.msg.Transition.TRANSITION_ACTIVATE,
             )),
         ],
@@ -591,79 +619,86 @@ activate_processor = RegisterEventHandler(
 )
 ```
 
+Match the launch action itself with `matches_action(...)`. If you must compare
+names, `node.node_name` is the fully qualified name (`/lidar_processor` here,
+because the empty namespace becomes `/`), so compare against the absolute name.
+
 ### Programmatic lifecycle management
 
 For complex orchestration beyond what launch files can express:
 
 ```cpp
+#include <chrono>
+#include <memory>
+
 #include <rclcpp/rclcpp.hpp>
+#include <lifecycle_msgs/msg/transition.hpp>
 #include <lifecycle_msgs/srv/change_state.hpp>
-#include <lifecycle_msgs/srv/get_state.hpp>
+
+using lifecycle_msgs::msg::Transition;
+using lifecycle_msgs::srv::ChangeState;
 
 class LifecycleOrchestrator : public rclcpp::Node
 {
 public:
   LifecycleOrchestrator() : Node("orchestrator")
   {
-    // Create clients for each managed node
-    driver_state_client_ = create_client<lifecycle_msgs::srv::ChangeState>(
-      "/driver/change_state");
-    processor_state_client_ = create_client<lifecycle_msgs::srv::ChangeState>(
-      "/lidar_processor/change_state");
+    // The clients live in a callback group that the node's own executor does
+    // not spin (second argument false); change_state() spins that group on a
+    // private executor, so it works from main() and from this node's callbacks.
+    client_group_ = create_callback_group(
+      rclcpp::CallbackGroupType::MutuallyExclusive, false);
+    client_executor_.add_callback_group(client_group_, get_node_base_interface());
+    // Jazzy+: rclcpp::ServicesQoS(). Humble: rmw_qos_profile_services_default.
+    driver_client_ = create_client<ChangeState>(
+      "/driver/change_state", rclcpp::ServicesQoS(), client_group_);
+    processor_client_ = create_client<ChangeState>(
+      "/lidar_processor/change_state", rclcpp::ServicesQoS(), client_group_);
   }
 
-  void bring_up_system()
+  // Configure, then activate, in dependency order; stops at the first
+  // transition that is unavailable, times out, or fails.
+  bool bring_up_system()
   {
-    // Configure nodes in dependency order
-    change_state(driver_state_client_,
-                 lifecycle_msgs::msg::Transition::TRANSITION_CONFIGURE);
-    change_state(processor_state_client_,
-                 lifecycle_msgs::msg::Transition::TRANSITION_CONFIGURE);
-
-    // Activate in dependency order
-    change_state(driver_state_client_,
-                 lifecycle_msgs::msg::Transition::TRANSITION_ACTIVATE);
-    change_state(processor_state_client_,
-                 lifecycle_msgs::msg::Transition::TRANSITION_ACTIVATE);
+    return change_state(driver_client_, Transition::TRANSITION_CONFIGURE) &&
+           change_state(processor_client_, Transition::TRANSITION_CONFIGURE) &&
+           change_state(driver_client_, Transition::TRANSITION_ACTIVATE) &&
+           change_state(processor_client_, Transition::TRANSITION_ACTIVATE);
   }
 
 private:
-  void change_state(
-    rclcpp::Client<lifecycle_msgs::srv::ChangeState>::SharedPtr client,
-    uint8_t transition)
+  bool change_state(const rclcpp::Client<ChangeState>::SharedPtr & client, uint8_t transition)
   {
-    auto request = std::make_shared<lifecycle_msgs::srv::ChangeState::Request>();
-    request->transition.id = transition;
-
     if (!client->wait_for_service(std::chrono::seconds(5))) {
-      RCLCPP_ERROR(get_logger(), "Lifecycle service not available");
-      return;
+      RCLCPP_ERROR(get_logger(), "%s not available", client->get_service_name());
+      return false;
     }
-
+    auto request = std::make_shared<ChangeState::Request>();
+    request->transition.id = transition;
     auto future = client->async_send_request(request);
-    // WARNING: spin_until_future_complete(shared_from_this(), future) will deadlock if
-    // this function is called from within an executor callback. The executor cannot deliver
-    // the service response while the calling callback occupies it. Only call from main()
-    // or a dedicated thread. For lifecycle transitions from within callbacks, use async
-    // patterns:
-    //
-    //   auto future = client->async_send_request(request,
-    //     [this](rclcpp::Client<lifecycle_msgs::srv::ChangeState>::SharedFuture result) {
-    //       auto response = result.get();
-    //       if (response->success) {
-    //         RCLCPP_INFO(get_logger(), "Transition succeeded");
-    //       }
-    //     });
-    //
-    if (rclcpp::spin_until_future_complete(shared_from_this(), future,
-        std::chrono::seconds(10)) != rclcpp::FutureReturnCode::SUCCESS)
+    // Not rclcpp::spin_until_future_complete(shared_from_this(), ...): that adds
+    // this node to a temporary executor and throws std::runtime_error when the
+    // node already belongs to one.
+    if (client_executor_.spin_until_future_complete(future, std::chrono::seconds(10)) !=
+      rclcpp::FutureReturnCode::SUCCESS)
     {
-      RCLCPP_ERROR(get_logger(), "Failed to change state");
+      client->remove_pending_request(future);  // forget the unanswered request
+      RCLCPP_ERROR(get_logger(), "%s: no response", client->get_service_name());
+      return false;
     }
+    if (!future.get()->success) {
+      RCLCPP_ERROR(
+        get_logger(), "%s: transition %u failed", client->get_service_name(),
+        static_cast<unsigned>(transition));
+      return false;
+    }
+    return true;
   }
 
-  rclcpp::Client<lifecycle_msgs::srv::ChangeState>::SharedPtr driver_state_client_;
-  rclcpp::Client<lifecycle_msgs::srv::ChangeState>::SharedPtr processor_state_client_;
+  rclcpp::CallbackGroup::SharedPtr client_group_;
+  rclcpp::executors::SingleThreadedExecutor client_executor_;
+  rclcpp::Client<ChangeState>::SharedPtr driver_client_;
+  rclcpp::Client<ChangeState>::SharedPtr processor_client_;
 };
 ```
 
@@ -769,7 +804,7 @@ ros2 lifecycle set /lidar_processor shutdown
 | LifecyclePublisher not publishing | Node inactive or publisher activation callback bypassed | Check the live state and ensure overrides delegate to the base callbacks or explicitly activate the publisher |
 | `on_configure` fails | Resource allocation error (port busy, memory) | Log the specific error, ensure cleanup releases resources on retry |
 | Transition hangs indefinitely | Blocking call in transition callback | Keep transitions fast; offload heavy init to a thread if needed |
-| Components crash container | Unhandled exception in one component | Catch all exceptions in component callbacks; consider `component_container_isolated` |
+| Components crash container | Unhandled exception in one component | Catch all exceptions in component callbacks; run crash-prone components in a separate container process (an isolated container separates executors, not crashes) |
 | Intra-process not working | Missing `use_intra_process_comms` in extra_arguments | Add to launch description; verify both sides are in the same container |
 | Node restarts but won't reconfigure | Previous cleanup didn't release resources | Ensure `on_cleanup` and `on_shutdown` release all resources (reset shared_ptrs) |
 | State transition rejected | Invalid transition from current state | Check state machine diagram; you cannot go from Unconfigured directly to Active |

@@ -25,7 +25,7 @@
 |  +----------+-----------+  |     |  +----------+-----------+  |
 |             |              |     |             |              |
 |  +----------v-----------+  |     |  +----------v-----------+  |
-|  |  DDS / Zenoh          |  |     |  |  Micro XRCE-DDS     |  |
+|  |  DDS (Fast DDS)       |  |     |  |  Micro XRCE-DDS     |  |
 |  +----------+-----------+  |     |  |  Client              |  |
 |             |              |     |  +----------+-----------+  |
 |  +----------v-----------+  |     |             |              |
@@ -38,7 +38,7 @@
 Key concepts:
 
 - micro-ROS runs on the MCU using the `rclc` C API (not rclcpp/rclpy).
-- The `micro_ros_agent` on the host bridges XRCE-DDS to full DDS (or Zenoh from Jazzy).
+- The `micro_ros_agent` on the host bridges XRCE-DDS to DDS: it creates the MCU's entities as Fast DDS participants, publishers and subscribers.
 - Communication goes through a transport layer (serial UART, UDP over WiFi, USB CDC).
 - The MCU node appears as a normal node on the ROS 2 graph. Standard CLI tools (`ros2 topic list`, `ros2 node info`) work transparently.
 - XRCE-DDS overhead is 10-20 bytes per message beyond the serialized payload.
@@ -48,9 +48,10 @@ Always match the micro-ROS branch to your ROS 2 distro. Mixing versions causes s
 
 | ROS 2 Distro | micro-ROS Branch | Status      |
 |--------------|------------------|-------------|
-| Humble       | humble           | LTS, stable |
-| Jazzy        | jazzy            | Latest LTS  |
-| Kilted       | kilted           | Non-LTS, current |
+| Humble       | humble           | LTS, active |
+| Jazzy        | jazzy            | LTS, active |
+| Kilted       | kilted           | End-of-life (regression checks only) |
+| Lyrical      | lyrical          | LTS, active |
 | Rolling      | rolling          | Development |
 
 ---
@@ -88,8 +89,17 @@ ros2 run micro_ros_setup flash_firmware.sh
 ## 3. micro_ros_agent setup
 
 ```bash
-# Binary install
-sudo apt install ros-jazzy-micro-ros-agent   # or ros-humble-micro-ros-agent
+# micro_ros_agent is not released in the ROS apt repositories (no rosdistro
+# entry for any distro). Build it with micro_ros_setup, from a new workspace:
+source /opt/ros/$ROS_DISTRO/setup.bash
+mkdir uros_ws && cd uros_ws
+git clone -b $ROS_DISTRO https://github.com/micro-ROS/micro_ros_setup.git src/micro_ros_setup
+rosdep update && rosdep install --from-paths src --ignore-src -y
+colcon build
+source install/local_setup.bash
+ros2 run micro_ros_setup create_agent_ws.sh
+ros2 run micro_ros_setup build_agent.sh
+source install/local_setup.sh
 
 # Serial transport (most common)
 ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200
@@ -147,6 +157,7 @@ sudo usermod -a -G dialout $USER   # log out/in after this
 #include <rcl/error_handling.h>
 #include <rclc/rclc.h>
 #include <rclc/executor.h>
+#include <rmw_microros/rmw_microros.h>
 #include <sensor_msgs/msg/imu.h>
 
 #define RCCHECK(fn) { rcl_ret_t rc = fn; if (rc != RCL_RET_OK) { error_loop(); } }
@@ -161,11 +172,19 @@ static rcl_timer_t timer;
 
 void timer_callback(rcl_timer_t * timer, int64_t last_call_time)
 {
+    (void)timer;
     (void)last_call_time;
+    // header.stamp must be ROS (epoch) time. esp_timer_get_time() counts from boot,
+    // decades away from the host clock. rmw_uros_epoch_synchronized() reports
+    // whether the last synchronization with the agent succeeded; until it does,
+    // hold the sample instead of stamping it with boot time.
+    if (!rmw_uros_epoch_synchronized()) {
+        return;
+    }
     read_imu_sensor(&imu_msg);
-    int64_t time_us = esp_timer_get_time();
-    imu_msg.header.stamp.sec = (int32_t)(time_us / 1000000);
-    imu_msg.header.stamp.nanosec = (uint32_t)((time_us % 1000000) * 1000);
+    int64_t time_ns = rmw_uros_epoch_nanos();
+    imu_msg.header.stamp.sec = (int32_t)(time_ns / 1000000000LL);
+    imu_msg.header.stamp.nanosec = (uint32_t)(time_ns % 1000000000LL);
     RCSOFTCHECK(rcl_publish(&imu_publisher, &imu_msg, NULL));
 }
 
@@ -185,11 +204,20 @@ void micro_ros_task(void * arg)
     RCCHECK(rclc_timer_init_default(&timer, &support, RCL_MS_TO_NS(10), timer_callback));
 
     rclc_executor_t executor;
+    // The handle count is a capacity: at least the number of handles added below
     RCCHECK(rclc_executor_init(&executor, &support.context, 1, &allocator));
     RCCHECK(rclc_executor_add_timer(&executor, &timer));
+    // After the last add: allocate the wait set now, not in the first spin
+    RCCHECK(rclc_executor_prepare(&executor));
 
+    // Align the MCU clock with the agent before stamping, then re-sync periodically
+    RCSOFTCHECK(rmw_uros_sync_session(1000));
+    uint32_t loops = 0;
     while (1) {
         RCSOFTCHECK(rclc_executor_spin_some(&executor, RCL_MS_TO_NS(100)));
+        if (++loops % 1000 == 0) {
+            RCSOFTCHECK(rmw_uros_sync_session(100));
+        }
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
@@ -202,18 +230,96 @@ void app_main(void)
 
 ### Subscriber example
 
+This example shows the data flow only. It grants no permission to move: the
+firmware still needs its own watchdog and a stop path that does not depend on this
+code, and resuming after a stop follows `references/safety-estop.md` §5. Motion
+starts disabled; a command timeout or a lost agent link stops the motors and
+latches, also when the command that ends the gap runs before the timeout check;
+reconnecting does not clear the latch; only an explicit re-approval followed by a
+new command resumes motion. The stored command is dropped at the stop and never
+replayed. A plain `Twist` carries no time or generation, so a command that was
+still queued during the stop is accepted as new after the re-approval unless a
+typed command envelope excludes it (§5 there). Call these functions only from the
+task that spins the executor; an ISR or another task passes a reset button or a
+link loss to it through a flag or queue.
+
 ```c
+#include <stdbool.h>
+#include <stdint.h>
 #include <geometry_msgs/msg/twist.h>
+
+#define CMD_TIMEOUT_MS 200
 
 static rcl_subscription_t twist_sub;
 static geometry_msgs__msg__Twist twist_msg;
 
+static bool motion_enabled = false;  // set only by approve_motion()
+static bool cmd_valid = false;       // a command received since the last approval
+static double cmd_linear = 0.0;
+static double cmd_angular = 0.0;
+static int64_t cmd_stamp_ms = 0;
+
+// Monotonic MCU clock, e.g. esp_timer_get_time() / 1000. Keep it 64-bit: a 32-bit
+// millisecond tick wraps after 49.7 days, which cmd_expired() turns into a stop.
+int64_t uptime_ms(void);
+
+// Command timeout or agent link lost: stop, forget the command, stay latched.
+void latch_stop(void)
+{
+    motion_enabled = false;
+    cmd_valid = false;
+    set_motor_speeds(0.0, 0.0);
+}
+
+// Explicit re-approval through your own reset path (never called on reconnect).
+// Motion resumes only with a command received after this call.
+void approve_motion(void)
+{
+    cmd_valid = false;
+    motion_enabled = true;
+}
+
+// A negative age (clock reset, wrapped tick) proves nothing: it counts as expired.
+static bool cmd_expired(int64_t now)
+{
+    const int64_t age = now - cmd_stamp_ms;
+    return age < 0 || age > CMD_TIMEOUT_MS;
+}
+
 void twist_callback(const void * msgin)
 {
     const geometry_msgs__msg__Twist * msg = (const geometry_msgs__msg__Twist *)msgin;
-    set_motor_speeds(msg->linear.x, msg->angular.z);
+    const int64_t now = uptime_ms();
+    // The executor runs this before enforce_cmd_timeout(). Check the previous command
+    // first: the new stamp would hide the gap, and the timeout would never latch.
+    if (cmd_valid && cmd_expired(now)) {
+        latch_stop();
+    }
+    if (!motion_enabled) {
+        return;  // latched: commands are dropped, not stored for later
+    }
+    cmd_linear = msg->linear.x;
+    cmd_angular = msg->angular.z;
+    cmd_stamp_ms = now;
+    cmd_valid = true;
 }
 
+// Call once per control-loop iteration, whether or not a message arrived.
+void enforce_cmd_timeout(void)
+{
+    if (!motion_enabled || !cmd_valid) {
+        set_motor_speeds(0.0, 0.0);
+        return;
+    }
+    if (cmd_expired(uptime_ms())) {
+        latch_stop();
+        return;
+    }
+    set_motor_speeds(cmd_linear, cmd_angular);
+}
+```
+
+```c
 // After node creation:
 RCCHECK(rclc_subscription_init_default(
     &twist_sub, &node,
@@ -223,12 +329,23 @@ rclc_executor_t executor;
 RCCHECK(rclc_executor_init(&executor, &support.context, 1, &allocator));
 RCCHECK(rclc_executor_add_subscription(
     &executor, &twist_sub, &twist_msg, &twist_callback, ON_NEW_DATA));
+RCCHECK(rclc_executor_prepare(&executor));
+
+while (1) {
+    RCSOFTCHECK(rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10)));
+    enforce_cmd_timeout();  // every iteration, so silence stops the motors
+    vTaskDelay(pdMS_TO_TICKS(10));
+}
 ```
 
 Key differences from rclcpp/rclpy:
 
-- No dynamic allocation after initialization.
-- Must specify exact number of handles in executor.
+- Call `rclc_executor_prepare()` after the last `rclc_executor_add_*()`: it allocates
+  the executor's wait set up front, and `rclc_executor_spin_some()` then reuses it.
+  Adding a handle afterwards frees the wait set, and the next spin allocates it
+  again. This covers the rclc executor only, not allocations inside the RMW layer.
+- The handle count passed to `rclc_executor_init()` is a capacity: it must be at
+  least the number of handles you add (an `rclc_executor_add_*()` beyond it fails).
 - Use `rclc_executor_spin_some()` (not `spin()`) to cooperate with the RTOS scheduler.
 - Error handling uses C-style return codes, not exceptions.
 - Use `_init_best_effort` for sensor streams, `_init_default` (RELIABLE) for commands.
@@ -365,7 +482,9 @@ Lower latency than UART, higher throughput. Devices appear as `/dev/ttyACM*`. Wo
 
 ### Custom transport
 
-Implement `open`, `close`, `write`, `read` callbacks for CAN, Bluetooth, SPI, etc.:
+Implement `open`, `close`, `write`, `read` callbacks for your link. The example is a
+byte-stream link (UART-like, e.g. SPI or Bluetooth serial), so it enables XRCE framing;
+a link that keeps message boundaries (UDP, CAN) uses packet mode instead:
 
 ```c
 #include <uxr/client/transport.h>
@@ -390,7 +509,8 @@ size_t my_transport_read(struct uxrCustomTransport * transport,
 }
 
 rmw_uros_set_custom_transport(
-    false,   // false = stream (serial/SPI), true = datagram (UDP/CAN)
+    true,    // framing: true for byte streams (serial/UART, USB CDC); false (packet
+             // mode) only for transports that keep message boundaries (UDP, CAN)
     NULL, my_transport_open, my_transport_close,
     my_transport_write, my_transport_read);
 ```
@@ -422,6 +542,8 @@ void micro_ros_task(void * arg)
     rclc_executor_t executor;
 
     while (1) {
+        // IMU publisher only. A node that drives actuators must also stop and latch
+        // on AGENT_DISCONNECTED (the §4 latch_stop()); resuming needs a re-approval.
         switch (state) {
         case AGENT_WAIT:
             if (is_agent_connected()) { state = AGENT_AVAILABLE; }

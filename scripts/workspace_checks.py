@@ -25,20 +25,26 @@ base, a callback group) is left alone, never guessed: silence is not a pass.
 
 import argparse
 import ast
+import builtins
+import configparser
+import errno
 import functools
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
+import stat
 import sys
 import threading
 import time
 import tokenize
+import warnings
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -53,14 +59,24 @@ try:
         _EXTERNAL_NAMES = frozenset()
 finally:
     sys.path.pop(0)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    # Resolves launch actions through the file's imports and tells which
+    # *_launch.py files bind the launch entry point. Without it the launch
+    # files are chosen and their actions named as before (by spelling).
+    import launch_validator
+except ImportError:  # pragma: no cover - ships next to this file
+    launch_validator = None  # type: ignore[assignment]
+finally:
+    sys.path.pop(0)
 
 try:
-    import yaml  # type: ignore[import-untyped]
+    import yaml  # type: ignore[import-untyped]  # noqa: F401 - read through source_encoding.load_yaml
     HAS_YAML = True
 except ImportError:  # pragma: no cover - PyYAML is a declared runtime dependency
     HAS_YAML = False
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 SKIP_DIRS = {"build", "install", "log", ".git", "__pycache__", "node_modules", ".venv", "venv",
              ".tox", ".pytest_cache", ".mypy_cache"}
@@ -180,7 +196,7 @@ class Package:
     name: str
     depends: set = field(default_factory=set)
     setup_text: Optional[str] = None
-    console_scripts: Optional[dict] = None  # None: not a literal, so not known
+    console_scripts: Optional[dict] = None  # None: not known; {}: known to be none
     entry_points_line: int = 1
     cmake_text: Optional[str] = None
     files: list = field(default_factory=list)
@@ -189,6 +205,19 @@ class Package:
     cut_short: bool = False  # the time ran out while its files were listed
     base: Optional[Path] = None  # the directory that was searched; paths are shown relative to it
     unit: Optional[Path] = None  # the workspace of the tree it belongs to (see unit_of)
+    # (len(files), launch files) once every candidate was read (see launch_selection)
+    launch_paths: Optional[tuple] = field(default=None, repr=False, compare=False)
+    # entry module -> the code a launched node runs, read once in a run (see _node_program)
+    programs: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    # an import statement of a file -> the package files it reads, looked up once in a run (see _import_targets)
+    imports: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    # where a module of another package is found in a run (see _python_roots, _resolve_module)
+    roots: tuple = field(default=((), ()), init=False, repr=False, compare=False)
+    # <export><build_type> of package.xml: None when it names none, "" when those that ROS 2 may use are not
+    # exactly one. colcon-ros builds by it (package_identification/ros.py); catkin_pkg leaves out one whose
+    # condition is false, reads none as 'catkin' and more than one as invalid (package.py get_build_type).
+    # Without one, the build file present decides here.
+    build_type: Optional[str] = None
 
 
 @dataclass
@@ -235,6 +264,10 @@ class LaunchNode:
     parameters: list
     remappings: list
     lifecycle_action: bool
+    names: Optional[object] = None  # the import table of the launch file (_launch_names)
+    pushed: Optional[tuple] = ()  # the namespaces launch files of the package push, as tokens; None: not all are known
+    name_open: bool = False  # another rule at the node may give it another name
+    namespace_open: bool = False  # or another namespace
 
 
 # A search under a deadline runs in a thread of its own (see _discover), which
@@ -281,6 +314,53 @@ def _read(path: Path) -> Optional[str]:
     except source_encoding.DECODE_ERRORS as exc:
         _unread(path, source_encoding.reason(exc))
         return None
+
+
+# What the system answers when nothing of a name is there or could be: a name
+# in the source can be longer than a file name can be (EINVAL is Windows, for
+# a character no file name has). Any other failure (a directory this user may
+# not search) leaves open what is there.
+_ABSENT = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG, errno.EINVAL})
+
+
+def _found(path: Path, test: Callable[[int], bool] = lambda _mode: True) -> bool:
+    """Whether *path* leads to something of the kind *test* asks for, or may.
+
+    True as well when it cannot be told: the file is then read next, which
+    records why it cannot be, or nothing is said about it. Path.is_file() and
+    the like raise for both cases up to Python 3.13 and answer False for both
+    from 3.14 on.
+    """
+    try:
+        return test(os.stat(path).st_mode)
+    except ValueError:  # a NUL or a character the file system cannot encode
+        return False
+    except OSError as exc:
+        return exc.errno not in _ABSENT
+
+
+def _real_path(path) -> Path:
+    """Path(path).resolve(), which raises on a link that leads to itself up to Python 3.12."""
+    return Path(os.path.realpath(path))
+
+
+def _is_file(path: Path) -> bool:
+    return _found(path, stat.S_ISREG)
+
+
+def _is_dir(path: Path) -> bool:
+    return _found(path, stat.S_ISDIR)
+
+
+def _has_entry(folder: Path, start: str, end: str = "") -> bool:
+    """Whether *folder* holds a name that begins with *start* and ends with *end*, or may."""
+    try:
+        names = os.listdir(folder)
+    except ValueError:
+        return False
+    except OSError as exc:
+        return exc.errno not in _ABSENT
+    return any(name.startswith(start) and name[len(start):].endswith(end) for name in names)
 
 
 def _source_tree(path: Optional[Path]) -> tuple:
@@ -334,6 +414,651 @@ def _opaque(call: ast.Call) -> bool:
     """The call has *args or **kwargs, so its arguments cannot be read."""
     return (any(isinstance(arg, ast.Starred) for arg in call.args)
             or any(kw.arg is None for kw in call.keywords))
+
+
+# ---------------------------------------------------------------- name binding
+
+# The syntax this reading knows, by node class, with the fields it reads
+# (Python Language Reference, "Execution model", "Binding of names", 3.10 to
+# 3.14; PEP 572, 634, 695, 709). A node of a class that is not listed, or one
+# whose field outside its list holds something, is syntax a later Python may
+# bind names with: the scope it is in is not judged.
+_BINDER_GRAMMAR = {
+    "Module": ("body", "type_ignores"),
+    "FunctionDef": ("name", "args", "body", "decorator_list", "returns", "type_comment", "type_params"),
+    "AsyncFunctionDef": ("name", "args", "body", "decorator_list", "returns", "type_comment", "type_params"),
+    "ClassDef": ("name", "bases", "keywords", "body", "decorator_list", "type_params"),
+    "Return": ("value",), "Delete": ("targets",), "Assign": ("targets", "value", "type_comment"),
+    "TypeAlias": ("name", "type_params", "value"), "AugAssign": ("target", "op", "value"),
+    "AnnAssign": ("target", "annotation", "value", "simple"),
+    "For": ("target", "iter", "body", "orelse", "type_comment"),
+    "AsyncFor": ("target", "iter", "body", "orelse", "type_comment"),
+    "While": ("test", "body", "orelse"), "If": ("test", "body", "orelse"),
+    "With": ("items", "body", "type_comment"), "AsyncWith": ("items", "body", "type_comment"),
+    "Match": ("subject", "cases"), "Raise": ("exc", "cause"),
+    "Try": ("body", "handlers", "orelse", "finalbody"), "TryStar": ("body", "handlers", "orelse", "finalbody"),
+    "Assert": ("test", "msg"), "Import": ("names",), "ImportFrom": ("module", "names", "level"),
+    "Global": ("names",), "Nonlocal": ("names",), "Expr": ("value",), "Pass": (), "Break": (), "Continue": (),
+    "BoolOp": ("op", "values"), "NamedExpr": ("target", "value"), "BinOp": ("left", "op", "right"),
+    "UnaryOp": ("op", "operand"), "Lambda": ("args", "body"), "IfExp": ("test", "body", "orelse"),
+    "Dict": ("keys", "values"), "Set": ("elts",), "ListComp": ("elt", "generators"),
+    "SetComp": ("elt", "generators"), "DictComp": ("key", "value", "generators"),
+    "GeneratorExp": ("elt", "generators"), "Await": ("value",), "Yield": ("value",), "YieldFrom": ("value",),
+    "Compare": ("left", "ops", "comparators"), "Call": ("func", "args", "keywords"),
+    "FormattedValue": ("value", "conversion", "format_spec"), "JoinedStr": ("values",),
+    "Interpolation": ("value", "str", "conversion", "format_spec"), "TemplateStr": ("values",),
+    "Constant": ("value", "kind"), "Attribute": ("value", "attr", "ctx"), "Subscript": ("value", "slice", "ctx"),
+    "Starred": ("value", "ctx"), "Name": ("id", "ctx"), "List": ("elts", "ctx"), "Tuple": ("elts", "ctx"),
+    "Slice": ("lower", "upper", "step"),
+    "Load": (), "Store": (), "Del": (), "And": (), "Or": (),
+    "Add": (), "Sub": (), "Mult": (), "MatMult": (), "Div": (), "Mod": (), "Pow": (), "LShift": (),
+    "RShift": (), "BitOr": (), "BitXor": (), "BitAnd": (), "FloorDiv": (),
+    "Invert": (), "Not": (), "UAdd": (), "USub": (),
+    "Eq": (), "NotEq": (), "Lt": (), "LtE": (), "Gt": (), "GtE": (), "Is": (), "IsNot": (), "In": (), "NotIn": (),
+    "comprehension": ("target", "iter", "ifs", "is_async"), "ExceptHandler": ("type", "name", "body"),
+    "arguments": ("posonlyargs", "args", "vararg", "kwonlyargs", "kw_defaults", "kwarg", "defaults"),
+    "arg": ("arg", "annotation", "type_comment"), "keyword": ("arg", "value"), "alias": ("name", "asname"),
+    "withitem": ("context_expr", "optional_vars"), "match_case": ("pattern", "guard", "body"),
+    "MatchValue": ("value",), "MatchSingleton": ("value",), "MatchSequence": ("patterns",),
+    "MatchMapping": ("keys", "patterns", "rest"), "MatchClass": ("cls", "patterns", "kwd_attrs", "kwd_patterns"),
+    "MatchStar": ("name",), "MatchAs": ("pattern", "name"), "MatchOr": ("patterns",),
+    "TypeIgnore": ("lineno", "tag"), "TypeVar": ("name", "bound", "default_value"),
+    "ParamSpec": ("name", "default_value"), "TypeVarTuple": ("name", "default_value"),
+}
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _known_syntax(node: ast.AST) -> bool:
+    """*node* is of a class the binder reads, with nothing in a field it does not read."""
+    fields = _BINDER_GRAMMAR.get(type(node).__name__)
+    return fields is not None and all(
+        name in fields or getattr(node, name, None) in (None, [], ()) for name in node._fields)
+
+
+@dataclass(eq=False)
+class _Bindings:
+    """The names one scope binds (Python Reference, "Binding of names").
+
+    *local* holds every name bound in the scope, *value_bound* those bound
+    to a value (not only annotated or deleted). *unknown* is set when the
+    scope holds syntax the binder does not read: nothing about it is judged.
+    """
+    node: ast.AST
+    kind: str  # module, function, lambda, class, comprehension
+    parent: Optional["_Bindings"] = None
+    params: set = field(default_factory=set)
+    local: set = field(default_factory=set)
+    value_bound: set = field(default_factory=set)
+    global_decl: set = field(default_factory=set)
+    nonlocal_decl: set = field(default_factory=set)
+    star_import: bool = False
+    dynamic_namespace: bool = False
+    unknown: bool = False
+    count: dict = field(default_factory=dict)
+    assigned: dict = field(default_factory=dict)
+    # Names a scope that is not judged declares global or nonlocal here.
+    unresolvable: set = field(default_factory=set)
+
+    def bind(self, name: str, value: bool = True) -> None:
+        self.local.add(name)
+        self.count[name] = self.count.get(name, 0) + 1
+        if value:
+            self.value_bound.add(name)
+
+    def single_value(self, name: str) -> Optional[ast.AST]:
+        """The value of the one `name = value` that binds *name* here, when nothing else binds it."""
+        values = self.assigned.get(name, [])
+        if self.unknown or name in self.unresolvable or self.count.get(name) != 1 or len(values) != 1:
+            return None
+        return values[0]
+
+
+def _bind_parameters(arguments: ast.arguments, scope: _Bindings, outer: _Bindings, stack: list) -> None:
+    for item in [arguments] + arguments.posonlyargs + arguments.args + arguments.kwonlyargs + [
+            item for item in (arguments.vararg, arguments.kwarg) if item is not None]:
+        if not _known_syntax(item):
+            scope.unknown = outer.unknown = True
+    for item in arguments.posonlyargs + arguments.args + arguments.kwonlyargs + [
+            item for item in (arguments.vararg, arguments.kwarg) if item is not None]:
+        scope.params.add(item.arg)
+        scope.bind(item.arg)
+        if item.annotation is not None:
+            stack.append((item.annotation, outer))
+    stack.extend((item, outer) for item in arguments.defaults + arguments.kw_defaults if item is not None)
+
+
+def _bind_type_params(node: ast.AST, scope: _Bindings, stack: list) -> None:
+    for item in getattr(node, "type_params", None) or []:
+        if not _known_syntax(item):
+            scope.unknown = True
+        scope.params.add(item.name)
+        scope.bind(item.name)
+        stack.extend((child, scope) for child in ast.iter_child_nodes(item))
+
+
+def _walrus_scope(scope: _Bindings) -> _Bindings:
+    while scope.kind == "comprehension" and scope.parent is not None:
+        scope = scope.parent
+    return scope
+
+
+def _visit_binding(node: ast.AST, scope: _Bindings, records: dict, stack: list) -> None:
+    """Record what *node* binds in *scope* and queue its parts with the scope each is evaluated in."""
+    if isinstance(node, ast.Name):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            scope.bind(node.id, isinstance(node.ctx, ast.Store))
+        return
+    if isinstance(node, (_FUNCTIONS + (ast.ClassDef, ast.Lambda))):
+        kind = "class" if isinstance(node, ast.ClassDef) else (
+            "lambda" if isinstance(node, ast.Lambda) else "function")
+        inner = records[id(node)] = _Bindings(node, kind, scope)
+        if not isinstance(node, ast.Lambda):
+            scope.bind(node.name)
+            stack.extend((item, scope) for item in node.decorator_list)
+            _bind_type_params(node, inner, stack)
+        if isinstance(node, ast.ClassDef):
+            stack.extend((item, scope) for item in node.bases + node.keywords)
+        else:
+            _bind_parameters(node.args, inner, scope, stack)
+            if not isinstance(node, ast.Lambda) and node.returns is not None:
+                stack.append((node.returns, scope))
+        body = [node.body] if isinstance(node, ast.Lambda) else node.body
+        stack.extend((item, inner) for item in body)
+        return
+    if isinstance(node, _COMPREHENSIONS):
+        inner = records[id(node)] = _Bindings(node, "comprehension", scope)
+        for index, generator in enumerate(node.generators):
+            if not _known_syntax(generator):
+                inner.unknown = True
+            stack.append((generator.iter, scope if index == 0 else inner))
+            stack.extend((item, inner) for item in [generator.target] + generator.ifs)
+        parts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        stack.extend((item, inner) for item in parts)
+        return
+    if isinstance(node, ast.NamedExpr):
+        if isinstance(node.target, ast.Name):
+            _walrus_scope(scope).bind(node.target.id)
+        stack.append((node.value, scope))
+        return
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        for alias in node.names:
+            if not _known_syntax(alias):
+                scope.unknown = True
+            if alias.name == "*":
+                scope.star_import = True
+            else:
+                scope.bind(alias.asname or alias.name.split(".")[0])
+        return
+    if isinstance(node, ast.Global):
+        scope.global_decl.update(node.names)
+        return
+    if isinstance(node, ast.Nonlocal):
+        scope.nonlocal_decl.update(node.names)
+        return
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is None:
+        scope.bind(node.target.id, value=False)  # a bare annotation makes the name local, bound to nothing
+        stack.append((node.annotation, scope))
+        return
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        scope.assigned.setdefault(node.targets[0].id, []).append(node.value)
+    name = getattr(node, "name", None) if isinstance(node, (
+        ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) else getattr(node, "rest", None) if isinstance(
+        node, ast.MatchMapping) else None
+    if isinstance(name, str):
+        scope.bind(name)
+    stack.extend((child, scope) for child in ast.iter_child_nodes(node))
+
+
+def _enclosing_function(scope: _Bindings, name: str) -> Optional[_Bindings]:
+    """The scope a `nonlocal name` in *scope* refers to."""
+    outer = scope.parent
+    while outer is not None and outer.kind != "module":
+        if outer.kind != "class" and name in outer.local - outer.global_decl - outer.nonlocal_decl:
+            return outer
+        outer = outer.parent
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _scope_bindings(tree: ast.AST) -> dict:
+    """id(scope node) -> _Bindings for the module and every scope in it."""
+    module = _Bindings(tree, "module")
+    records = {id(tree): module}
+    scopes: dict = {}  # id(node) -> the scope it is evaluated in
+    stack: list = [(item, module) for item in getattr(tree, "body", [])]
+    if not _known_syntax(tree):
+        module.unknown = True
+    while stack:
+        node, scope = stack.pop()
+        if not _known_syntax(node):
+            scope.unknown = True
+        _visit_binding(node, scope, records, stack)
+        scopes[id(node)] = scope
+        if isinstance(node, ast.NamedExpr):
+            scopes[id(node.target)] = _walrus_scope(scope)
+    for scope in list(records.values()):
+        for name in scope.global_decl | scope.nonlocal_decl:
+            target = module if name in scope.global_decl else _enclosing_function(scope, name)
+            if target is None:
+                continue
+            if scope.unknown:
+                target.unresolvable.add(name)
+            if name in scope.local:
+                target.bind(name, name in scope.value_bound)
+                target.count[name] += scope.count.get(name, 1) - 1
+            scope.local.discard(name)
+            scope.value_bound.discard(name)
+    for scope in list(records.values()):
+        if scope.unknown and scope.kind == "comprehension":
+            # A walrus binds in the function or module around it.
+            _walrus_scope(scope).unknown = True
+    module.dynamic_namespace = _dynamic_namespace(tree, records, scopes)
+    return records
+
+
+def _bindings(tree: ast.AST, node: ast.AST) -> Optional[_Bindings]:
+    """The names the scope of *node* (a module, def, class, lambda or comprehension) binds, None when not judged."""
+    record = _scope_bindings(tree).get(id(node))
+    return None if record is None or record.unknown else record
+
+
+def _resolve(scope: _Bindings, name: str) -> Optional[_Bindings]:
+    """The scope a use of *name* in *scope* reads it from (LEGB), else None.
+
+    None also when a scope the lookup passes through is not judged, or the
+    name is bound nowhere (a builtin, or undefined).
+    """
+    start = scope
+    current: Optional[_Bindings] = scope
+    while current is not None:
+        if current.unknown or name in current.unresolvable:
+            return None
+        if name in current.global_decl:
+            current = start
+            while current.parent is not None:
+                current = current.parent
+            return None if current.unknown or name in current.unresolvable else (
+                current if name in current.local else None)
+        if name in current.nonlocal_decl:
+            return _enclosing_function(current, name)
+        if name in current.local and (current is start or current.kind != "class"):
+            return current
+        current = current.parent
+    return None
+
+
+# Where a value is in what an expression yields is a tuple of steps, outermost first: () is the
+# value itself, (1,) the second item of a tuple, (None, 1) the second item of some item. These
+# calls of a container's method, or of a builtin given a container, take off the first step and
+# put these in its place.
+_ITEM_METHODS: dict = {"copy": (None,), "get": (), "items": (None, 1), "pop": (), "popitem": (1,),
+                       "setdefault": (), "values": (None,)}
+_ITEM_BUILTINS: dict = {"dict": (None,), "enumerate": (None, 1), "filter": (None,), "iter": (None,), "list": (None,),
+                        "next": (), "reversed": (None,), "set": (None,), "sorted": (None,), "tuple": (None,)}
+_FOLLOWED_STEPS = 4  # deeper containers are not followed
+
+
+def _followed(tree: ast.AST, records: dict, scopes: dict, sources: list) -> set:
+    """The ids of the expressions that may yield the very value one of *sources* yields.
+
+    The value is followed into names (each in the scope that binds it),
+    attributes (by their name, of any object), containers and loops, and
+    through the parameters and return values of the file's own defs. Which
+    of several bindings of a name in one scope is in force is not worked
+    out. An attribute or an item of the value, a copy, or what other code
+    makes of it, is something else.
+    """
+    if not sources:
+        return set()
+    parents = _parents(tree)
+    loads: dict = {}  # variable -> the expressions that read it
+    functions: dict = {}  # name -> the defs a call of it runs
+    position: dict = {}  # id(expression) -> its index in a tuple, a list or the arguments of a call
+    found: dict = {}  # id(expression), variable or argument -> the places (see above) the value may have in it
+    pending: list = [(node, ()) for node in sources]
+
+    def variable(name: str, scope: Optional[_Bindings]) -> tuple:
+        return id(_resolve(scope, name) if scope is not None else None), name
+
+    def place_of(key, place: tuple) -> Optional[tuple]:
+        """*place*, recorded for *key*; None when it is known or too deep. Of many places only the depth is kept."""
+        known = found.setdefault(key, set())
+        if len(known) > 2 * _FOLLOWED_STEPS:
+            place = (None,) * len(place)
+        if place in known or len(place) > _FOLLOWED_STEPS:
+            return None
+        known.add(place)
+        return place
+
+    def keep(key, where: tuple) -> None:
+        place = place_of(key, where)
+        if place is not None:
+            pending.extend((node, place) for node in loads.get(key, ()))
+
+    def store(target: ast.AST, place: tuple) -> None:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if place:
+                exact = place[0] is not None and not any(isinstance(item, ast.Starred) for item in target.elts)
+                for item in target.elts[place[0]:place[0] + 1] if exact else target.elts:
+                    store(item, place[1:])
+            return
+        while isinstance(target, (ast.Subscript, ast.Starred, ast.Call)):
+            place = place if isinstance(target, ast.Call) else (None,) + place
+            target = target.func if isinstance(target, ast.Call) else target.value
+        if isinstance(target, ast.Attribute):
+            keep(target.attr, place)
+        elif isinstance(target, ast.Name):
+            scope = scopes.get(id(target))
+            keep(variable(target.id, scope), place)
+            if scope is not None and scope.kind == "class":
+                keep(target.id, place)
+
+    def hand(call: ast.Call, argument, place: tuple) -> None:
+        """*call* gets the value, at *place*, in the argument *argument*: an index, a keyword or None (not known)."""
+        name = _call_name(call)
+        if name == "cast":
+            pending.append((call, place))
+        elif isinstance(call.func, ast.Attribute) and name in ("add", "append", "appendleft", "insert", "setdefault"):
+            store(call.func.value, (None,) + place)
+        elif place and isinstance(call.func, ast.Attribute) and name in ("extend", "update"):
+            store(call.func.value, (None,) + place[1:])
+        elif place and name in _ITEM_BUILTINS:
+            pending.append((call, _ITEM_BUILTINS[name] + place[1:]))
+        elif place and name == "zip":
+            pending.append((call, (None, argument) + place[1:]))
+        called = isinstance(call.func, ast.Attribute), name, argument
+        if place_of(called, place) is None:
+            return  # these defs were given it there already
+        for function in functions.get(name, ()):
+            method = isinstance(parents[id(function)], ast.ClassDef) and (called[0] or function.name != name)
+            parameter = _parameter_at(function, argument, method)
+            if parameter is not None:
+                keep(variable(parameter, records[id(function)]), place)
+
+    for node in _nodes(tree):
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            if isinstance(node.ctx, ast.Load) or isinstance(parents.get(id(node)), ast.AugAssign):
+                loads.setdefault(node.attr if isinstance(node, ast.Attribute) else variable(
+                    node.id, scopes.get(id(node))), []).append(node)
+        elif isinstance(node, _FUNCTIONS):
+            functions.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.ClassDef):  # a call of the class runs its __init__
+            functions.setdefault(node.name, []).extend(
+                item for item in node.body if isinstance(item, _FUNCTIONS) and item.name == "__init__")
+        elif isinstance(node, (ast.Tuple, ast.List, ast.Call)):
+            items = node.args if isinstance(node, ast.Call) else node.elts
+            if not any(isinstance(item, ast.Starred) for item in items):
+                position.update((id(item), index) for index, item in enumerate(items))
+    while pending:
+        node, place = pending.pop()
+        place = place_of(id(node), place)
+        parent = parents.get(id(node))
+        if place is None or parent is None:
+            continue
+        if isinstance(parent, _COMPREHENSIONS + (ast.Tuple, ast.List, ast.Set, ast.Dict)):
+            pending.append((parent, (position.get(id(node)),) + place))
+        elif isinstance(parent, (ast.IfExp, ast.BoolOp, ast.Lambda, ast.Await)) or (
+                isinstance(parent, ast.Call) and parent.func is node):  # what a def of this name returns
+            pending.append((parent, place))
+        elif isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and parent.value is node:
+            for target in parent.targets if isinstance(parent, ast.Assign) else [parent.target]:
+                store(target, place)
+            if isinstance(parent, ast.NamedExpr):
+                pending.append((parent, place))
+        elif isinstance(parent, (ast.Return, ast.Yield)):
+            function = _enclosing(tree, parent, _FUNCTIONS)
+            if function is not None:
+                place = place if isinstance(parent, ast.Return) else (None,) + place
+                keep(variable(function.name, scopes.get(id(function))), place)  # type: ignore[attr-defined]
+                keep(function.name, place)  # type: ignore[attr-defined]
+        elif isinstance(parent, ast.Call):
+            hand(parent, position.get(id(node)), place)
+        elif isinstance(parent, ast.keyword) and isinstance(parents[id(parent)], ast.Call):
+            hand(parents[id(parent)], parent.arg, place)
+        elif not place:
+            continue  # an attribute or an item of the value
+        elif isinstance(parent, ast.Starred):
+            pending.append((parent, place[1:]))
+        elif isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
+            store(parent.target, place[1:])
+        elif isinstance(parent, ast.withitem) and parent.optional_vars is not None:  # a def that yields it
+            store(parent.optional_vars, place[1:])
+        elif isinstance(parent, ast.Subscript) and parent.value is node:
+            index = parent.slice.value if isinstance(parent.slice, ast.Constant) else None
+            if isinstance(parent.slice, ast.Slice):
+                pending.append((parent, (None,) + place[1:]))
+            elif None in (index, place[0]) or index == place[0]:
+                pending.append((parent, place[1:]))
+        elif isinstance(parent, ast.Attribute) and parent.attr in _ITEM_METHODS:
+            call = parents[id(parent)]
+            if isinstance(call, ast.Call) and call.func is parent:
+                pending.append((call, _ITEM_METHODS[parent.attr] + place[1:]))
+    return {key for key, places in found.items() if isinstance(key, int) and () in places}
+
+
+_NAMESPACE_WRITES = {"update", "setdefault", "__setitem__", "pop", "popitem", "clear", "__delitem__", "__ior__"}
+
+
+def _dynamic_namespace(tree: ast.AST, records: dict, scopes: dict) -> bool:
+    """The module's names can be written by code (exec, globals(), sys.modules, setattr on a module, __getattr__).
+
+    What such code adds is not on any line of the file, so the names the
+    module defines are not known from it. The rule is syntactic and follows
+    no binding, but for one case below. An expression that yields the
+    module's namespace or the module object makes the names unknown unless it
+    stands where it can only be read. Such expressions are globals(),
+    sys.modules, an item or .get() of it (`sys` and `modules` under any
+    import name), importlib.import_module() or __import__() of __name__, a
+    frame's f_globals, and the __dict__ or vars() of a module among them. A
+    place that only reads is an item or attribute that is loaded, but not a
+    method that writes; `in` or another comparison; iteration; `*` and `**`;
+    a test; an f-string or `%` formatting; an argument of a builtin that
+    cannot write what it is handed (print, len, dict, sorted, getattr,
+    hasattr, ...). Stored, returned, put in a container or handed to other
+    code, the value counts as written, whatever is done with it later:
+    `this = sys.modules[__name__]` followed by reads only, or
+    `typing.get_type_hints(cls, globals())`, leaves the names unknown. This
+    release withholds the findings that need the names of such a module
+    rather than judge what the code does with them.
+
+    A module imported by a computed name is most often another one (a plugin),
+    and inspect.getmodule() may yield any: storing it or handing it on does not
+    count, writing it on the spot does.
+
+    Module-level vars() and locals() without arguments count only when written
+    on the spot: an item stored or deleted, or a method that writes called on
+    it. The __dict__ or vars() of what may be a module counts when written on
+    the spot or through what holds it (_followed). setattr() on what may be a
+    module counts too: the module may import itself by its own dotted name
+    (`from pkg import mod` in pkg/mod.py), which the file alone does not tell.
+    What may be a module is a name an import binds, a name bound nowhere, a call
+    that yields one (imports_module) and what holds it (_followed); setattr() on
+    another object (self, a message) writes no name of the module.
+    """
+    module = records[id(tree)]
+    if "__getattr__" in module.value_bound:
+        return True  # PEP 562: any attribute may exist
+
+    def builtin(node: ast.AST, wanted) -> bool:
+        if isinstance(node, ast.Attribute):  # builtins.exec
+            return node.attr in wanted and isinstance(node.value, ast.Name) and node.value.id in names["builtins"]
+        return isinstance(node, ast.Name) and node.id in wanted and node.id not in module.local
+
+    def own_dictionary(node: Optional[ast.AST]) -> bool:
+        """A dictionary the file makes: a display, a dict() call, or a name whose one value is one."""
+        if isinstance(node, ast.Name):
+            scope = _resolve(scopes[id(node)], node.id) if id(node) in scopes else None
+            node = scope.single_value(node.id) if scope is not None else None
+        return isinstance(node, ast.Dict) or isinstance(node, ast.Call) and builtin(node.func, ("dict",))
+
+    def imports_module(node: ast.AST) -> bool:
+        """A call of importlib.import_module(), __import__() or inspect.getmodule()."""
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and any(
+                func.value.id in names[owner] and func.attr == name
+                for owner, name in (("importlib", "import_module"), ("inspect", "getmodule"))):
+            return True
+        return builtin(func, ("__import__",)) or isinstance(func, ast.Name) and (
+            func.id in names["importlib.import_module"] or func.id in names["inspect.getmodule"])
+
+    def may_be_module(node: ast.AST) -> bool:
+        # A name an import binds in any scope, or a name bound nowhere in the
+        # file (a builtin, or what a star import brings), or what holds a module.
+        return isinstance(node, ast.Name) and (node.id in imported or node.id not in bound) or (
+            imports_module(node) or id(node) in held)
+
+    def takes(kind: str, attr: str) -> bool:
+        """Taking the attribute *attr* of a value of *kind* writes it, or hands on what may."""
+        if kind in ("module", "computed"):
+            return attr in ("__setattr__", "__delattr__")
+        if kind == "modules":  # every other method of sys.modules hands on modules
+            return attr not in ("keys", "__contains__", "__len__", "__iter__")
+        return attr in _NAMESPACE_WRITES
+
+    def module_level(node: ast.AST) -> bool:
+        """No def, class or lambda holds *node*; worked out once per node however many ask."""
+        path = []
+        while id(node) not in level:
+            path.append(node)
+            node = parents[id(node)]
+        for item in reversed(path):
+            level[id(item)] = level[id(node)] and not isinstance(node, _FUNCTIONS + (ast.ClassDef, ast.Lambda))
+            node = item
+        return level[id(node)]
+
+    def written(node: ast.AST, kind: str) -> bool:
+        """The value of *node*, of *kind*, is written where it stands or goes where it may be."""
+        if kind == "vars()" and not module_level(node):
+            return False  # the names of a function or a class
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            return not isinstance(parent.ctx, ast.Load)
+        if isinstance(parent, ast.Attribute):
+            return not isinstance(parent.ctx, ast.Load) or takes(kind, parent.attr)
+        if isinstance(parent, ast.AugAssign) and parent.target is node:
+            return True  # names |= {...}
+        if isinstance(parent, ast.Call) and builtin(parent.func, ("getattr",)) and len(parent.args) > 1 and (
+                parent.args[0] is node and _text(parent.args[1]) is not None):
+            return takes(kind, _text(parent.args[1]) or "")
+        if kind in ("written", "vars()", "computed"):
+            return False
+        if isinstance(parent, ast.keyword):
+            if parent.arg is None:
+                return False  # **: a copy
+            parent = parents.get(id(parent))  # the call it is handed to
+        elif id(node) in unpacked or isinstance(parent, (
+                ast.Compare, ast.Expr, ast.FormattedValue, ast.If, ast.While, ast.Assert)) or (
+                isinstance(parent, ast.Starred) and isinstance(parent.ctx, ast.Load)) or (
+                isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node) or (
+                isinstance(parent, ast.IfExp) and parent.test is node) or (
+                isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not)) or (
+                isinstance(parent, ast.BinOp) and kind == "namespace"):  # `text % globals()`, a new value
+            return False
+        return not (isinstance(parent, ast.Call) and (parent.func is node or builtin(parent.func, looking)))
+
+    nodes = _nodes(tree)
+    bound = {name for scope in records.values() for name in scope.local | scope.global_decl}
+    # Builtins that write nothing of what they are handed: they look at it, or copy it.
+    looking = _LOOKING_BUILTINS | {"vars", "dir", "__import__", "dict", "list", "tuple", "set", "frozenset",
+                                   "sorted", "iter"}
+    imported: set = set()  # the names imports bind, in any scope
+    # The names these modules, sys.modules, importlib.import_module and inspect.getmodule go by in the file.
+    names: dict = {"sys": {"sys"}, "sys.modules": set(), "importlib": {"importlib"}, "importlib.import_module": set(),
+                   "inspect": {"inspect"}, "inspect.getmodule": set(), "builtins": {"builtins"}}
+    writes = False  # the file calls setattr() or vars(), or takes a __dict__, of whatever object
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.asname or alias.name.split(".")[0])
+                if alias.name in names and alias.asname:
+                    names[alias.name].add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported.add(alias.asname or alias.name)
+                if node.module and not node.level and f"{node.module}.{alias.name}" in names:
+                    names[f"{node.module}.{alias.name}"].add(alias.asname or alias.name)
+        elif isinstance(node, ast.Attribute) and node.attr == "__dict__" or (
+                isinstance(node, ast.Call) and node.args and _call_name(node) in ("setattr", "vars", "getattr")):
+            writes = True
+    held = _followed(tree, records, scopes, [node for node in nodes if writes and imports_module(node)])
+    # id(expression) -> what it yields: "namespace" (a dict that is the module's names),
+    # "modules" (sys.modules), "module" (the module object, or may be), "computed" (a module
+    # imported by a computed name), "written" (the names of what may be a module: counts when
+    # written), "vars()" (vars() or locals(): on the spot at module level, else not the module's)
+    kinds: dict = {}
+    found: list = []  # (expression, kind) in kinds
+    taken: set = set()  # expressions another of these is taken from (`sys.modules` of `sys.modules[name]`)
+    unpacked: set = set()  # values a dict display unpacks with **
+    for node in reversed(nodes):  # the parts of an expression come before it
+        kind, base = None, None
+        if isinstance(node, ast.Dict):
+            unpacked.update(id(value) for key, value in zip(node.keys, node.values) if key is None)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in names["sys.modules"]:
+            kind = "modules"
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            if node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id in names["sys"]:
+                kind = "modules"
+            elif node.attr == "f_globals":
+                kind = "namespace"
+            elif node.attr == "__dict__" and kinds.get(id(node.value)) == "module":
+                kind, base = "namespace", node.value
+            elif node.attr == "__dict__" and may_be_module(node.value):
+                kind = "written"
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and (
+                kinds.get(id(node.value)) == "modules"):
+            kind, base = "module", node.value
+        elif isinstance(node, ast.Call):
+            func = node.func
+            first = node.args[0] if node.args else next(
+                (keyword.value for keyword in node.keywords if keyword.arg == "name"), None)
+            if builtin(func, ("setattr",)) and node.args and may_be_module(node.args[0]):
+                return True
+            if builtin(func, ("exec",)):  # it writes the names it is given, else those of the module
+                local_names = _argument(node, 2, "locals")
+                if _opaque(node) or not own_dictionary(_argument(node, 1, "globals")) or (
+                        local_names is not None and not own_dictionary(local_names)):
+                    return True
+            if builtin(func, ("globals",)) and not node.args and not node.keywords:
+                kind = "namespace"
+            elif builtin(func, ("vars", "locals")) and not node.args and not node.keywords:
+                kind = "vars()"
+            elif isinstance(func, ast.Attribute) and func.attr in ("get", "__getitem__") and (
+                    kinds.get(id(func.value)) == "modules"):
+                kind, base = "module", func.value
+            elif first is not None and (builtin(func, ("vars",)) and len(node.args) == 1 or builtin(
+                    func, ("getattr",)) and len(node.args) > 1 and _text(node.args[1]) == "__dict__"):
+                if kinds.get(id(first)) == "module":
+                    kind, base = "namespace", first
+                elif may_be_module(first):
+                    kind = "written"
+            elif first is not None and _text(first) is None and imports_module(node):
+                kind = "module" if isinstance(first, ast.Name) and first.id == "__name__" else "computed"
+        if kind is not None:
+            kinds[id(node)] = kind
+            found.append((node, kind))
+            if base is not None:
+                taken.add(id(base))
+    if not found:
+        return False
+    parents = _parents(tree)
+    level = {id(tree): True}  # id(node) -> module_level(node)
+    holding = _followed(tree, records, scopes, [node for node, kind in found if kind == "written"])
+    found += [(node, "written") for node in nodes if id(node) in holding]
+    return any(id(node) not in taken and written(node, kind) for node, kind in found)
+
+
+def _dotted_name(node: ast.AST) -> Optional[str]:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
 
 
 # ---------------------------------------------------------------- discovery
@@ -711,7 +1436,7 @@ def count_unsearched(root, scope: Scope, notes: list, deadline: Optional[float])
     call this after everything else the run has to do. It counts once.
     """
     rest, scope.rest = scope.rest, []
-    _count_rest(Path(root).resolve(), rest[:3], notes, deadline)
+    _count_rest(_real_path(root), rest[:3], notes, deadline)
     if len(rest) == 5:  # searched in a thread: its record of what was left out
         sink, copied = rest[3], rest[4]
         scope.pruned.extend(sink[copied:])
@@ -757,6 +1482,10 @@ def _count_rest(root: Path, rest: list, notes: list, deadline: Optional[float]) 
                      "directory that holds a COLCON_IGNORE file")
 
 
+# The condition (REP 149) by which a manifest shared with ROS 1 keeps an element from ROS 2.
+_ROS_1_ONLY = re.compile(r"""\s*\$ROS_VERSION\s*(?:==\s*["']?1["']?|!=\s*["']?2["']?)\s*""")
+
+
 def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset(),
                   base: Optional[Path] = None, deadline: Optional[float] = None) -> Optional[Package]:
     """The package in *root*, or None. Past *deadline* its files are listed no further (cut_short)."""
@@ -768,6 +1497,13 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
     except ElementTree.ParseError:
         _unread(root / "package.xml", "XML that does not parse")
         return None
+    if tree.tag.rsplit("}", 1)[-1] != "package" or any(
+            not key.startswith("{") and key != "format" for key in tree.attrib):
+        # Another kind of package.xml (PEAR and PECL write version= and
+        # packagerversion= on <package>; catkin_pkg 1.1.1 package.py L587-594,
+        # L730 refuses any root attribute but format): not a ROS package, and
+        # nothing was left unread.
+        return None
     name = (tree.findtext("name") or "").strip()
     if not name:
         _unread(root / "package.xml", "package.xml without a name")
@@ -775,6 +1511,10 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
     package = Package(root=root, name=name, base=base)
     for tag in DEPEND_TAGS:
         package.depends.update((item.text or "").strip() for item in tree.iter(tag))
+    build_types = tree.findall("export/build_type")
+    used = [(element.text or "").strip() for element in build_types
+            if not _ROS_1_ONLY.fullmatch(element.get("condition", ""))]
+    package.build_type = used[0] if len(used) == 1 else ("" if build_types else None)
     package.cmake_text = _read(root / "CMakeLists.txt")
     package.setup_text = _read(root / "setup.py")
     if package.setup_text is not None:
@@ -868,31 +1608,610 @@ def _load_package(root: Path, full: bool = False, exclude: frozenset = frozenset
     return package
 
 
+def _setup_call(tree: ast.AST) -> Optional[ast.Call]:
+    return next((call for call in _nodes(tree) if isinstance(call, ast.Call) and _call_name(call) == "setup"), None)
+
+
+def _literal_mapping(node: ast.Dict, names: Optional[dict] = None, depth: int = 3,
+                     read: Optional[dict] = None) -> tuple:
+    """({key: value node}, opaque) for a dict display, read as Python builds it.
+
+    Items are read left to right and a later key replaces an earlier one; a
+    `**` operand that is a dict display, or a name *names* gives one for, is
+    read in place. A `**` operand of any other kind, or a key that is not a
+    literal and may be a script group, may set any key: what was known before
+    it is dropped and it is put in the set *opaque*, while the literal keys
+    after it are known again (Python Reference, "Dictionary displays").
+    *read* keeps what each dict gave: few lines can name one many times over.
+    """
+    known: dict = {}
+    opaque: set = set()
+    read = {} if read is None else read
+    for key, value in zip(node.keys, node.values):
+        if key is None:
+            left = depth
+            if isinstance(value, ast.Name) and depth:
+                named = (names or {}).get(value.id)
+                value, left = (named, depth - 1) if isinstance(named, ast.Dict) else (value, depth)
+            if isinstance(value, ast.Dict):
+                if (id(value), left) not in read:
+                    read[id(value), left] = _literal_mapping(value, names, left, read)
+                inner, unread = read[id(value), left]
+                if unread:
+                    known, opaque = {}, opaque | unread
+                known.update(inner)
+            else:
+                known, opaque = {}, opaque | {value}
+        elif isinstance(key, ast.Constant):
+            if isinstance(key.value, str):
+                known[key.value] = value
+        elif not _holds_a_dot(key):
+            known, opaque = {}, opaque | {key}
+    return known, opaque
+
+
+def _holds_a_dot(key: ast.AST) -> bool:
+    """Whether a computed key has a "." written in it, as f'{package_name}.plugins' does: no script group has one."""
+    pieces = [piece for part in _added(key) for piece in (part.values if isinstance(part, ast.JoinedStr) else [part])]
+    return any("." in (_text(piece) or "") for piece in pieces)
+
+
+def _script_entries(value: ast.AST) -> Optional[dict]:
+    """{name: (module, function)} of a literal list of 'name = module:function', else None."""
+    if not isinstance(value, (ast.List, ast.Tuple)):
+        return None
+    scripts = {}
+    for item in value.elts:
+        match = re.fullmatch(r"\s*([\w.-]+)\s*=\s*([\w.]+)\s*:\s*(\w+)\s*", _text(item) or "")
+        if match is None:
+            return None
+        scripts[match.group(1)] = (match.group(2), match.group(3))
+    return scripts
+
+
+# The keywords of setup() that are known to leave the installed scripts as the setup files say (setuptools v59.6.0 and
+# v84.2.1, dist.py and _distutils/core.py). A keyword that is not here may change them: a plugin reads it (the
+# distutils.setup_keywords entry points: pbr=, rust_extensions=), or it replaces a part of setuptools (distclass=).
+SETUP_KEYWORDS = frozenset("""
+    author author_email classifiers contact contact_email data_files dependency_links description download_url
+    eager_resources exclude_package_data ext_modules ext_package extras_require headers include_dirs
+    include_package_data install_requires keywords libraries license license_expression license_file license_files
+    long_description long_description_content_type maintainer maintainer_email name namespace_packages obsoletes
+    options package_data package_dir packages platforms project_urls provides py_modules python_requires requires
+    script_name scripts setup_requires test_loader test_runner test_suite tests_require url version zip_safe""".split())
+# What setup_requires and [build-system] requires may name without a doubt about who installs the scripts. Another
+# distribution may be a plugin of setuptools, which needs no keyword (setuptools.finalize_distribution_options).
+_BUILD_TOOLS = frozenset(("setuptools", "wheel"))
+
+
+def _only_build_tools(requirements: list) -> bool:
+    """Whether each of *requirements* (PEP 508 texts) names setuptools or wheel."""
+    names = [re.match(r"\s*([\w.-]+)", item) for item in requirements if item.strip()]
+    return all(name is not None and name.group(1).lower() in _BUILD_TOOLS for name in names)
+
+
+def _declares_no_entry_points(tree: ast.AST, call: ast.Call) -> bool:
+    """Whether setup.py, whose setup() has no entry_points keyword, is known to declare none.
+
+    It is when *call* is the only setup() of the file, every import that binds
+    the name it is called by is of setuptools or distutils, and every argument
+    is one of SETUP_KEYWORDS. What another setup() (skbuild's, a local one, a
+    second one for another ROS version), `**kwargs`, cmdclass= or the keyword
+    of a plugin installs is not known.
+    """
+    calls = [node for node in _nodes(tree) if isinstance(node, ast.Call) and _call_name(node) == "setup"]
+    if len(calls) != 1 or call.args or any(keyword.arg not in SETUP_KEYWORDS for keyword in call.keywords):
+        return False
+    needs = _keyword(call, "setup_requires")
+    if needs is not None:
+        items = needs.elts if isinstance(needs, (ast.List, ast.Tuple)) else [needs]
+        texts = [text for text in map(_text, items) if text is not None]
+        if len(texts) != len(items) or not _only_build_tools([line for text in texts for line in text.splitlines()]):
+            return False
+    head, _, rest = (_dotted_name(call.func) or "").partition(".")
+    sources = []
+    for node in _nodes(tree):
+        if isinstance(node, ast.Import):
+            sources += [alias.name if alias.asname else head for alias in node.names
+                        if (alias.asname or alias.name.split(".")[0]) == head]
+        elif isinstance(node, ast.ImportFrom):
+            sources += [f"{'.' * node.level}{node.module}.{alias.name}" for alias in node.names
+                        if (alias.asname or alias.name) == head]
+    module = _bindings(tree, tree)
+    return (module is not None and not module.star_import and module.count.get(head) == len(sources) > 0
+            and {f"{source}.{rest}".rstrip(".") for source in sources} <= {"setuptools.setup", "distutils.core.setup"})
+
+
 def _console_scripts(setup_text: str) -> tuple:
-    """({name: (module, function)}, line) from a literal entry_points, else (None, 1)."""
+    """({name: (module, function)}, line) that setup.py declares; None in place of the dict when that is not known.
+
+    A literal entry_points is read. Without the keyword setup.py declares none,
+    and what setup.cfg, pyproject.toml and scripts= add is read with it (see
+    _installed_executables).
+    """
     tree = _parse(setup_text)
-    if tree is None:
+    call = _setup_call(tree) if tree is not None else None
+    if tree is None or call is None:
         return None, 1
-    for call in _nodes(tree):
-        if not (isinstance(call, ast.Call) and _call_name(call) == "setup"):
+    entry = _keyword(call, "entry_points")
+    if entry is None:
+        return ({} if _declares_no_entry_points(tree, call) else None), call.lineno
+    if not isinstance(entry, ast.Dict):
+        return None, 1
+    known, opaque = _literal_mapping(entry)
+    value = known.get("console_scripts")
+    if value is None:
+        return (None, entry.lineno) if opaque else ({}, entry.lineno)
+    return _script_entries(value), entry.lineno
+
+
+def _added(node: ast.AST) -> list:
+    """The operands of a chain of + (`a + b + c`), left to right.
+
+    Read without recursion: Python builds a chain longer than its own
+    recursion limit, and so does setup.py.
+    """
+    operands: list = []
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add):
+            pending += [item.right, item.left]
+        else:
+            operands.append(item)
+    return operands
+
+
+def _static_path(node: ast.AST, names: dict, depth: int = 3) -> Optional[str]:
+    """The path an expression writes out: literals joined by +, f-strings and os.path.join, through names."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and depth and node.id in names:
+        return _static_path(names[node.id], names, depth - 1)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        parts = [_static_path(operand, names, depth) for operand in _added(node)]
+        return None if None in parts else "".join(part or "" for part in parts)
+    if isinstance(node, ast.JoinedStr):
+        parts = [_static_path(value.value if isinstance(value, ast.FormattedValue) and value.conversion == -1
+                              and value.format_spec is None else value, names, depth) for value in node.values]
+        return None if None in parts else "".join(part or "" for part in parts)
+    if isinstance(node, ast.Call) and _dotted_name(node.func) in ("os.path.join", "path.join", "join") and (
+            node.args and not node.keywords and not _opaque(node)):
+        parts = [_static_path(arg, names, depth) for arg in node.args]
+        return None if None in parts else "/".join(part.strip("/") for part in parts if part)
+    return None
+
+
+def _destination(path: str) -> str:
+    """An install destination as it is below the prefix: "./lib/demo/" is lib/demo."""
+    return posixpath.normpath(path).strip("/")
+
+
+def _first_directory(start: Optional[str]) -> Optional[str]:
+    """The first directory of a path whose text begins with *start*; None when what follows may still decide it."""
+    first = posixpath.normpath(start).split("/")[0] if start and "/" in start else "."
+    return None if first == "." else first
+
+
+def _path_start(node: ast.AST) -> Optional[ast.AST]:
+    """The expression a built path begins with: `a` in Path(a) / b, str(a), os.path.join(a, b) or '/'.join([a, b])."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            node = node.left
+        return node
+    if not isinstance(node, ast.Call) or not node.args:
+        return None
+    first = node.args[0]
+    if _dotted_name(node.func) in ("os.path.join", "path.join", "join", "os.path.normpath", "str", "Path",
+                                   "pathlib.Path"):
+        return first
+    joined = isinstance(node.func, ast.Attribute) and node.func.attr == "join" and _text(node.func.value) == "/"
+    return first.elts[0] if joined and isinstance(first, (ast.List, ast.Tuple)) and first.elts else None
+
+
+def _first_component(node: ast.AST, names: dict, depth: int = 3) -> Optional[str]:
+    """The first directory of an install destination, when it is written out even if the rest is not."""
+    whole = _static_path(node, names)
+    if whole is not None:
+        return _destination(whole).split("/")[0]
+    if isinstance(node, ast.Name) and depth and node.id in names:
+        return _first_component(names[node.id], names, depth - 1)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        # `a + b + c` is `(a + b) + c`: the longest start of the chain that is
+        # written out, read from its first operand on without recursion.
+        rights = []
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            rights.append(node.right)
+            node = node.left
+        head = _static_path(node, names)
+        if head is None:
+            return _first_component(node, names, depth)
+        for right in reversed(rights):
+            part = _static_path(right, names)
+            if part is None:
+                break
+            head += part
+        first = _destination(head).split("/")[0]
+        return None if first == "." else first  # "./" + rest: the first directory is in the rest
+    if isinstance(node, ast.JoinedStr) and node.values:
+        return _first_directory(_static_path(node.values[0], names))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _first_directory((_static_path(node.left, names) or "").split("%")[0])
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        return _first_directory((_static_path(node.func.value, names) or "").split("{")[0])
+    start = _path_start(node)
+    begun = _first_component(start, names, depth) if start is not None else None
+    return None if begun == "." else begun
+
+
+def _added_items(method: str, given: list) -> Optional[ast.expr]:
+    """What append(), extend() or insert() adds to a list, as a list expression; None for another method."""
+    if method == "extend":
+        return given[0]
+    return ast.List(elts=[given[-1]], ctx=ast.Load()) if method in ("append", "insert") else None
+
+
+def _bound_once(tree: ast.AST, setup: ast.Call, names: dict) -> dict:
+    """Those of *names*, as _assignments gives them, that hold their value and what += adds to it where *setup* is."""
+    scope = _scope_of(tree, setup)
+    binders: dict = {}  # name -> how many plain assignments and += it is given
+    for node in _nodes(tree):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            binders[node.target.id] = binders.get(node.target.id, 1) + 1
+    kept = {}
+    for name, value in names.items():
+        owner = _resolve(scope, name) if scope is not None else None
+        if owner is not None and owner.assigned.get(name) == [value] and owner.count[name] == binders.get(name, 1):
+            kept[name] = value
+    return kept
+
+
+def _setup_names(tree: ast.AST, setup: ast.Call) -> dict:
+    """_assignments(tree), with what setup.py adds later to a list it names.
+
+    What +=, append(), extend() or insert() adds is read as if the value ended
+    in `+ [...]`, whichever branch or loop adds it: a list may then hold more
+    than on a given run, never less. A name changed in another way (an item
+    stored, another method), or a list handed to other code than setup() and
+    the builtins that only look at it, is left out: what it holds is not known.
+
+    Without entry_points the lists often are what installs the scripts. A name
+    that another statement binds too (an import, a loop, a with block), or a
+    list that is put into another one, is left out then as well. With
+    entry_points such a list counts with the value assigned to it. A path that
+    is not written out whole always needs a name of its own: a loop, a
+    comprehension or a parameter of the same name may hold another destination.
+    """
+    names, parents, texts = _assignments(tree), _parents(tree), {}
+    has_entry_points = _keyword(setup, "entry_points") is not None
+    if not has_entry_points:
+        names = _bound_once(tree, setup, names)
+    for node in _nodes(tree):
+        if not (isinstance(node, ast.Name) and node.id in names):
             continue
-        entry = _keyword(call, "entry_points")
-        if not isinstance(entry, ast.Dict):
-            return None, 1
-        for key, value in zip(entry.keys, entry.values):
-            if key is None or _text(key) != "console_scripts":
+        parent = parents[id(node)]
+        added: Optional[ast.expr] = None
+        if isinstance(parent, ast.AugAssign) and parent.target is node:
+            added = parent.value if isinstance(parent.op, ast.Add) else None
+        elif isinstance(parent, ast.Attribute):
+            if parent.attr in ("copy", "count", "index", "sort", "reverse", "remove", "pop", "clear"):
+                continue  # adds nothing
+            use = parents[id(parent)]
+            if isinstance(use, ast.Call) and use.func is parent and use.args and not _opaque(use):
+                added = _added_items(parent.attr, use.args)
+        elif isinstance(parent, (ast.Call, ast.keyword)):
+            use = parents[id(parent)] if isinstance(parent, ast.keyword) else parent
+            if isinstance(use, ast.Call) and len(use.args) > 1 and use.args[0] is node and (
+                    _dotted_name(use.func) in ("list.append", "list.extend", "list.insert") and not _opaque(use)):
+                added = _added_items(_call_name(use), use.args[1:])
+            elif use is setup or isinstance(use, ast.Call) and _call_name(use) in (
+                    _LOOKING_BUILTINS | ({"append", "extend", "insert"} if has_entry_points else set())):
                 continue
-            if not isinstance(value, (ast.List, ast.Tuple)):
-                return None, entry.lineno
-            scripts = {}
-            for item in value.elts:
-                match = re.fullmatch(r"\s*([\w.-]+)\s*=\s*([\w.]+)\s*:\s*(\w+)\s*", _text(item) or "")
-                if match is None:
-                    return None, entry.lineno
-                scripts[match.group(1)] = (match.group(2), match.group(3))
-            return scripts, entry.lineno
-        return {}, entry.lineno
-    return None, 1
+        elif not (isinstance(parent, ast.Subscript) and parent.value is node):
+            if has_entry_points or not isinstance(node.ctx, ast.Load) or isinstance(
+                    parent, (ast.BinOp, ast.Starred)):
+                continue
+            # A second name for the list, or a loop over its entries, may add to it.
+        if node.id not in texts:
+            texts[node.id] = _static_path(names[node.id], names) is not None
+        if texts[node.id] and not isinstance(parent, ast.AugAssign):
+            continue  # a string: it is not changed in place
+        if added is None or texts[node.id]:
+            del names[node.id]
+        else:
+            names[node.id] = ast.BinOp(left=names[node.id], op=ast.Add(), right=added)
+    bindings: dict = {}  # name -> how often the scopes of the file bind it
+    for scope in _scope_bindings(tree).values():
+        for name, count in scope.count.items():
+            bindings[name] = bindings.get(name, 0) + count
+    return {name: value for name, value in names.items() if bindings.get(name) == 1
+            or _static_path(value, names) is not None or _first_component(value, names) is None}
+
+
+def _data_files_in_lib(listed: ast.AST, names: dict, package: str, depth: int = 3) -> Optional[list]:
+    """The files data_files installs into lib/<package>, or None when that is not written out.
+
+    An entry whose destination starts with a directory other than lib adds
+    nothing, even when the rest of it is computed.
+    """
+    if isinstance(listed, ast.Name) and depth and listed.id in names:
+        return _data_files_in_lib(names[listed.id], names, package, depth - 1)
+    if isinstance(listed, ast.BinOp) and isinstance(listed.op, ast.Add):
+        joined: list = []
+        for operand in _added(listed):
+            part = _data_files_in_lib(operand, names, package, depth)
+            if part is None:
+                return None
+            joined += part
+        return joined
+    if isinstance(listed, (ast.ListComp, ast.GeneratorExp)):
+        element = listed.elt
+        if isinstance(element, (ast.Tuple, ast.List)) and len(element.elts) == 2:
+            first = _first_component(element.elts[0], names)
+            if first is not None and first != "lib":
+                return []
+        return None
+    if not isinstance(listed, (ast.List, ast.Tuple)):
+        return None
+    found: list = []
+    for entry in listed.elts:
+        if isinstance(entry, ast.Starred):
+            inner = _data_files_in_lib(entry.value, names, package, depth)
+            if inner is None:
+                return None
+            found += inner
+            continue
+        if not (isinstance(entry, (ast.Tuple, ast.List)) and len(entry.elts) == 2):
+            return None
+        first = _first_component(entry.elts[0], names)
+        if first is None:
+            return None
+        if first != "lib":
+            continue
+        destination = _static_path(entry.elts[0], names)
+        if destination is None:
+            return None
+        if _destination(destination) != f"lib/{package}":
+            continue
+        files = entry.elts[1]
+        if not isinstance(files, (ast.List, ast.Tuple)):
+            return None
+        paths = [_static_path(item, names) for item in files.elts]
+        if None in paths:
+            return None
+        found += [os.path.basename(path or "") for path in paths]
+    return found
+
+
+class _BoundedInterpolation(configparser.BasicInterpolation):
+    """%(name)s as setuptools expands it, and an error once a file stands for far more text than it holds.
+
+    configparser limits how deep values name each other, not how often: with
+    eight names in each of nine lines the last one stands for 8 ** 9 values.
+    """
+
+    expanded = 0
+
+    def before_get(self, parser, section, option, value, defaults):
+        sizes: dict = {}  # (name, levels left below it) -> how much text it stands for
+
+        def size(text: str, levels: int) -> int:
+            total = len(text)
+            # Read back from the ")s": a regular expression would look for the end of each "%(" anew.
+            for piece in text.split(")s")[:-1] if levels else ():
+                name = piece.rpartition(")")[2].partition("%(")[2]
+                key = (parser.optionxform(name), levels)
+                if key not in sizes:
+                    sizes[key] = size(defaults.get(key[0], ""), levels - 1)
+                total += sizes[key]
+            return total
+
+        self.expanded += size(value, configparser.MAX_INTERPOLATION_DEPTH)
+        if self.expanded > MAX_FILE_BYTES:  # more than any file that is read holds
+            raise configparser.InterpolationDepthError(option, section, value)
+        return super().before_get(parser, section, option, value, defaults)
+
+
+def _setup_cfg(package: Package) -> Tuple[bool, Optional[configparser.ConfigParser]]:
+    """(readable, setup.cfg as setuptools reads it); the parser is None when there is no setup.cfg."""
+    path = package.root / "setup.cfg"
+    text = _read(path)
+    if text is None:
+        return not _found(path), None
+    parser = configparser.ConfigParser(interpolation=_BoundedInterpolation())
+    parser.optionxform = str  # type: ignore[assignment,method-assign]  # setuptools keeps the case of keys
+    try:
+        parser.read_string(text)
+    except configparser.Error as exc:
+        _unread(path, f"setup.cfg that does not parse: {type(exc).__name__}")
+        return False, None
+    return True, parser
+
+
+# A line that may begin, or be in, a table setuptools reads: [project], [tool.setuptools...],
+# or either written as dotted keys or an inline table. [build-system] and [tool.black] are not.
+_SETUPTOOLS_TABLE = re.compile(
+    r"""^[ \t\[]*["']?(?:project\b|tool["']?[ \t]*(?:[\]=]|\.[ \t]*["']?setuptools\b))""", re.MULTILINE)
+
+
+def _pyproject(package: Package) -> Tuple[bool, Optional[dict]]:
+    """(readable, pyproject.toml as a dict); the dict is None when there is no pyproject.toml."""
+    path = package.root / "pyproject.toml"
+    text = _read(path)
+    if text is None:
+        return not _found(path), None
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        if not _SETUPTOOLS_TABLE.search(text):
+            return True, {}  # it cannot say anything about scripts or data files
+        _unread(path, "reading it needs Python 3.11 or newer")
+        return False, None
+    try:
+        return True, tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError) as exc:
+        _unread(path, f"pyproject.toml that does not parse: {type(exc).__name__}")
+        return False, None
+
+
+def _toml_table(document: dict, *keys: str) -> Optional[dict]:
+    """The table at *keys* ({} when a key is absent); None when a value on the way is not a table."""
+    table = document
+    for key in keys:
+        table = table.get(key, {})
+        if not isinstance(table, dict):
+            return None
+    return table
+
+
+# setuptools reads setup.cfg lists one item per line, or split at commas when the value is one line, and
+# expands glob characters in [options.data_files] (setuptools v59.6.0 config.py _parse_list, _parse_list_glob).
+GLOB_CHARACTERS = ("*", "?", "[", "]", "{", "}")
+
+
+def _cfg_list(value: str) -> list:
+    return [item.strip() for item in (value.splitlines() if "\n" in value else value.split(",")) if item.strip()]
+
+
+def _cfg_option(config: configparser.ConfigParser, section: str, key: str) -> Optional[str]:
+    """The value of *key*, also when it is spelled with dashes, or None.
+
+    The setuptools of Humble and Jazzy reads console-scripts as console_scripts,
+    and the last of two spellings (v59.6.0 and v68.1.2 dist.py, _parse_config_files
+    and warn_dash_deprecation). A key with capitals is another one.
+    """
+    names = [name for name in (config.options(section) if config.has_section(section) else ())
+             if name.replace("-", "_") == key]
+    return config.get(section, names[-1]) if names else None
+
+
+# pyproject.toml read as text, since Python 3.10 has no tomllib: a build backend that is not setuptools' own (that
+# tool may build the package without setup.py, PEP 517), and the list of what the build requires.
+_OTHER_BACKEND = re.compile(r"""build-backend["']?[ \t]*=[ \t]*["'](?!setuptools\.)""")
+_TOML_TEXTS = re.compile(r"""\#[^\n]*|"([^"\n]*)"|'([^'\n]*)'""")
+_BUILD_REQUIRES = re.compile(
+    r"""\brequires["']?[ \t]*=[ \t]*(\[(?:[\s,]|\#[^\n]*\n|"[^"\n]*"|'[^'\n]*')*\])?""")
+
+
+def _built_by_setuptools(pyproject: Optional[str]) -> bool:
+    """Whether the text of pyproject.toml names nothing but setuptools and wheel to build the package with."""
+    if pyproject is None:
+        return True
+    lists = [match.group(1) for match in _BUILD_REQUIRES.finditer(pyproject)]
+    return _OTHER_BACKEND.search(pyproject) is None and None not in lists and _only_build_tools(
+        [double or single for text in lists for double, single in _TOML_TEXTS.findall(text)])
+
+
+def _cfg_executables(package: Package, config: configparser.ConfigParser, alone: bool) -> Optional[set]:
+    """The names setup.cfg installs into lib/<package>, or None when that cannot be known.
+
+    *alone*: setup.py passes no entry_points of its own.
+    """
+    if _cfg_option(config, "options", "entry_points") is not None:
+        return None  # entry points read from another file
+    if _cfg_option(config, "options", "cmdclass") is not None:
+        return None  # commands of the package's own, as setup(cmdclass=) gives them
+    if alone and not _only_build_tools(re.split(r"[;\n]", _cfg_option(config, "options", "setup_requires") or "")):
+        return None
+    installed: set = set()
+    for section, key in (("options.entry_points", "console_scripts"), ("options.entry_points", "gui_scripts"),
+                         ("options", "scripts")):
+        value = _cfg_option(config, section, key) or ""
+        if "file:" in value or "attr:" in value:
+            return None
+        installed.update(item.split("=")[0].strip() if section == "options.entry_points" else os.path.basename(item)
+                         for item in _cfg_list(value))
+    for destination, value in config.items("options.data_files") if config.has_section("options.data_files") else ():
+        if _destination(destination) == f"lib/{package.name}":
+            items = _cfg_list(value)
+            if "file:" in value or any(char in item for item in items for char in GLOB_CHARACTERS):
+                return None
+            installed.update(os.path.basename(item) for item in items)
+    return installed
+
+
+def _installed_executables(package: Package) -> Optional[dict]:
+    """{installer file: names it installs into lib/<package>}, or None when that cannot be known.
+
+    colcon builds a package by its <build_type> (ament_python runs setuptools,
+    which reads setup.py, setup.cfg and pyproject.toml); launch_ros runs an
+    executable it finds in lib/<package> (executable_in_package.py). Without a
+    build_type a package with only a setup.py is read as ament_python, as before.
+    """
+    if package.build_type not in (None, "ament_python") or package.setup_text is None:
+        return None
+    if package.build_type is None and package.cmake_text is not None:
+        return None  # a package with both files: which one builds it is not read here
+    tree = _parse(package.setup_text)
+    if tree is None:
+        return None
+    call = _setup_call(tree)
+    if call is None or _opaque(call) or _keyword(call, "cmdclass") is not None or package.console_scripts is None:
+        return None
+    names = _setup_names(tree, call)
+    # setuptools writes a script for each entry of both groups (v59.6.0 easy_install.py ScriptWriter.get_args).
+    entry_points = _keyword(call, "entry_points")
+    if entry_points is None and not _built_by_setuptools(_read(package.root / "pyproject.toml")):
+        return None
+    groups, unread = _literal_mapping(entry_points, names) if isinstance(entry_points, ast.Dict) else ({}, set())
+    if "gui_scripts" not in groups and not all(_bound_nowhere(tree, item) for item in unread):
+        return None  # `**groups` may hold it; at a name that nothing binds setup.py stops with a NameError
+    gui_scripts = _script_entries(groups.get("gui_scripts", ast.List(elts=[], ctx=ast.Load())))
+    if gui_scripts is None:
+        return None
+    installed = {"setup.py": set(package.console_scripts) | set(gui_scripts)}
+    scripts = _keyword(call, "scripts")
+    if scripts is not None:
+        paths = [_static_path(item, names) for item in scripts.elts] if isinstance(
+            scripts, (ast.List, ast.Tuple)) else [None]
+        if None in paths:
+            return None
+        installed["setup.py"].update(os.path.basename(path or "") for path in paths)
+    data_files = _keyword(call, "data_files")
+    if data_files is not None:
+        in_lib = _data_files_in_lib(data_files, names, package.name)
+        if in_lib is None:
+            return None
+        installed["setup.py"].update(in_lib)
+    readable, config = _setup_cfg(package)
+    if not readable:
+        return None
+    if config is not None:
+        try:
+            cfg = _cfg_executables(package, config, entry_points is None)
+        except configparser.InterpolationError:
+            return None  # setuptools stops at it too
+        if cfg is None:
+            return None
+        if cfg:
+            installed["setup.cfg"] = cfg
+    readable, project = _pyproject(package)
+    if not readable:
+        return None
+    if project is not None:
+        # PEP 621 [project] scripts and gui-scripts, and the setuptools keys script-files and data-files (setuptools
+        # v61.0.0 docs/userguide/pyproject_config.rst). setuptools also takes the two script groups below
+        # [project.entry-points], where PEP 621 forbids them (v68.1.2 _apply_pyprojecttoml.py _unify_entry_points).
+        table, tool = _toml_table(project, "project"), _toml_table(project, "tool", "setuptools")
+        script_tables = [_toml_table(project, "project", *keys) for keys in (
+            ("scripts",), ("gui-scripts",), ("entry-points", "console_scripts"), ("entry-points", "gui_scripts"))]
+        data = _toml_table(project, "tool", "setuptools", "data-files")
+        if table is None or tool is None or data is None or None in script_tables or "cmdclass" in tool:
+            return None  # cmdclass: commands of the package's own, as setup(cmdclass=) gives them
+        dynamic, script_files = table.get("dynamic", []), tool.get("script-files", [])
+        if not isinstance(dynamic, list) or not isinstance(script_files, list):
+            return None
+        if {"scripts", "entry-points", "gui-scripts"} & set(map(str, dynamic)):
+            return None
+        names_installed = {os.path.basename(str(item)) for item in script_files}.union(*filter(None, script_tables))
+        for destination, files in data.items():
+            if _destination(str(destination)) == f"lib/{package.name}":
+                if not isinstance(files, list) or any(char in str(item) for item in files for char in GLOB_CHARACTERS):
+                    return None
+                names_installed.update(os.path.basename(str(item)) for item in files)
+        if names_installed:
+            installed["pyproject.toml"] = names_installed
+    return installed
 
 
 def _literal_strings(node: ast.AST, names: dict, depth: int = 4) -> Optional[list]:
@@ -939,10 +2258,70 @@ def _installed_text(setup_text: str) -> str:
     return setup_text
 
 
+def _launch_by_place(relative: Path) -> bool:
+    """Whether the path of a file in its package makes it a launch file, whatever it holds."""
+    return relative.name.endswith(".launch.py") or (relative.suffix == ".py" and "launch" in relative.parts[:-1])
+
+
+def launch_selection(package: Package, deadline: Optional[float] = None) -> tuple:
+    """(launch files of *package*, complete).
+
+    A launch file is a `*.launch.py` file or a `.py` file under a directory
+    called launch, as before; and, anywhere else, a `*_launch.py` file that
+    is not a test (_is_test) and binds generate_launch_description at module
+    scope, the name the launch loader calls (python_launch_file_utilities.py
+    in docs/sources.json). That binding is read from the syntax tree: nothing
+    is imported or run. Each such candidate is read only while *deadline*
+    (else the run's) has not passed; once it has, the rest are not taken for
+    launch files and complete is False. A complete answer is kept on the
+    package, whose files do not change after discovery.
+    """
+    memo = package.launch_paths
+    if memo is not None and memo[0] == len(package.files):
+        return list(memo[1]), True
+    limit = deadline if deadline is not None else _deadline()
+    paths, complete = [], True
+    for path in package.files:
+        relative = path.relative_to(package.root)
+        if _launch_by_place(relative):
+            paths.append(path)
+        elif (complete and launch_validator is not None and path.name.endswith("_launch.py")
+              and not _is_test(relative)):
+            if _expired(limit) or _expired(_deadline()):
+                complete = False
+                continue
+            _source, tree = _source_tree(path)
+            if isinstance(tree, ast.Module) and launch_validator.binds_entry_point(tree):
+                paths.append(path)
+    if complete:
+        package.launch_paths = (len(package.files), tuple(paths))
+    return paths, complete
+
+
 def launch_files(package: Package) -> list:
-    return [path for path in package.files
-            if path.name.endswith(".launch.py")
-            or (path.suffix == ".py" and "launch" in path.relative_to(package.root).parts[:-1])]
+    return launch_selection(package)[0]
+
+
+@functools.lru_cache(maxsize=1024)
+def _launch_names(tree: ast.AST):
+    """The import table of a launch file, or None without launch_validator."""
+    return launch_validator.import_names(tree) if launch_validator is not None else None
+
+
+def _launch_action_name(call: ast.Call, names) -> str:
+    """The name launch or launch_ros exports the callee under, or "" when the file binds it to something else.
+
+    For the launch actions and substitutions of a launch file only: `Node as
+    RosNode` is Node, and `from rclpy.node import Node` or a wrapper from
+    another module is not. What the imports do not settle (a star import, two
+    launch names under one) is taken by its spelling, as before.
+    """
+    if names is None:
+        return _call_name(call)
+    if names.foreign(call):
+        return ""
+    exported = names.exported(call)
+    return _call_name(call) if exported is None else exported[1]
 
 
 def _assignments(tree: ast.AST) -> dict:
@@ -955,55 +2334,224 @@ def _assignments(tree: ast.AST) -> dict:
     return {name: values[0] for name, values in seen.items() if len(values) == 1}
 
 
-def _constants(node: Optional[ast.AST], names: dict, depth: int = 3) -> list:
-    """String literals inside *node*, following names assigned once."""
-    if node is None:
-        return []
-    found = []
-    for item in ast.walk(node):
-        text = _text(item)
-        if text is not None:
-            found.append(text)
-        elif isinstance(item, ast.Name) and depth and item.id in names:
-            found.extend(_constants(names[item.id], names, depth - 1))
-    return found
-
-
-def _configuration(node: ast.AST) -> Optional[str]:
+def _configuration(node: ast.AST, names=None) -> Optional[str]:
     """The launch argument a `LaunchConfiguration('name')` reads, else None."""
-    if isinstance(node, ast.Call) and _call_name(node) == "LaunchConfiguration" and not _opaque(node):
+    if (isinstance(node, ast.Call) and _launch_action_name(node, names) == "LaunchConfiguration"
+            and not _opaque(node)):
         name = _argument(node, 0, "variable_name")
         return _text(name) if name is not None else None
     return None
 
 
 def _argument_defaults(tree: ast.AST) -> dict:
-    """name -> default value for launch arguments the file declares exactly once."""
+    """name -> default value for each launch argument the file declares or sets, None unless it declares it once."""
     seen: dict = {}
+    launch_names = _launch_names(tree)
     for call in _nodes(tree):
-        if not isinstance(call, ast.Call) or _call_name(call) != "DeclareLaunchArgument" or _opaque(call):
+        action = _launch_action_name(call, launch_names) if isinstance(call, ast.Call) else ""
+        if action not in ("DeclareLaunchArgument", "SetLaunchConfiguration"):
             continue
         name = _argument(call, 0, "name")
         text = _text(name) if name is not None else None
         if text is not None:
-            seen.setdefault(text, []).append(_keyword(call, "default_value"))
-    return {name: values[0] for name, values in seen.items()
-            if len(values) == 1 and values[0] is not None}
+            values = seen.setdefault(text, [])
+            if action == "DeclareLaunchArgument" and not _opaque(call):
+                values.append(_keyword(call, "default_value"))
+    return {name: values[0] if len(values) == 1 else None for name, values in seen.items()}
+
+
+# Calls that build a parameter file path from their arguments and nothing
+# else (os.path, pathlib, ament_index_python packages.py, launch
+# path_join_substitution.py, launch_ros find_package.py and
+# parameter_descriptions.py; docs/sources.json), the methods also from what
+# they are called on. Any other call may make a file of its own, which is not
+# judged: nav2_common's RewrittenYaml re-reads the file with PyYAML and may
+# nest it under root_key (rewritten_yaml.py).
+_PATH_METHODS = {"find", "joinpath", "resolve", "absolute", "as_posix", "format"}
+_PATH_BUILDERS = _PATH_METHODS | {
+    "join", "abspath", "normpath", "realpath", "expanduser", "fspath", "PathJoinSubstitution", "PathSubstitution",
+    "get_package_share_directory", "get_package_share_path", "get_package_prefix", "FindPackageShare",
+    "ThisLaunchFileDir", "Path", "str", "TextSubstitution", "ParameterFile"}
+_LAUNCH_PATH_BUILDERS = {"PathJoinSubstitution", "PathSubstitution", "FindPackageShare", "TextSubstitution",
+                         "ParameterFile", "ThisLaunchFileDir"}
+
+
+def _path_builder(call: ast.Call, names=None, package: Optional[Package] = None) -> str:
+    """The one of _PATH_BUILDERS *call* is, or "".
+
+    launch's own are found under any name the file imports them by, and a class
+    of another library is none of them, however it is spelled. One that has a
+    fallback import, or that *package* hands on from a module of its own, may
+    still be launch's: it is taken by its spelling, as the other builders are.
+    """
+    spelled = _call_name(call)
+    library, name = (names.exported(call) if names is not None else None) or ("", "")
+    if library in ("launch", "launch_ros"):
+        return name if name in _LAUNCH_PATH_BUILDERS else ""
+    if library and spelled in _LAUNCH_PATH_BUILDERS and not (package is not None and _has_module(package, library)):
+        return ""
+    return spelled if spelled in _PATH_BUILDERS else ""
+
+
+def _has_module(package: Package, name: str) -> bool:
+    """Whether a file of *package* may be the module or the Python package *name*, wherever it is installed."""
+    return name == package.name or any(
+        path.suffix == ".py" and name in path.relative_to(package.root).with_suffix("").parts for path in package.files)
+
+
+def _scope_of(tree: ast.AST, node: ast.AST) -> Optional[_Bindings]:
+    """The bindings of the innermost def, lambda or module *node* is written in."""
+    parents = _parents(tree)
+    current = node
+    while id(current) in parents:
+        current = parents[id(current)]
+        if isinstance(current, _FUNCTIONS + (ast.Lambda,)):
+            return _bindings(tree, current)
+    return _bindings(tree, tree)
+
+
+def _bound_value(scope: Optional[_Bindings], name: str) -> Optional[ast.AST]:
+    """The value of the one `name = value` a use of *name* in *scope* reads (LEGB), else None."""
+    owner = _resolve(scope, name) if scope is not None else None
+    return owner.single_value(name) if owner is not None else None
+
+
+# A template that puts its last value behind a part of a file name: '%s_%s' % (robot, 'params.yaml'). Right behind
+# another value ('%s%s') it may be a path of its own.
+_COMPLETES_A_NAME = re.compile(r"[^/}](?<!%s)(?:%s|\{[^{}]*\})$")
+
+
+def _parameter_strings(element: ast.AST, defaults: dict, scope: Optional[_Bindings], names=None,
+                       package: Optional[Package] = None) -> list:
+    """The strings a parameters entry is built from, through names bound once and launch argument
+    defaults; [] when part of it is made by code not read here (the file is then not judged)."""
+    found: list = []
+    pending = [(element, 6)]
+    read: set = set()  # a few lines can name one value many times over
+    while pending:
+        node, depth = pending.pop()
+        if not depth:
+            return []
+        if (id(node), depth) in read:
+            continue
+        read.add((id(node), depth))
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                if _COMPLETES_A_NAME.search(node.value):
+                    return []
+                found.append(node.value)
+        elif isinstance(node, ast.Name):
+            value = _bound_value(scope, node.id)
+            if value is not None:  # a name not bound once adds nothing: as before, only literals are read
+                pending.append((value, depth - 1))
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            pending.extend((item, depth) for item in node.elts)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div, ast.Mod)):
+            pending.extend([(node.left, depth), (node.right, depth)])
+        elif isinstance(node, ast.JoinedStr):
+            pending.extend((item.value if isinstance(item, ast.FormattedValue) else item, depth)
+                           for item in node.values)
+        elif isinstance(node, ast.Call) and not _opaque(node) and _configuration(node, names) is not None:
+            # The default= of the substitution itself is for an argument the file neither declares nor sets.
+            default = defaults.get(_configuration(node, names), _keyword(node, "default"))
+            if default is not None:
+                pending.append((default, depth - 1))
+        elif isinstance(node, ast.Call) and not _opaque(node) and _path_builder(node, names, package):
+            if _path_builder(node, names, package) == "ParameterFile":
+                substitutions = _keyword(node, "allow_substs")
+                if substitutions is not None and not (
+                        isinstance(substitutions, ast.Constant) and substitutions.value is False):
+                    return []  # the file is rewritten with substitutions before rcl reads it
+                pending.extend((item, depth) for item in node.args[:1] + [
+                    keyword.value for keyword in node.keywords if keyword.arg == "param_file"])
+                continue
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _PATH_METHODS:
+                pending.append((node.func.value, depth))
+            pending.extend((item, depth) for item in node.args + [keyword.value for keyword in node.keywords])
+        elif not (isinstance(node, ast.Attribute) and _dotted_name(node) in ("os.sep", "os.path.sep")
+                  or _is_parent_directory(node)):
+            return []
+    return found
+
+
+def _is_parent_directory(node: ast.AST) -> bool:
+    """Whether *node* is dirname(...), .parent or .parents[n]: the file it is taken from is not the one given."""
+    if isinstance(node, ast.Call):
+        return _call_name(node) == "dirname"
+    if isinstance(node, ast.Subscript):
+        return isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
+    return isinstance(node, ast.Attribute) and node.attr == "parent"
+
+
+def _parameter_entries(parameters: Optional[ast.AST], defaults: dict, tree: ast.AST, call: ast.Call,
+                       names=None, package: Optional[Package] = None) -> list:
+    """(entry, strings) for each item of a Node's parameters list; a name bound once is read as its value."""
+    if not isinstance(parameters, (ast.List, ast.Tuple)):
+        return []
+    scope = _scope_of(tree, call)
+    entries = []
+    for element in parameters.elts:
+        value = _bound_value(scope, element.id) if isinstance(element, ast.Name) else None
+        inline = value is not None and (isinstance(value, ast.Dict) or _configuration(value, names))
+        entry = value if inline else element
+        entries.append((entry, _parameter_strings(element, defaults, scope, names, package)))
+    return entries
+
+
+# A rule for the name or the namespace of a node: an argument (__ns:=/r1), or the first half of a remapping.
+_NAME_RULE = re.compile(r"(?:^|[\s:])__(?:ns|node|name)(?::=|$)")
+
+
+def _may_rename(arguments: Optional[ast.AST]) -> bool:
+    """Whether the arguments= or ros_arguments= of a node hold, or may hold, a rule for its name or namespace."""
+    if arguments is None or isinstance(arguments, ast.Constant) and arguments.value is None:
+        return False
+    texts = [_text(item) for item in arguments.elts] if isinstance(arguments, (ast.List, ast.Tuple)) else [None]
+    return any(text is None or _NAME_RULE.search(text) is not None for text in texts)
+
+
+def _pushed_namespaces(trees: list) -> Optional[tuple]:
+    """The namespaces the launch files *trees* push around nodes, as lists of tokens; None when one is computed.
+
+    One set by SetRemap('__ns', ...) counts as pushed. None too when a file
+    names ros_namespace, the launch configuration that holds what is pushed
+    (push_ros_namespace.py; docs/sources.json).
+    """
+    pushed = []
+    for tree in trees:
+        names = _launch_names(tree)
+        for node in _nodes(tree):
+            if _text(node) == "ros_namespace":
+                return None
+            action = _launch_action_name(node, names) if isinstance(node, ast.Call) else ""
+            origin = _text(_argument(node, 0, "src") or node) if action == "SetRemap" else ""
+            if action in ("PushRosNamespace", "PushROSNamespace"):
+                value = _argument(node, 0, "namespace")
+            elif origin is None or origin.endswith("__ns"):  # a computed one may be the rule for the namespace
+                value = _argument(node, 1, "dst")
+            else:
+                continue
+            if isinstance(value, ast.Name):
+                value = _bound_value(_scope_of(tree, node), value.id)
+            text = _text(value) if value is not None else None
+            if text is None:
+                return None
+            pushed.append([token for token in text.split("/") if token])
+    return tuple(pushed)
 
 
 def launch_nodes(package: Package) -> list:
     """Every Node(...) action written in the package's launch files."""
     nodes = []
-    for path in launch_files(package):
-        _source, tree = _source_tree(path)
-        if tree is None:
-            continue
-        names = _assignments(tree)
+    trees = [(path, tree) for path, tree in ((path, _source_tree(path)[1]) for path in launch_files(package))
+             if tree is not None]
+    pushed = _pushed_namespaces([tree for _path, tree in trees])
+    for path, tree in trees:
         defaults = _argument_defaults(tree)
+        launch_names = _launch_names(tree)
         for call in _nodes(tree):
-            if not isinstance(call, ast.Call) or _call_name(call) not in ("Node", "LifecycleNode"):
-                continue
-            if _opaque(call):
+            action = _launch_action_name(call, launch_names) if isinstance(call, ast.Call) else ""
+            if action not in ("Node", "LifecycleNode") or _opaque(call):
                 continue
             name = _keyword(call, "name")
             namespace = _keyword(call, "namespace")
@@ -1011,6 +2559,14 @@ def launch_nodes(package: Package) -> list:
                 continue  # a computed namespace: the full name is not known
             parameters = _keyword(call, "parameters")
             remappings = _keyword(call, "remappings")
+            rules = remappings.elts if isinstance(remappings, (ast.List, ast.Tuple)) else []
+            pairs = [tuple(_text(part) for part in rule.elts) for rule in rules
+                     if isinstance(rule, (ast.Tuple, ast.List)) and len(rule.elts) == 2]
+            # launch_ros passes arguments, ros_arguments, the name and the namespace given here and then the
+            # remappings, and rcl takes the first rule that applies (node.py, remap.c; docs/sources.json).
+            before = _may_rename(_keyword(call, "arguments")) or _may_rename(_keyword(call, "ros_arguments"))
+            after = len(pairs) < len(rules) or any(
+                origin is None or _NAME_RULE.search(origin) is not None for origin, _target in pairs)
             nodes.append(LaunchNode(
                 file=path, line=call.lineno,
                 package=_text(_keyword(call, "package") or ast.Constant(None)),
@@ -1018,14 +2574,10 @@ def launch_nodes(package: Package) -> list:
                 name=_text(name) if name is not None else None,
                 name_given=name is not None,
                 namespace=_text(namespace) if namespace is not None else None,
-                parameters=[(element, _constants(defaults.get(_configuration(element), element), names))
-                            for element in parameters.elts]
-                if isinstance(parameters, (ast.List, ast.Tuple)) else [],
-                remappings=[tuple(_text(part) for part in pair.elts)
-                            for pair in remappings.elts
-                            if isinstance(pair, (ast.Tuple, ast.List)) and len(pair.elts) == 2]
-                if isinstance(remappings, (ast.List, ast.Tuple)) else [],
-                lifecycle_action=_call_name(call) == "LifecycleNode"))
+                parameters=_parameter_entries(parameters, defaults, tree, call, launch_names, package),
+                remappings=pairs, lifecycle_action=action == "LifecycleNode", names=launch_names, pushed=pushed,
+                name_open=before or name is None and after,
+                namespace_open=before or namespace is None and after))
     return nodes
 
 
@@ -1040,7 +2592,7 @@ def node_source(package: Package, node: LaunchNode) -> Optional[Path]:
 def _module_file(package: Package, module: str) -> Optional[Path]:
     base = package.root.joinpath(*module.split("."))
     for candidate in (base.with_suffix(".py"), base / "__init__.py"):
-        if candidate.is_file():
+        if _is_file(candidate):
             return candidate
     return None
 
@@ -1067,13 +2619,39 @@ def _issue(package: Package, path: Path, line: int, severity: str, check: str, m
 
 
 def check_install_rules(package: Package) -> list:
-    """A directory a launch file needs is never installed."""
-    if package.setup_text is not None:
+    """A directory a launch file needs is never installed.
+
+    What installs it is the build tool <build_type> names (colcon-ros): setup.py
+    with setup.cfg and pyproject.toml for ament_python, CMakeLists.txt for
+    ament_cmake and cmake. Without a build_type the one build file present decides;
+    with both present, or another build type, nothing is judged.
+    """
+    python = package.build_type == "ament_python" or (package.build_type is None and package.cmake_text is None)
+    cmake = package.build_type in ("ament_cmake", "cmake") or (
+        package.build_type is None and package.setup_text is None)
+    readers = []
+    if python and package.setup_text is not None:
         installer, text = package.root / "setup.py", _installed_text(package.setup_text)
-    elif package.cmake_text is not None:
+        (config_read, config), (project_read, project) = _setup_cfg(package), _pyproject(package)
+        data = _toml_table(project, "tool", "setuptools", "data-files") if project is not None else {}
+        if not (config_read and project_read) or data is None:
+            return []  # a setup file that cannot be read may install it
+        if config is not None:
+            readers.append("setup.cfg")
+            try:
+                listed = config.items("options.data_files") if config.has_section("options.data_files") else []
+            except configparser.InterpolationError:
+                return []  # setuptools stops at it too
+            text += "".join(f"\n{key} {value}" for key, value in listed)
+        if project is not None:
+            readers.append("pyproject.toml")
+            text += "\n" + json.dumps(data, default=str)  # a TOML date or time as text
+    elif cmake and package.cmake_text is not None:
         installer, text = package.root / "CMakeLists.txt", package.cmake_text
     else:
         return []
+    files = [installer.name] + readers
+    says = f"{files[0]} has" if len(files) == 1 else f"{', '.join(files[:-1])} and {files[-1]} have"
     sources = [(path, _read(path) or "") for path in launch_files(package)]
     issues = []
     for directory in RESOURCE_DIRS:
@@ -1090,28 +2668,35 @@ def check_install_rules(package: Package) -> list:
         example = members[0].relative_to(package.root)
         issues.append(_issue(
             package, installer, 1, "warning", "install-rules",
-            f"{directory}/ is not installed: {installer.name} has no entry for it, so {example} "
+            f"{directory}/ is not installed: {says} no entry for it, so {example} "
             f"is missing from the installed package and `ros2 launch {package.name} ...` "
             "cannot find it."))
     return issues
 
 
 def check_executables(package: Package, nodes: list) -> list:
-    """Launch files and setup.py must agree on what can be run."""
+    """Launch files and the setup files must agree on what can be run."""
     scripts = package.console_scripts
     if scripts is None:
         return []
     issues = []
-    for node in nodes:
-        if node.package == package.name and node.executable and node.executable not in scripts:
+    installed = _installed_executables(package) or {}
+    for node in nodes if installed else []:
+        if node.package == package.name and node.executable and not any(
+                node.executable in names for names in installed.values()):
             defined = ", ".join(sorted(scripts)) or "none"
+            more = installed["setup.py"] - set(scripts)
+            others = ([f"setup.py installs: {', '.join(sorted(more))}"] if more else []) + [
+                f"{name} installs: {', '.join(sorted(names))}" for name, names in installed.items()
+                if name != "setup.py"]
             issues.append(_issue(
                 package, node.file, node.line, "error", "launch-executable",
                 f"executable '{node.executable}' is not a console script of {package.name} "
-                f"(setup.py defines: {defined}); the launch fails when it starts this node."))
+                f"(setup.py defines: {defined}{''.join('; ' + other for other in others)}); the launch "
+                "fails when it starts this node."))
     setup = package.root / "setup.py"
     for name, (module, function) in sorted(scripts.items()):
-        if not (package.root / module.split(".")[0]).is_dir():
+        if not _is_dir(package.root / module.split(".")[0]):
             continue  # points outside this package: not checked
         path = _module_file(package, module)
         if path is None:
@@ -1131,62 +2716,39 @@ def check_executables(package: Package, nodes: list) -> list:
 
 
 def _defines(tree: ast.AST, name: str) -> bool:
-    for node in getattr(tree, "body", []):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
-            return True
-        if isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == name for target in node.targets):
-            return True
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-                (alias.asname or alias.name) in (name, "*") for alias in node.names):
-            return True
-    return False
+    """True when the module binds *name* to a value, or what it binds cannot be told from the file.
+
+    Any binding at module level counts (an assignment of any form, a def, a
+    class, an import, a `global` write from a function); an annotation alone
+    or a `del` does not bind a value. A star import, or code that writes the
+    module's namespace, leaves the names open.
+    """
+    module = _bindings(tree, tree)
+    if module is None or module.star_import or module.dynamic_namespace or name in module.unresolvable:
+        return True
+    return name in module.value_bound
 
 
-def _own_name(tree: ast.AST) -> Optional[str]:
-    """The name a node gives itself: the literal passed to super().__init__."""
+def _own_name(package: Package, path: Path, tree: ast.AST) -> Optional[str]:
+    """The name a node gives itself: the literal passed to super().__init__.
+
+    Once the file has a class known to be a node, one known to be none does not
+    count: an exception passes its base a message, which names no node.
+    """
+    kinds = {cls: {_rclpy_class(tree, base, package, path) for base in cls.bases}
+             for cls in _program_nodes(tree) if isinstance(cls, ast.ClassDef)}
+    parts: list = [tree]
+    if any(kind & RCLPY_NODE_CLASSES for kind in kinds.values()):
+        parts = [cls for cls, kind in kinds.items() if kind - {"own"}]
     names = set()
-    for call in _nodes(tree):
+    for call in (node for part in parts for node in _nodes(part)):
         if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                 and call.func.attr == "__init__" and call.args):
             text = _text(call.args[0])
             if text is not None:
                 names.add(text)
-    return names.pop() if len(names) == 1 else None
-
-
-def _declared_parameters(source: str, tree: ast.AST) -> Optional[set]:
-    """Names the module declares, or None when that cannot be read off the file."""
-    if "automatically_declare_parameters_from_overrides" in source or (
-            "allow_undeclared_parameters" in source):
-        return None
-    for node in _nodes(tree):
-        if isinstance(node, ast.ClassDef):
-            bases = {getattr(base, "attr", getattr(base, "id", "?")) for base in node.bases}
-            if bases - {"Node", "LifecycleNode", "object"}:
-                return None  # parameters may be declared by a base class elsewhere
-    declared = set()
-    for call in _nodes(tree):
-        if not isinstance(call, ast.Call):
-            continue
-        if _call_name(call) in ("declare_parameter", "declare_parameters") and _opaque(call):
-            return None  # *args or **kwargs: the declared name is not written here
-        if _call_name(call) == "declare_parameter":
-            name = _text(_argument(call, 0, "name") or ast.Constant(None))
-            if name is None:
-                return None
-            declared.add(name)
-        elif _call_name(call) == "declare_parameters":
-            listed = _argument(call, 1, "parameters")
-            if not isinstance(listed, (ast.List, ast.Tuple)):
-                return None
-            for item in listed.elts:
-                first = item.elts[0] if isinstance(item, (ast.Tuple, ast.List)) and item.elts else None
-                name = _text(first) if first is not None else None
-                if name is None:
-                    return None
-                declared.add(name)
-    return declared
+    name = names.pop() if len(names) == 1 else None
+    return name if name is not None and " " not in name else None  # a text with a space is a message too
 
 
 def _line_of(text: str, key: str) -> int:
@@ -1205,7 +2767,8 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
     for node in nodes:
         source_path = node_source(package, node)
         source, tree = _source_tree(source_path)
-        name = node.name if node.name_given else (_own_name(tree) if tree is not None else None)
+        name = node.name if node.name_given else (
+            _own_name(package, source_path, tree) if source_path is not None and tree is not None else None)
         if name is None:
             continue
         if any(isinstance(element, ast.Dict) for element, _constants in node.parameters):
@@ -1223,21 +2786,16 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                     skipped.append("parameter files: PyYAML is not installed")
                     continue
                 if path not in loaded:
-                    text = _read(path)
-                    try:
-                        loaded[path] = (text, yaml.safe_load(text) if text is not None else None)
-                    except yaml.YAMLError:
-                        _unread(path, "YAML that does not parse")
-                        loaded[path] = (text, None)
+                    loaded[path] = _parameter_file(path)
                 text, data = loaded[path]
                 if not isinstance(data, dict):
                     continue
                 sections = _sections(data)
-                if not sections:
-                    continue
+                if not sections or any("$(" in key for key in sections):
+                    continue  # a substitution in a section name is resolved when the launch runs
                 matching = [key for key in sections if _section_matches(key, name, node.namespace)]
                 if not matching:
-                    argument = _configuration(element)
+                    argument = _configuration(element, node.names)
                     origin = f" (the default of the launch argument '{argument}')" if argument else ""
                     issues.append(_issue(
                         package, node.file, node.line, "warning", "parameter-section",
@@ -1245,9 +2803,15 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                         f"section for that name (sections: {', '.join(sorted(sections))}); its "
                         "parameters stay at the defaults in the code."))
                     continue
-                declared = _declared_parameters(source, tree) if tree is not None and source else None
-                if declared is None or source_path is None:
+                program = _node_program(package, source_path)
+                declared = _program_parameters(program) if (
+                    program is not None and not program.escapes and program.constructors) else None
+                if declared is None or program is None:
                     continue
+                read = [str(path.relative_to(package.root)) for path, _text, _tree in program.files]
+                shown = read[:3] + ([f"{len(read) - 3} more"] if len(read) > 3 else [])
+                readers = (f"{read[0]} does not declare (it declares" if len(read) == 1 else
+                           f"{', '.join(shown[:-1])} and {shown[-1]} do not declare (they declare")
                 # A section that applies only under a pushed namespace may belong to
                 # another robot that runs a node of this name: its parameters are not
                 # held against this node.
@@ -1256,17 +2820,34 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                     if not isinstance(values, dict):
                         continue
                     unknown = sorted(str(param) for param, value in values.items()
-                                     if str(param) not in declared | IMPLICIT_PARAMETERS
+                                     if not _declares(declared | IMPLICIT_PARAMETERS, str(param))
                                      and not isinstance(value, dict))
                     for param in unknown:
                         issues.append(_issue(
                             package, path, _line_of(text or "", param), "warning",
                             "parameter-name",
-                            f"section '{key}' sets '{param}', which "
-                            f"{source_path.relative_to(package.root)} does not declare (it "
-                            f"declares: {', '.join(sorted(declared)) or 'nothing'}); the value "
-                            "is ignored."))
+                            f"section '{key}' sets '{param}', which {readers}: "
+                            f"{', '.join(sorted(declared)) or 'nothing'}); the value is ignored."))
     return issues, sorted(set(skipped))
+
+
+def _parameter_file(path: Path) -> tuple:
+    """(text, data) of a parameter file as rcl reads it; data is None when it cannot be read.
+
+    rcl_yaml_param_parser takes a key as the scalar it is written as and has
+    no timestamp type (parse.c parse_key and get_value): `on:` is the key
+    'on' and an unquoted 2026-02-30 is a string, not a date PyYAML fails to
+    build. A file that is not YAML, or holds a value that cannot be built
+    (an explicit tag such as `!!bool maybe`), is recorded as unread.
+    """
+    text = _read(path)
+    if text is None:
+        return None, None
+    data, failure = source_encoding.load_yaml(text, "ros_params", single=True)
+    if failure is not None:
+        _unread(path, "YAML that does not parse" if failure.syntax else str(failure))
+        return text, None
+    return text, data
 
 
 def _sections(data: dict, prefix: str = "", depth: int = 4) -> dict:
@@ -1287,14 +2868,21 @@ def _sections(data: dict, prefix: str = "", depth: int = 4) -> dict:
 
 
 def _tokens_match(pattern: list, path: list) -> bool:
-    """A parameter file node name against a node path: `*` is one token, `**` any number."""
-    if not pattern:
-        return not path
-    head, rest = pattern[0], pattern[1:]
-    if head == "**":
-        return any(_tokens_match(rest, path[skip:]) for skip in range(len(path) + 1))
-    return bool(path) and (head == "*" or path[0] is None or head == path[0]) and _tokens_match(
-        rest, path[1:])
+    """A parameter file node name against a node path: `*` is one token, `**` any number, None one not known.
+
+    Read token by token with every length it may have covered so far, so that
+    a name with many `**`, or a very long one, takes no more than their product.
+    """
+    covered = {0}  # how many tokens of path the pattern read so far may stand for
+    for head in pattern:
+        if head == "**":
+            covered = set(range(min(covered), len(path) + 1))
+        else:
+            covered = {count + 1 for count in covered
+                       if count < len(path) and (head == "*" or path[count] in (None, head))}
+        if not covered:
+            return False
+    return len(path) in covered
 
 
 def _section_matches(key: str, name: str, namespace: Optional[str] = None,
@@ -1530,6 +3118,778 @@ def _self_attribute(node: Optional[ast.AST]) -> Optional[str]:
     return None
 
 
+RE_EXPORT_DEPTH = 4  # imports followed through the package's own modules to find where a name comes from
+_BUILTIN_NAMES = frozenset(dir(builtins))
+
+
+def _module_level(tree: ast.AST):
+    """The nodes of *tree* that run at module level: not inside a def, a class or a lambda."""
+    pending = list(getattr(tree, "body", []))
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(node, _FUNCTIONS + (ast.ClassDef, ast.Lambda)):
+            pending.extend(ast.iter_child_nodes(node))
+
+
+def _imported_file(package: Package, path: Path, node: ast.ImportFrom) -> tuple:
+    """(inside, file): whether *node* imports from the package's own code, and the file it reads."""
+    parts = node.module.split(".") if node.module else []
+    if node.level:
+        base = path.parent
+        for _ in range(node.level - 1):
+            base = base.parent
+    elif parts and _is_dir(package.root / parts[0]):
+        base = package.root
+    else:
+        return False, None
+    target = base.joinpath(*parts)
+    for candidate in (target.with_name(target.name + ".py") if parts else None, target / "__init__.py"):
+        if candidate is not None and _is_file(candidate):
+            return True, candidate
+    return True, None
+
+
+RCLPY_NODE_CLASSES = {"Node", "LifecycleNode"}  # rclpy.node.Node, rclpy.lifecycle.LifecycleNode
+
+
+@functools.lru_cache(maxsize=256)
+def _parents(tree: ast.AST) -> dict:
+    """id(node) -> the node it is written in."""
+    return {id(child): node for node in _nodes(tree) for child in ast.iter_child_nodes(node)}
+
+
+def _bound_nowhere(tree: ast.AST, node: ast.AST) -> bool:
+    """Whether *node* is a name that no scope of the file, and no builtin, gives a value."""
+    return isinstance(node, ast.Name) and not hasattr(builtins, node.id) and not any(
+        scope.unknown or scope.star_import or scope.dynamic_namespace or node.id in scope.local
+        for scope in _scope_bindings(tree).values())
+
+
+@functools.lru_cache(maxsize=4096)
+def _module_level_binders(tree: ast.AST) -> dict:
+    """name -> the first import, def or class of the module level (in _module_level order) that binds it.
+
+    Gathered in one walk of the module: a node's code asks for the names of
+    its calls one by one.
+    """
+    found: dict = {}
+    for node in _module_level(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                found.setdefault(alias.asname or alias.name.split(".")[0], node)
+        elif isinstance(node, _FUNCTIONS + (ast.ClassDef,)):
+            found.setdefault(node.name, node)
+    return found
+
+
+@functools.lru_cache(maxsize=4096)
+def _module_binding(tree: ast.AST, name: str) -> Optional[ast.AST]:
+    """The one module-level statement or value that binds *name*: an ImportFrom, Import, def,
+    class or the value of `name = value`; None when there is not exactly one.
+
+    Names that code adds to the module's namespace (_dynamic_namespace) do not
+    hide the binding that is written: they matter only where a name is said
+    not to exist.
+    """
+    module = _bindings(tree, tree)
+    if (module is None or name not in module.local
+            or module.count.get(name) != 1 or name in module.unresolvable):
+        return None
+    node = _module_level_binders(tree).get(name)
+    return node if node is not None else module.single_value(name)
+
+
+def _acts_as_node(cls: ast.ClassDef) -> bool:
+    """*cls*, whose base is not found, uses itself as an rclpy node: it calls a node method it does not
+    define (but the two whose signature is in question), hands itself to an action class or a spin function,
+    or names its node."""
+    methods = (_NODE_METHODS | {"get_clock", "add_on_set_parameters_callback"}) - {
+        "create_publisher", "create_subscription"} - {item.name for item in cls.body if isinstance(item, _FUNCTIONS)}
+    takers = _NODE_ACTIONS | {"spin", "spin_once", "spin_until_future_complete"}
+    for call in ast.walk(cls):
+        if not isinstance(call, ast.Call):
+            continue
+        if _self_attribute(call.func) in methods:
+            return True
+        if _call_name(call) in takers and call.args and _dotted_name(call.args[0]) == "self":
+            return True
+        if _call_name(call) == "__init__" and (any(keyword.arg == "node_name" for keyword in call.keywords) or any(
+                (_text(value) or "").isidentifier() for value in call.args[:2])):
+            return True  # super().__init__('name') or Base.__init__(self, 'name')
+    return False
+
+
+def _inherited_kind(tree: ast.AST, cls: ast.ClassDef, method: str, package: Package, path: Path,
+                    depth: int = 2 * RE_EXPORT_DEPTH) -> str:
+    """What the bases of *cls* offer as *method*: the _class_kind of the first, in MRO order, that has it or may.
+
+    A base that is not found may be an rclpy node, or define the method with
+    other parameters. The class is taken for a node when a later base is one,
+    or when it acts as one.
+    """
+    kinds = [kind for kind in (_class_kind(tree, base, method, package, path, depth - 1) for base in cls.bases)
+             if kind != "own"]
+    if not kinds:
+        return "unknown" if cls.keywords else "own"
+    if kinds[0] != "external":
+        return kinds[0]
+    return next((kind for kind in kinds if kind in ("rclpy", "defines")),
+                "rclpy" if _acts_as_node(cls) else "external")
+
+
+def _class_kind(tree: ast.AST, expression: ast.AST, method: str, package: Package, path: Path,
+                depth: int = 2 * RE_EXPORT_DEPTH) -> str:
+    """What the class *expression* names offers as *method*.
+
+    "rclpy": rclpy's Node or LifecycleNode, or a class that inherits the
+    method from them; "defines": a class that defines the method before any
+    rclpy class in its bases (in MRO order); "own": a class that derives from
+    no rclpy class; "external": a class of another distribution that is not
+    found where import-name looks (see _resolve_module) or cannot be read
+    whole; "unknown" otherwise. A base and the import that brings it are a
+    step each.
+    """
+    dotted = _dotted_name(expression)
+    if dotted is None or not depth:
+        return "unknown"
+    head, _, rest = dotted.partition(".")
+    if head == "rclpy":
+        return "rclpy" if dotted.split(".")[-1] in RCLPY_NODE_CLASSES else "unknown"
+    bound = _module_binding(tree, head)
+    if isinstance(bound, ast.ClassDef) and not rest:
+        if any(isinstance(node, _FUNCTIONS) and node.name == method for node in bound.body):
+            return "defines"
+        return _inherited_kind(tree, bound, method, package, path, depth)
+    if isinstance(bound, ast.ImportFrom) and not rest:
+        alias = next(alias for alias in bound.names if (alias.asname or alias.name) == head)
+        if (bound.module or "").split(".")[0] == "rclpy" and not bound.level:
+            return "rclpy" if alias.name in RCLPY_NODE_CLASSES else "unknown"
+        inside, target = _imported_file(package, path, bound)
+        if not inside:
+            target = _resolve_module(package.roots, bound.module or "")
+        other = _parse(_read(target)) if target is not None else None
+        kind = "unknown" if target is None or other is None else _class_kind(
+            other, ast.Name(id=alias.name, ctx=ast.Load()), method, package, target, depth - 1)
+        return "external" if kind == "unknown" and not inside else kind
+    return "unknown"
+
+
+def _created_kind(tree: ast.AST, value: Optional[ast.AST], method: str, package: Package, path: Path) -> str:
+    """_class_kind of the class whose call makes *value*; rclpy.create_node() makes an rclpy Node."""
+    if not isinstance(value, ast.Call):
+        return "unknown"
+    if _call_name(value) == "create_node" and (_dotted_name(value.func) or "").split(".")[0] in (
+            "rclpy", "create_node"):
+        return "rclpy"
+    return _class_kind(tree, value.func, method, package, path)
+
+
+def _local_receiver(call: ast.Call, tree: ast.AST, package: Package, path: Path) -> bool:
+    """The object *call* is made on is known not to be an rclpy node: its class defines the method (or
+    derives from no rclpy class), or comes from another distribution and is not found.
+
+    A receiver that cannot be read stays an rclpy node, as before.
+    """
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    method, receiver = call.func.attr, call.func.value
+    parents = _parents(tree)
+    function: Optional[ast.AST] = None
+    cls: Optional[ast.ClassDef] = None
+    current: ast.AST = call
+    while id(current) in parents:
+        current = parents[id(current)]
+        if function is None and isinstance(current, _FUNCTIONS + (ast.Lambda,)):
+            function = current
+        if isinstance(current, ast.ClassDef):
+            cls = current
+            break
+    kinds: list = []
+    if isinstance(receiver, ast.Call) and _call_name(receiver) == "super" and cls is not None:
+        kinds = [_inherited_kind(tree, cls, method, package, path)] if cls.bases else []
+    elif isinstance(receiver, ast.Name) and receiver.id == "self" and cls is not None:
+        kinds = [_class_kind(tree, ast.Name(id=cls.name, ctx=ast.Load()), method, package, path)]
+    elif isinstance(receiver, ast.Call):
+        kinds = [_created_kind(tree, receiver, method, package, path)]
+    elif isinstance(receiver, ast.Name) and function is not None:
+        scope = _bindings(tree, function)
+        owner = _resolve(scope, receiver.id) if scope is not None else None
+        if owner is not None and receiver.id in owner.params and isinstance(owner.node, _FUNCTIONS):
+            spec = owner.node.args
+            arg = next((arg for arg in spec.posonlyargs + spec.args + spec.kwonlyargs if arg.arg == receiver.id),
+                       None)
+            if arg is not None and arg.annotation is not None:
+                kinds = [_class_kind(tree, arg.annotation, method, package, path)]
+        elif owner is not None:
+            kinds = [_created_kind(tree, owner.single_value(receiver.id), method, package, path)]
+    elif (isinstance(receiver, ast.Attribute) and isinstance(receiver.value, ast.Name)
+          and receiver.value.id == "self" and cls is not None):
+        values: list = []
+        for node in ast.walk(cls):
+            targets = node.targets if isinstance(node, ast.Assign) else (
+                [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else [])
+            for target in targets:
+                for item in ast.walk(target):
+                    if (isinstance(item, ast.Attribute) and item.attr == receiver.attr
+                            and isinstance(item.ctx, ast.Store)):
+                        values.append(node.value if target is item and isinstance(node, (
+                            ast.Assign, ast.AnnAssign)) else None)
+        kinds = [_created_kind(tree, value, method, package, path) for value in values]
+    return bool(kinds) and all(kind in ("defines", "own", "external") for kind in kinds)
+
+
+# ----------------------------------------------------------- node programs
+#
+# What a launched node declares and which names it uses is read from its
+# entry module and the package modules that module imports, as long as the
+# node object stays inside that code: handed to a library (tf2_ros,
+# diagnostic_updater, message_filters, wait_for_message, a thread), it may
+# declare parameters and create endpoints this file cannot see, and nothing
+# is judged.
+
+MAX_PROGRAM_FILES = 64  # modules read for one node, the entry module among them
+# Calls that take the node and create no endpoint nor declare a parameter: rclpy's
+# spin functions add it to an executor and take it out again (rclpy __init__.py
+# spin, spin_once, spin_until_future_complete; executors.py add_node, remove_node).
+_NODE_KEEPERS = {"spin", "spin_once", "spin_until_future_complete", "add_node", "remove_node", "destroy_node"}
+# rclpy.action classes take the node to create the endpoints _names_used reads.
+_NODE_ACTIONS = {"ActionServer", "ActionClient"}
+# Builtins that look at an object and keep nothing of it.
+_LOOKING_BUILTINS = {"print", "str", "repr", "format", "id", "hash", "type", "isinstance", "issubclass",
+                     "hasattr", "getattr", "len", "bool"}
+# Node methods that show a class of unknown origin acts as a node.
+_NODE_METHODS = {"create_publisher", "create_subscription", "create_client", "create_service", "create_timer",
+                 "declare_parameter", "declare_parameters", "get_parameter", "get_parameters", "get_logger"}
+
+
+@dataclass
+class _Program:
+    files: list  # (path, source, tree): the entry module first, then the package modules it imports
+    constructors: list  # the calls that create an rclpy node: super().__init__, Node(), create_node()
+    # True: every node the program makes is a LifecycleNode; False: none is; None: some are
+    lifecycle: Optional[bool]
+    escapes: bool  # the node is handed to code outside the program
+
+
+def _import_targets(package: Package, path: Path, node: ast.AST) -> Optional[list]:
+    """Package files an import statement reads; None when it imports package code that cannot be found.
+
+    Looked up once in a run for each statement of a file: the code a node runs
+    asks again for every call it follows.
+    """
+    key = (path, type(node).__name__, getattr(node, "module", None), getattr(node, "level", None),
+           tuple(alias.name for alias in getattr(node, "names", ())))
+    if key not in package.imports:
+        package.imports[key] = _find_import_targets(package, path, node)
+    targets = package.imports[key]
+    return None if targets is None else list(targets)
+
+
+def _find_import_targets(package: Package, path: Path, node: ast.AST) -> Optional[list]:
+    targets: list = []
+    if isinstance(node, ast.ImportFrom):
+        parts = node.module.split(".") if node.module else []
+        if node.level:
+            base = path.parent
+            for _ in range(node.level - 1):
+                base = base.parent
+        elif parts and (_is_file(package.root / parts[0] / "__init__.py")
+                        or _is_file(package.root / f"{parts[0]}.py")):
+            base = package.root
+        else:
+            return []
+        directory = base.joinpath(*parts)
+        names = [directory.with_name(directory.name + ".py")] if parts else []
+        names.append(directory / "__init__.py")
+        names += [directory / f"{alias.name}.py" for alias in node.names] + [
+            directory / alias.name / "__init__.py" for alias in node.names]
+        targets = [candidate for candidate in names if _is_file(candidate)]
+        return targets or None
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            first = alias.name.split(".")[0]
+            if not (_is_file(package.root / first / "__init__.py") or _is_file(package.root / f"{first}.py")):
+                continue
+            target = _module_file(package, alias.name)
+            if target is None:
+                return None
+            targets.append(target)
+    return targets
+
+
+def _rclpy_name(tree: ast.AST, dotted: str) -> str:
+    """*dotted* with a first name that is imported from rclpy written out: `rn.Node` may be rclpy.node.Node."""
+    head, _, rest = dotted.partition(".")
+    bound = _module_binding(tree, head) if rest else None
+    if not isinstance(bound, (ast.Import, ast.ImportFrom)):
+        return dotted
+    alias = next(alias for alias in bound.names if (alias.asname or alias.name.split(".")[0]) == head)
+    if isinstance(bound, ast.ImportFrom):
+        module = f"{'.' * bound.level}{bound.module}.{alias.name}"
+    else:
+        module = alias.name if alias.asname else head
+    return f"{module}.{rest}" if module.split(".")[0] == "rclpy" else dotted
+
+
+def _rclpy_class(tree: ast.AST, expression: ast.AST, package: Package, path: Path,
+                 depth: int = RE_EXPORT_DEPTH) -> str:
+    """What a base class expression is: "Node" or "LifecycleNode" (rclpy's, or a package class
+    deriving from it), "own" (a builtin, or a package class deriving from neither), "external"
+    (a class of another distribution) or "unknown"."""
+    dotted = _dotted_name(expression)
+    if dotted is None or not depth:
+        return "unknown"
+    dotted = _rclpy_name(tree, dotted)
+    head, _, rest = dotted.partition(".")
+    last = dotted.split(".")[-1]
+    if head == "rclpy":
+        return last if last in RCLPY_NODE_CLASSES else "external"
+    bound = _module_binding(tree, head)
+    if bound is None and dotted in _BUILTIN_NAMES:
+        return "own"
+    if isinstance(bound, ast.ClassDef) and not rest:
+        if bound.keywords:
+            return "unknown"
+        kinds = [_rclpy_class(tree, base, package, path, depth - 1) for base in bound.bases]
+        for kind in ("LifecycleNode", "Node", "unknown", "external"):
+            if kind in kinds:
+                return kind
+        return "own"
+    if isinstance(bound, ast.ImportFrom) and not rest:
+        alias = next(alias for alias in bound.names if (alias.asname or alias.name) == head)
+        if (bound.module or "").split(".")[0] == "rclpy" and not bound.level:
+            return alias.name if alias.name in RCLPY_NODE_CLASSES else "external"
+        targets = _import_targets(package, path, bound)
+        if targets == []:
+            return "external"
+        modules = [item for item in targets or [] if item.stem != alias.name and not (
+            item.name == "__init__.py" and item.parent.name == alias.name)]
+        if not modules:
+            return "unknown"  # not found, or a module rather than a class
+        _source, other = _source_tree(modules[0])
+        if other is None:
+            return "unknown"
+        return _rclpy_class(other, ast.Name(id=alias.name, ctx=ast.Load()), package, modules[0], depth - 1)
+    if isinstance(bound, ast.Import) and rest:
+        return "external" if not _is_dir(package.root / head) else "unknown"
+    return "unknown"
+
+
+@functools.lru_cache(maxsize=65536)
+def _rclpy_callable(tree: ast.AST, expression: ast.AST) -> bool:
+    """*expression* names rclpy.create_node or rclpy's own Node or LifecycleNode class."""
+    dotted = _dotted_name(expression)
+    if dotted is None:
+        return False
+    dotted = _rclpy_name(tree, dotted)
+    head, _, rest = dotted.partition(".")
+    if head == "rclpy":
+        return dotted.split(".")[-1] in RCLPY_NODE_CLASSES | {"create_node"}
+    bound = _module_binding(tree, head)
+    if isinstance(bound, ast.ImportFrom) and not rest and not bound.level and (
+            bound.module or "").split(".")[0] == "rclpy":
+        alias = next(alias for alias in bound.names if (alias.asname or alias.name) == head)
+        return alias.name in RCLPY_NODE_CLASSES | {"create_node"}
+    return False
+
+
+def _arguments(call: ast.Call) -> list:
+    """(position, expression) for what *call* passes; position is an index, a keyword name, or None
+    for a value inside a container or a starred argument."""
+    found: list = []
+    pending: list = [(index, arg) for index, arg in enumerate(call.args)]
+    pending += [(keyword.arg, keyword.value) for keyword in call.keywords]
+    while pending:
+        position, item = pending.pop()
+        if isinstance(item, ast.Starred):
+            pending.append((None, item.value))
+        elif isinstance(item, (ast.Tuple, ast.List, ast.Set)):
+            pending.extend((None, element) for element in item.elts)
+        elif isinstance(item, ast.Dict):
+            pending.extend((None, element) for element in item.values + item.keys if element is not None)
+        else:
+            found.append((position, item))
+    return found
+
+
+@functools.lru_cache(maxsize=65536)
+def _enclosing(tree: ast.AST, node: ast.AST, kinds: tuple) -> Optional[ast.AST]:
+    parents = _parents(tree)
+    current = node
+    while id(current) in parents:
+        current = parents[id(current)]
+        if isinstance(current, kinds):
+            return current
+    return None
+
+
+def _callee(tree: ast.AST, call: ast.Call, files: dict, package: Package, path: Path) -> tuple:
+    """(kind, function) for a call given the node: ("keeps", None) when it only spins the node or
+    is an rclpy action, ("inside", def) for a def of the program, ("builtin", None) for a builtin,
+    and ("outside", None) otherwise. super(Class, node) gives the node's own methods, vars() its own
+    attributes, and setattr() stores in it (or hands it on, see _node_escapes)."""
+    name = _call_name(call)
+    func = call.func
+    if name in _NODE_KEEPERS or name in _NODE_ACTIONS:
+        return "keeps", None
+    if name == "__init__":
+        return "keeps", None  # super().__init__ or a base __init__: the node constructing itself
+    owner: Optional[ast.AST] = None
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
+        owner = _enclosing(tree, call, (ast.ClassDef,))
+        name_in_owner = func.attr
+        method = next((item for item in getattr(owner, "body", []) if isinstance(item, _FUNCTIONS)
+                       and item.name == name_in_owner), None)
+        return ("inside", method) if method is not None else ("outside", None)
+    if not isinstance(func, ast.Name):
+        return "outside", None
+    bound = _module_binding(tree, func.id)
+    if bound is None:
+        module = _bindings(tree, tree)
+        builtin = (module is not None and func.id in _LOOKING_BUILTINS | {"super", "vars", "setattr"}
+                   and func.id not in module.local)
+        return ("builtin", None) if builtin else ("outside", None)
+    if isinstance(bound, ast.ImportFrom):
+        targets = _import_targets(package, path, bound) or []
+        alias = next(alias for alias in bound.names if (alias.asname or alias.name) == func.id)
+        for target in targets:
+            if target in files:
+                found = _module_binding(files[target], alias.name)
+                if isinstance(found, _FUNCTIONS + (ast.ClassDef,)):
+                    bound = found
+                    break
+    if isinstance(bound, _FUNCTIONS):
+        return "inside", bound
+    if isinstance(bound, ast.ClassDef):
+        init = next((item for item in bound.body if isinstance(item, _FUNCTIONS) and item.name == "__init__"), None)
+        return ("inside", init) if init is not None else ("outside", None)
+    return "outside", None
+
+
+def _parameter_at(function: ast.AST, position, method: bool) -> Optional[str]:
+    """The parameter of *function* an argument at *position* binds; None when it cannot be told."""
+    spec = function.args  # type: ignore[attr-defined]
+    if isinstance(position, int):
+        ordered = [arg.arg for arg in spec.posonlyargs + spec.args][1 if method else 0:]
+        return ordered[position] if position < len(ordered) else None
+    if isinstance(position, str):
+        names = {arg.arg for arg in spec.args + spec.kwonlyargs}
+        return position if position in names else None
+    return None
+
+
+def _node_program(package: Package, path: Optional[Path]) -> Optional[_Program]:
+    """The code a launched node runs, or None when it cannot be read whole.
+
+    Read once in a run for each entry module, however many launched nodes
+    run it and whichever check asks; an answer the time limit cut short is
+    not kept. The package's files do not change during a run.
+    """
+    if path is None:
+        return None
+    if path in package.programs:
+        return package.programs[path]
+    program = _read_node_program(package, path)
+    if not _expired(_deadline()):
+        package.programs[path] = program
+    return program
+
+
+@functools.lru_cache(maxsize=4096)
+def _program_nodes(tree: ast.AST) -> tuple:
+    """The nodes of *tree* that tell what a program does, picked once for all the launched nodes that share it."""
+    return tuple(node for node in _nodes(tree) if isinstance(node, (
+        ast.Import, ast.ImportFrom, ast.ClassDef, ast.Call, ast.Return, ast.Assign, ast.AnnAssign, ast.NamedExpr)))
+
+
+def _imported_by_name(call: ast.Call) -> Optional[ast.Import]:
+    """The import statement that does what this import_module() call does; None when its name does not tell.
+
+    `package + '.msg'` and f'{package}.msg' (.srv, .action) name the module of
+    a generated interface package: it holds classes, no node, and reads as a
+    statement that imports nothing.
+    """
+    name = _argument(call, 0, "name") if _call_name(call) == "import_module" else None
+    text = _text(name) if name is not None else None
+    if text is not None:
+        return None if text.startswith(".") else ast.Import(names=[ast.alias(name=text)])
+    last = name.right if isinstance(name, ast.BinOp) and isinstance(name.op, ast.Add) else (
+        name.values[-1] if isinstance(name, ast.JoinedStr) and name.values else None)
+    message = last is not None and (_text(last) or "").endswith((".msg", ".srv", ".action"))
+    return ast.Import(names=[]) if message else None
+
+
+def _read_node_program(package: Package, path: Path) -> Optional[_Program]:
+    files: dict = {}
+    sources: list = []
+    queue, seen = [path], {path}
+    while queue:
+        current = queue.pop(0)
+        source, tree = _source_tree(current)
+        if tree is None or source is None:
+            return None
+        files[current] = tree
+        sources.append((current, source, tree))
+        for node in _program_nodes(tree):
+            if isinstance(node, ast.Call) and _call_name(node) in ("import_module", "__import__"):
+                node = _imported_by_name(node)
+                if node is None:
+                    return None  # imports a module by a name computed at run time
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            targets = _import_targets(package, current, node)
+            if targets is None:
+                return None
+            for target in targets:
+                if target not in seen:
+                    seen.add(target)
+                    queue.append(target)
+        if len(seen) > MAX_PROGRAM_FILES:
+            return None
+    constructors: list = []
+    kinds_made: set = set()
+    node_classes: set = set()
+    for current, _source, tree in sources:
+        if _expired(_deadline()):
+            return None
+        for cls in _program_nodes(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            kinds = {_rclpy_class(tree, base, package, current) for base in cls.bases}
+            if kinds & RCLPY_NODE_CLASSES:
+                if kinds & {"unknown", "external"} or cls.keywords:
+                    return None  # another base may declare parameters or create endpoints
+                node_classes.add(id(cls))
+                kinds_made.add("LifecycleNode" if "LifecycleNode" in kinds else "Node")
+                if any(_rclpy_callable(tree, base) for base in cls.bases):
+                    constructors += [
+                        call for call in ast.walk(cls) if isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute) and call.func.attr == "__init__"
+                        and (isinstance(call.func.value, ast.Call) and _call_name(call.func.value) == "super"
+                             or _rclpy_callable(tree, call.func.value))]
+            elif kinds & {"unknown", "external"} and any(
+                    isinstance(call, ast.Call) and _self_attribute(call.func) in _NODE_METHODS
+                    for call in ast.walk(cls)):
+                return None  # a class of unknown origin that acts as a node
+        for call in _program_nodes(tree):
+            if isinstance(call, ast.Call) and _rclpy_callable(tree, call.func):
+                constructors.append(call)
+                kinds_made.add("LifecycleNode" if _call_name(call) == "LifecycleNode" else "Node")
+    escapes = _node_escapes(sources, files, node_classes, package)
+    lifecycle = None if len(kinds_made) > 1 else kinds_made == {"LifecycleNode"}
+    return _Program(files=sources, constructors=constructors, lifecycle=lifecycle, escapes=escapes)
+
+
+def _node_escapes(sources: list, files: dict, node_classes: set, package: Package) -> bool:
+    """The node object reaches code outside the program: a call of another distribution is given
+    it, or a def of the program is given it in a way the parameters do not show."""
+    names: set = set()  # (id(scope that binds it), name) bound to the node
+    attributes: set = set()  # attribute names the node is stored in
+    parameters: set = set()  # (id(def), name)
+    returners: set = set()  # id(def) of defs that return the node
+
+    def variable(tree: ast.AST, item: ast.Name) -> tuple:
+        """The variable *item* is: a name in another function is another one, `self` is one in a whole class."""
+        cls = _enclosing(tree, item, (ast.ClassDef,)) if item.id == "self" else None
+        if cls is not None:
+            return id(cls), item.id
+        scope = _scope_of(tree, item)
+        owner = _resolve(scope, item.id) if scope is not None else None
+        return id(owner.node if owner is not None else tree), item.id
+
+    def is_node(tree: ast.AST, current: Path, item: ast.AST) -> bool:
+        if isinstance(item, ast.Name):
+            if variable(tree, item) in names:
+                return True
+            cls = _enclosing(tree, item, (ast.ClassDef,))
+            if item.id == "self" and cls is not None and id(cls) in node_classes:
+                return True
+            function = _enclosing(tree, item, _FUNCTIONS)
+            return function is not None and (id(function), item.id) in parameters
+        if isinstance(item, ast.Attribute):
+            return item.attr in attributes
+        if isinstance(item, ast.Call):
+            if _rclpy_callable(tree, item.func) or _rclpy_class(
+                    tree, item.func, package, current) in RCLPY_NODE_CLASSES:
+                return True
+            kind, function = _callee(tree, item, files, package, current)
+            return kind == "inside" and id(function) in returners
+        return False
+
+    for _round in range(8):
+        before = (len(names), len(attributes), len(parameters), len(returners))
+        for current, _source, tree in sources:
+            if _expired(_deadline()):
+                return True
+            for node in _program_nodes(tree):
+                if isinstance(node, ast.Return) and node.value is not None and is_node(tree, current, node.value):
+                    function = _enclosing(tree, node, _FUNCTIONS)
+                    if function is not None:
+                        returners.add(id(function))
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None \
+                        and is_node(tree, current, node.value):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        for item in ast.walk(target):
+                            if isinstance(item, ast.Name):
+                                names.add(variable(tree, item))
+                            elif isinstance(item, ast.Attribute):
+                                attributes.add(item.attr)
+                if not isinstance(node, ast.Call):
+                    continue
+                given = [position for position, item in _arguments(node) if is_node(tree, current, item)]
+                if not given:
+                    continue
+                kind, function = _callee(tree, node, files, package, current)
+                if kind == "keeps" or kind == "builtin" and (_call_name(node) != "setattr" or given == [0]):
+                    continue
+                if kind == "outside" or function is None:
+                    return True
+                method = _enclosing_class_def(files, function)
+                for position in given:
+                    parameter = _parameter_at(function, position, method)
+                    if parameter is None:
+                        return True
+                    parameters.add((id(function), parameter))
+        if (len(names), len(attributes), len(parameters), len(returners)) == before:
+            return False
+    return True
+
+
+def _enclosing_class_def(files: dict, function: ast.AST) -> bool:
+    """*function* is written directly in a class body and is no staticmethod, so its first parameter
+    is the instance (or the class)."""
+    if any(_dotted_name(decorator) == "staticmethod" for decorator in getattr(function, "decorator_list", [])):
+        return False
+    for tree in files.values():
+        parent = _parents(tree).get(id(function))
+        if parent is not None:
+            return isinstance(parent, ast.ClassDef)
+    return False
+
+
+def _program_parameters(program: _Program) -> Optional[set]:
+    """Parameter names the program declares, or None when that cannot be read off its files.
+
+    declare_parameters(namespace, ...) declares 'namespace.name'; Humble looks
+    the override up by the bare name, later distributions by the full one
+    (rclpy node.py, docs/sources.json), so both are taken as declared. A
+    namespace that is not written out is kept as '*' (any namespace).
+    """
+    declared: set = set()
+    for _path, source, tree in program.files:
+        if "automatically_declare_parameters_from_overrides" in source or (
+                "allow_undeclared_parameters" in source):
+            return None
+        for call in _program_nodes(tree):
+            if not isinstance(call, ast.Call) or _call_name(call) not in ("declare_parameter", "declare_parameters"):
+                continue
+            if _opaque(call):
+                return None  # *args or **kwargs: the declared name is not written here
+            if _call_name(call) == "declare_parameter":
+                name = _text(_argument(call, 0, "name") or ast.Constant(None))
+                if name is None:
+                    return None
+                declared.add(name)
+                continue
+            namespace = _text(_argument(call, 0, "namespace") or ast.Constant(None))
+            if namespace is None:
+                namespace = "*"
+            listed = _argument(call, 1, "parameters")
+            if not isinstance(listed, (ast.List, ast.Tuple)):
+                return None
+            for item in listed.elts:
+                first = item.elts[0] if isinstance(item, (ast.Tuple, ast.List)) and item.elts else None
+                name = _text(first) if first is not None else None
+                if name is None:
+                    return None
+                declared.add(name)
+                if namespace:
+                    declared.add(f"{namespace}.{name}")
+    return declared
+
+
+# Endpoints rclpy and rcl create for every node, with the constructor flag that
+# turns each off and its default (rclpy node.py, lifecycle/node.py,
+# parameter_service.py, logging_service.py, type_description_service.py,
+# time_source.py; rcl logging_rosout.c, rcl_lifecycle com_interface.c; cited in
+# docs/sources.json). "maybe": present or not depending on what runs.
+# (kind, name, flag or "maybe" or None for always, default, first distribution, lifecycle only)
+_INTRINSIC_ENDPOINTS = (
+    ("topic", "/parameter_events", None, True, "humble", False),
+    ("topic", "/rosout", "enable_rosout", True, "humble", False),
+    ("service", "~/describe_parameters", "start_parameter_services", True, "humble", False),
+    ("service", "~/get_parameter_types", "start_parameter_services", True, "humble", False),
+    ("service", "~/get_parameters", "start_parameter_services", True, "humble", False),
+    ("service", "~/list_parameters", "start_parameter_services", True, "humble", False),
+    ("service", "~/set_parameters", "start_parameter_services", True, "humble", False),
+    ("service", "~/set_parameters_atomically", "start_parameter_services", True, "humble", False),
+    ("service", "~/get_logger_levels", "enable_logger_service", False, "jazzy", False),
+    ("service", "~/set_logger_levels", "enable_logger_service", False, "jazzy", False),
+    ("service", "~/get_type_description", "maybe", True, "jazzy", False),  # parameter start_type_description_service
+    ("topic", "/clock", "maybe", True, "humble", False),  # subscribed while use_sim_time is true
+    ("service", "~/change_state", "enable_communication_interface", True, "humble", True),
+    ("service", "~/get_state", "enable_communication_interface", True, "humble", True),
+    ("service", "~/get_available_states", "enable_communication_interface", True, "humble", True),
+    ("service", "~/get_available_transitions", "enable_communication_interface", True, "humble", True),
+    ("service", "~/get_transition_graph", "enable_communication_interface", True, "humble", True),
+    ("topic", "~/transition_event", "enable_communication_interface", True, "humble", True),
+)
+
+
+def _declares(declared: set, key: str) -> bool:
+    """*key* names a declared parameter; '*.name' stands for name under any namespace."""
+    return key in declared or any(entry.startswith("*.") and key.endswith(entry[1:]) for entry in declared)
+
+
+def _flag(program: _Program, flag: str, default: bool) -> Optional[bool]:
+    """The value the node's one constructor gives *flag*; None when it cannot be read."""
+    if len(program.constructors) != 1:
+        return None
+    call = program.constructors[0]
+    if _opaque(call):
+        return None
+    value = _keyword(call, flag)
+    if value is None:
+        return default
+    return value.value if isinstance(value, ast.Constant) and isinstance(value.value, bool) else None
+
+
+def _intrinsic_state(program: _Program, reached: Callable) -> tuple:
+    """("present" | "maybe" | "absent" | "none", reason) for the endpoint rclpy itself would create
+    that a remap rule applies to (*reached* of its kind and name); "none" when there is no such endpoint."""
+    states = []
+    for kind, name, flag, default, since, lifecycle_only in _INTRINSIC_ENDPOINTS:
+        if not reached([(kind, name)]):
+            continue
+        if lifecycle_only and program.lifecycle is not True:
+            if program.lifecycle is None:
+                states.append(("maybe", ""))
+            continue
+        if flag is None:
+            states.append(("present", ""))
+        elif flag == "maybe":
+            states.append(("maybe", ""))
+        else:
+            value = _flag(program, flag, default)
+            if value is None:
+                states.append(("maybe", ""))
+            elif value:
+                states.append(("present", ""))
+            elif since == "humble":
+                states.append(("absent", f"the node is created with {flag}=False"))
+            else:
+                states.append(("absent", f"this service exists only from {since.capitalize()} on, and only "
+                               f"when the node is created with {flag}=True"))
+    if not states:
+        return "none", ""
+    for state in ("present", "maybe"):
+        if any(item[0] == state for item in states):
+            return state, ""
+    return "absent", states[0][1]
+
+
 def check_node_source(package: Package, path: Path) -> list:
     """rclpy calls that are wrong as written, whatever the rest of the system does."""
     source, tree = _source_tree(path)
@@ -1555,10 +3915,13 @@ def check_node_source(package: Package, path: Path) -> list:
             continue
         name = _call_name(call)
         if name == "create_subscription" and len(call.args) < 4 and _keyword(call, "qos_profile") is None:
-            add(call, "error", "missing-qos",
-                "create_subscription() is called without a QoS profile or depth; rclpy raises "
-                "TypeError when the node is constructed.")
+            if not _local_receiver(call, tree, package, path):
+                add(call, "error", "missing-qos",
+                    "create_subscription() is called without a QoS profile or depth; rclpy raises "
+                    "TypeError when the node is constructed.")
         elif name == "create_publisher" and len(call.args) < 3 and _keyword(call, "qos_profile") is None:
+            if _local_receiver(call, tree, package, path):
+                continue
             add(call, "error", "missing-qos",
                 "create_publisher() is called without a QoS profile or depth; rclpy raises "
                 "TypeError when the node is constructed.")
@@ -1795,36 +4158,32 @@ def _environment_numbers(package: Package, path: Path, tree: ast.AST) -> list:
     return issues
 
 
+# Attributes a module loaded from a source file has without binding them (Python Language Reference, "Data
+# model", "Modules": import-related and other writable attributes, module dictionaries; "Execution model" for
+# __builtins__). __cached__ goes in 3.15 and __annotate__ came in 3.14: which Python runs the file is not
+# known here. Only a package has __path__.
+_MODULE_ATTRIBUTES = frozenset((
+    "__name__", "__spec__", "__package__", "__loader__", "__file__", "__cached__", "__doc__", "__annotations__",
+    "__annotate__", "__dict__", "__builtins__"))
+
+
 @functools.lru_cache(maxsize=4096)
 def _module_names(path: Path) -> Optional[frozenset]:
-    """Names a module defines at import time, or None when that cannot be read off the file."""
-    source = _read(path)
-    tree = _parse(source)
-    if tree is None or source is None or re.search(
-            r"__getattr__|globals\(\)|setattr\(|import \*|sys\.modules|__dict__|exec\(", source):
-        return None
-    names: set = set()
+    """Names a module may define at import time, or None when that cannot be read off the file.
 
-    def collect(statements: list) -> None:
-        for node in statements:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    names.update(item.id for item in ast.walk(target) if isinstance(item, ast.Name))
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
-            elif isinstance(node, (ast.If, ast.For, ast.While, ast.With, ast.Try)):
-                for field_name in ("body", "orelse", "finalbody"):
-                    collect(getattr(node, field_name, []) or [])
-                for handler in getattr(node, "handlers", []) or []:
-                    collect(handler.body)
-                if isinstance(node, (ast.For, ast.With)):
-                    names.update(item.id for item in ast.walk(node) if isinstance(item, ast.Name)
-                                 and isinstance(item.ctx, ast.Store))
-    collect(getattr(tree, "body", []))
-    return frozenset(names)
+    Every name the module binds to a value anywhere at its level, and every
+    name a `global` statement in it declares, with the attributes every module
+    has: more than it defines on a given run, never less. A star import or
+    code that writes the module's namespace (see _dynamic_namespace) leaves
+    the names open.
+    """
+    tree = _parse(_read(path))
+    module = _bindings(tree, tree) if tree is not None else None
+    if module is None or module.star_import or module.dynamic_namespace:
+        return None
+    declared = {name for scope in _scope_bindings(tree).values() for name in scope.global_decl}
+    given = _MODULE_ATTRIBUTES | ({"__path__"} if path.name == "__init__.py" else set())
+    return frozenset(module.value_bound | declared | module.unresolvable | given)
 
 
 def _forms(path) -> tuple:
@@ -1882,9 +4241,19 @@ def _prefixes(value: str, unit: Optional[Path], found: tuple) -> tuple:
                  if prefix and _usable(Path(prefix), unit, found))
 
 
+def _open_to_user(folder: Path) -> bool:
+    """Whether this user can look up files in *folder*.
+
+    Python and the ament index pass over an entry of their search path that
+    cannot be read and take the next one, so it is not a source here either.
+    """
+    return os.access(folder, os.R_OK | os.X_OK)
+
+
 def _installed_prefixes(unit: Optional[Path] = None, found: tuple = ()) -> list:
     """The AMENT_PREFIX_PATH entries the packages of *unit* may be read against."""
-    return list(_prefixes(os.environ.get("AMENT_PREFIX_PATH", ""), unit, found))
+    return [prefix for prefix in _prefixes(os.environ.get("AMENT_PREFIX_PATH", ""), unit, found)
+            if _open_to_user(prefix)]
 
 
 def _python_roots(packages: list, every: Optional[list] = None, unit: Optional[Path] = None,
@@ -1903,7 +4272,7 @@ def _python_roots(packages: list, every: Optional[list] = None, unit: Optional[P
     for prefix in _installed_prefixes(unit, found):
         installed.extend(sorted(prefix.glob("lib/python3*/site-packages")))
         installed.extend(sorted(prefix.glob("local/lib/python3*/dist-packages")))
-    return (tuple(package.root for package in packages), tuple(installed),
+    return (tuple(package.root for package in packages), tuple(filter(_open_to_user, installed)),
             frozenset(package.name for package in (packages if every is None else every)))
 
 
@@ -1932,21 +4301,21 @@ def _resolve_module(roots: tuple, module: str) -> Optional[Path]:
     found = []
     for root in () if top in _NOT_MODULES else workspace:
         base = root.joinpath(*module.split("."))
-        if base.with_suffix(".py").is_file():
+        if _is_file(base.with_suffix(".py")):
             found.append(base.with_suffix(".py"))
-        elif (base / "__init__.py").is_file():
+        elif _is_file(base / "__init__.py"):
             found.append(base / "__init__.py")
     if not found and top not in _NOT_MODULES and (top in names or any(
-            (root / folder / top).is_dir() for root in workspace for folder in ("python", "src"))):
+            _is_dir(root / folder / top) for root in workspace for folder in ("python", "src"))):
         return None
     for root in () if found else installed:
         base = root.joinpath(*module.split("."))
-        if base.with_suffix(".py").is_file():
+        if _is_file(base.with_suffix(".py")):
             found.append(base.with_suffix(".py"))
-        elif (base / "__init__.py").is_file():
+        elif _is_file(base / "__init__.py"):
             found.append(base / "__init__.py")
-        elif (base.is_dir() or list(base.parent.glob(base.name + ".*.so"))
-              or base.with_suffix(".pyi").is_file()):
+        elif (_is_dir(base) or _has_entry(base.parent, base.name + ".", ".so")
+              or _is_file(base.with_suffix(".pyi"))):
             return None  # a namespace package or a compiled module: not readable here
     unique = {str(path.resolve()) for path in found}
     return found[0] if len(unique) == 1 else None
@@ -2343,8 +4712,7 @@ def check_imports(roots: tuple, package: Package, path: Path, seen: Optional[dic
             parent = _resolve_module(roots, parent_name)
             if (parent is not None and parent.name == "__init__.py" and _module_names(parent) is not None
                     and leaf not in (_module_names(parent) or ())
-                    and not (parent.parent / leaf).exists()
-                    and not list(parent.parent.glob(leaf + ".*"))):
+                    and not _found(parent.parent / leaf) and not _has_entry(parent.parent, leaf + ".")):
                 shown = f"`from {node.module} import ...`"
                 report(node, parent, "", f"{shown}: the package {parent_name} has no module `{leaf}`",
                        f"{shown}: the installed {{release}} has no module `{leaf}`"
@@ -2360,9 +4728,7 @@ def check_imports(roots: tuple, package: Package, path: Path, seen: Optional[dic
             if alias.name == "*" or alias.name in defined:
                 continue
             folder = target.parent if target.name == "__init__.py" else None
-            if folder is not None and ((folder / (alias.name + ".py")).is_file()
-                                       or (folder / alias.name).is_dir()
-                                       or list(folder.glob(alias.name + ".*"))):
+            if folder is not None and (_is_dir(folder / alias.name) or _has_entry(folder, alias.name + ".")):
                 continue  # a submodule
             shown = f"`from {'.' * node.level}{node.module} import {alias.name}`"
             module_file = target.name if target.name != "__init__.py" else target.parent.name + "/__init__.py"
@@ -2417,6 +4783,97 @@ def _arity(function: ast.AST, method: bool) -> Optional[tuple]:
     return max(required, 0), (float("inf") if spec.vararg else len(positional))
 
 
+def _may_be_timer_info(tree: ast.AST, name: str, package: Package, path: Path, depth: int,
+                       way: dict) -> object:
+    """*name*, read at module level of *tree*: True when it may be rclpy's TimerInfo (or that cannot
+    be told), False when it is not, else the next step, as _annotation_may_be_timer_info takes one.
+
+    *way* holds the files and the (file, name) pairs on the way from the
+    annotation to *name*: names bound to each other (`A = B` and `B = A`) are
+    not followed for ever, and what they hold cannot be told.
+    """
+    if (path, name) in way:
+        return True
+    module = _bindings(tree, tree)
+    if module is None:
+        return True
+    if name not in module.local:
+        # One that a class body binds may be another name for it; one that no scope of the file binds is not.
+        return module.star_import or name == "TimerInfo" or not (
+            name in _BUILTIN_NAMES or _bound_nowhere(tree, ast.Name(id=name)))
+    if module.count.get(name) != 1 or name in module.unresolvable:
+        return True
+    node = _module_level_binders(tree).get(name)  # the one statement that binds it, looked up once a file
+    if isinstance(node, ast.ImportFrom):
+        alias = next(alias for alias in node.names if (alias.asname or alias.name) == name)
+        if alias.name == "TimerInfo":
+            return True
+        inside, target = _imported_file(package, path, node)
+        if not inside:
+            return False  # a name of another distribution under another name
+        if target is None or not depth or target in way:
+            return True
+        _source, other = _source_tree(target)
+        return other is None or (None, alias.name, other, target, depth - 1, target)
+    if node is not None:
+        return False  # an import of a module, a def or a class
+    value = module.single_value(name)
+    return value is None or (value, None, tree, path, depth, (path, name))
+
+
+def _annotation_may_be_timer_info(annotation: ast.AST, tree: ast.AST, package: Package, path: Path,
+                                  depth: int = RE_EXPORT_DEPTH) -> bool:
+    """An annotation that may name rclpy's TimerInfo: by its own name, an alias, a re-export or a string.
+
+    Its names are followed with a stack of their own, not by recursion: a
+    chain of names may be longer than Python's recursion limit.
+    """
+    way: dict = {}  # file or (file, name) -> how many steps on the way to the current one hold it
+    done = object()  # (done, ..., added): the steps after the one that added *added* are read
+    # (annotation, or None for a name; the name; tree; file; re-exports left; what it adds to the way)
+    stack: list = [(annotation, None, tree, path, depth, None)]
+    while stack:
+        annotation, name, tree, path, depth, added = stack.pop()
+        if annotation is done:
+            way[added] -= 1
+            if not way[added]:
+                del way[added]
+            continue
+        if added is not None:
+            way[added] = way.get(added, 0) + 1
+            stack.append((done, None, None, None, None, added))  # below the steps it leads to
+        if annotation is None:
+            outcome = _may_be_timer_info(tree, name, package, path, depth, way)
+            if outcome is True:
+                return True
+            if outcome is not False:
+                stack.append(outcome)
+            continue
+        for node in ast.walk(annotation):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and "TimerInfo" in node.value:
+                return True
+            if isinstance(node, ast.Attribute) and node.attr == "TimerInfo":
+                return True
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                stack.append((None, node.id, tree, path, depth, path))
+    return False
+
+
+def _may_take_timer_info(function: ast.FunctionDef, tree: ast.AST, package: Package, path: Path) -> bool:
+    """A parameter of the callback is annotated with what may be rclpy's TimerInfo.
+
+    From Kilted on, rclpy passes a TimerInfo to the parameter annotated with
+    that class (executors.py, check_argument_type); its name in this file may
+    be an alias, an assignment or a re-export of the package's own modules.
+    """
+    spec = function.args
+    for arg in spec.posonlyargs + spec.args + spec.kwonlyargs + [spec.vararg, spec.kwarg]:
+        if arg is not None and arg.annotation is not None and _annotation_may_be_timer_info(
+                arg.annotation, tree, package, path):
+            return True
+    return False
+
+
 def _callback_signatures(package: Package, path: Path, tree: ast.AST) -> list:
     """A callback whose signature no supported distribution can call."""
     issues = []
@@ -2447,7 +4904,7 @@ def _callback_signatures(package: Package, path: Path, tree: ast.AST) -> list:
             arity = _arity(found[0], method) if len(found) == 1 else None
             if arity is None:
                 continue
-            if _call_name(call) == "create_timer" and "TimerInfo" in ast.dump(found[0].args):
+            if _call_name(call) == "create_timer" and _may_take_timer_info(found[0], tree, package, path):
                 continue  # filled in by keyword from Kilted on: depends on the distribution
             required, accepted = arity
             if required <= most and accepted >= fewest:
@@ -2483,27 +4940,226 @@ def _timer_period(call: ast.Call, period: float, source: str) -> Optional[str]:
 
 
 def _names_used(tree: ast.AST) -> Optional[set]:
-    """Topic, service and action names the module creates, or None if any is computed."""
+    """(kind, name) of the topics, services and actions the module creates, or None if a name is computed."""
     used = set()
-    positions = {"create_subscription": (1, "topic"), "create_publisher": (1, "topic"),
-                 "create_client": (1, "srv_name"), "create_service": (1, "srv_name"),
-                 "ActionClient": (2, "action_name"), "ActionServer": (2, "action_name")}
-    for call in _nodes(tree):
+    positions = {"create_subscription": (1, "topic", "topic"), "create_publisher": (1, "topic", "topic"),
+                 "create_client": (1, "srv_name", "service"), "create_service": (1, "srv_name", "service"),
+                 "ActionClient": (2, "action_name", "action"), "ActionServer": (2, "action_name", "action")}
+    for call in _program_nodes(tree):
         if not isinstance(call, ast.Call) or _call_name(call) not in positions:
             continue
         if _opaque(call):
             return None
-        index, keyword = positions[_call_name(call)]
+        index, keyword, kind = positions[_call_name(call)]
         value = _argument(call, index, keyword)
         text = _text(value) if value is not None else None
         if text is None:
             return None
-        used.add(text)
+        used.add((kind, text))
     return used
 
 
 def _plain(name: str) -> str:
     return re.sub(r"^(~/|/)", "", name)
+
+
+# The first half of a remap rule for topics and services as rcl reads it (lexer.c, arguments.c; docs/sources.json):
+# a node name with a colon and rostopic:// or rosservice://, each optional, then a name. The wildcards of the design
+# article are not implemented. A process that is given any other rule stops at rclpy.init().
+_NAME_TOKEN = r"(?:_|[A-Za-z]_?)(?:[0-9A-Za-z]_?)*"
+_REMAP_RULE = re.compile(rf"(?:(?P<node>{_NAME_TOKEN}):)?(?:ros(?P<kind>topic|service)://)?"
+                         rf"(?P<match>(?:~?/)?{_NAME_TOKEN}(?:/{_NAME_TOKEN})*)")
+_OWN_NAME_RULE = re.compile(rf"(?:{_NAME_TOKEN}:)?__(?:ns|node|name)")
+# An action is five endpoints, and a rule applies to each by its own name (rcl_action names.c). From Jazzy on the name
+# of the action is remapped too, by the rules for topics (rcl_action action_client.c, action_server.c).
+_ACTION_ENDPOINTS = (("topic", ""), ("service", "/_action/send_goal"), ("service", "/_action/cancel_goal"),
+                     ("service", "/_action/get_result"), ("topic", "/_action/feedback"), ("topic", "/_action/status"))
+
+
+def _slashed(namespace: str) -> str:
+    """*namespace* with a slash in front of each part, and "" for the root."""
+    return "".join(f"/{token}" for token in namespace.split("/") if token)
+
+
+@functools.lru_cache(maxsize=4096)
+def _full_name(name: str, node_name: Optional[str], namespace: str) -> Optional[tuple]:
+    """The tokens of the fully qualified name rcl makes of *name* (expand_topic_name.c); None when it refuses it.
+
+    *namespace* is "" for the root. In it `**` stands for any number of tokens,
+    and `*` for the name of a node that is not known: no name holds either.
+    """
+    node = node_name or "*"
+    if name.startswith("~"):
+        name = f"{namespace}/{node}{name[1:]}"
+    for written, meant in (("{node}", node), ("{ns}", namespace), ("{namespace}", namespace)):
+        name = name.replace(written, meant)
+    if "{" in name:
+        return None
+    return tuple(token for token in (name if name.startswith("/") else f"{namespace}/{name}").split("/") if token)
+
+
+def _one_name(first: tuple, second: tuple) -> bool:
+    """Whether two full names of one node are, or may be, the same: what is not known is the same in both."""
+    if first and second and first[-1] != second[-1] and "*" not in first[-1] + second[-1]:
+        return False  # the usual case, without a search
+    same = next((index for index, pair in enumerate(zip(first, second)) if pair[0] != pair[1]),
+                min(len(first), len(second)))
+    first, second = first[same:], second[same:]
+    if "**" in second:
+        first, second = second, first
+    return "**" in second or _tokens_match(["*" if "*" in token and token != "**" else token for token in first],
+                                           [None if "*" in token else token for token in second])
+
+
+@functools.lru_cache(maxsize=4096)
+def _last_token(name: str) -> Optional[str]:
+    """The last token of _full_name(name, ...), or None when the namespace or the name of the node may decide it."""
+    last = name.rstrip("/").rpartition("/")[2]
+    return None if not last or set(last) & set("~{*") else last
+
+
+def _rule_reaches(rule: re.Match, node_names: list, namespaces: list, endpoints: list) -> bool:
+    """Whether the remap rule applies, or may apply, to one of *endpoints*, each a (kind, name).
+
+    As rcl decides it (remap.c): the rule is for the node, and both names,
+    made fully qualified, are the same. *node_names* and *namespaces* are what
+    the node may be called; None is a name that is not known.
+    """
+    last = _last_token(rule["match"])
+    names = [name for kind, name in endpoints if rule["kind"] in (None, kind) and _last_token(name) in (None, last)]
+    if not names:
+        return False  # the usual case, without a look at the namespaces
+    for node_name in node_names:
+        if None not in (rule["node"], node_name) and rule["node"] != node_name:
+            continue
+        for namespace in namespaces:
+            match = _full_name(rule["match"], node_name, namespace) or ()
+            if any(full is not None and _one_name(match, full) for full in (
+                    _full_name(name, node_name, namespace) for name in names)):
+                return True
+    return False
+
+
+def _is_command_line(tree: ast.AST, call: ast.Call, given: ast.AST) -> bool:
+    """Whether *given*, in *call*, is None or sys.argv: written so, or a parameter or a name that is set to it."""
+    scope = _scope_of(tree, call)
+    if isinstance(given, ast.Name) and scope is not None:
+        parameters = getattr(scope.node, "args", None)
+        defaults: dict = {}
+        if isinstance(parameters, ast.arguments):
+            named = [item.arg for item in parameters.posonlyargs + parameters.args]
+            defaults = dict(zip(named[len(named) - len(parameters.defaults):], parameters.defaults))
+            defaults.update(zip([item.arg for item in parameters.kwonlyargs], parameters.kw_defaults))
+        given = defaults.get(given.id) or _bound_value(scope, given.id) or given
+    if isinstance(given, ast.Subscript):
+        given = given.value
+    return isinstance(given, ast.Constant) and given.value is None or _dotted_name(given) in ("sys.argv", "argv")
+
+
+def _own_arguments(program: _Program) -> bool:
+    """Whether the program may give rclpy.init() other arguments than those it is started with."""
+    for _path, _source, tree in program.files:
+        for call in _program_nodes(tree):
+            if isinstance(call, ast.Call) and _call_name(call) == "init" and (
+                    _dotted_name(call.func) in ("rclpy.init", "init") or _keyword(call, "args") is not None):
+                given = _argument(call, 0, "args")
+                if _opaque(call) or given is not None and not _is_command_line(tree, call, given):
+                    return True
+    return False
+
+
+def _namespaces(node: LaunchNode, program: _Program, names: list) -> list:
+    """The namespaces *node* may be in, as _full_name takes them, as far as they matter to *names*.
+
+    A namespace the launch file gives with a leading slash is the whole one.
+    In front of another, or of none, stand those that launch files of the
+    package push, in any order and number, and where it gives none the
+    constructor may. The first item is what the launch file gives.
+    """
+    written = _slashed(node.namespace or "")
+    if (node.namespace or "").startswith("/"):
+        return [written]
+    own = [(_opaque(call), _keyword(call, "namespace")) for call in program.constructors] if (
+        node.namespace is None) else []
+    if node.pushed is None or any(opaque or value is not None and _text(value) is None for opaque, value in own):
+        return [f"/**{written}"]
+    others = {_slashed(_text(value) or "") for _opaque_call, value in own if value is not None}
+    for name in names:
+        tokens, starts = [token for token in name.split("/") if token] if name.startswith("/") else [], {0}
+        for start in range(len(tokens)):
+            if start in starts:
+                starts |= {start + len(push) for push in node.pushed if push == tokens[start:start + len(push)]}
+        others |= {_slashed("/".join(tokens[:end])) + written for end in starts}
+    return [written] + sorted(others - {written})
+
+
+def _check_remappings(package: Package, node: LaunchNode, program: _Program, used: set) -> list:
+    """The remap rules of *node* that apply to none of its topics, services and actions, the (kind, name) in *used*."""
+    path, _source, tree = program.files[0]
+    reader = str(path.relative_to(package.root)) + (
+        f" (with the {len(program.files) - 1} package module{'s' if len(program.files) > 2 else ''} "
+        "it imports)" if len(program.files) > 1 else "")
+    listed = sorted({name for _kind, name in used})
+    endpoints = [(kind, name + part) for used_as, name in used for kind, part in (
+        _ACTION_ENDPOINTS if used_as == "action" else ((used_as, ""),))]
+    known = [name for _kind, name in endpoints] + [entry[1] for entry in _INTRINSIC_ENDPOINTS]
+    # The launch file names every node of the program; without that each has the name in its constructor.
+    node_names = [node.name] if node.name_given else [
+        _text(_argument(call, 0, "node_name") or call) for call in program.constructors]
+    if node_names == [None] and not node.name_given:
+        node_names = [_own_name(package, path, tree)]  # a class of the program passes the name on to its base
+    own_arguments = bool(node.remappings) and _own_arguments(program)
+    # A node looks at its cli_args= before it looks at the arguments of the launch file.
+    names_itself = own_arguments or any(_may_rename(_keyword(call, "cli_args")) for call in program.constructors)
+    if node.name_open or names_itself:
+        node_names = [None]
+    issues: list = []
+    unknown_namespace = node.namespace_open or names_itself
+    places = ["/**"] if unknown_namespace else _namespaces(node, program, known)
+
+    def add(message: str) -> None:
+        issues.append(_issue(package, node.file, node.line, "warning", "remapping", message))
+
+    for origin, target in node.remappings:
+        if _expired(_deadline()):
+            break
+        if origin is None or _OWN_NAME_RULE.fullmatch(origin):
+            continue
+        if origin.startswith("~/") and origin[2:] in listed:
+            continue  # rcl does not apply ~/x to a relative x: a known limit of this check
+        rule = _REMAP_RULE.fullmatch(origin)
+        if rule is None:
+            add(f"remaps '{origin}' to '{target}', but rcl does not accept '{origin}' as the name in a remap rule"
+                + ("; the remapping has no effect." if own_arguments else ", so the node does not start."))
+            continue
+        namespaces = places if unknown_namespace else places + [
+            place for place in _namespaces(node, program, [rule["match"]]) if place not in places]
+        if _rule_reaches(rule, node_names, namespaces, endpoints):
+            continue
+        state, reason = _intrinsic_state(program, functools.partial(_rule_reaches, rule, node_names, namespaces))
+        if state in ("present", "maybe"):
+            continue
+        reason = reason or _why_unreached(rule, node, program, node_names, namespaces, endpoints, known)
+        add(f"remaps '{origin}' to '{target}', but {reader} creates no topic, service or action with that name "
+            f"(it uses: {', '.join(listed)}){f' ({reason})' if reason else ''}; the remapping has no effect.")
+    return issues
+
+
+def _why_unreached(rule: re.Match, node: LaunchNode, program: _Program, node_names: list, namespaces: list,
+                   endpoints: list, known: list) -> str:
+    """Why a rule that looks like one for an endpoint of *node* is not, as far as the package shows, or ""."""
+    if rule["node"] is not None and not {rule["node"], None} & set(node_names):
+        return f"the rule is for a node named '{rule['node']}'"
+    if not (node.namespace or "").startswith("/") and "**" not in namespaces[0]:
+        reaches = functools.partial(_rule_reaches, rule, node_names, [f"/**{namespaces[0]}"])
+        if reaches(endpoints) or _intrinsic_state(program, reaches)[0] in ("present", "maybe"):
+            return ("no Python launch file of this package pushes a namespace that would make it match, nor does "
+                    "the node's source set one")
+    full = _full_name(rule["match"], node_names[0], namespaces[0]) or ("*",)
+    if (len(namespaces) > 1 or len(node_names) > 1 or any("*" in token for token in full)
+            or _plain(rule["match"]) not in map(_plain, known)):
+        return ""
+    return f"for this node the rule means the {rule['kind'] or 'name'} /{'/'.join(full)}"
 
 
 def check_launch_against_source(package: Package, nodes: list) -> list:
@@ -2515,23 +5171,26 @@ def check_launch_against_source(package: Package, nodes: list) -> list:
         source, tree = _source_tree(path)
         if tree is None or path is None or source is None:
             continue
-        used = _names_used(tree)
+        program = _node_program(package, path)
+        used: Optional[set] = None
+        if program is not None and not program.escapes and program.constructors:
+            used = set()
+            for _path, _source, module in program.files:
+                names = _names_used(module)
+                if names is None:
+                    used = None
+                    break
+                used |= names
         if used:
-            plain = {_plain(name) for name in used}
-            for origin, target in node.remappings:
-                if origin is None or origin.startswith("__") or _plain(origin) in plain:
-                    continue
-                issues.append(_issue(
-                    package, node.file, node.line, "warning", "remapping",
-                    f"remaps '{origin}' to '{target}', but {path.relative_to(package.root)} "
-                    f"creates no topic, service or action with that name (it uses: "
-                    f"{', '.join(sorted(used))}); the remapping has no effect."))
+            assert program is not None
+            issues.extend(_check_remappings(package, node, program, used))
         lifecycle = any(
             isinstance(cls, ast.ClassDef) and any(
                 getattr(base, "attr", getattr(base, "id", "")) == "LifecycleNode" for base in cls.bases)
-            for cls in _nodes(tree))
+            for cls in _nodes(tree)) or (program is not None and program.lifecycle is True)
+        sources = [source] + [text for _path, text, _module in (program.files if program is not None else [])]
         if (lifecycle and not node.lifecycle_action
-                and not re.search(r"trigger_configure|trigger_activate", source)
+                and not any(re.search(r"trigger_configure|trigger_activate", text) for text in sources)
                 and not any(marker in launch_text[node.file] for marker in LIFECYCLE_MARKERS)):
             issues.append(_issue(
                 package, node.file, node.line, "warning", "lifecycle",
@@ -2571,12 +5230,21 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
     def place(location: str) -> str:
         """A file:line of the audit, shown as the findings show their files."""
         file, _, line = location.rpartition(":")
-        return f"{_relative(file, Path(root).resolve(), packages)}:{line}" if packages and file else location
+        return f"{_relative(file, _real_path(root), packages)}:{line}" if packages and file else location
+
+    package_roots = {package.root for package in packages or ()}
+
+    @functools.lru_cache(maxsize=None)
+    def in_test(file: str) -> bool:
+        """*file*, as the audit names it, is test code of its package: a directory above the package does not count."""
+        path = _real_path(root) / file
+        home = next((folder for folder in path.parents if folder in package_roots), None)
+        return _is_test(Path(file) if home is None else path.relative_to(home))
 
     for pair in report.pairs:
         if pair["compatibility"] != qos_audit.INCOMPATIBLE:
             continue
-        if _is_test(Path(pair["publisher"])) or _is_test(Path(pair["subscription"])):
+        if any(in_test(pair[side].rpartition(":")[0]) for side in ("publisher", "subscription")):
             continue  # tests build mismatched endpoints on purpose
         file, _, line = pair["subscription"].rpartition(":")
         scope = ("" if pair["relation"] == "confirmed"
@@ -2589,42 +5257,93 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
                        f"{place(pair['publisher'])} and this subscription do not connect{scope}, and "
                        "no data arrives. This is the rule of the DDS middlewares (Fast DDS, "
                        "Cyclone DDS, Connext); rmw_zenoh_cpp connects them."})
-    # The first publisher, in report order, that keeps its last sample, per
-    # topic and type: looked up once per subscription, not searched for each.
+    # Publishers that keep their last sample, per topic and type, in report
+    # order: looked up per subscription, not searched for each.
     retained: dict = {}
     for pub in report.endpoints:
         if (pub.kind == "publisher" and not pub.reasons and pub.qos is not None
-                and pub.qos.durability == qos_audit.TRANSIENT_LOCAL):
-            retained.setdefault((pub.topic_kind, pub.topic, pub.msg_type), pub)
+                and pub.qos.durability == qos_audit.TRANSIENT_LOCAL and not in_test(pub.file)):
+            retained.setdefault((pub.topic_kind, pub.topic, pub.msg_type), []).append(pub)
+    compared = 0
     for sub in report.endpoints:
         if sub.kind != "subscription" or sub.reasons or sub.qos is None or sub.msg_type is None:
             continue
-        if sub.topic_kind == "dynamic" or _is_test(Path(sub.file)):
+        if sub.topic_kind == "dynamic" or in_test(sub.file):
             continue  # a test sets up its endpoints in a known order
         if sub.qos.durability == qos_audit.VOLATILE:
             why = "is VOLATILE and does not ask for it"
+            rests_on = {"DURABILITY"}
         elif (sub.qos.durability == qos_audit.TRANSIENT_LOCAL
               and sub.qos.reliability == qos_audit.BEST_EFFORT):
             # Measured on Fast DDS and Cyclone DDS; Fast DDS documents it for the DataReader.
             why = ("asks for it but is BEST_EFFORT, and Fast DDS and Cyclone DDS hand past "
                    "samples only to a RELIABLE subscription")
+            rests_on = {"DURABILITY", "RELIABILITY"}
         else:
             continue
-        pub = retained.get((sub.topic_kind, sub.topic, sub.msg_type))
-        if pub is not None:
-            issues.append({
-                "file": sub.file, "line": sub.line, "severity": "info", "check": "qos-late-joiner",
-                "message": f"topic '{sub.topic}': the publisher at {place(pub.location)} keeps its "
-                           f"last sample for late joiners (TRANSIENT_LOCAL), but this "
-                           f"subscription {why}. If it can start after the publish, it "
-                           "never receives that sample."})
+        if _overridable(sub, rests_on):
+            continue  # a parameter may give it another profile at runtime
+        cited = None
+        for pub in retained.get((sub.topic_kind, sub.topic, sub.msg_type), ()):
+            compared += 1
+            if compared % 64 == 0 and _expired(deadline):
+                return [], ["time limit reached: QoS declarations were only partly compared, and none is reported"]
+            if _overridable(pub, rests_on):
+                continue
+            if qos_audit.evaluate(pub.qos, sub.qos).status != qos_audit.INCOMPATIBLE:
+                cited = pub  # an incompatible pair is reported as such, not as a late joiner
+                break
+        if cited is None:
+            continue
+        when = ("If this subscription can start after the publish" if sub.topic_kind == "absolute"
+                else "If both are the same topic at runtime (namespaces and remapping are not resolved) "
+                     "and this subscription can start after the publish")
+        issues.append({
+            "file": sub.file, "line": sub.line, "severity": "info", "check": "qos-late-joiner",
+            "message": f"topic '{sub.topic}': the publisher at {place(cited.location)} keeps its "
+                       f"last sample for late joiners (TRANSIENT_LOCAL), but this "
+                       f"subscription {why}. {when}, it never receives that sample, even once "
+                       "they connect."})
     return issues, []
+
+
+def _overridable(endpoint, kinds: set) -> bool:
+    """True when runtime QoS overrides may replace a policy among *kinds*.
+
+    Overrides whose policy kinds are not known may replace any of them.
+    """
+    if endpoint.override_reason is None:
+        return False
+    return endpoint.override_kinds is None or bool(endpoint.override_kinds & kinds)
 
 
 def _type_name(node: Optional[ast.AST]) -> Optional[str]:
     if isinstance(node, ast.Attribute):
         return node.attr
     return node.id if isinstance(node, ast.Name) else None
+
+
+@functools.lru_cache(maxsize=1024)
+def _imported_names(tree: ast.AST) -> dict:
+    """name -> what it is called in the modules the module-level `from ... import` statements take it from."""
+    found: dict = {}
+    for node in _module_level(tree):
+        for alias in node.names if isinstance(node, ast.ImportFrom) else ():
+            found.setdefault(alias.asname or alias.name, set()).add(alias.name)
+    return found
+
+
+def _imported_type(tree: ast.AST, node: Optional[ast.AST]) -> Optional[str]:
+    """The name of the class *node* where it is defined, when the module imports or defines it.
+
+    None for another name, which may hold any type.
+    """
+    if isinstance(node, ast.Name) and node.id in _imported_names(tree):
+        names = _imported_names(tree)[node.id]
+        return next(iter(names)) if len(names) == 1 else None
+    root = ((_dotted_name(node) if node is not None else None) or "").partition(".")[0]
+    known = isinstance(_module_level_binders(tree).get(root), (ast.Import, ast.ImportFrom, ast.ClassDef))
+    return _type_name(node) if known else None
 
 
 def _node_modules(package: Package) -> list:
@@ -2656,11 +5375,13 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
     of one connection with a typing error between them. Both sides must be
     without a counterpart anywhere in the workspace, have the same interface
     type, and the lone name must not be written in any other file: a C++ node,
-    a parameter file or a remapping may be the real counterpart. Past
-    *deadline* nothing is reported, and *skipped* says so: a pair not yet
-    compared could be the one counterpart that rules a finding out.
+    a parameter file or a remapping may be the real counterpart. So may an
+    endpoint whose name or type is computed, for the names and types it can
+    have. Past *deadline* nothing is reported, and *skipped* says so: a pair
+    not yet compared could be the one counterpart that rules a finding out.
     """
     endpoints = []
+    unread: set = set()  # (kind, plain name or None, type or None) of the offers that are not all written out
     texts: dict = {}
 
     def cut() -> list:
@@ -2682,12 +5403,14 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
                 if not isinstance(call, ast.Call) or _call_name(call) not in ENDPOINTS:
                     continue
                 name_at, name_key, type_at, type_key, kind, role = ENDPOINTS[_call_name(call)]
-                if _opaque(call):
-                    continue
-                name = _argument(call, name_at, name_key)
+                name, type_node = (None, None) if _opaque(call) else (
+                    _argument(call, name_at, name_key), _argument(call, type_at, type_key))
                 text = _text(name) if name is not None else None
-                kind_of = _type_name(_argument(call, type_at, type_key))
+                defined_as = _imported_type(tree, type_node)  # modules may import it under other names
+                kind_of = defined_as or _type_name(type_node)
                 if text is None or kind_of is None:
+                    if role == "offer":
+                        unread.add((kind, None if text is None else _plain(text), defined_as))
                     continue
                 endpoints.append((kind, role, _plain(text), text, kind_of, package, path, call.lineno))
     issues = []
@@ -2704,6 +5427,8 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
                     and re.sub(r"\d", "", use[2]) != re.sub(r"\d", "", offer[2])]
             if len({offer[2] for offer in near}) != 1:
                 continue  # none, or more than one candidate: not decided
+            if any((kind, name, type_name) in unread for name in (use[2], None) for type_name in (use[4], None)):
+                continue  # one that is not read may offer it
             offer = near[0]
             if _written_elsewhere(use, endpoints, texts):
                 continue
@@ -2766,24 +5491,62 @@ def _find_interface(packages: list, package_name: str, kind: str, name: str, nam
     for prefix in () if candidates else _installed_prefixes(unit, workspaces):
         candidates.append((prefix / "share" / package_name / kind / f"{name}.{kind}", True))
     for candidate, installed in candidates:
-        if candidate.is_file():
+        if _is_file(candidate):
             text = _read(candidate)
             return (_interface_fields(text) if text is not None else None,
                     candidate if installed else None)
     return None, None
 
 
-def _field_uses(function: ast.AST, parameter: str) -> Optional[list]:
-    """(attribute, line) for parameter.attribute in the function; None if the name is rebound."""
+def _field_uses(function: ast.AST, parameter: str, tree: ast.AST) -> Optional[list]:
+    """(attribute, line) for each parameter.attribute that reads the callback's parameter.
+
+    The scopes nested in the callback are read as Python binds names: a
+    lambda, def, class or comprehension that binds a name of its own of
+    that spelling hides the parameter in its body, while its defaults,
+    decorators, bases and first iterable are read where they are written.
+    Annotations are never evaluated as code here. None when the parameter is
+    bound again in the callback, or a scope in it holds syntax the binder
+    does not read.
+    """
+    records = _scope_bindings(tree)
+    own = records.get(id(function))
+    if own is None or own.unknown or own.count.get(parameter, 0) != 1 or parameter in own.unresolvable:
+        return None
     uses = []
-    for node in ast.walk(function):
-        if isinstance(node, ast.Name) and node.id == parameter and isinstance(
-                node.ctx, (ast.Store, ast.Del)):
-            return None
+    stack: list = list(getattr(function, "body", []))
+    while stack:
+        node = stack.pop()
+        inner = records.get(id(node)) if node is not function else None
+        if inner is not None:
+            if inner.unknown:
+                return None
+            if isinstance(node, ast.Lambda) or isinstance(node, _FUNCTIONS):
+                outside = node.args.defaults + [item for item in node.args.kw_defaults if item is not None]
+                body = [node.body] if isinstance(node, ast.Lambda) else node.body
+                outside += [] if isinstance(node, ast.Lambda) else node.decorator_list
+            elif isinstance(node, ast.ClassDef):
+                outside = [*node.decorator_list, *node.bases]
+                outside.extend(keyword.value for keyword in node.keywords)
+                body = node.body
+            else:
+                first = node.generators[0]
+                outside = [first.iter]
+                body = [first.target] + first.ifs + [part for generator in node.generators[1:] for part in (
+                    [generator.target, generator.iter] + generator.ifs)]
+                body += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            stack.extend(outside)
+            if parameter not in inner.local:
+                stack.extend(body)
+            continue
+        if isinstance(node, ast.AnnAssign):
+            stack.extend(item for item in (node.target, node.value) if item is not None)
+            continue
         if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                 and node.value.id == parameter):
-            uses.append((node.attr, node.lineno))
-    return uses
+            uses.append((node.attr, node.lineno, node.col_offset))
+        stack.extend(ast.iter_child_nodes(node))
+    return [(attribute, line) for attribute, line, _column in sorted(uses, key=lambda use: use[1:])]
 
 
 def check_interface_fields(packages: list, package: Package, path: Path, names: frozenset = frozenset(),
@@ -2834,7 +5597,7 @@ def check_interface_fields(packages: list, package: Package, path: Path, names: 
                     parameters) < len(sections):
                 continue
             for parameter, fields, part in zip(parameters, sections, ("request", "response")):
-                uses = _field_uses(found[0], parameter)
+                uses = _field_uses(found[0], parameter, tree)
                 for attribute, line in uses or []:
                     if attribute in fields or attribute.startswith("_") or (
                             attribute in INTERFACE_MEMBERS):
@@ -2885,7 +5648,7 @@ def check_workspace(root, deadline: Optional[float] = None, exclude=(), full: bo
     previous = {name: _LOCAL.__dict__.get(name, _MISSING) for name in ("scope", "deadline")}
     _LOCAL.scope, _LOCAL.deadline = scope, deadline
     try:
-        return _check_workspace(Path(root).resolve(), deadline, exclude, full, scope)
+        return _check_workspace(_real_path(root), deadline, exclude, full, scope)
     finally:
         for name, value in previous.items():
             if value is _MISSING:
@@ -2923,6 +5686,7 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
             break
         unit = unit_of(package)
         roots, members = roots_of[unit], grouped[unit]
+        package.roots = roots
         nodes = launch_nodes(package)
         issues.extend(check_install_rules(package))
         issues.extend(check_executables(package, nodes))
@@ -2931,12 +5695,13 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
         skipped.extend(missed)
         issues.extend(check_dependencies(package))
         issues.extend(check_launch_against_source(package, nodes))
-        launch = set(launch_files(package))
         seen: dict = {}
         for path in package.files:
             if _expired(deadline):
                 break
-            if path.suffix == ".py" and path not in launch and path.name != "setup.py":
+            # A *_launch.py file of another directory is also a module of the package, and may hold a node.
+            if path.suffix == ".py" and path.name != "setup.py" and not _launch_by_place(
+                    path.relative_to(package.root)):
                 issues.extend(check_node_source(package, path))
                 issues.extend(check_interface_fields(members, package, path, every, unit, workspaces))
             if path.suffix == ".py" and path.name != "setup.py" and not _is_test(
@@ -3043,6 +5808,7 @@ def _relative(file: str, root: Path, packages: list) -> str:
 
 
 def main(argv: Optional[list] = None) -> int:
+    warnings.filterwarnings("ignore", category=SyntaxWarning)  # what Python says about the files under check
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("path", help="workspace or package directory")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
@@ -3060,7 +5826,7 @@ def main(argv: Optional[list] = None) -> int:
     scope = Scope()
     issues, skipped, packages = check_workspace(args.path, exclude=args.exclude, full=args.full,
                                                 scope=scope)
-    root = Path(args.path).resolve()
+    root = _real_path(args.path)
     unread = sorted((_display(name, root), reason) for name, reason in scope.unread.items())
     external = external_test(packages)
     if args.json:

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Stub colcon for the selective-build fence: `list` and `build` only.
+
+Package discovery follows colcon-recursive-crawl 0.2.3 RecursiveDiscoveryExtension.discover():
+os.walk every base path (default '.'), a directory holding a package is not crawled further,
+COLCON_IGNORE and dot directories are skipped. Output follows colcon-package-information
+0.4.0 verb/list.py L150-163: `name<TAB>path<TAB>(type)`, -n names only, -p paths only,
+sorted. PackageDescriptor stores Path(str(path)) (colcon-core 0.15.2 L47), so './src/a'
+prints as 'src/a'. `build` records its arguments in $COLCON_STUB_LOG.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import sys
+
+
+def discover(base_paths):
+    found, visited = set(), set()
+    for base in base_paths:
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=True):
+            real = os.path.realpath(dirpath)
+            if real in visited:
+                del dirnames[:]
+                continue
+            visited.add(real)
+            if 'COLCON_IGNORE' in filenames:
+                del dirnames[:]
+                continue
+            if 'package.xml' in filenames:
+                xml = Path(dirpath, 'package.xml').read_text(encoding='utf-8')
+                found.add((re.search(r'<name>([^<]+)</name>', xml).group(1), str(Path(str(dirpath)))))
+                del dirnames[:]
+                continue
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+    return found
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='colcon')
+    sub = parser.add_subparsers(dest='verb', required=True)
+    lst = sub.add_parser('list')
+    lst.add_argument('--base-paths', nargs='*', default=['.'])
+    lst.add_argument('--names-only', '-n', action='store_true')
+    lst.add_argument('--paths-only', '-p', action='store_true')
+    build = sub.add_parser('build')
+    build.add_argument('--packages-above', nargs='*', default=[])
+    args = parser.parse_args(argv)
+    if args.verb == 'build':
+        with open(os.environ['COLCON_STUB_LOG'], 'a', encoding='utf-8') as log:
+            log.write(' '.join(args.packages_above) + '\n')
+        return 0
+    lines = []
+    for name, path in discover(args.base_paths):
+        lines.append(name if args.names_only else path if args.paths_only
+                     else '%s\t%s\t(ros.ament_cmake)' % (name, path))
+    for line in sorted(lines):
+        print(line)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,557 @@
+{
+ "description": "Output of scripts/create_package.py at release 1.12.1, recorded before the commit that changed the generator. golden: sha256 per file of every variant without --sros2; paths_only/legacy: file and directory paths only.",
+ "generator_sha256": "58cac50a9e92f7ea16103d41966786a025fc91e241394c44df311e4bf2597f0e",
+ "golden": {
+  "cpp": {
+   "argv": [
+    "--type",
+    "cpp"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "src",
+    "test"
+   ],
+   "files": {
+    "CMakeLists.txt": "00c50f90913edb26d4b2b22aa7f4e50402f20151024a3db65af3e5eaabb66b8c",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "08b6fc5bd6ee7e8befed028023afd504fb571674d8a5eb813502c0edae49b550",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "8488d8221ea4c5b9fe3eee65aecca565ca59a1ba61c522652af2f33e9728b91b",
+    "package.xml": "54e81754c941533e8c35fb3021042b9947b7a9e9cb71100350b2835fb66a3f54",
+    "src/demo_node.cpp": "369b88eaaa38484455ec7f6ac00fdfe891f1690552647820a2dbe2a6b4152875",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   },
+   "stdout": "Created C++ package: <tmp>/cpp/demo\n"
+  },
+  "cpp_component": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--component"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "src",
+    "test"
+   ],
+   "files": {
+    "CMakeLists.txt": "b77cca6bed4dfccc3975976644871d1af25df3cc4cbffcfa4b5d174ea2135a18",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "08b6fc5bd6ee7e8befed028023afd504fb571674d8a5eb813502c0edae49b550",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "8488d8221ea4c5b9fe3eee65aecca565ca59a1ba61c522652af2f33e9728b91b",
+    "package.xml": "3a8be1c050e0f4b112692b133bdf16de681360f9a4488083f974445b98658047",
+    "src/demo_node.cpp": "b780f6df231c01639c017a7fca042e7968202444ae522decf68e616cdb74ec8d",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   },
+   "stdout": "Created C++ package: <tmp>/cpp_component/demo\n"
+  },
+  "cpp_component_robots2": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--component",
+    "--robots",
+    "2"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "src",
+    "test"
+   ],
+   "files": {
+    "CMakeLists.txt": "b77cca6bed4dfccc3975976644871d1af25df3cc4cbffcfa4b5d174ea2135a18",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "22496066fc04768c212dc05c2a9adff87653313f3d149098e975269d30f4da04",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "8488d8221ea4c5b9fe3eee65aecca565ca59a1ba61c522652af2f33e9728b91b",
+    "launch/fleet.launch.py": "7b7bdf0813dc878090ff873d8589171692b29cbb6fe6376ada08e1e8b446534a",
+    "package.xml": "3a8be1c050e0f4b112692b133bdf16de681360f9a4488083f974445b98658047",
+    "src/demo_node.cpp": "b780f6df231c01639c017a7fca042e7968202444ae522decf68e616cdb74ec8d",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   },
+   "stdout": "Created C++ package: <tmp>/cpp_component_robots2/demo\n  + fleet launch for 2 robots: <tmp>/cpp_component_robots2/demo/launch/fleet.launch.py\n"
+  },
+  "cpp_maintainer": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--maintainer-name",
+    "Jane Doe",
+    "--maintainer-email",
+    "jane@example.com"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "src",
+    "test"
+   ],
+   "files": {
+    "CMakeLists.txt": "00c50f90913edb26d4b2b22aa7f4e50402f20151024a3db65af3e5eaabb66b8c",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "08b6fc5bd6ee7e8befed028023afd504fb571674d8a5eb813502c0edae49b550",
+    "include/demo/demo_node.hpp": "4bd4c7c725da05ccbe846244b063f0d50a90761df1c4e1e8ee3c18710acb91c2",
+    "launch/bringup.launch.py": "3729c686d037a41d9a7a33096fa23841c84896c7b6ae194f472b996d867654cd",
+    "package.xml": "dcda6a27f29f55ecc65b919bb948449b73a1c0109192239cff1f65d034e34802",
+    "src/demo_node.cpp": "7b7f8238a9ae0a3771fafc4b4bc9f9f65273ad847df04ed5cbf8162bec2f8d98",
+    "src/main.cpp": "989c0a77d500226b39bb314c039a97d3cda5e8c1a4835faf7eba2fa6abdfe1cb",
+    "test/test_demo.cpp": "6f8a3f883b96b90d5bc98f5a1e1a54c5e8553a638f6680ba3cc3574d528dd186"
+   },
+   "stdout": "Created C++ package: <tmp>/cpp_maintainer/demo\n"
+  },
+  "cpp_robots2": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--robots",
+    "2"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "src",
+    "test"
+   ],
+   "files": {
+    "CMakeLists.txt": "00c50f90913edb26d4b2b22aa7f4e50402f20151024a3db65af3e5eaabb66b8c",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "22496066fc04768c212dc05c2a9adff87653313f3d149098e975269d30f4da04",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "8488d8221ea4c5b9fe3eee65aecca565ca59a1ba61c522652af2f33e9728b91b",
+    "launch/fleet.launch.py": "7b7bdf0813dc878090ff873d8589171692b29cbb6fe6376ada08e1e8b446534a",
+    "package.xml": "54e81754c941533e8c35fb3021042b9947b7a9e9cb71100350b2835fb66a3f54",
+    "src/demo_node.cpp": "369b88eaaa38484455ec7f6ac00fdfe891f1690552647820a2dbe2a6b4152875",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   },
+   "stdout": "Created C++ package: <tmp>/cpp_robots2/demo\n  + fleet launch for 2 robots: <tmp>/cpp_robots2/demo/launch/fleet.launch.py\n"
+  },
+  "hardware_interface": {
+   "argv": [
+    "--type",
+    "hardware_interface"
+   ],
+   "dirs": [
+    "cmake",
+    "cmake/hw_api_probe",
+    "config",
+    "include",
+    "include/demo",
+    "src",
+    "test"
+   ],
+   "files": {
+    "CMakeLists.txt": "935801b4dd2e9d9f7400bd51dac2367c48fe0d801ba65f5933d1fa3404d613f7",
+    "README.md": "e7d112c215ba6990b8ba66cdb102185227dd76db648e65edd355265cb501b6ab",
+    "cmake/hw_api_probe/CMakeLists.txt": "8d9fd44031960b14ca6dfb6e6d42e9fa81d9c0ca167c7b2f1b1b2024bbb0da93",
+    "cmake/hw_api_probe/main.cpp": "bcacb8fd271ccebab9ab3cb4bf4ff10382bf7e1848f0610bd79e79ea5986f762",
+    "config/controllers.yaml": "4c519a082350cea1ee92ad720e958cd2656a8860b97d6e90444eefcd0649478b",
+    "config/demo.ros2_control.xacro": "95a70fa5a24fae097052ee8ec099579096ef72cf40e53b6b9e4635eb89638a9f",
+    "demo_plugin.xml": "1d2bf4b3a567f08de612331169982222d3967bfcb2b2b4609540ab735f9783dd",
+    "include/demo/demo_hardware.hpp": "d0f35f086ad621f09dd6e2d54dc44db80558828e4c1456f981d35fd0a1447070",
+    "package.xml": "a1ddb7b1538a5ec47f0706b6bd239df692fdc49ad07918207380bc772dca5a75",
+    "src/demo_hardware.cpp": "58093bb79645d412262c0ba035262601e6efe5057d67f6632d4ef651b9777ced",
+    "test/test_demo.cpp": "b74de21f213b233777222f740b430dcec7a06803d5506329395b826eabd9e58d"
+   },
+   "stdout": "Created hardware_interface package: <tmp>/hardware_interface/demo\n"
+  },
+  "interfaces": {
+   "argv": [
+    "--type",
+    "interfaces"
+   ],
+   "dirs": [
+    "action",
+    "msg",
+    "srv"
+   ],
+   "files": {
+    "CMakeLists.txt": "1a0853c4156ce698fc3559981a6e8a0c111173e9fa3684d728c6af24af9d6e78",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "msg/Status.msg": "0fab8f0958d8887403481e8cf0b5c97323e087f73490e9defb1a7c89bfe590d0",
+    "package.xml": "9b2b60260886b3bacbee1022bd7db7b6365bfc86a5aaf5d11d8a6f0f608c3ad8",
+    "srv/SetMode.srv": "6d38e586ab69ab78e712bc2e8f372ea377f929eca6064615ef578239936dd67e"
+   },
+   "stdout": "Created interfaces package: <tmp>/interfaces/demo\n"
+  },
+  "python": {
+   "argv": [
+    "--type",
+    "python"
+   ],
+   "dirs": [
+    "config",
+    "demo",
+    "launch",
+    "resource",
+    "test"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "1156ce7343fb6668b328dc726e8bb34b186408c27773aab9036945919685d8b6",
+    "demo/__init__.py": "2971e5d1d4c59616b55ca407c6b500a9a0c30bb85361a8e1a7a399a54421757d",
+    "demo/demo_node.py": "6556295e2104a2e651944c77c0d3f6f65b58a69e7b458792cef7cbfacf25b4bd",
+    "launch/bringup.launch.py": "36767a60ea67d6e7deef3ddebfeabb1a46fbbc16fd4451269b066b8dd22d67f6",
+    "package.xml": "915cedaec945dcafa430fa3a245789b6bb25cf9658f881bfab3e236878574c85",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "ea3face40fa108a519089ae4dd7a0d42b8d802db7b24162dff69e0295a19438a",
+    "test/test_copyright.py": "2bb88796b49f2136ed562b598241758c9732244c6acb5a0b3440a68f0a7be3e5",
+    "test/test_demo.py": "afa3cb1f2061b39ac8dd4d83a29a7b4ba1ff4f721ff9e00e40ce80c7cf4d9dd9",
+    "test/test_flake8.py": "3b4a130f69a2720a3a3ebc82c6af8598672725084f678367863178343c180c8d",
+    "test/test_pep257.py": "3c9066483487bbc37d1f36fe2e807b4240f58203da3175731c81c71c475a6350"
+   },
+   "stdout": "Created Python package: <tmp>/python/demo\n"
+  },
+  "python_lifecycle": {
+   "argv": [
+    "--type",
+    "python",
+    "--lifecycle"
+   ],
+   "dirs": [
+    "config",
+    "demo",
+    "launch",
+    "resource",
+    "test"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "1156ce7343fb6668b328dc726e8bb34b186408c27773aab9036945919685d8b6",
+    "demo/__init__.py": "2971e5d1d4c59616b55ca407c6b500a9a0c30bb85361a8e1a7a399a54421757d",
+    "demo/demo_node.py": "b43564b08ef358f810d3cbe00daa40359a3e90f5fb90fe4f51140af09a728b8d",
+    "launch/bringup.launch.py": "8488d8221ea4c5b9fe3eee65aecca565ca59a1ba61c522652af2f33e9728b91b",
+    "package.xml": "17ee1096d068110626b4c6a864a8c45c758af91fafcb194d822164f6b82ff0bd",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "ea3face40fa108a519089ae4dd7a0d42b8d802db7b24162dff69e0295a19438a",
+    "test/test_copyright.py": "2bb88796b49f2136ed562b598241758c9732244c6acb5a0b3440a68f0a7be3e5",
+    "test/test_demo.py": "26aeaf6a7d1247a94d4c45713233e69461eb00981e4148bbff6302e2ba402c7f",
+    "test/test_flake8.py": "3b4a130f69a2720a3a3ebc82c6af8598672725084f678367863178343c180c8d",
+    "test/test_pep257.py": "3c9066483487bbc37d1f36fe2e807b4240f58203da3175731c81c71c475a6350"
+   },
+   "stdout": "Created Python package: <tmp>/python_lifecycle/demo\n"
+  },
+  "python_lifecycle_robots3": {
+   "argv": [
+    "--type",
+    "python",
+    "--lifecycle",
+    "--robots",
+    "3"
+   ],
+   "dirs": [
+    "config",
+    "demo",
+    "launch",
+    "resource",
+    "test"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "54c8a7ba7283094d10554c43ca98bcc73d030495bc1cde059d4f67ed0b953684",
+    "demo/__init__.py": "2971e5d1d4c59616b55ca407c6b500a9a0c30bb85361a8e1a7a399a54421757d",
+    "demo/demo_node.py": "b43564b08ef358f810d3cbe00daa40359a3e90f5fb90fe4f51140af09a728b8d",
+    "launch/bringup.launch.py": "8488d8221ea4c5b9fe3eee65aecca565ca59a1ba61c522652af2f33e9728b91b",
+    "launch/fleet.launch.py": "29130d02c9501b54a71ca71f32858662391d666578eab71f90fcbe3949f65d3f",
+    "package.xml": "17ee1096d068110626b4c6a864a8c45c758af91fafcb194d822164f6b82ff0bd",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "ea3face40fa108a519089ae4dd7a0d42b8d802db7b24162dff69e0295a19438a",
+    "test/test_copyright.py": "2bb88796b49f2136ed562b598241758c9732244c6acb5a0b3440a68f0a7be3e5",
+    "test/test_demo.py": "26aeaf6a7d1247a94d4c45713233e69461eb00981e4148bbff6302e2ba402c7f",
+    "test/test_flake8.py": "3b4a130f69a2720a3a3ebc82c6af8598672725084f678367863178343c180c8d",
+    "test/test_pep257.py": "3c9066483487bbc37d1f36fe2e807b4240f58203da3175731c81c71c475a6350"
+   },
+   "stdout": "Created Python package: <tmp>/python_lifecycle_robots3/demo\n  + fleet launch for 3 robots: <tmp>/python_lifecycle_robots3/demo/launch/fleet.launch.py\n"
+  },
+  "python_robots3": {
+   "argv": [
+    "--type",
+    "python",
+    "--robots",
+    "3"
+   ],
+   "dirs": [
+    "config",
+    "demo",
+    "launch",
+    "resource",
+    "test"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "54c8a7ba7283094d10554c43ca98bcc73d030495bc1cde059d4f67ed0b953684",
+    "demo/__init__.py": "2971e5d1d4c59616b55ca407c6b500a9a0c30bb85361a8e1a7a399a54421757d",
+    "demo/demo_node.py": "6556295e2104a2e651944c77c0d3f6f65b58a69e7b458792cef7cbfacf25b4bd",
+    "launch/bringup.launch.py": "36767a60ea67d6e7deef3ddebfeabb1a46fbbc16fd4451269b066b8dd22d67f6",
+    "launch/fleet.launch.py": "e0a58c5dcc8a44d3ab7ef1dfba6d1a61bb64eec5fef202cfc9554a709a02b353",
+    "package.xml": "915cedaec945dcafa430fa3a245789b6bb25cf9658f881bfab3e236878574c85",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "ea3face40fa108a519089ae4dd7a0d42b8d802db7b24162dff69e0295a19438a",
+    "test/test_copyright.py": "2bb88796b49f2136ed562b598241758c9732244c6acb5a0b3440a68f0a7be3e5",
+    "test/test_demo.py": "afa3cb1f2061b39ac8dd4d83a29a7b4ba1ff4f721ff9e00e40ce80c7cf4d9dd9",
+    "test/test_flake8.py": "3b4a130f69a2720a3a3ebc82c6af8598672725084f678367863178343c180c8d",
+    "test/test_pep257.py": "3c9066483487bbc37d1f36fe2e807b4240f58203da3175731c81c71c475a6350"
+   },
+   "stdout": "Created Python package: <tmp>/python_robots3/demo\n  + fleet launch for 3 robots: <tmp>/python_robots3/demo/launch/fleet.launch.py\n"
+  }
+ },
+ "legacy": {
+  "glob_python": {
+   "argv": [
+    "--type",
+    "python"
+   ],
+   "dirs": [
+    "config",
+    "glob",
+    "launch",
+    "resource",
+    "test"
+   ],
+   "files": [
+    "README.md",
+    "config/params.yaml",
+    "glob/__init__.py",
+    "glob/glob_node.py",
+    "launch/bringup.launch.py",
+    "package.xml",
+    "resource/glob",
+    "setup.cfg",
+    "setup.py",
+    "test/test_copyright.py",
+    "test/test_flake8.py",
+    "test/test_glob.py",
+    "test/test_pep257.py"
+   ],
+   "name": "glob"
+  }
+ },
+ "package_name": "demo",
+ "paths_only": {
+  "cpp_component_robots2_sros2": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--component",
+    "--robots",
+    "2",
+    "--sros2"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "security",
+    "security/enclaves",
+    "security/enclaves/demo",
+    "src",
+    "test"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "README.md",
+    "config/params.yaml",
+    "include/demo/demo_node.hpp",
+    "launch/bringup.launch.py",
+    "launch/fleet.launch.py",
+    "package.xml",
+    "security/README.md",
+    "security/governance.xml",
+    "security/policies.xml",
+    "src/demo_node.cpp",
+    "src/main.cpp",
+    "test/test_demo.cpp"
+   ]
+  },
+  "cpp_sros2": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--sros2"
+   ],
+   "dirs": [
+    "config",
+    "include",
+    "include/demo",
+    "launch",
+    "security",
+    "security/enclaves",
+    "security/enclaves/demo",
+    "src",
+    "test"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "README.md",
+    "config/params.yaml",
+    "include/demo/demo_node.hpp",
+    "launch/bringup.launch.py",
+    "package.xml",
+    "security/README.md",
+    "security/governance.xml",
+    "security/policies.xml",
+    "src/demo_node.cpp",
+    "src/main.cpp",
+    "test/test_demo.cpp"
+   ]
+  },
+  "hardware_interface_sros2": {
+   "argv": [
+    "--type",
+    "hardware_interface",
+    "--sros2"
+   ],
+   "dirs": [
+    "cmake",
+    "cmake/hw_api_probe",
+    "config",
+    "include",
+    "include/demo",
+    "security",
+    "security/enclaves",
+    "security/enclaves/demo",
+    "src",
+    "test"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "README.md",
+    "cmake/hw_api_probe/CMakeLists.txt",
+    "cmake/hw_api_probe/main.cpp",
+    "config/controllers.yaml",
+    "config/demo.ros2_control.xacro",
+    "demo_plugin.xml",
+    "include/demo/demo_hardware.hpp",
+    "package.xml",
+    "security/README.md",
+    "security/governance.xml",
+    "security/policies.xml",
+    "src/demo_hardware.cpp",
+    "test/test_demo.cpp"
+   ]
+  },
+  "interfaces_sros2": {
+   "argv": [
+    "--type",
+    "interfaces",
+    "--sros2"
+   ],
+   "dirs": [
+    "action",
+    "msg",
+    "security",
+    "security/enclaves",
+    "security/enclaves/demo",
+    "srv"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "README.md",
+    "msg/Status.msg",
+    "package.xml",
+    "security/README.md",
+    "security/governance.xml",
+    "security/policies.xml",
+    "srv/SetMode.srv"
+   ]
+  },
+  "python_lifecycle_robots2_sros2": {
+   "argv": [
+    "--type",
+    "python",
+    "--lifecycle",
+    "--robots",
+    "2",
+    "--sros2"
+   ],
+   "dirs": [
+    "config",
+    "demo",
+    "launch",
+    "resource",
+    "security",
+    "security/enclaves",
+    "security/enclaves/demo",
+    "test"
+   ],
+   "files": [
+    "README.md",
+    "config/params.yaml",
+    "demo/__init__.py",
+    "demo/demo_node.py",
+    "launch/bringup.launch.py",
+    "launch/fleet.launch.py",
+    "package.xml",
+    "resource/demo",
+    "security/README.md",
+    "security/governance.xml",
+    "security/policies.xml",
+    "setup.cfg",
+    "setup.py",
+    "test/test_copyright.py",
+    "test/test_demo.py",
+    "test/test_flake8.py",
+    "test/test_pep257.py"
+   ]
+  },
+  "python_sros2": {
+   "argv": [
+    "--type",
+    "python",
+    "--sros2"
+   ],
+   "dirs": [
+    "config",
+    "demo",
+    "launch",
+    "resource",
+    "security",
+    "security/enclaves",
+    "security/enclaves/demo",
+    "test"
+   ],
+   "files": [
+    "README.md",
+    "config/params.yaml",
+    "demo/__init__.py",
+    "demo/demo_node.py",
+    "launch/bringup.launch.py",
+    "package.xml",
+    "resource/demo",
+    "security/README.md",
+    "security/governance.xml",
+    "security/policies.xml",
+    "setup.cfg",
+    "setup.py",
+    "test/test_copyright.py",
+    "test/test_demo.py",
+    "test/test_flake8.py",
+    "test/test_pep257.py"
+   ]
+  }
+ },
+ "source_commit": "94ff52cdb516e682e07c5958ff2247d26469b721"
+}

@@ -14,13 +14,13 @@ These apply to every ROS 2 artifact you produce, regardless of domain.
 
 <!-- LAST_UPDATED: 2026-07-15 — Review this table every 6 months or when a new distro is released. -->
 <!-- NEXT_REVIEW: 2027-01-15 -->
-<!-- EOL_ROW_CHECKED: 2026-12-04 — only the EOL row; the rest of the table keeps LAST_UPDATED. -->
+<!-- EOL_ROW_CHECKED: 2026-12-21 — only the EOL row; the rest of the table keeps LAST_UPDATED. -->
 > **Staleness warning:** The table below was last verified on **2026-07-15**.
 > If the current date is more than 6 months past that, re-verify EOL dates and
 > feature support against https://docs.ros.org/en/rolling/Releases.html before
 > relying on this table. When you update it, change both `LAST_UPDATED` and
 > `NEXT_REVIEW` comments above. The EOL row alone was re-checked on
-> **2026-12-04**, after Kilted reached end of life.
+> **2026-12-21**, after Kilted reached end of life.
 
 Detect the distro before generating code — do not ask first, and do not
 assume the newest release. Compare the applicable evidence below before selecting
@@ -44,18 +44,18 @@ the shell mismatch as an environment defect to resolve. Never resolve an
 *existing* workspace to the newest LTS: that pulls API the installed stack
 does not have. Key differences:
 
-| Feature                   | Humble (LTS)       | Jazzy (LTS)        | Kilted (non-LTS)   | Lyrical (LTS)      | Rolling            |
+| Feature                   | Humble (LTS)       | Jazzy (LTS)        | Kilted (non-LTS, EOL) | Lyrical (LTS)   | Rolling            |
 |---------------------------|--------------------|--------------------|--------------------|--------------------|--------------------|
 | EOL                       | May 2027           | May 2029           | Ended Nov 30, 2026 (end of life) | May 2031 | Rolling            |
 | Ubuntu                    | 22.04              | 24.04              | 24.04              | 26.04              | Latest             |
 | Default DDS               | Fast DDS           | Fast DDS           | Fast DDS           | Fast DDS           | Fast DDS           |
-| Zenoh support             | —                  | —                  | Tier 1             | Tier 1             | Tier 1             |
+| Zenoh support             | Binary release; not in REP 2000 tier table | Binary release; not in REP 2000 tier table | Tier 1 | Tier 1 | Binary release; no Rolling tier table |
 | Type description support  | No                 | Yes                | Yes                | Yes                | Yes                |
 | Service introspection     | No                 | Yes                | Yes                | Yes                | Yes                |
-| EventsExecutor            | No                 | Experimental       | Experimental (+ rclpy port) | EventsCBGExecutor (non-experimental, rclcpp) | Verify installed rclcpp |
+| EventsExecutor            | No                 | Experimental (rclcpp; rclpy 7.1.4+); EventsCBGExecutor in rclcpp 28.1.20+ | Experimental (rclcpp, rclpy); EventsCBGExecutor in rclcpp 29.5.9+ | Experimental; EventsCBGExecutor (non-experimental, rclcpp 32.0.0+) | Experimental; EventsCBGExecutor |
 | Default bag format        | sqlite3            | MCAP               | MCAP               | MCAP               | MCAP               |
 | ros2_control interface    | 2.x                | 4.x                | 5.x                | 6.x (verify installed) | Latest         |
-| CMake recommendation      | ament_target_deps  | either             | target_link_libs   | target_link_libs   | target_link_libs   |
+| CMake recommendation      | target_link_libs (ament_target_deps works) | target_link_libs (ament_target_deps works) | target_link_libs (ament_target_deps deprecated) | target_link_libs (ament_target_deps removed) | target_link_libs (ament_target_deps removed) |
 
 **Kilted end of life:** Kilted is end of life. The
 [final sync](https://discourse.openrobotics.org/t/preparing-for-final-kilted-sync-and-patch-release-2026-11-30/60246)
@@ -63,16 +63,17 @@ was completed on November 30, 2026, and the
 [end-of-life notice](https://discourse.openrobotics.org/t/kilted-kaiju-officially-end-of-life-swag-sale/60473)
 followed on December 1, 2026: no further bug fixes, security patches or new
 binary packages, while the existing binaries stay available. REP 2000 gives
-"May 2025 - November 2026"; the release list prints the date as
-"November 31, 2026". Do not start new work on Kilted; it remains a legacy
+"May 2025 - November 2026", and the release list gives the end-of-life date as
+November 30, 2026. Do not start new work on Kilted; it remains a legacy
 regression target, not a supported distribution, and the notice points Kilted
 users to Lyrical.
 
 Foxy (EOL June 2023, Ubuntu 20.04, ros2_control not bundled) is a migration
-reference only — see the migration notes below. The pre-Lyrical
-`EventsExecutor` lives in the `rclcpp::experimental` namespace on every
-release that ships it; Lyrical adds the separate, non-experimental
-`rclcpp::executors::EventsCBGExecutor`.
+reference only — see the migration notes below. `EventsExecutor` lives in
+the `rclcpp::experimental` namespace on every release that ships it. The
+separate, non-experimental `rclcpp::executors::EventsCBGExecutor` was
+backported to Jazzy (rclcpp 28.1.20+) and Kilted (29.5.9+) and is in Lyrical
+(32.0.0+) and Rolling; it is not in Humble.
 
 For a greenfield project with no constraint, the latest LTS is **Lyrical Luth**
 (Ubuntu 26.04); use **Jazzy** when the target platform is Ubuntu 24.04.
@@ -202,11 +203,13 @@ downstream stop. See `references/communication.md` section 9 for the APIs.
   result**, the same `MutuallyExclusiveCallbackGroup` does not deadlock.
   Deadlock comes from **waiting synchronously inside the callback** —
   rclcpp: calling `get()`/`wait()`/`wait_for()` on a **not-yet-complete**
-  future from the initiating callback, or `spin_until_future_complete`
-  (inside the response callback the future is already complete, so `get()`
-  there is safe — the examples use exactly that); rclpy: synchronous
-  `Client.call()`, `spin_until_future_complete`, or a loop that blocks
-  until `future.done()`. (rclpy's `future.result()` by itself does not
+  future from the initiating callback (inside the response callback the
+  future is already complete, so `get()` there is safe — the examples use
+  exactly that); `spin_until_future_complete` on that node throws instead,
+  because the node is already added to an executor; rclpy: synchronous
+  `Client.call()`, `spin_until_future_complete` (it deadlocks or, depending
+  on the release, raises "Executor is already spinning"), or a loop that
+  blocks until `future.done()`. (rclpy's `future.result()` by itself does not
   block — it immediately returns whatever result is currently stored,
   which may be unset.) A synchronous wait needs the
   client in a different callback group or a `ReentrantCallbackGroup`, plus
@@ -314,7 +317,7 @@ result does not establish hardware readiness.
 | Synchronous service call in callback | Deadlocks the executor thread | Use `async_send_request` with a callback or dedicated thread |
 | Waiting on a service future inside a callback | Synchronous waiting deadlocks a `MutuallyExclusiveCallbackGroup`; registering a response callback and returning is safe even in the same group | Return without waiting; if a synchronous wait is unavoidable, put the client in a different group (or reentrant) with a `MultiThreadedExecutor` |
 | No safe command on shutdown | Motors hold last velocity after node exits | Send zero-velocity in `on_deactivate` and the destructor as best-effort hygiene; crash safety needs a downstream command timeout/watchdog (`references/safety-estop.md`) |
-| Dynamic subscriptions with `StaticSingleThreadedExecutor` | New subs are never picked up after `spin()` | Use `SingleThreadedExecutor` or `MultiThreadedExecutor` for dynamic entities |
+| Creating subscriptions or timers at runtime on a node spun by `StaticSingleThreadedExecutor` | The executor is designed for a fixed set of entities created during initialization; it collects entities again only when the node reports one was added or removed. It is deprecated in Kilted (not in Humble or Jazzy) and removed in Lyrical and Rolling | Use `SingleThreadedExecutor` or `MultiThreadedExecutor` for dynamic entities |
 | CPU frequency governor left on `powersave`/`ondemand` | 10-100 ms latency spikes in RT path | Set `performance` governor, disable turbo boost (see `references/realtime.md`) |
 
 ## AI pitfalls — traps this skill has learned from
@@ -324,7 +327,7 @@ reproduction and source evidence; do not silently modify an installed skill.
 
 | # | Pitfall | What goes wrong | Correct approach |
 |---|---------|----------------|-----------------|
-| 1 | Using `spin_until_future_complete` inside a callback | Deadlocks the executor — the callback blocks waiting for a response that can never be delivered | Register a response callback and return without waiting; a separate callback group (or reentrant + `MultiThreadedExecutor`) is needed only when a synchronous wait is unavoidable |
+| 1 | Using `spin_until_future_complete` inside a callback | Deadlocks or throws, depending on the client library — rclcpp throws because the node is already in an executor; rclpy deadlocks or raises "Executor is already spinning", depending on the release | Register a response callback and return without waiting; a separate callback group (or reentrant + `MultiThreadedExecutor`) is needed only when a synchronous wait is unavoidable |
 | 2 | Generating Foxy-era API for Jazzy/Kilted | `node_executable` is deprecated, `export_state_interfaces()` signature changed in ros2_control 4.x | Detect the distro from the environment and workspace first (Principle 1) — never default an existing workspace to the newest LTS — then check the feature matrix above |
 | 3 | Omitting an intentional QoS contract | An integer depth selects a client-library default that may not match the remote endpoint or the data path's needs | Inspect the live endpoints, then specify or reuse a named QoS profile deliberately |
 | 4 | Treating every `msg/` directory in an implementation package as invalid | Same-package interfaces are supported, but they couple consumers to implementation dependencies and build type | Use a dedicated `*_interfaces` package when the API is shared or independently versioned; otherwise document the intentional coupling |
@@ -341,7 +344,7 @@ reproduction and source evidence; do not silently modify an installed skill.
 | 15 | Reading zero Twist on the command topic as "the robot stopped" | The driver may discard a zero command as "no command", or a competing publisher's next command may take effect immediately afterwards — the message was published, the robot never stopped | Verify the whole chain: single arbiter → driver's actual stop call → submission/acceptance evidence → measured hardware response (`references/safety-estop.md` §3) |
 | 16 | Reading the YAML in `src/` and assuming that is what runs | The process loaded an installed copy from some prefix; an older `install/`, a second overlay, or a launch-time override wins silently | Diff source against `$(ros2 pkg prefix <pkg>)/share/...`, then confirm with `ros2 param dump` on the live node (`references/runtime-provenance.md`) |
 | 17 | Guessing array-field semantics from the field name or index | Joint order must follow `JointState.name`; covariance and scan indexing follow the message definition, units, and frames, not guessed positions | Read the message definition and publisher contract; preserve standardized covariance layouts and resolve named joints by name (`references/message-types.md`) |
-| 18 | Checking that a TF chain connects and stopping there | A connected chain can still be stale, or driven by two broadcasters fighting over one edge — the lookup succeeds and the pose is wrong | Also enumerate the `/tf` publisher endpoints (`ros2 topic info /tf -v`), treat `TF_REPEATED_DATA` as a duplicate-broadcaster clue, and check timestamp freshness (`references/runtime-provenance.md`) |
+| 18 | Checking that a TF chain connects and stopping there | A connected chain can still be stale, or driven by two broadcasters fighting over one edge — the lookup succeeds and the pose is wrong | Also enumerate the `/tf` publisher endpoints (`ros2 topic info /tf -v`), assign one owner per edge, and check each edge's `header.stamp` age on the same clock (`references/runtime-provenance.md`); ROS 2 tf2 does not warn about a second broadcaster |
 | 19 | Reporting a passing test suite as hardware verification | Static and unit results get written in the language of field validation, so nobody knows what was actually tried on the robot | State the verification level with every claim (Principle 13); "tests pass" and "safe to drive" are different levels |
 | 20 | Treating Nav2's low output velocity as a config bug | The command may be correct and simply below the robot's actuation-onset threshold — retuning Nav2 cannot fix a command the hardware ignores | Measure the smallest command that produces real motion first, then set limits from it (`references/navigation.md` §10) |
 | 21 | Putting a deadband inside an open-loop smoother's feedback path | The zeroed output is fed back as the new state, so each tick's ramp increment is erased and the robot never accelerates | Feed back the pre-deadband value and apply the deadband only to the published output (upstream `nav2_velocity_smoother` assigns `last_cmd_` before zeroing) |
@@ -367,14 +370,16 @@ When upgrading between distributions, check these breaking changes first:
   bag format sqlite3 → **MCAP** (`storage_id='mcap'`); `ROS_AUTOMATIC_DISCOVERY_RANGE`
   replaces `ROS_LOCALHOST_ONLY`; `launch_ros` parameter handling changed — retest
   launch files.
-- **Jazzy → Kilted (non-LTS):** Zenoh Tier 1 (`RMW_IMPLEMENTATION=rmw_zenoh_cpp`);
-  experimental EventsExecutor gains an rclpy port (still `rclcpp::experimental`);
+- **Jazzy → Kilted (non-LTS, now end of life; new upgrades go Jazzy → Lyrical):**
+  Zenoh Tier 1 (`RMW_IMPLEMENTATION=rmw_zenoh_cpp`);
   `ament_target_dependencies()` deprecated — use `target_link_libraries()` with modern
-  CMake targets; Gazebo pairing is **Ionic** (Harmonic was Jazzy); multi-bag replay in
-  `ros2 bag play`.
+  CMake targets (Lyrical and Rolling remove it); Gazebo pairing is **Ionic** (Harmonic
+  was Jazzy); multi-bag replay in `ros2 bag play`.
 - **Kilted → Lyrical (LTS):** primary platform moves to Ubuntu 26.04; default RMW
-  stays `rmw_fastrtps_cpp`; new non-experimental `rclcpp::executors::EventsCBGExecutor`
-  (distinct from the experimental EventsExecutor); ros2_control moves to the 6.x
+  stays `rmw_fastrtps_cpp`; `ament_target_dependencies()` is removed; the
+  non-experimental `rclcpp::executors::EventsCBGExecutor` (distinct from the
+  experimental EventsExecutor) is in rclcpp 32.0.0+, as it already is in Jazzy
+  28.1.20+ and Kilted 29.5.9+; ros2_control moves to the 6.x
   series — verify per-package changes against the installed versions (Principle 11).
   C++ `uint8[]` fields become `rosidl::Buffer<uint8_t>`; implicit conversion keeps
   most vector code working, and GPU-backed delivery needs subscriber opt-in

@@ -17,27 +17,45 @@
 
 ## 1. Gazebo version matrix
 
-| ROS 2 Distro | Gazebo Version | Package Prefix | Notes |
+| ROS 2 Distro | Default Gazebo | Package Prefix | Notes |
 |---|---|---|---|
-| Humble | Fortress (LTS) | `ros-humble-ros-gz-*` (or `ros-humble-ros-ign-*` legacy) | Last release using Ignition branding |
-| Jazzy | Harmonic (LTS) | `ros-jazzy-ros-gz-*` | Recommended for new projects |
-| Kilted | Ionic | `ros-kilted-ros-gz-*` | Non-LTS distro; Ubuntu 22.04 support dropped |
-| Rolling | Jetty / latest | `ros-rolling-ros-gz-*` | Tracks latest Gazebo |
+| Humble (LTS) | Fortress (LTS) | `ros-humble-ros-gz-*` (or `ros-humble-ros-ign-*` legacy) | Last release using Ignition branding |
+| Jazzy (LTS) | Harmonic (LTS) | `ros-jazzy-ros-gz-*` | Previous LTS pairing (Ubuntu 24.04) |
+| Kilted | Ionic | `ros-kilted-ros-gz-*` | ROS 2 distro end-of-life; regression use only, not for new projects |
+| Lyrical (LTS) | Jetty (LTS) | `ros-lyrical-ros-gz-*` | Recommended for new projects (Ubuntu 26.04) |
+| Rolling | Rotary (prerelease) | `ros-rolling-ros-gz-*` | Vendor packages carry Gazebo prereleases built from `main` |
 
-**Critical**: Do NOT mix Gazebo versions with the wrong ROS 2 distro. The `ros_gz`
-packages are built against a specific Gazebo major version. Linking against the wrong
-one produces segfaults, silent message corruption, or missing symbols at runtime.
+The Gazebo installation guide still lists Kilted + Ionic among its supported
+combinations; the ROS 2 distribution index marks Kilted end-of-life.
+
+**Critical**: Binary `ros_gz` packages from packages.ros.org are built against
+the default Gazebo of their distro (Humble: Fortress). Do not install another
+Gazebo major version underneath them; use `ros_gz` packages built for the
+pairing you want.
+
+Some non-default pairings are possible but marked "use with caution" by the
+Gazebo installation guide (for example Humble + Harmonic, or Lyrical +
+Harmonic). They need `ros_gz` built for that pairing: non-official binaries
+that packages.osrfoundation.org provides for some pairings (Humble + Harmonic:
+`ros-humble-ros-gzharmonic`, which conflicts with the `ros-humble-ros-gz*`
+packages and can lag behind ROS updates), or `ros_gz` compiled from source when
+no binary exists. Either way the official ROS packages that depend on Gazebo
+become unusable. Check which binaries are currently published for your
+platform before relying on one.
 
 Gazebo was renamed from "Ignition" in 2022. On Humble, `ros-humble-ros-ign-*` shim
 packages exist but are deprecated. On Jazzy+ only the `ros-gz-*` prefix exists.
 
 ```bash
-# WRONG: Installing Gazebo Harmonic on a Humble system -- will break ros_gz
-sudo apt install gz-harmonic  # DO NOT do this on Humble
+# Default pairing: let ros_gz pull in the matching Gazebo version
+sudo apt install ros-humble-ros-gz    # Humble  -> Fortress
+sudo apt install ros-jazzy-ros-gz     # Jazzy   -> Harmonic
+sudo apt install ros-lyrical-ros-gz   # Lyrical -> Jetty
 
-# CORRECT: Let ros_gz pull in the right Gazebo version
-sudo apt install ros-humble-ros-gz    # Humble
-sudo apt install ros-jazzy-ros-gz     # Jazzy
+# Humble + Harmonic ("use with caution"): first add the packages.osrfoundation.org
+# apt repository and install Gazebo Harmonic from it, as the Gazebo guide shows.
+# These non-official binaries conflict with ros-humble-ros-gz*.
+sudo apt install ros-humble-ros-gzharmonic
 ```
 
 ---
@@ -150,15 +168,15 @@ swapping the `<plugin>` via xacro conditionals.
 </ros2_control>
 ```
 
-**Distro-specific plugin names**: All current distros (Humble, Jazzy, Kilted) now use
-`gz_ros2_control/GazeboSimSystem`. Early Humble releases used `ign_ros2_control/IgnitionSystem`
+**Distro-specific plugin names**: The Humble, Jazzy, Kilted (end-of-life), Lyrical and
+Rolling releases of `gz_ros2_control` use `gz_ros2_control/GazeboSimSystem`. Early Humble releases used `ign_ros2_control/IgnitionSystem`
 but the package was renamed in-place — current Humble binaries ship `gz_ros2_control`.
 The old `ign_ros2_control` package exists as a shim that depends on `gz_ros2_control`.
 
 ### Gazebo SDF plugin tag
 
 ```xml
-<!-- All current distros (Humble / Jazzy / Kilted) -->
+<!-- Humble / Jazzy / Kilted (end-of-life) / Lyrical / Rolling -->
 <plugin filename="gz_ros2_control-system"
         name="gz_ros2_control::GazeboSimROS2ControlPlugin">
   <parameters>$(find my_robot_bringup)/config/controllers.yaml</parameters>
@@ -548,30 +566,78 @@ jobs:
   sim-test:
     runs-on: ubuntu-24.04
     container: { image: "osrf/ros:jazzy-desktop" }
+    defaults:
+      run:
+        shell: bash  # run steps inside a container default to sh, which has no `source`
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
         run: apt-get update && apt-get install -y ros-jazzy-ros-gz
+      - name: Build
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon build
       - name: Test
         timeout-minutes: 10
         run: |
-          source /opt/ros/jazzy/setup.bash && colcon build
+          source /opt/ros/jazzy/setup.bash
           source install/setup.bash
-          gz sim -s -r test_world.sdf &
-          sleep 5
-          ros2 launch my_robot_sim test.launch.py use_sim_time:=true &
-          sleep 10
-          ros2 topic echo /test_result --once --timeout 30
+          colcon test --packages-select my_robot_sim --event-handlers console_direct+
+          colcon test-result --verbose
+```
+
+Register the launch test below with `add_launch_test` so `colcon test` runs it:
+
+```cmake
+# my_robot_sim/CMakeLists.txt
+if(BUILD_TESTING)
+  find_package(launch_testing_ament_cmake REQUIRED)
+  add_launch_test(test/test_sim_motion.py TIMEOUT 120)
+endif()
+```
+
+`colcon test` exits 0 even when tests fail (unless you pass
+`--return-code-on-test-failure`); `colcon test-result --verbose` exits non-zero
+when any test failed, so it is the gate. Do not gate on the exit code of
+`ros2 topic echo --once --timeout N`: Jazzy and later exit 0 when the timeout
+expires, and Humble has no `--timeout`. If a shell step must check a topic,
+check what arrived:
+
+```bash
+msg=$(timeout 60 ros2 topic echo --once /test_result std_msgs/msg/Bool) || exit 1
+grep -qx 'data: true' <<< "$msg" || { echo "unexpected /test_result: $msg" >&2; exit 1; }
 ```
 
 ### launch_testing integration test
 
+The test takes a baseline pose before commanding, then requires several new
+samples, an advancing header stamp, and forward progress along the initial
+heading. Checking only the last `x` passes a robot that never moved but spawned
+at `x > 0`, and fails one that drives forward while facing `-x`.
+
 ```python
-import unittest, time, rclpy
+# my_robot_sim/test/test_sim_motion.py
+# Run only against a simulator or a physically isolated mock odometry source;
+# never connect this test to a real robot's /cmd_vel.
+# Jazzy and later default pairings use `gz sim`; Humble's default Fortress uses
+# `ign gazebo` (ros_gz_sim's gz_sim.launch.py picks the command by version).
+import math
+import time
+import unittest
+
+import launch
+import launch_ros.actions
+import launch_testing.actions
+import pytest
+import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
-import launch, launch_ros, launch_testing, launch_testing.actions
-import pytest
+
+MIN_SAMPLES = 5          # new odometry samples required after the command
+MIN_FORWARD_M = 0.10     # progress along the initial heading
+BASELINE_TIMEOUT_S = 20.0
+COMMAND_TIMEOUT_S = 15.0
+
 
 @pytest.mark.launch_test
 def generate_test_description():
@@ -587,6 +653,15 @@ def generate_test_description():
         launch_testing.actions.ReadyToTest(),
     ])
 
+
+def _yaw(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def _stamp_ns(msg):
+    return msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+
+
 class TestSimulation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -598,19 +673,50 @@ class TestSimulation(unittest.TestCase):
         cls.node.destroy_node()
         rclpy.shutdown()
 
-    def test_robot_moves(self):
-        pub = self.node.create_publisher(Twist, '/cmd_vel', 10)
-        received = []
-        self.node.create_subscription(
-            Odometry, '/odom', lambda m: received.append(m), 10)
-        twist = Twist()
-        twist.linear.x = 0.5
-        end = time.time() + 15.0
-        while time.time() < end and len(received) < 5:
-            pub.publish(twist)
+    def _spin_until(self, condition, timeout_s):
+        deadline = time.monotonic() + timeout_s
+        while not condition():
+            if time.monotonic() >= deadline:
+                return False
             rclpy.spin_once(self.node, timeout_sec=0.1)
-        self.assertGreater(len(received), 0)
-        self.assertGreater(received[-1].pose.pose.position.x, 0.01)
+        return True
+
+    def test_robot_moves(self):
+        received = []
+        pub = self.node.create_publisher(Twist, '/cmd_vel', 10)
+        sub = self.node.create_subscription(Odometry, '/odom', received.append, 10)
+        try:
+            self.assertTrue(self._spin_until(lambda: received, BASELINE_TIMEOUT_S),
+                            'no odometry before the command')
+            start = received[-1]
+            x0, y0 = start.pose.pose.position.x, start.pose.pose.position.y
+            yaw0 = _yaw(start.pose.pose.orientation)
+            received.clear()
+
+            def forward(msg):
+                dx = msg.pose.pose.position.x - x0
+                dy = msg.pose.pose.position.y - y0
+                return dx * math.cos(yaw0) + dy * math.sin(yaw0)
+
+            twist = Twist()
+            twist.linear.x = 0.5
+            deadline = time.monotonic() + COMMAND_TIMEOUT_S
+            while time.monotonic() < deadline:
+                pub.publish(twist)
+                rclpy.spin_once(self.node, timeout_sec=0.1)
+                if len(received) >= MIN_SAMPLES and forward(received[-1]) > MIN_FORWARD_M:
+                    break
+
+            self.assertGreaterEqual(len(received), MIN_SAMPLES, 'too few new odometry samples')
+            last = received[-1]
+            pose = (last.pose.pose.position.x, last.pose.pose.position.y)
+            self.assertTrue(all(math.isfinite(v) for v in pose), 'non-finite odometry')
+            self.assertGreater(_stamp_ns(last), _stamp_ns(start), 'odometry stamp did not advance')
+            self.assertGreater(forward(last), MIN_FORWARD_M, 'robot did not move forward')
+        finally:
+            pub.publish(Twist())  # zero command as cleanup, not as a safety stop
+            self.node.destroy_subscription(sub)
+            self.node.destroy_publisher(pub)
 ```
 
 ---

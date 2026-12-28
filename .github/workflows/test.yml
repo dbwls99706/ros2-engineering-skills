@@ -78,6 +78,8 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    env:
+      COVERAGE_FILE: /tmp/unit-tests.coverage
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -90,13 +92,19 @@ jobs:
         # local run without dev dependencies still collects; CI must have it.
         run: python -c "import hypothesis, setuptools"
       - name: Run tests with coverage
+        # Every test file, in one pytest process for each core of the runner: with two of them the
+        # larger part needs almost the whole limit.
         run: |
           set -o pipefail
           timeout --signal=TERM --kill-after=10s 8m \
-            python -m pytest tests/ -ra --tb=short --durations=15 \
-              -o faulthandler_timeout=60 --junitxml=pytest-results.xml \
-              --cov=scripts --cov-report=term-missing --cov-report=xml \
-              --cov-fail-under=90 2>&1 | tee pytest-output.log
+            python tests/run_unit_tests.py 4 -ra --tb=short --durations=15 \
+              -o faulthandler_timeout=60 '--junitxml=pytest-results-{part}.xml' \
+              --cov=scripts --cov-report= 2>&1 | tee pytest-output.log
+      - name: Enforce total coverage
+        run: |
+          python -m coverage combine
+          python -m coverage xml
+          python -m coverage report --show-missing --fail-under=90
       - name: Enforce individual validator coverage
         run: |
           for module in skill_validate_hook skill_stop_hook skill_workspace_hook workspace_checks claude_hook source_encoding validate_skill install_skill verify_eval_capture benchmark_capture measure_context; do
@@ -120,7 +128,7 @@ jobs:
           name: unit-evidence-${{ matrix.python-version }}
           path: |
             pytest-output.log
-            pytest-results.xml
+            pytest-results-*.xml
             test-environment.txt
             coverage.xml
           if-no-files-found: error
@@ -195,43 +203,128 @@ jobs:
         shell: pwsh
         run: |
           # A wrong or mistyped manifest must never authorise -Force to delete
-          # the directory: another skill, an unsupported schema, "1"/true/1.0
-          # for 1, and a one-element array that ConvertFrom-Json would unroll.
+          # the directory. The cases are the shared table that the pytest
+          # checks of install.sh and install_skill.py --verify also read;
+          # ps1_accept marks a documented install.ps1 difference. Symbolic
+          # links need privileges on the runner, so they stay on Linux; a
+          # directory junction is the Windows reparse-point case.
           $skill = Join-Path $env:RUNNER_TEMP 'manifest-check/ros2-engineering-skills'
           New-Item -ItemType Directory -Path (Join-Path $skill 'references') -Force | Out-Null
           Set-Content -LiteralPath (Join-Path $skill 'SKILL.md') -Value "---`nname: ros2-engineering-skills`n---"
           Set-Content -LiteralPath (Join-Path $skill 'stale.txt') -Value 'stale'
           $manifest = Join-Path $skill 'INSTALL_PROVENANCE.json'
-          $bad = @(
-            '{"schema_version": 1, "skill_name": "other"}',
-            '{"schema_version": 2, "skill_name": "ros2-engineering-skills"}',
-            '{"schema_version": "1", "skill_name": "ros2-engineering-skills"}',
-            '{"schema_version": true, "skill_name": "ros2-engineering-skills"}',
-            '{"schema_version": 1.0, "skill_name": "ros2-engineering-skills"}',
-            '[{"schema_version": 1, "skill_name": "ros2-engineering-skills"}]',
-            '{not json'
-          )
-          foreach ($text in $bad) {
-            Set-Content -LiteralPath $manifest -Value $text -NoNewline
-            foreach ($dryRun in @($false, $true)) {
-              $rejected = $false
+          $junctionTarget = Join-Path $env:RUNNER_TEMP 'manifest-junction-target'
+          New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
+          $cases = (Get-Content -LiteralPath tests/provenance_identity_cases.json -Raw | ConvertFrom-Json).cases
+          $checked = 0
+          foreach ($case in $cases) {
+            $kind = if ($null -ne $case.kind) { $case.kind } else { 'text' }
+            if ($kind -in @('symlink', 'dangling-symlink')) { continue }
+            $existing = Get-Item -LiteralPath $manifest -Force -ErrorAction SilentlyContinue
+            if ($null -ne $existing) {
+              if ($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $existing.Delete() }
+              else { Remove-Item -LiteralPath $manifest -Recurse -Force }
+            }
+            switch ($kind) {
+              'text' { [System.IO.File]::WriteAllText($manifest, $case.text) }
+              'directory' { New-Item -ItemType Directory -Path $manifest | Out-Null }
+              'junction' { New-Item -ItemType Junction -Path $manifest -Target $junctionTarget | Out-Null }
+              default { throw "Unknown manifest case kind: $kind" }
+            }
+            $accept = if ($null -ne $case.ps1_accept) { $case.ps1_accept } else { $case.accept }
+            $label = if ($kind -eq 'text') { $case.text } else { $kind }
+            $runs = if ($accept) { @($true) } else { @($false, $true) }
+            foreach ($dryRun in $runs) {
+              $refused = $false
               try {
-                if ($dryRun) { .\install.ps1 -Target $skill -Force -DryRun }
-                else { .\install.ps1 -Target $skill -Force }
-                throw "Expected installer to refuse manifest: $text"
+                if ($dryRun) { .\install.ps1 -Target $skill -Force -DryRun | Out-Null }
+                else { .\install.ps1 -Target $skill -Force | Out-Null }
               }
               catch {
-                if ($_.Exception.Message -notmatch 'provenance manifest does not describe this skill') { throw }
-                $rejected = $true
+                if ($_.Exception.Message -notmatch 'provenance manifest does not describe this skill \(') { throw }
+                $refused = $true
               }
-              if (-not $rejected) { throw "Installer did not refuse manifest: $text" }
-              if (-not (Test-Path -LiteralPath (Join-Path $skill 'stale.txt'))) { throw "Installation deleted for manifest: $text" }
+              if ($refused -eq $accept) { throw "Unexpected verdict (accept=$accept, dry run=$dryRun) for manifest: $label" }
+              if (-not (Test-Path -LiteralPath (Join-Path $skill 'stale.txt'))) { throw "Installation deleted for manifest: $label" }
             }
+            $checked++
           }
+          if ($checked -lt 20) { throw "Only $checked shared manifest cases ran" }
+          Remove-Item -LiteralPath $manifest -Recurse -Force
           Set-Content -LiteralPath $manifest -Value '{"schema_version": 1, "skill_name": "ros2-engineering-skills"}'
           .\install.ps1 -Target $skill -Force
           if (Test-Path -LiteralPath (Join-Path $skill 'stale.txt')) { throw 'A valid manifest did not allow replacement' }
           if (-not (Test-Path -LiteralPath (Join-Path $skill 'SKILL.md') -PathType Leaf)) { throw 'SKILL.md missing after replacement' }
+      - name: Force with an incomplete source keeps the previous installation
+        shell: pwsh
+        run: |
+          # The new copy is checked in a staging directory before the previous
+          # installation is moved aside: a source without references/, or one
+          # whose scripts cannot start, leaves it untouched and nothing behind.
+          $parent = Join-Path $env:RUNNER_TEMP 'staged-swap'
+          $target = Join-Path $parent 'ros2-engineering-skills'
+          .\install.ps1 -Target $target
+          Set-Content -LiteralPath (Join-Path $target 'marker.txt') -Value 'previous'
+          $scenarios = @(
+            # Keys are read with ['...']: a hashtable has Remove and Copy-like members.
+            @{ Entries = @('install.ps1', 'SKILL.md'); Missing = $null; Reason = 'references/ was not installed' },
+            @{ Entries = @('install.ps1', 'SKILL.md', 'references', 'scripts'); Missing = 'scripts/source_encoding.py';
+               Reason = 'Staged skill failed runtime check' }
+          )
+          foreach ($scenario in $scenarios) {
+            $source = Join-Path $env:RUNNER_TEMP ('incomplete-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $source | Out-Null
+            foreach ($entry in $scenario['Entries']) {
+              Copy-Item -LiteralPath $entry -Destination (Join-Path $source $entry) -Recurse
+            }
+            if ($scenario['Missing']) { Remove-Item -LiteralPath (Join-Path $source $scenario['Missing']) -Force }
+            $refused = $false
+            try {
+              & (Join-Path $source 'install.ps1') -Target $target -Force
+            }
+            catch {
+              if ($_.Exception.Message -notmatch [regex]::Escape($scenario['Reason'])) { throw }
+              $refused = $true
+            }
+            if (-not $refused) { throw "An incomplete source replaced the installation: $($scenario['Reason'])" }
+            if ((Get-Content -LiteralPath (Join-Path $target 'marker.txt')) -ne 'previous') {
+              throw 'The previous installation was changed'
+            }
+            $left = @(Get-ChildItem -LiteralPath $parent -Force | Where-Object { $_.Name -ne 'ros2-engineering-skills' })
+            if ($left.Count -ne 0) { throw "Left behind: $($left.Name -join ', ')" }
+          }
+          # The check of the last copy is meant to fail; its exit code is not the result of this step.
+          exit 0
+      - name: Backup move failure leaves original
+        shell: pwsh
+        run: |
+          # An open handle inside the target makes the move aside fail on
+          # Windows. The handle is on a file other than SKILL.md, which the
+          # identity check reads before the move.
+          $parent = Join-Path $env:RUNNER_TEMP 'held-swap'
+          $target = Join-Path $parent 'ros2-engineering-skills'
+          .\install.ps1 -Target $target
+          $held = Join-Path $target 'held.txt'
+          Set-Content -LiteralPath $held -Value 'held'
+          $handle = [System.IO.File]::Open($held, 'Open', 'Read', 'None')
+          $refused = $false
+          try {
+            .\install.ps1 -Target $target -Force
+          }
+          catch {
+            if ($_.Exception.Message -notmatch 'Could not move the previous installation aside') { throw }
+            $refused = $true
+          }
+          finally {
+            $handle.Dispose()
+          }
+          if (-not $refused) { throw 'The installer replaced a target it could not move aside' }
+          if ((Get-Content -LiteralPath $held) -ne 'held') { throw 'The previous installation was changed' }
+          if (-not (Test-Path -LiteralPath (Join-Path $target 'SKILL.md') -PathType Leaf)) { throw 'SKILL.md is missing' }
+          $left = @(Get-ChildItem -LiteralPath $parent -Force | Where-Object { $_.Name -ne 'ros2-engineering-skills' })
+          if ($left.Count -ne 0) { throw "Left behind: $($left.Name -join ', ')" }
+          .\install.ps1 -Target $target -Force
+          if (Test-Path -LiteralPath $held) { throw 'Force did not replace the target once the handle was closed' }
       - name: Refuse to replace a reparse-point target
         shell: pwsh
         run: |
@@ -260,6 +353,12 @@ jobs:
           if ((Get-Content -LiteralPath (Join-Path $real 'marker.txt')) -ne 'keep') {
             throw 'Linked target was modified'
           }
+      - name: Refuse the checkout under another name and other Git checkouts
+        shell: pwsh
+        run: .\tests\installer_alias_check.ps1
+      - name: Refuse the same targets with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\installer_alias_check.ps1
       - name: Exercise the benchmark helper's JSON writes on Windows
         shell: pwsh
         run: |
@@ -305,6 +404,31 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  ros2-reference:
+    # Reference and generator runtime gates run in their own image and budget so
+    # the core suite keeps its 600 s limit. Same isolation, same five distros.
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        ros_distro: [humble, jazzy, kilted, lyrical, rolling]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and execute isolated ROS 2 ${{ matrix.ros_distro }} reference gates
+        env:
+          ROS_TEST_SUITE: reference
+          ROS_TEST_LOG_DIR: ${{ runner.temp }}/ros2-reference-evidence
+        run: bash tests/run_ros2_tests.sh "${{ matrix.ros_distro }}"
+      - name: Retain reference gate results and runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ros2-reference-evidence-${{ matrix.ros_distro }}
+          path: ${{ runner.temp }}/ros2-reference-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
   markdown-lint:
     runs-on: ubuntu-latest
     steps:
@@ -329,7 +453,7 @@ jobs:
         run: |
           python -m py_compile scripts/*.py examples/*.py
           bash -n install.sh
-          for script in tests/*.sh; do bash -n "$script"; done
+          for script in tests/*.sh tests/reference_gates/*.sh; do [ -e "$script" ] && bash -n "$script"; done
       - name: Verify user-facing versions
         run: |
           python scripts/create_package.py --version
@@ -385,7 +509,7 @@ jobs:
   ci-gate:
     name: Required test gates
     if: always()
-    needs: [lint, plugin-validation, unit-tests, windows-installer, ros2-integration, markdown-lint, lint-scripts]
+    needs: [lint, plugin-validation, unit-tests, windows-installer, ros2-integration, ros2-reference, markdown-lint, lint-scripts]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -400,7 +524,7 @@ jobs:
 
           results = json.loads(os.environ['JOB_RESULTS'])
           required = {'lint', 'plugin-validation', 'unit-tests', 'windows-installer',
-                      'ros2-integration', 'markdown-lint', 'lint-scripts'}
+                      'ros2-integration', 'ros2-reference', 'markdown-lint', 'lint-scripts'}
           bad = {name: results.get(name, {}).get('result', 'missing')
                  for name in required
                  if results.get(name, {}).get('result') != 'success'}

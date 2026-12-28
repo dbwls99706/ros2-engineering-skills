@@ -74,23 +74,26 @@ When creating a `<ros2_control>` tag, you must specify the `type`:
 | Interface memory | Manual `std::vector<double>` allocation | Framework-managed; use `set_state()` / `get_state()` / `set_command()` / `get_command()` | Framework-managed (same as Jazzy) |
 | Interface data types | `double` only | `double`, `bool` + `float32`, `uint8/16/32`, `int8/16/32` | Same expanded types as Jazzy |
 | Interface maps | N/A (manual vectors) | `joint_state_interfaces_`, `joint_command_interfaces_`, `sensor_state_interfaces_`, `gpio_command_interfaces_` | Same maps |
-| `on_init()` signature | `on_init(const HardwareInfo & info)` | Same as Humble | **Changed**: `on_init(const HardwareComponentInterfaceParams & params)` — access `HardwareInfo` via `params.hardware_info` |
+| `on_init()` signature | `on_init(const HardwareInfo & info)` | Humble form deprecated (4.50.0); use `on_init(const HardwareComponentInterfaceParams & params)` | **Changed**: `on_init(const HardwareComponentInterfaceParams & params)` — access `HardwareInfo` via `params.hardware_info` |
 | Controller `init()` | `init()` (no args) | `init(const ControllerInterfaceParams & params)` (Humble form deprecated) | `init(const ControllerInterfaceParams & params)` (Humble form removed) |
 | Lifecycle state methods | `get_state()` / `set_state()` | **Renamed**: `get_lifecycle_state()` / `set_lifecycle_state()` | Same as Jazzy |
 | Handle value access | `get_value()` / `set_value()` | `get_optional()` returns `std::optional<T>`; `set_value()` returns `bool` | Same as Jazzy |
-| Gripper controller | `gripper_action_controller` | **Replaced**: `parallel_gripper_action_controller` | Same as Jazzy |
-| Hardware-layer joint limiters | Not available | Available (Jazzy 4.28+) | **Enabled by default** |
+| Gripper controller | `gripper_action_controller` | **Replaced**: `parallel_gripper_action_controller` | `gripper_controllers` package removed; use `parallel_gripper_action_controller` |
+| Hardware-layer joint limiters | Not available | Available (4.28+), off by default (`enforce_command_limits: false`) | **On by default** (`enforce_command_limits: true`; also Lyrical/Rolling 6.14) |
 | Async hardware scheduling | Not available | Not available | `synchronized` and `detached` policies |
 
 **Migration path:**
 
 - **Humble → Jazzy**: Remove `export_*_interfaces()` overrides, delete manual `std::vector<double>` members, switch to `set_state()`/`get_command()` helpers, rename `get_state()`→`get_lifecycle_state()` for lifecycle methods
 - **Jazzy → Kilted**: Update `on_init()` to accept `HardwareComponentInterfaceParams`, replace `thread_priority` with `async_params`
-- **Kilted → ros2_control 6.12 (Rolling; Lyrical once its binaries reach 6.12)**: the deprecated manual export overrides and the `double*` handle constructor are gone; code that still overrides them no longer compiles (see the 6.12 note below)
+- **Kilted → ros2_control 6.12+ (Lyrical and Rolling, both at 6.14.0)**: the deprecated manual export overrides and the `double*` handle constructor are gone; code that still overrides them no longer compiles (see the 6.12 note below)
 
 ## 2. Writing a hardware interface plugin
 
 ### System interface (Jazzy 4.x API)
+
+Written against Jazzy 4.50.0; the same signatures compile on Kilted 5.21.0 and
+Lyrical/Rolling 6.14.0, where the `on_init(const HardwareInfo &)` overload is gone.
 
 In Jazzy, Command-/StateInterfaces are **automatically created and exported** by the
 framework based on the `<ros2_control>` URDF tag. You no longer need to override
@@ -98,7 +101,8 @@ framework based on the `<ros2_control>` URDF tag. You no longer need to override
 
 The framework provides maps to access interfaces:
 
-- `joint_state_interfaces_` / `joint_command_interfaces_` — keyed by fully qualified name
+- `joint_state_interfaces_` / `joint_command_interfaces_` — keyed by fully qualified name;
+  these are `std::unordered_map`s, so iterating them does not follow URDF joint order
 - `sensor_state_interfaces_` / `gpio_command_interfaces_` — for sensors and GPIO
 
 > **Kilted (5.x) changes to hardware/controller interfaces:**
@@ -107,7 +111,7 @@ The framework provides maps to access interfaces:
 > - **Handle copy/move deleted:** `CommandInterface` and `StateInterface` handles can no longer be copied or moved. Store them by reference or pointer; passing by value will not compile.
 > - **Multiple data type support:** Interfaces are no longer limited to `double`. The framework supports additional data types (e.g., `bool`, `int`), enabling richer GPIO and sensor modeling without encoding everything as a `double`.
 
-**ros2_control 6.12 (Rolling, 2026-10-07; Lyrical once its binaries move to 6.12):**
+**ros2_control 6.12 (2026-10-07; Lyrical and Rolling ship 6.14.0):**
 ros-controls/ros2_control #3610 removed the deprecated `export_state_interfaces()` /
 `export_command_interfaces()` overrides and the `Handle(prefix, interface, double*)`
 constructor; 6.11 still carries them. Code that still overrides them fails to compile
@@ -118,9 +122,16 @@ detect the API at configure time (compile a probe that overrides
 `scripts/create_package.py --type hardware_interface` does this.
 
 ```cpp
+#include <cmath>
+#include <string>
+#include <vector>
+
 #include <hardware_interface/system_interface.hpp>
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include "rclcpp/rclcpp.hpp"
+// Your device protocol library: SerialPort, open_serial(), read_encoders(),
+// send_commands(), send_stop_request().
+#include "my_robot_driver/serial_protocol.hpp"
 
 namespace my_robot_driver
 {
@@ -128,18 +139,18 @@ namespace my_robot_driver
 class MyRobotHardware : public hardware_interface::SystemInterface
 {
 public:
-  // Called once at startup — parse URDF, validate config
+  // Called once at startup — parse URDF, validate config. No device access here.
   hardware_interface::CallbackReturn on_init(
-    const hardware_interface::HardwareInfo & info) override
+    const hardware_interface::HardwareComponentInterfaceParams & params) override
   {
-    if (hardware_interface::SystemInterface::on_init(info) !=
+    if (hardware_interface::SystemInterface::on_init(params) !=
         hardware_interface::CallbackReturn::SUCCESS)
     {
       return hardware_interface::CallbackReturn::ERROR;
     }
 
     // Extract parameters from URDF <hardware><param>
-    // info_ is still available as a member variable
+    // The base class filled info_ (params.hardware_info) and the interface maps
     auto it_port = info_.hardware_parameters.find("serial_port");
     auto it_baud = info_.hardware_parameters.find("baud_rate");
     if (it_port == info_.hardware_parameters.end() ||
@@ -159,8 +170,12 @@ public:
     // Validate joint configuration from URDF
     for (const auto & joint : info_.joints) {
       if (joint.command_interfaces.size() != 1 ||
-          joint.command_interfaces[0].name != hardware_interface::HW_IF_POSITION) {
-        RCLCPP_FATAL(get_logger(), "Joint '%s' needs exactly 1 position command interface",
+          joint.command_interfaces[0].name != hardware_interface::HW_IF_POSITION ||
+          joint.state_interfaces.size() != 2 ||
+          joint.state_interfaces[0].name != hardware_interface::HW_IF_POSITION ||
+          joint.state_interfaces[1].name != hardware_interface::HW_IF_VELOCITY) {
+        RCLCPP_FATAL(get_logger(),
+                     "Joint '%s' needs a position command and position, velocity states",
                      joint.name.c_str());
         return hardware_interface::CallbackReturn::ERROR;
       }
@@ -190,55 +205,129 @@ public:
   // The base class implementation returns the auto-generated interfaces.
   // Your override should call the base and extend, not replace.
 
-  // Open hardware connection
-  hardware_interface::CallbackReturn on_activate(
+  // Open the device and cache interface handles. The device stays open from
+  // configure to cleanup, because read() also runs while INACTIVE.
+  hardware_interface::CallbackReturn on_configure(
     const rclcpp_lifecycle::State &) override
   {
-    serial_ = open_serial(port_, baud_);
+    // joint_*_interfaces_ are unordered_maps: never derive device order from
+    // them. Handles are cached in URDF (info_.joints) order, and the device
+    // protocol takes one value per joint in that same order. If your protocol
+    // uses another slot order, build a joint-name -> slot table here.
+    position_states_.clear();
+    velocity_states_.clear();
+    position_commands_.clear();
+    for (const auto & joint : info_.joints) {
+      position_states_.push_back(
+        get_state_interface_handle(joint.name + "/" + hardware_interface::HW_IF_POSITION));
+      velocity_states_.push_back(
+        get_state_interface_handle(joint.name + "/" + hardware_interface::HW_IF_VELOCITY));
+      position_commands_.push_back(
+        get_command_interface_handle(joint.name + "/" + hardware_interface::HW_IF_POSITION));
+    }
+    hw_positions_.assign(info_.joints.size(), 0.0);
+    hw_velocities_.assign(info_.joints.size(), 0.0);
+    hw_commands_.assign(info_.joints.size(), 0.0);
+
     if (!serial_.is_open()) {
-      return hardware_interface::CallbackReturn::ERROR;
+      serial_ = open_serial(port_, baud_);
     }
-
-    // Initialize commands to current positions to prevent jumps on activation.
-    // Iterate command interfaces (not state interfaces) — there may be fewer
-    // command interfaces than state interfaces (e.g. position cmd vs position+velocity state).
-    // The map key is the fully qualified name, e.g. "joint_1/position".
-    for (const auto & [name, descr] : joint_command_interfaces_) {
-      set_command(name, get_state(name));
+    if (!serial_.is_open()) {
+      RCLCPP_ERROR(get_logger(), "Cannot open %s", port_.c_str());
+      return hardware_interface::CallbackReturn::FAILURE;  // stays UNCONFIGURED
     }
-
+    last_read_ok_ = false;
+    motion_enabled_ = false;
     return hardware_interface::CallbackReturn::SUCCESS;
   }
 
-  // Close hardware connection
-  hardware_interface::CallbackReturn on_deactivate(
+  // Close the device. Shutdown does not pass through on_cleanup(), so
+  // on_shutdown() closes it too.
+  hardware_interface::CallbackReturn on_cleanup(
     const rclcpp_lifecycle::State &) override
   {
+    motion_enabled_ = false;
     serial_.close();
     return hardware_interface::CallbackReturn::SUCCESS;
   }
 
-  // Called at controller_manager frequency — READ from hardware
+  hardware_interface::CallbackReturn on_shutdown(
+    const rclcpp_lifecycle::State &) override
+  {
+    motion_enabled_ = false;
+    serial_.close();
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  // Enable motion, starting from a fresh measurement
+  hardware_interface::CallbackReturn on_activate(
+    const rclcpp_lifecycle::State &) override
+  {
+    // Commands start at the measured position, never 0 or NaN, to prevent
+    // jumps on activation. No valid measurement -> FAILURE: the component
+    // stays INACTIVE and activation can be retried.
+    if (!read_encoders(serial_, hw_positions_, hw_velocities_)) {
+      RCLCPP_ERROR(get_logger(), "No valid measurement — not activating");
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
+    for (size_t i = 0; i < hw_commands_.size(); i++) {
+      hw_commands_[i] = hw_positions_[i];
+      // Not the real-time path: waiting for the handle lock is allowed here
+      if (!set_command(position_commands_[i], hw_commands_[i], true) ||
+          !set_state(position_states_[i], hw_positions_[i], true) ||
+          !set_state(velocity_states_[i], hw_velocities_[i], true)) {
+        return hardware_interface::CallbackReturn::ERROR;
+      }
+    }
+    last_read_ok_ = true;
+    motion_enabled_ = true;
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  // Disable motion. The device stays open (read() keeps running while
+  // INACTIVE). Whether the device also needs an explicit stop request here
+  // depends on its protocol.
+  hardware_interface::CallbackReturn on_deactivate(
+    const rclcpp_lifecycle::State &) override
+  {
+    motion_enabled_ = false;
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  // Called when read()/write() or a transition returned ERROR. SUCCESS goes
+  // straight to UNCONFIGURED without on_cleanup(), so close the device here;
+  // the next on_configure() opens it again. Never sleep or reconnect here.
+  hardware_interface::CallbackReturn on_error(
+    const rclcpp_lifecycle::State &) override
+  {
+    motion_enabled_ = false;
+    last_read_ok_ = false;
+    if (serial_.is_open()) {
+      send_stop_request(serial_);  // non-blocking; the device's own timeout is the real stop
+      serial_.close();
+    }
+    return hardware_interface::CallbackReturn::SUCCESS;
+  }
+
+  // Called at controller_manager frequency (ACTIVE and INACTIVE) — READ from hardware
   hardware_interface::return_type read(
     const rclcpp::Time &, const rclcpp::Duration &) override
   {
-    // Read encoder data from serial/CAN/EtherCAT
-    auto data = read_encoders(serial_);
-    if (!data.valid) {
+    // Read encoder data from serial/CAN/EtherCAT into preallocated buffers
+    if (!read_encoders(serial_, hw_positions_, hw_velocities_)) {
+      last_read_ok_ = false;
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
                             "Failed to read encoder data");
       return hardware_interface::return_type::ERROR;
     }
+    last_read_ok_ = true;
 
-    // Write values into framework-managed interfaces using set_state().
-    // IMPORTANT: joint_state_interfaces_ is an unordered_map — iteration order
-    // is NOT guaranteed. Always use explicit fully-qualified names to avoid
-    // mixing up position/velocity data.
-    for (size_t i = 0; i < info_.joints.size(); i++) {
-      set_state(info_.joints[i].name + "/" + hardware_interface::HW_IF_POSITION,
-                data.positions[i]);
-      set_state(info_.joints[i].name + "/" + hardware_interface::HW_IF_VELOCITY,
-                data.velocities[i]);
+    // Publish through the cached handles, in URDF order, without waiting.
+    // A false return means the handle was busy this cycle and keeps its
+    // previous value; it is not a hardware error.
+    for (size_t i = 0; i < hw_positions_.size(); i++) {
+      set_state(position_states_[i], hw_positions_[i], false);
+      set_state(velocity_states_[i], hw_velocities_[i], false);
     }
     return hardware_interface::return_type::OK;
   }
@@ -247,12 +336,23 @@ public:
   hardware_interface::return_type write(
     const rclcpp::Time &, const rclcpp::Duration &) override
   {
-    // Read commands from framework-managed interfaces using get_command()
-    std::vector<double> commands;
-    for (const auto & [name, descr] : joint_command_interfaces_) {
-      commands.push_back(get_command(name));
+    // Humble calls write() in INACTIVE too; Jazzy+ only in ACTIVE. Without
+    // motion enabled or a valid measurement this cycle, send nothing.
+    if (!motion_enabled_ || !last_read_ok_) {
+      return hardware_interface::return_type::OK;
     }
-    if (!send_commands(serial_, commands)) {
+    for (size_t i = 0; i < hw_commands_.size(); i++) {
+      double command = 0.0;
+      if (!get_command(position_commands_[i], command, false)) {
+        continue;  // handle busy this cycle: keep the last valid command
+      }
+      if (!std::isfinite(command)) {
+        continue;  // NaN until a controller writes: not a target
+      }
+      hw_commands_[i] = command;
+    }
+    // Slot i of the device frame is info_.joints[i]
+    if (!send_commands(serial_, hw_commands_)) {
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
                             "Failed to send commands to hardware");
       return hardware_interface::return_type::ERROR;
@@ -262,8 +362,14 @@ public:
 
 private:
   std::string port_;
-  int baud_;
+  int baud_{0};
   SerialPort serial_;
+  bool motion_enabled_{false};
+  bool last_read_ok_{false};
+  std::vector<hardware_interface::StateInterface::SharedPtr> position_states_;
+  std::vector<hardware_interface::StateInterface::SharedPtr> velocity_states_;
+  std::vector<hardware_interface::CommandInterface::SharedPtr> position_commands_;
+  std::vector<double> hw_positions_, hw_velocities_, hw_commands_;
 };
 
 }  // namespace my_robot_driver
@@ -273,15 +379,18 @@ PLUGINLIB_EXPORT_CLASS(my_robot_driver::MyRobotHardware,
                        hardware_interface::SystemInterface)
 ```
 
-> **Real-time and initial-value notes for the example above.** The string helpers
-> `set_state(name, value)` / `get_command(name)` look the handle up by name on every
-> call and are documented upstream as not real-time safe. In `read()` / `write()`
-> cache `get_state_interface_handle()` / `get_command_interface_handle()` once in
-> `on_configure()` (interfaces exist from import, and `read()` also runs while
-> INACTIVE) and use the handle overloads with `wait = false`; a `false` return means
-> the value was not exchanged this cycle, not an error. Command interfaces start as
-> NaN until a controller writes them: treat a non-finite command as "no target", keep
-> the last valid one, and set it to the measured position in `on_activate()`.
+> **Lifecycle and real-time notes for the example above.** The device is opened
+> in `on_configure()` and closed in `on_cleanup()` / `on_error()`, because Jazzy+
+> calls `read()` in INACTIVE as well as ACTIVE (and Humble also calls `write()` in
+> INACTIVE); `on_activate()` / `on_deactivate()` only switch motion on and off. The
+> string helpers `set_state(name, value)` / `get_command(name)` look the handle up
+> by name on every call and are documented upstream as not real-time safe, so
+> `read()` / `write()` use the handles cached in `on_configure()` with
+> `wait = false`; a `false` return means the value was not exchanged this cycle,
+> not an error. Command interfaces start as NaN until a controller writes them:
+> `write()` treats a non-finite command as "no target" and keeps the last valid
+> one. When `on_error()` returns SUCCESS the component goes to UNCONFIGURED
+> without `on_cleanup()`; it does not resume by itself (section 10).
 
 ### Humble (2.x) compatibility
 
@@ -323,17 +432,53 @@ pluginlib_export_plugin_description_file(
 </library>
 ```
 
-**Hardware-layer joint limiters (Jazzy 4.28+ / Kilted 5.x):** ros2_control supports joint limits enforced directly at the hardware interface layer via `<limits>` tags in the URDF. These act as a safety net below the controller -- even if a controller sends an out-of-range command, the hardware interface clips it. In Kilted, joint limit enforcement is fully built into the framework and enabled by default; no additional controller-side configuration is needed. Configure in URDF:
+**Hardware-layer joint limiters (Jazzy 4.28+; on by default from Kilted):** the
+controller manager can clamp every command in its update loop, before `write()`,
+with a saturation limiter per joint. Whether it does is the read-only
+`controller_manager` parameter `enforce_command_limits`: `false` by default on Jazzy
+(4.50.0), `true` on Kilted (5.21.0) and Lyrical/Rolling (6.14.0); Humble has no
+hardware-layer limiter. The limits come from three places that are easy to mix up:
+
+- **URDF `<joint><limit>`** (the kinematic model) gives velocity and effort limits,
+  and a position range only for `revolute` and `prismatic` joints. A `continuous`
+  joint has no position range there.
+- **`<param name="min">` / `<param name="max">` on a ros2_control command
+  interface** are merged on top, taking the more restrictive value. This applies to
+  continuous joints too: a continuous joint *with* position min/max gets a position
+  clamp, one *without* them gets none (its velocity and effort limits still apply).
+- **`<limits enable="false"/>`** inside a ros2_control `<joint>` (or one of its
+  interfaces) drops that joint (or interface) from limiting; the default is enabled.
+
+Check what is actually active in the startup log: `Enforcing command limits is
+enabled...` (or `...is disabled. Command limits from URDF will be ignored.`) from the
+controller manager, then `Using JointLimiter for joint '<name>'` or `Joint limits are
+disabled for joint '<name>'` per joint. The limiter is software in the same process
+and only shapes commands; it is not an independent safety device and does not
+replace drive limits, an e-stop or STO (`references/safety-estop.md`).
 
 ```xml
-<joint name="joint_1">
-  <command_interface name="position">
-    <param name="min">-3.14</param>
-    <param name="max">3.14</param>
-  </command_interface>
-  <!-- Hardware-layer limits (enforced by framework, not controller) -->
+<!-- URDF kinematic model: physical limits -->
+<joint name="joint_1" type="revolute">
   <limit effort="100.0" velocity="2.0" lower="-3.14" upper="3.14"/>
+  <!-- parent, child, axis ... -->
 </joint>
+
+<ros2_control name="MyRobot" type="system">
+  <hardware>
+    <plugin>my_robot_driver/MyRobotHardware</plugin>
+  </hardware>
+  <joint name="joint_1">
+    <command_interface name="position">
+      <!-- merged with the URDF range; the more restrictive value wins -->
+      <param name="min">-3.0</param>
+      <param name="max">3.0</param>
+    </command_interface>
+    <state_interface name="position"/>
+    <state_interface name="velocity"/>
+    <!-- optional; enable="false" exempts this joint from the limiter -->
+    <limits enable="true"/>
+  </joint>
+</ros2_control>
 ```
 
 ## 3. Controller types and selection
@@ -344,13 +489,13 @@ pluginlib_export_plugin_description_file(
 | `forward_command_controller` | position/velocity/effort | Direct pass-through, simple control |
 | `diff_drive_controller` | velocity | Differential drive mobile base |
 | `joint_state_broadcaster` | (none — reads only) | Publish joint states for TF/visualization |
-| `parallel_gripper_action_controller` | position | Parallel gripper with action interface (Jazzy+; replaces deprecated `gripper_action_controller`) |
+| `parallel_gripper_action_controller` | position | Parallel gripper, `control_msgs/action/ParallelGripperCommand` action (Jazzy+; replaces `gripper_action_controller`, deprecated in Jazzy and removed in Kilted) |
 | `pid_controller` | effort | Low-level PID for torque control |
 | `admittance_controller` | position | Force-compliant manipulation |
-| `mecanum_drive_controller` | velocity | Mecanum-wheel omnidirectional base (Kilted 5.x+) |
-| `ackermann_steering_controller` | position/velocity | Ackermann-steered vehicles (Kilted 5.x+) |
-| `bicycle_steering_controller` | position/velocity | Bicycle-model steered robots (Kilted 5.x+) |
-| `tricycle_steering_controller` | position/velocity | Tricycle-steered mobile bases (Kilted 5.x+) |
+| `mecanum_drive_controller` | velocity | Mecanum-wheel omnidirectional base (released since Humble) |
+| `ackermann_steering_controller` | position/velocity | Ackermann-steered vehicles (released since Humble) |
+| `bicycle_steering_controller` | position/velocity | Bicycle-model steered robots (released since Humble) |
+| `tricycle_steering_controller` | position/velocity | Tricycle-steered mobile bases (released since Humble) |
 
 ### Controller configuration (YAML)
 
@@ -379,7 +524,6 @@ arm_controller:
     state_interfaces:
       - position
       - velocity
-    state_publish_rate: 100.0
     action_monitor_rate: 20.0
     allow_partial_joints_goal: false
     constraints:
@@ -389,32 +533,61 @@ arm_controller:
 
 #### Migration: gripper_action_controller to parallel_gripper_action_controller (Jazzy)
 
-The `gripper_action_controller` is deprecated in Jazzy. Replace with `parallel_gripper_action_controller`:
+The `gripper_controllers` package (`position_controllers/GripperActionController`, `effort_controllers/GripperActionController`) is deprecated in Jazzy and removed in Kilted. Replace it with the `parallel_gripper_controller` package:
 
-- Action interface changes from `control_msgs/GripperCommand` to the same interface but with updated parameter naming
-- YAML change: `type: gripper_action_controller/GripperActionController` -> `type: parallel_gripper_action_controller/GripperActionController`
+- The action type changes from `control_msgs/action/GripperCommand` to `control_msgs/action/ParallelGripperCommand`; action clients must be updated
+- YAML change: `type: position_controllers/GripperActionController` (or `effort_controllers/GripperActionController`) -> `type: parallel_gripper_action_controller/GripperActionController`
 - The `parallel_gripper` supports both position and effort control modes
 
 ## 4. Controller chaining and cascade control
 
 Controller chaining (Jazzy+) allows controllers to feed their output into other controllers, enabling cascade control architectures. A `ChainableController` exports **reference interfaces** that other controllers can write to.
 
-Example: A velocity PID controller that accepts reference commands from a joint_trajectory_controller:
+Example: a velocity PID controller that accepts references from a
+joint_trajectory_controller. Written against Jazzy 4.50.0 (control_toolbox 4.11.1);
+the same calls compile on Kilted 5.21.0 (control_toolbox 5.11.1) and Lyrical/Rolling
+6.14.0 (control_toolbox 6.6.0). Name the anti-windup strategy: a default-constructed
+`AntiWindupStrategy` is `UNDEFINED` in 4.11.1, so `Pid` rejects those gains and
+`compute_command()` throws; 5.11.1 and 6.6.0 default to `NONE`. Humble's chaining API
+differs and is not covered here.
 
 ```cpp
+#include <cmath>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <control_toolbox/pid.hpp>
 #include <controller_interface/chainable_controller_interface.hpp>
+#include <hardware_interface/types/hardware_interface_type_values.hpp>
 
 class VelocityPidController : public controller_interface::ChainableControllerInterface
 {
 public:
-  // Reference interfaces: what upstream controllers write TO this controller
-  std::vector<hardware_interface::CommandInterface> on_export_reference_interfaces() override
+  controller_interface::CallbackReturn on_init() override
   {
-    std::vector<hardware_interface::CommandInterface> refs;
+    joint_names_ = auto_declare<std::vector<std::string>>("joints", std::vector<std::string>());
+    // Explicit type: the default is UNDEFINED in control_toolbox 4.11.1 (Jazzy).
+    control_toolbox::AntiWindupStrategy antiwindup;
+    antiwindup.type = control_toolbox::AntiWindupStrategy::NONE;
+    // Gains are hard-coded for brevity; load them from parameters in real code.
+    for (size_t i = 0; i < joint_names_.size(); ++i) {
+      pid_controllers_.emplace_back(2.0, 0.0, 0.0, 10.0, -10.0, antiwindup);
+    }
+    return controller_interface::CallbackReturn::SUCCESS;
+  }
+
+  // Reference interfaces: what upstream controllers write TO this controller.
+  // Exported as "<this controller>/<joint>/velocity", e.g. "velocity_pid/joint_1/velocity";
+  // the framework keeps them in ordered_exported_reference_interfaces_ in this order.
+  // Values start as NaN, meaning "no reference yet".
+  std::vector<hardware_interface::CommandInterface::SharedPtr>
+  on_export_reference_interfaces_list() override
+  {
+    std::vector<hardware_interface::CommandInterface::SharedPtr> refs;
     for (const auto & joint : joint_names_) {
-      refs.emplace_back(get_node()->get_name(),
-                        joint + "/velocity_reference",
-                        &reference_commands_[joint]);
+      refs.push_back(std::make_shared<hardware_interface::CommandInterface>(
+        std::string(get_node()->get_name()) + "/" + joint, hardware_interface::HW_IF_VELOCITY));
     }
     return refs;
   }
@@ -441,21 +614,35 @@ public:
     return config;
   }
 
+  // References arrive only through the chain; there is no topic input
+  controller_interface::return_type update_reference_from_subscribers(
+    const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    return controller_interface::return_type::OK;
+  }
+
   controller_interface::return_type update_and_write_commands(
-    const rclcpp::Time & time, const rclcpp::Duration & period) override
+    const rclcpp::Time &, const rclcpp::Duration & period) override
   {
     for (size_t i = 0; i < joint_names_.size(); ++i) {
-      double ref = reference_commands_[joint_names_[i]];
-      double vel = state_interfaces_[i].get_value();
-      double effort = pid_controllers_[i].computeCommand(ref - vel, period.seconds());
-      command_interfaces_[i].set_value(effort);
+      const auto ref = ordered_exported_reference_interfaces_[i]->get_optional<double>();
+      const auto vel = state_interfaces_[i].get_optional<double>();
+      if (!ref || !vel || !std::isfinite(*ref) || !std::isfinite(*vel)) {
+        continue;  // no valid reference or state this cycle: write nothing
+      }
+      // The Duration overload; the old computeCommand(error, uint64_t dt) took
+      // nanoseconds and is deprecated in control_toolbox 4.x, removed in 5.x
+      const double effort = pid_controllers_[i].compute_command(*ref - *vel, period);
+      if (!command_interfaces_[i].set_value(effort)) {
+        RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+                             "Command for %s not written this cycle", joint_names_[i].c_str());
+      }
     }
     return controller_interface::return_type::OK;
   }
 
 private:
   std::vector<std::string> joint_names_;
-  std::unordered_map<std::string, double> reference_commands_;
   std::vector<control_toolbox::Pid> pid_controllers_;
 };
 ```
@@ -473,12 +660,22 @@ controller_manager:
     trajectory_controller:
       type: joint_trajectory_controller/JointTrajectoryController
 
-trajectory_controller:
+velocity_pid:
   ros__parameters:
     joints: [joint_1, joint_2]
-    command_interfaces: [velocity_pid/joint_1/velocity_reference,
-                         velocity_pid/joint_2/velocity_reference]
+
+trajectory_controller:
+  ros__parameters:
+    joints: [joint_1, joint_2]          # state interfaces are read from these joints
+    # Chained command targets: claims velocity_pid/joint_1/velocity, ...
+    command_joints: [velocity_pid/joint_1, velocity_pid/joint_2]
+    command_interfaces: [velocity]      # an interface type, never a full interface path
     state_interfaces: [position, velocity]
+    # Velocity-only commands go through the JTC PID: with every gain and
+    # ff_velocity_scale at 0 (the default) the output is zero velocity.
+    gains:
+      joint_1: {p: 0.0, ff_velocity_scale: 1.0}
+      joint_2: {p: 0.0, ff_velocity_scale: 1.0}
 ```
 
 Activation order matters: activate the downstream controller (velocity_pid) before the upstream (trajectory_controller).
@@ -525,9 +722,14 @@ Benefits: Each subsystem can be activated/deactivated independently. If the grip
 ```cpp
 // GPIO hardware interface for digital I/O (e-stop, LEDs, limit switches)
 hardware_interface::CallbackReturn on_init(
-  const hardware_interface::HardwareInfo & info) override
+  const hardware_interface::HardwareComponentInterfaceParams & params) override
 {
-  // GPIO interfaces are defined in URDF under <gpio> tags
+  if (hardware_interface::SystemInterface::on_init(params) !=
+      hardware_interface::CallbackReturn::SUCCESS)
+  {
+    return hardware_interface::CallbackReturn::ERROR;
+  }
+  // GPIO interfaces are defined in URDF under <gpio> tags; the base class filled info_
   for (const auto & gpio : info_.gpios) {
     RCLCPP_INFO(get_logger(), "GPIO: %s, cmd_ifs=%zu, state_ifs=%zu",
                 gpio.name.c_str(),
@@ -824,8 +1026,11 @@ def generate_launch_description():
    In Jazzy 4.x, interface export is automatic; in Humble, also implement
    `export_*_interfaces`.
 
-3. **Implement `on_activate`** — open the hardware connection. Test that
-   the connection succeeds and fails gracefully.
+3. **Implement `on_configure` / `on_activate`** — open the hardware
+   connection in `on_configure` (`read()` already runs while INACTIVE) and
+   enable motion in `on_activate` from a fresh measurement. Test that the
+   connection succeeds and fails gracefully (FAILURE keeps the component in
+   UNCONFIGURED or INACTIVE).
 
 4. **Implement `read()`** — start reading real sensor data. Verify values
    in RViz with `joint_state_broadcaster`.
@@ -841,61 +1046,71 @@ def generate_launch_description():
 ### Transient vs fatal errors
 
 Not all hardware errors are equal. Distinguish between transient (retry-safe) and
-fatal (requires operator intervention) errors in `read()` and `write()`:
+fatal (requires operator intervention) errors in `read()` and `write()`. This
+replaces `read()` in the section 2 class; the tolerance is an explicit constant,
+not "stale data is safer than no data":
 
 ```cpp
-hardware_interface::return_type MyHardware::read(
-  const rclcpp::Time &, const rclcpp::Duration &)
-{
-  auto data = read_encoders(serial_);
-  if (!data.valid) {
-    consecutive_read_failures_++;
+  // Consecutive failed reads tolerated before the component goes to ERROR.
+  // Controllers then run on state up to N cycles old, and the error is raised
+  // (N + 1) cycles after the last good read: with N = 2, 30 ms at 100 Hz and
+  // 3 ms at 1 kHz. How much stale state is acceptable is a per-system decision;
+  // 0 fails on the first bad read.
+  static constexpr int kMaxConsecutiveReadFailures = 2;
+  int consecutive_read_failures_{0};
 
-    if (consecutive_read_failures_ <= MAX_TRANSIENT_FAILURES) {
-      // Transient: use last known values (stale data is safer than no data)
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-        "Read failed (%d/%d) — using last known values",
-        consecutive_read_failures_, MAX_TRANSIENT_FAILURES);
-      return hardware_interface::return_type::OK;  // Don't crash the loop
+  hardware_interface::return_type read(
+    const rclcpp::Time &, const rclcpp::Duration &) override
+  {
+    if (!read_encoders(serial_, hw_positions_, hw_velocities_)) {
+      last_read_ok_ = false;  // write() sends nothing while the state is stale
+      ++consecutive_read_failures_;
+      if (consecutive_read_failures_ <= kMaxConsecutiveReadFailures) {
+        // Transient: the state interfaces keep their last published values
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+          "Read failed (%d/%d) — state not updated this cycle",
+          consecutive_read_failures_, kMaxConsecutiveReadFailures);
+        return hardware_interface::return_type::OK;
+      }
+      // Fatal: too many consecutive failures — hardware is unreachable
+      RCLCPP_ERROR(get_logger(),
+        "Hardware unreachable after %d consecutive failures — requesting error transition",
+        consecutive_read_failures_);
+      return hardware_interface::return_type::ERROR;  // Triggers on_error()
     }
 
-    // Fatal: too many consecutive failures — hardware is unreachable
-    RCLCPP_ERROR(get_logger(),
-      "Hardware unreachable after %d consecutive failures — requesting error transition",
-      consecutive_read_failures_);
-    return hardware_interface::return_type::ERROR;  // Triggers on_error()
+    consecutive_read_failures_ = 0;  // Reset on success
+    last_read_ok_ = true;
+    for (size_t i = 0; i < hw_positions_.size(); i++) {
+      set_state(position_states_[i], hw_positions_[i], false);
+      set_state(velocity_states_[i], hw_velocities_[i], false);
+    }
+    return hardware_interface::return_type::OK;
   }
-
-  consecutive_read_failures_ = 0;  // Reset on success
-  // ... update state interfaces ...
-  return hardware_interface::return_type::OK;
-}
 ```
 
 ### on_error() recovery strategy
 
-```cpp
-hardware_interface::CallbackReturn on_error(
-  const rclcpp_lifecycle::State & previous_state) override
-{
-  RCLCPP_ERROR(get_logger(), "Hardware error from state: %s", previous_state.label().c_str());
+`on_error()` must return quickly: no sleep, no reconnect loop. The section 2
+`on_error()` sends a non-blocking stop request, closes the device and returns
+SUCCESS, which puts the component in UNCONFIGURED (without `on_cleanup()`); the
+next `on_configure()` reopens the device. Returning FAILURE or ERROR finalizes the
+component instead. What the controller manager does about the failed component
+differs by distro:
 
-  // 1. Safe the hardware — send zero velocity / disable torque
-  send_safe_command(serial_);
+- **Jazzy and later:** the controllers that use the failed component are
+  deactivated.
+- **Humble:** the controllers are not deactivated; the component's interfaces are
+  removed from the available list.
 
-  // 2. Close and reopen the connection
-  serial_.close();
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+Nothing resumes automatically. After the cause is fixed, an operator (or a
+supervisor that owns that decision) brings the component and the controllers back
+explicitly:
 
-  if (serial_.reopen(port_, baud_)) {
-    RCLCPP_INFO(get_logger(), "Hardware reconnected — transitioning to Unconfigured");
-    consecutive_read_failures_ = 0;
-    return hardware_interface::CallbackReturn::SUCCESS;  // → Unconfigured (can reconfigure)
-  }
-
-  RCLCPP_FATAL(get_logger(), "Hardware reconnection failed — manual intervention required");
-  return hardware_interface::CallbackReturn::ERROR;  // → Finalized (dead)
-}
+```bash
+ros2 control list_hardware_components                                # see the state
+ros2 control set_hardware_component_state my_robot_hardware active   # configure + activate
+ros2 control switch_controllers --activate arm_controller            # Jazzy+: re-activate
 ```
 
 ### Resource leak prevention
@@ -903,30 +1118,25 @@ hardware_interface::CallbackReturn on_error(
 Hardware interfaces must cleanly release resources even on abnormal shutdown:
 
 ```cpp
-hardware_interface::CallbackReturn on_deactivate(
-  const rclcpp_lifecycle::State &) override
-{
-  // ALWAYS send safe commands before closing — prevents motors
-  // from holding last command when the controller stops.
-  send_zero_velocity(serial_);
-  serial_.close();
-  return hardware_interface::CallbackReturn::SUCCESS;
-}
+// The lifecycle closes the device: on_cleanup(), on_shutdown() and on_error()
+// in section 2. on_deactivate() keeps it open, because read() still runs while
+// INACTIVE; it only disables motion (plus a stop request if the protocol needs one).
 
 // Destructor: best-effort cleanup for normal teardown and SOME abnormal
 // unwind paths. It is NOT a crash safety net — see below.
 ~MyRobotHardware() override
 {
   if (serial_.is_open()) {
-    try { send_zero_velocity(serial_); } catch (...) {}
+    try { send_stop_request(serial_); } catch (...) {}
     serial_.close();
   }
 }
 ```
 
-**What the destructor does and does not cover.** Sending a safe command in
-both `on_deactivate` and the destructor is good shutdown hygiene — it covers
-normal teardown and some exceptional unwind paths. It is **not** a crash
+**What the destructor does and does not cover.** Sending a stop request
+before the device is closed (in `on_error()` and the destructor, and in
+`on_deactivate()` where the protocol needs one) is good shutdown hygiene — it
+covers normal teardown and some exceptional unwind paths. It is **not** a crash
 safety net:
 
 - **SIGKILL and power loss:** the destructor does not run.
@@ -954,9 +1164,9 @@ and torque limits, and keep the physical e-stop in hand.
 |---|---|---|
 | Controller manager fails to load HW interface | Plugin not registered or not installed | Check `pluginlib_export_plugin_description_file`, rebuild, `source install/setup.bash` |
 | `command_interface not found` | URDF joint name doesn't match controller config | Exact string match required — check for typos and namespaces |
-| Controller reports "hardware not activated" | Lifecycle not transitioned | Use `ros2 control set_controller_state` or spawner |
+| Controller cannot be activated: its hardware is not active | Hardware component still UNCONFIGURED/INACTIVE (`hardware_components_initial_state`) or sent there by an error | Check `ros2 control list_hardware_components`, then `ros2 control set_hardware_component_state <component> active`; controller state commands do not change hardware state |
 | Jitter in control loop | `read()` or `write()` takes too long | Profile with `ros2 control list_hardware_interfaces`, offload I/O to thread |
-| Robot jumps on activation | Initial command is 0.0, not current position | In `on_activate`, sync commands to state: `set_command(name, get_state(name))` (Jazzy) or `hw_commands_[i] = hw_positions_[i]` (Humble) |
+| Robot jumps on activation | Initial command is 0.0 or NaN, not current position | In `on_activate`, read one fresh measurement and set each command to it (section 2: cached handles, Jazzy) or `hw_commands_[i] = hw_positions_[i]` (Humble); no valid measurement -> return FAILURE |
 | Emergency stop doesn't work | `write()` still sends last command | Check for `is_active()` in write, send zero-velocity on deactivate; the stop path itself must be a downstream watchdog/hardware chain, not node code (`references/safety-estop.md`) |
 | Permission denied on serial port | User not in dialout group | `sudo usermod -aG dialout $USER`, re-login |
 | Controller chain activation fails | Downstream controller not activated before upstream | Activate in dependency order: hardware -> downstream controller -> upstream controller |

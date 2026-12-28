@@ -1,11 +1,14 @@
 # Sensor Integration
 
-> **Distro stability:** driver APIs, tf2 MessageFilter, and diagnostic_updater are
-> stable across Humble, Jazzy, Kilted, and Rolling. Watch two deltas: the modern
-> `static_transform_publisher` flag syntax (`--x`, `--frame-id`, …) replaced positional
-> args in Humble and the old form is removed in Jazzy+, and several LiDAR drivers
-> (Ouster, Velodyne) moved to lifecycle-node architecture in their Humble+ releases.
-> Differences are tagged inline.
+> **Distro coverage:** Humble, Jazzy and Lyrical (active), Rolling, and Kilted
+> (end-of-life, kept only for regression checks). Driver APIs and diagnostic_updater
+> are stable across them. Watch three deltas: the tf2_ros and message_filters C++
+> API (Section 4: `.hpp` headers, `rclcpp::QoS` subscriptions from Kilted,
+> node-interface constructors from Lyrical); `static_transform_publisher` positional
+> arguments, deprecated with a warning on Humble through Kilted and rejected on
+> Lyrical and Rolling, where only the flag syntax (`--x`, `--frame-id`, …) works;
+> and several LiDAR drivers (Ouster, Velodyne) that moved to lifecycle-node
+> architecture in their Humble+ releases. Differences are tagged inline.
 
 This guide covers attaching real cameras and LiDARs to a ROS 2 robot: driver bringup
 and QoS, mounting frames, clock/timestamp synchronization, transform-synchronized
@@ -163,8 +166,8 @@ Rules that prevent months of confusion:
   topics. Mixing them makes projected points appear rotated 90°/upside-down.
 - `robot_state_publisher` broadcasts these fixed joints on `/tf_static` — do not also
   run `static_transform_publisher` for the same frames (duplicate-parent tf errors).
-- For a quick experiment without touching the URDF (Humble+ flag syntax; positional
-  args removed in Jazzy):
+- For a quick experiment without touching the URDF (flag syntax; positional args
+  are deprecated on Humble through Kilted and rejected on Lyrical and Rolling):
 
 ```bash
 ros2 run tf2_ros static_transform_publisher \
@@ -274,16 +277,28 @@ available, then delivers it — no race, no wrong-time lookup:
 #include <chrono>
 #include <memory>
 
-#include <message_filters/subscriber.h>
+// .hpp headers: the .h forms are deprecated; message_filters has none from
+// Lyrical on, tf2_ros none on Rolling
+#include <message_filters/subscriber.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/version.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <tf2_ros/buffer.h>
-#include <tf2_ros/create_timer_ros.h>
-#include <tf2_ros/message_filter.h>
-#include <tf2_ros/transform_listener.h>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/create_timer_ros.hpp>
+#include <tf2_ros/message_filter.hpp>
+#include <tf2_ros/transform_listener.hpp>
 #include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>   // doTransform for PointCloud2
 
 using sensor_msgs::msg::PointCloud2;
+
+// RCLCPP_VERSION_MAJOR: Humble 16, Jazzy 28, Kilted 29, Lyrical 32, Rolling 33.
+// message_filters takes rmw_qos_profile_t on Humble/Jazzy and rclcpp::QoS from
+// Kilted on (Lyrical and Rolling accept only rclcpp::QoS).
+#if RCLCPP_VERSION_MAJOR >= 29
+static const rclcpp::QoS kCloudQos = rclcpp::SensorDataQoS();
+#else
+static const rmw_qos_profile_t kCloudQos = rmw_qos_profile_sensor_data;
+#endif
 
 class CloudToMap : public rclcpp::Node
 {
@@ -291,20 +306,31 @@ public:
   CloudToMap() : Node("cloud_to_map")
   {
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-    // MessageFilter needs a timer interface on the buffer to run its timeout logic
+    // MessageFilter needs a timer interface on the buffer to run its timeout logic.
+    // From Lyrical, tf2_ros takes the node itself; the per-interface constructors
+    // are deprecated there and removed in Rolling.
+#if RCLCPP_VERSION_MAJOR >= 32
+    tf_buffer_->setCreateTimerInterface(std::make_shared<tf2_ros::CreateTimerROS>(*this));
+#else
     tf_buffer_->setCreateTimerInterface(
       std::make_shared<tf2_ros::CreateTimerROS>(
         get_node_base_interface(), get_node_timers_interface()));
+#endif
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
-    cloud_sub_.subscribe(this, "points", rmw_qos_profile_sensor_data);
-    // Args: subscriber, buffer, target frame, queue size, node interfaces, timeout.
+    cloud_sub_.subscribe(this, "points", kCloudQos);
+    // Args: subscriber, buffer, target frame, queue size, node (interfaces), timeout.
     // Queue must absorb (tf latency x message rate): 10 Hz clouds, ~200 ms worst-case
     // tf latency => a queue of 5 is the minimum that never drops.
+#if RCLCPP_VERSION_MAJOR >= 32
+    tf_filter_ = std::make_shared<tf2_ros::MessageFilter<PointCloud2>>(
+      cloud_sub_, *tf_buffer_, "map", 5, *this, std::chrono::milliseconds(500));
+#else
     tf_filter_ = std::make_shared<tf2_ros::MessageFilter<PointCloud2>>(
       cloud_sub_, *tf_buffer_, "map", 5,
       get_node_logging_interface(), get_node_clock_interface(),
       std::chrono::milliseconds(500));
+#endif
     tf_filter_->registerCallback(&CloudToMap::cloud_ready, this);
 
     map_cloud_pub_ = create_publisher<PointCloud2>("points_map", 10);
@@ -313,12 +339,18 @@ public:
 private:
   void cloud_ready(PointCloud2::ConstSharedPtr msg)
   {
-    // Guaranteed to succeed: the filter held the message until this transform existed
-    auto tf = tf_buffer_->lookupTransform("map", msg->header.frame_id,
-                                          msg->header.stamp);
-    PointCloud2 out;
-    tf2::doTransform(*msg, out, tf);
-    map_cloud_pub_->publish(out);
+    // The filter released the cloud once the transform at its stamp was available,
+    // but the buffer can still change before this lookup (e.g. cleared after a time
+    // jump), so keep the exception handler.
+    try {
+      auto tf = tf_buffer_->lookupTransform("map", msg->header.frame_id,
+                                            msg->header.stamp);
+      PointCloud2 out;
+      tf2::doTransform(*msg, out, tf);
+      map_cloud_pub_->publish(out);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN(get_logger(), "dropping cloud: %s", ex.what());
+    }
   }
 
   message_filters::Subscriber<PointCloud2> cloud_sub_;
@@ -344,8 +376,11 @@ Tuning notes:
 - The **timeout** bounds how long a message waits before being dropped; messages
   dropped on timeout mean tf for that time never arrived — a frame is missing or the
   clock is wrong (Section 3), not a filter problem.
-- Python equivalent: `tf2_ros.MessageFilter(sub, buffer, 'map', 5, node)` over a
-  `message_filters.Subscriber` — same semantics.
+- Python: `tf2_ros` has no `MessageFilter`; the Python package exports `Buffer`,
+  `TransformListener`, the broadcasters and the tf2 exceptions. Keep messages in a
+  bounded queue yourself and resolve them from a timer with
+  `buffer.can_transform(target, frame, stamp)`, dropping entries that wait too long
+  (the AprilTag example in `references/perception.md` §6 shows the pattern).
 - To synchronize **two sensors AND tf** (camera + LiDAR into a common frame), chain
   an ApproximateTime synchronizer (`references/perception.md` §7) *into* a
   MessageFilter: sync the pair first, then gate the synced callback's target frame.
@@ -426,17 +461,20 @@ public:
   LidarMonitor()
   : Node("lidar_monitor"),
     updater_(this),
-    // Alarm outside 8–12 Hz (10 Hz nominal), and if header.stamp is more than
-    // 100 ms behind now or 10 ms ahead (clock skew — see Section 3).
+    // Frequency (10 Hz nominal, 8-12 Hz band widened by the 10 % tolerance):
+    // WARN below 7.2 Hz or above 13.2 Hz, ERROR when no message arrived in the window.
+    // Stamp: ERROR when header.stamp is more than 100 ms behind now or 10 ms ahead
+    // (clock skew, see Section 3), measured on this node's clock (ROS time; the
+    // default would be the system clock).
     freq_param_(&min_freq_, &max_freq_, /*tolerance=*/0.1, /*window=*/10),
     stamp_param_(/*min_acceptable=*/-0.010, /*max_acceptable=*/0.100),
-    diagnosed_("scan", updater_, freq_param_, stamp_param_)
+    diagnosed_("scan", updater_, freq_param_, stamp_param_, get_clock())
   {
     updater_.setHardwareID("lidar-front");
     scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
       "scan", rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::LaserScan::ConstSharedPtr msg) {
-        diagnosed_.tick(msg->header.stamp);   // feeds both frequency and stamp checks
+        diagnosed_.tick(rclcpp::Time(msg->header.stamp));  // feeds frequency and stamp checks
       });
   }
 
@@ -445,7 +483,7 @@ private:
   diagnostic_updater::Updater updater_;
   diagnostic_updater::FrequencyStatusParam freq_param_;
   diagnostic_updater::TimeStampStatusParam stamp_param_;
-  diagnostic_updater::HeaderlessTopicDiagnostic diagnosed_;
+  diagnostic_updater::TopicDiagnostic diagnosed_;   // HeaderlessTopicDiagnostic has no stamp check
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
 };
 ```
@@ -469,7 +507,7 @@ not on "the driver process exists."
 | Ethernet LiDAR silent after reboot | NIC got a DHCP address on the wrong subnet, or driver started before the link | Static IP on a dedicated NIC; order the driver after the device/network (`system-bringup.md` §3) |
 | `CameraInfo` all zeros downstream | `camera_info_url` missing or file not found (driver logs a warning once, then runs) | Point `camera_info_url` at the calibration YAML; alarm on zeroed K in a sanity check |
 | Point clouds arrive at 2 Hz instead of 10 Hz over Wi-Fi | Cloud size × RELIABLE retransmit over lossy link | BEST_EFFORT for live viewing, record on-robot; DDS fragment tuning in `communication.md` |
-| `static_transform_publisher` args rejected | Old positional syntax removed | Use flag syntax `--x … --frame-id …` (Humble+ supports it; Jazzy+ requires it) |
+| `static_transform_publisher` args rejected | Positional syntax: deprecated (warning) on Humble through Kilted, rejected on Lyrical and Rolling ("Frame id must not be empty") | Use flag syntax `--x … --frame-id …` (accepted on every distro) |
 
 For disputed calibration thresholds, independent observations, and metrics that
 must not be substituted, see `references/evidence-progression.md` section 6.

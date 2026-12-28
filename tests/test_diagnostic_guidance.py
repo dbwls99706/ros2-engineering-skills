@@ -303,3 +303,135 @@ def test_stamp_lookup_example_tells_a_clock_that_stood_from_a_topic_that_is_sile
     sample(8)
     assert sample(9) == ([('info', 'transform at the message stamp: 1 of 1')],
                          [('map', 'lidar', 8)])
+
+
+# --- 5b: fleet health poll in references/system-bringup.md (diagnostic_aggregator) ---
+# diagnostic_msgs/DiagnosticStatus declares `byte level` and byte constants OK=0,
+# WARN=1, ERROR=2, STALE=3 (common_interfaces 4.9.2 DiagnosticStatus.msg L4-10);
+# rosidl maps `byte` to Python bytes, so rclpy levels are b'\x00'..b'\x03'.
+DIAGNOSTIC_LEVELS = {'OK': b'\x00', 'WARN': b'\x01', 'ERROR': b'\x02', 'STALE': b'\x03'}
+
+
+def _diagnostic_stub_modules():
+    import types
+
+    class DiagnosticStatus:
+        def __init__(self, name='', level=b'\x00'):
+            self.name = name
+            self.level = level
+
+    for constant, value in DIAGNOSTIC_LEVELS.items():
+        setattr(DiagnosticStatus, constant, value)
+
+    class DiagnosticArray:
+        def __init__(self, status=()):
+            self.status = list(status)
+
+    msg = types.ModuleType('diagnostic_msgs.msg')
+    msg.DiagnosticStatus = DiagnosticStatus
+    msg.DiagnosticArray = DiagnosticArray
+    package = types.ModuleType('diagnostic_msgs')
+    package.msg = msg
+    rclpy = types.ModuleType('rclpy')
+    return {'diagnostic_msgs': package, 'diagnostic_msgs.msg': msg, 'rclpy': rclpy}
+
+
+def _health_poll_fence():
+    from tests.doc_fences import fences
+    for fence in fences('python', files=['system-bringup.md']):
+        if 'def verdict(' in fence.code and 'diagnostic_msgs' in fence.code:
+            return fence
+    raise AssertionError('system-bringup.md shows no executable fleet health verdict; '
+                         '`ros2 topic echo --once` exits 0 whatever the levels are')
+
+
+def _load_health_poll(monkeypatch, transform=None):
+    import ast
+    import sys
+    modules = _diagnostic_stub_modules()
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    fence = _health_poll_fence()
+    tree = ast.parse(fence.code, filename=fence.where)
+    if transform is not None:
+        tree = ast.fix_missing_locations(transform.visit(tree))
+    namespace = {'__name__': 'fleet_health_poll'}
+    exec(compile(tree, fence.where, 'exec'), namespace)
+    return namespace, modules
+
+
+def _array(namespace, *levels):
+    import sys
+    status_type = sys.modules['diagnostic_msgs.msg'].DiagnosticStatus
+    statuses = [status_type('robot/item%d' % index, DIAGNOSTIC_LEVELS[level])
+                for index, level in enumerate(levels)]
+    return sys.modules['diagnostic_msgs.msg'].DiagnosticArray(statuses)
+
+
+@pytest.mark.parametrize('levels, failing', [
+    (('OK', 'WARN', 'OK'), False),
+    (('OK', 'STALE'), True),          # one stale leaf, not only the top level
+    (('WARN', 'ERROR', 'OK'), True),
+])
+def test_agg_verdict_handles_bytes_levels(monkeypatch, levels, failing):
+    namespace, _ = _load_health_poll(monkeypatch)
+    code, _reason = namespace['verdict'](_array(namespace, *levels))
+    assert (code != 0) is failing
+    no_message, _ = namespace['verdict'](None)
+    assert no_message != 0
+
+
+def test_agg_verdict_int_literal_control_misses_stale(monkeypatch):
+    # Control, independent of the reference: a judge that compares levels with
+    # integer literals (a common port from C++) never matches bytes levels, so a
+    # STALE entry passes. This is what the bytes-level stub must expose.
+    import sys
+    for name, module in _diagnostic_stub_modules().items():
+        monkeypatch.setitem(sys.modules, name, module)
+    namespace = {}
+    exec(compile('from diagnostic_msgs.msg import DiagnosticStatus  # noqa: F401\n'
+                 'def verdict(message):\n'
+                 '    return 1 if any(s.level in (2, 3) for s in message.status) else 0\n',
+                 'int_literal_judge', 'exec'), namespace)
+    assert namespace['verdict'](_array(namespace, 'OK', 'STALE')) == 0
+
+
+@pytest.mark.parametrize('deliver_level, expected', [(None, 2), ('STALE', 1), ('OK', 0)])
+def test_agg_poll_main_times_out_on_the_monotonic_clock(monkeypatch, deliver_level, expected):
+    namespace, modules = _load_health_poll(monkeypatch)
+    clock = {'now': 1000.0, 'spins': 0}
+
+    class FakeTime:
+        @staticmethod
+        def monotonic():
+            return clock['now']
+
+        @staticmethod
+        def time():
+            raise AssertionError('the poll must not use the wall clock')
+
+    class Node:
+        def create_subscription(self, message_type, topic, callback, depth):
+            assert topic == '/diagnostics_agg'
+            self.callback = callback
+
+        def destroy_node(self):
+            pass
+
+    node = Node()
+    rclpy = modules['rclpy']
+    rclpy.init = lambda: None
+    rclpy.shutdown = lambda: None
+    rclpy.create_node = lambda name: node
+
+    def spin_once(spun, timeout_sec):
+        clock['now'] += timeout_sec
+        clock['spins'] += 1
+        if deliver_level is not None and clock['spins'] == 3:
+            spun.callback(_array(namespace, 'OK', deliver_level))
+
+    rclpy.spin_once = spin_once
+    namespace['time'] = FakeTime
+    namespace['rclpy'] = rclpy
+    assert namespace['main'](timeout_s=2.0) == expected
+    assert clock['spins'] <= 25

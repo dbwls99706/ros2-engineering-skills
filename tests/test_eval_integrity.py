@@ -104,6 +104,9 @@ def test_empty_suite_cannot_pass(suite):
     'evals: [null]',
     'evals: [42]',
     'evals: []\nevals: []',
+    # values PyYAML fails to build with an exception that is not a YAMLError
+    'evals: !!bool maybe',
+    'evals: !!timestamp x',
 ])
 def test_malformed_yaml_fails_without_traceback(suite, payload):
     root, _ = suite

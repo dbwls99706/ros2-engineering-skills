@@ -52,17 +52,18 @@ of failure hard, and all three are worth recognizing on sight:
 
 ## 2. Bisect by first stop, not by loudest error
 
-The diagnostic question is always **which producer went quiet first**, in wall
-time. Answer it from recorded data, not from live poking — the failure is
-usually intermittent.
+The diagnostic question is always **which producer went quiet first**, on one
+stated clock. Answer it from recorded data, not from live poking — the failure
+is usually intermittent.
 
 Record the chain's boundaries continuously, so any incident is already
 captured:
 
 ```bash
 # Every producer along the suspected chain plus the clock, small and cheap
+# (Jazzy and later; Humble takes the topics positionally, without --topics)
 ros2 bag record -o incident \
-  /tf /tf_static /diagnostics /rosout \
+  --topics /tf /tf_static /diagnostics /rosout \
   /robot_state /odom /scan \
   --max-bag-duration 300
 ```
@@ -83,25 +84,54 @@ If the installed rosbag2 has no retention option, bound the disk outside
 rosbag2 — rotate or stop the recorder from a supervisor, cap the partition, or
 record to a fixed-size volume. Do not assume splitting is retention.
 
-Then order the last message on each topic:
+`ros2 bag info incident` gives per-topic message counts and the bag-wide
+start, end and duration; it cannot order topics by when they stopped. For that,
+read the bag (`references/debugging.md` §5 has the `SequentialReader` pattern),
+keep the last timestamp per topic, and compare each topic against its expected
+period:
 
-```bash
-ros2 bag info incident        # per-topic message counts and duration
+```python
+EXPECTED_PERIOD_S = {'/odom': 0.02, '/scan': 0.1, '/robot_state': 0.1, '/diagnostics': 1.0}
+MISSES = 3  # expected periods without a message before a topic counts as stopped
+
+
+def overdue(last_ns, end_ns, periods=EXPECTED_PERIOD_S, misses=MISSES):
+    """Return (never_received, groups of stopped topics, earliest group first).
+
+    last_ns maps topic -> last bag timestamp (ns); end_ns is the end of the
+    window you inspect, on the same clock. Topics whose last messages lie
+    within one longest expected period of each other form one group: a
+    simultaneous stop does not single out a cause.
+    """
+    never = sorted(t for t in periods if t not in last_ns)
+    stopped = sorted(
+        (last_ns[t], t) for t in periods
+        if t in last_ns and end_ns - last_ns[t] > misses * periods[t] * 1e9)
+    window_ns = max(periods.values()) * 1e9
+    groups = []
+    for stamp, topic in stopped:
+        if groups and stamp - groups[-1][0] <= window_ns:
+            groups[-1][1].append(topic)
+        else:
+            groups.append((stamp, [topic]))
+    return never, [topics for _, topics in groups]
 ```
 
-For an exact ordering, read the bag programmatically and print the final
-timestamp per topic (`references/debugging.md` §5 has the `SequentialReader`
-pattern). The topic whose last message is *earliest* is the closest to the
-cause; everything that stopped after it is a consequence.
+The first group is the earliest-stopped *candidate*, not a proven cause; a group
+with several topics means they stopped together, and everything that stopped
+later may be a consequence or an independent fault.
 
 `/rosout` in the same bag gives the log lines interleaved with the data, so the
 reconnection attempts of a bridge and the first TF failure land on one timeline.
 
 Two rules that keep this honest:
 
-- **Compare message timestamps, not receive order**, and confirm both endpoints
-  agree on the clock (`use_sim_time`, NTP/PTP — `references/sensor-integration.md`).
-  A clock step looks exactly like a stalled producer.
+- **State the clock of every timestamp you compare.** A bag timestamp is when
+  the recorder received the message, on the recorder host's clock (system time,
+  or sim time if the recorder ran with `--use-sim-time`), independent of
+  `header.stamp`, which carries the producer's clock. Confirm the endpoints agree on the clock (`use_sim_time`, NTP/PTP —
+  `references/sensor-integration.md`). A clock step looks exactly like a
+  stalled producer.
 - **A rate drop is a stop.** Nav2, costmaps, and controllers fail at *degraded*
   rates well before zero. Compare against each producer's nominal rate rather
   than checking for the absence of messages.
@@ -179,7 +209,7 @@ confirms it before you start changing configuration.
 | Sensor values plausible but wrong | device framing/CRC errors, or a renumbered device | driver error counters; `ls -l /dev/serial/by-id/` (`references/system-bringup.md`) |
 | Timestamps jump or go backwards | clock step, or mixed `use_sim_time` | `chronyc tracking` / PTP state; compare `/clock` consumers |
 | Node alive, callbacks stopped | executor blocked by a bridge or vendor call | `py-spy dump` / `gdb` thread backtrace; check callback groups |
-| Everything recovers except one node | error-state lifecycle node or stale latched data | `ros2 lifecycle list`; re-check latched topics after reconnect |
+| Everything recovers except one node | error-state lifecycle node or stale latched data | `ros2 lifecycle get`; re-check latched topics after reconnect |
 | Behavior differs after a reconnect | stale config or a duplicate process from the restart | `references/runtime-provenance.md`, "Stale daemon vs real processes" |
 | Robot stops or diverts; topics show only the effect | a vendor controller's internal check fired | timestamp-align the vendor decision log with the bag (section 3) |
 

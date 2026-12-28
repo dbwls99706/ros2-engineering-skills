@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>p05_harness</name>
+  <version>0.0.0</version>
+  <description>Reference gate: compiles and runs the communication and executor examples</description>
+  <maintainer email="gate@example.invalid">gate</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
+  <depend>std_msgs</depend>
+  <depend>my_robot_interfaces</depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

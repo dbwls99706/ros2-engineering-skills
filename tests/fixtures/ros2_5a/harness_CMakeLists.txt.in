@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.10)
+project(p05_harness CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(my_robot_interfaces REQUIRED)
+# P05 compile gate: the communication.md server fence (fence.inc) with the runtime driver.
+add_executable(p05_driver src/driver_real.cpp)
+target_include_directories(p05_driver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(p05_driver rclcpp::rclcpp rclcpp_action::rclcpp_action
+  ${my_robot_interfaces_TARGETS})
+# R33: the nodes-executors.md WaitSet fence (the Humble alternative on Humble).
+add_executable(waitset_example src/waitset_example.cpp)
+target_link_libraries(waitset_example rclcpp::rclcpp ${std_msgs_TARGETS})
+# R33: executor headers the references name, for the installed rclcpp version.
+add_library(executor_includes OBJECT src/executor_includes.cpp)
+target_link_libraries(executor_includes rclcpp::rclcpp)
+install(TARGETS p05_driver waitset_example DESTINATION lib/${PROJECT_NAME})
+ament_package()

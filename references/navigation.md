@@ -164,11 +164,25 @@ Node(
 # Save map during SLAM
 ros2 run nav2_map_server map_saver_cli -f ~/maps/my_map
 
-# Serve a saved map for localization
+# Serve a saved map for localization. The shell does not expand "~" after ":=",
+# and map_server's own "~/" handling differs between distros (Humble and Kilted
+# resolve a relative image path against the unexpanded name): pass an absolute path.
 ros2 run nav2_map_server map_server --ros-args \
-  -p yaml_filename:=~/maps/my_map.yaml \
+  -p yaml_filename:="$HOME/maps/my_map.yaml" \
   -p use_sim_time:=true
+
+# map_server is a lifecycle node: it reads yaml_filename on configure and
+# publishes /map only after activate. From a second terminal:
+ros2 lifecycle set /map_server configure
+ros2 lifecycle set /map_server activate
+
+# /map is transient_local (latched); subscribe with matching QoS to read it
+ros2 topic echo /map --once --field info \
+  --qos-durability transient_local --qos-reliability reliable
 ```
+
+In a launch file, let `nav2_lifecycle_manager` drive the transitions instead
+(`node_names: ['map_server']`, `autostart: true`).
 
 ### AMCL localization (known maps)
 
@@ -307,7 +321,7 @@ local_costmap:
 Nav2 uses BehaviorTree.CPP to orchestrate navigation. The default BT handles
 planning, following, and recovery.
 
-**Kilted migration note:** Nav2 moved from BT.CPP v3 to v4 starting in Jazzy. BT.CPP v4 changes the XML format (e.g., port remapping syntax). A conversion script is provided in the Nav2 repo (`tools/bt_converter.py`) to migrate custom BT XMLs.
+**Jazzy migration note:** Nav2 moved from BT.CPP v3 (Humble, `behaviortree_cpp_v3`) to v4 (`behaviortree_cpp`) in Jazzy. BT.CPP v4 changes the XML format (e.g., port remapping syntax; `SubTree` behaves like the old `SubTreePlus`). The converter script belongs to BehaviorTree.CPP, not Nav2: `convert_v3_to_v4.py` at the root of the BehaviorTree.CPP repository (4.x). It is not installed by the `behaviortree_cpp` package, so run it from a source checkout and review the converted XML before use.
 
 ### Default navigation BT flow
 
@@ -441,9 +455,16 @@ planner_server:
 | `RotationShimController` | Wraps other controllers | Rotate in place before following path |
 
 ```yaml
+# A complete DWB entry, not a partial override: without `critics` the
+# controller_server fails to configure ("No critics defined for FollowPath";
+# on Lyrical "Parameter FollowPath.critics not in overrides").
 controller_server:
   ros__parameters:
     controller_frequency: 20.0
+    # Jazzy+: cmd_vel type is Twist (false, the Jazzy default) or TwistStamped
+    # (true, the Kilted and Lyrical default). Every node downstream must use the
+    # same type. Humble always publishes Twist and has no such parameter.
+    enable_stamped_cmd_vel: true
     controller_plugins: ["FollowPath"]
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
@@ -454,15 +475,24 @@ controller_server:
       max_vel_theta: 1.0
       min_speed_xy: 0.0
       max_speed_xy: 0.5
-      # Kilted: TwistStamped is now the default cmd_vel type.
-      # Set enable_stamped_cmd_vel: true in your controller config.
-      # Humble/Jazzy used geometry_msgs/Twist by default.
       acc_lim_x: 2.5
       acc_lim_y: 0.0
       acc_lim_theta: 3.2
       decel_lim_x: -2.5
       decel_lim_y: 0.0
       decel_lim_theta: -3.2
+      # Critics and weights as in Nav2's own DWB configuration
+      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+      BaseObstacle.scale: 0.02
+      PathAlign.scale: 32.0
+      PathAlign.forward_point_distance: 0.1
+      GoalAlign.scale: 24.0
+      GoalAlign.forward_point_distance: 0.1
+      PathDist.scale: 32.0
+      GoalDist.scale: 24.0
+      RotateToGoal.scale: 32.0
+      RotateToGoal.slowing_factor: 5.0
+      RotateToGoal.lookahead_time: -1.0
 ```
 
 ## 6. Controller server internals and goal checking
@@ -645,26 +675,44 @@ trails" in the costmap. For populated environments, consider:
 
 ### Nav2 Collision Monitor
 
-The collision monitor (Humble+, significantly enhanced in Jazzy) is an independent safety node that monitors sensor
-data and **directly overrides `cmd_vel`** — it is NOT just a warning system. When
-an obstacle enters the stop polygon, the monitor publishes zero velocity regardless
-of what the controller commands. This provides a last-line-of-defense safety layer
-independent of the costmap and controller.
+The collision monitor (Humble+, reworked in Jazzy) is a software layer in the
+velocity chain. It subscribes to the controller's (or velocity smoother's) output,
+checks sensor points against polygons, and republishes the command, slowed or zeroed,
+on the topic the base driver listens to. It does more than warn, but it is not an
+independent safety system:
+
+- It only filters what flows through it. Another publisher on the final command
+  topic (teleop, a test script) bypasses it.
+- It publishes only while input commands arrive, and after a stop it keeps
+  publishing zero for at most `stop_pub_timeout`. The base must stop on its own
+  command timeout.
+- Stale sensor data is handled differently. Humble ignores a source whose data is
+  older than `source_timeout`, so a dead sensor triggers nothing. Jazzy and later
+  stop the robot ("invalid source") unless that source's `source_timeout` is `0.0`.
+- It runs on the same computer, middleware and TF as the rest of the stack and does
+  not replace a certified safety function (`references/safety-estop.md`).
+
+The parameter format changed in Jazzy; use the block for your distro. Both blocks
+act at the same point: STOP/SLOWDOWN triggers when 4 or more points are inside a
+polygon (Humble: more than `max_points: 3`; Jazzy+: at least `min_points: 4`).
 
 ```yaml
+# Humble (Nav2 1.1.x)
 collision_monitor:
   ros__parameters:
     base_frame_id: "base_link"
     odom_frame_id: "odom"
+    cmd_vel_in_topic: "cmd_vel_raw"     # controller output (the Humble node default)
+    cmd_vel_out_topic: "cmd_vel"        # what the base driver subscribes to
     transform_tolerance: 0.5
-    source_timeout: 2.0
+    source_timeout: 2.0                 # node-level only; no per-source timeout on Humble
     stop_pub_timeout: 2.0
     polygons: ["PolygonStop", "PolygonSlow"]
     PolygonStop:
       type: "polygon"
       points: [0.4, 0.3, 0.4, -0.3, -0.1, -0.3, -0.1, 0.3]
       action_type: "stop"
-      max_points: 3
+      max_points: 3                     # acts when more than 3 points are inside
       visualize: true
     PolygonSlow:
       type: "circle"
@@ -674,9 +722,42 @@ collision_monitor:
       slowdown_ratio: 0.5
     observation_sources: ["scan"]
     scan:
-      source_timeout: 2.0
       type: "scan"
       topic: "/scan"
+```
+
+```yaml
+# Jazzy and later (Nav2 1.3.x and newer)
+collision_monitor:
+  ros__parameters:
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    cmd_vel_in_topic: "cmd_vel_smoothed"  # velocity smoother output (the node default)
+    cmd_vel_out_topic: "cmd_vel"
+    # Twist (false, the Jazzy default) or TwistStamped (true, the Kilted and Lyrical
+    # default): use the same value as the controller/smoother and the base driver.
+    enable_stamped_cmd_vel: true
+    transform_tolerance: 0.5
+    source_timeout: 1.0
+    stop_pub_timeout: 2.0
+    polygons: ["PolygonStop", "PolygonSlow"]
+    PolygonStop:
+      type: "polygon"
+      points: "[[0.4, 0.3], [0.4, -0.3], [-0.1, -0.3], [-0.1, 0.3]]"
+      action_type: "stop"
+      min_points: 4                     # deprecated max_points N is read as min_points N + 1
+      visualize: true
+    PolygonSlow:
+      type: "circle"
+      radius: 0.7
+      action_type: "slowdown"
+      min_points: 4
+      slowdown_ratio: 0.5
+    observation_sources: ["scan"]
+    scan:
+      type: "scan"
+      topic: "/scan"
+      source_timeout: 1.0               # per source; 0.0 disables the stale-data stop
 ```
 
 ## 8. Waypoint following
@@ -741,20 +822,31 @@ waypoint_follower:
 ### Namespace isolation
 
 ```python
-# Each robot gets its own Nav2 stack in a namespace
+# Each robot gets its own Nav2 stack in a namespace. nav2_bringup's
+# bringup_launch.py applies the namespace itself: pass it as an argument and do
+# not wrap the include in another PushRosNamespace (the two would nest into
+# /robot_1/robot_1/...).
+#   Humble, Jazzy:   the namespace is pushed only when use_namespace is 'true'.
+#   Kilted, Lyrical: there is no use_namespace argument; the namespace is always applied.
+nav2_launch_file = os.path.join(
+    get_package_share_directory('nav2_bringup'), 'launch', 'bringup_launch.py')
+ld = LaunchDescription()
 for robot_id in ['robot_1', 'robot_2']:
-    GroupAction([
-        PushRosNamespace(robot_id),
+    ld.add_action(GroupAction([
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(nav2_launch_file),
             launch_arguments={
                 'namespace': robot_id,
-                'use_namespace': 'true',
+                'use_namespace': 'true',  # read by Humble/Jazzy only
                 'params_file': nav2_params,
             }.items(),
         ),
-    ])
+    ]))
 ```
+
+The default Nav2 launch files remap `/tf` and `/tf_static` to the relative `tf` and
+`tf_static`, so a namespaced stack listens on `/robot_1/tf`. Every TF publisher of
+that robot must use the same topics (see `references/multi-robot.md` §2).
 
 ### Multi-robot considerations
 
@@ -875,7 +967,7 @@ your own smoother or wrap one in open-loop mode, keep that ordering.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Robot doesn't move after sending goal | Nav2 nodes not in Active state | Check lifecycle states with `ros2 lifecycle list`; use `nav2_lifecycle_manager` |
+| Robot doesn't move after sending goal | Nav2 nodes not in Active state | Check lifecycle states with `ros2 lifecycle get`; use `nav2_lifecycle_manager` |
 | "No valid pose received" | TF chain broken (map → odom → base_link) | Verify transforms with `ros2 run tf2_tools view_frames` |
 | Robot oscillates near goal | Controller gains too aggressive | Reduce `max_vel_theta`, increase `xy_goal_tolerance` |
 | Robot gets stuck at narrow passage | Inflation radius too large for gap | Reduce `inflation_radius` or use `cost_scaling_factor` to soften falloff |

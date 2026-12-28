@@ -20,12 +20,15 @@ Nothing is built, imported or run. A workspace without a package.xml, a home
 directory and the filesystem root produce an empty report.
 """
 
+import ast
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 
 HOOK = 'ros2-engineering-skills:workspace'
@@ -43,6 +46,7 @@ TIME_LIMIT = 8.0
 # Every step keeps to TIME_LIMIT, but one call that a slow disk keeps waiting
 # cannot be cut short from inside. GRACE seconds after it, the report is made
 # from what was finished, so that it is written well within the adapter's 12.
+# Nothing is read from the disk after that: no limit would hold such a read.
 GRACE = 2.0
 # Test files that every generated package carries and that say nothing about its code.
 LINT_TESTS = {'test_copyright.py', 'test_flake8.py', 'test_pep257.py', 'test_xmllint.py',
@@ -53,21 +57,41 @@ MAX_PACKAGE_STATES = 200
 SAME_NAME_LIMIT = 20
 
 
-def _resolve_workspace():
-    """SKILL_WORKSPACE, then the payload's cwd, then CLAUDE_PROJECT_DIR, then cwd."""
+# The adapter sends the session's scope in the hook input, and says so with
+# this variable; only then is the input read when SKILL_WORKSPACE is set, so
+# that a manual run with an open terminal or pipe never waits for it.
+SCOPE_ENV = 'ROS2_SKILL_SCOPE'
+SCOPE_KEY = 'ros2_skill_scope'
+MAX_INPUT = 4 * 1024 * 1024
+
+
+def _read_input():
+    """The hook input as an object, read once and bounded in bytes; None when there is none."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return None
+    try:
+        stream = getattr(sys.stdin, 'buffer', None)
+        raw = stream.read(MAX_INPUT + 1) if stream is not None else sys.stdin.read(MAX_INPUT + 1).encode('utf-8')
+        payload = json.loads(raw.decode('utf-8')) if raw.strip() and len(raw) <= MAX_INPUT else None
+    except (OSError, ValueError, RecursionError):
+        payload = None
+    return payload if isinstance(payload, dict) else None
+
+
+def _resolve_workspace(payload=False):
+    """SKILL_WORKSPACE, then the payload's cwd, then CLAUDE_PROJECT_DIR, then cwd.
+
+    *payload* is the hook input when it was read already; by default it is read here.
+    """
     explicit = os.environ.get('SKILL_WORKSPACE')
     if explicit:
         return explicit
-    if not sys.stdin.isatty():
-        try:
-            raw = sys.stdin.read()
-            payload = json.loads(raw) if raw.strip() else None
-        except (OSError, ValueError, RecursionError):
-            payload = None
-        if isinstance(payload, dict):
-            cwd = payload.get('cwd')
-            if isinstance(cwd, str) and os.path.isdir(cwd):
-                return cwd
+    if payload is False:
+        payload = _read_input()
+    if isinstance(payload, dict):
+        cwd = payload.get('cwd')
+        if isinstance(cwd, str) and os.path.isdir(cwd):
+            return cwd
     project_dir = os.environ.get('CLAUDE_PROJECT_DIR')
     if project_dir and os.path.isdir(project_dir):
         return project_dir
@@ -75,17 +99,47 @@ def _resolve_workspace():
 
 
 def _too_broad(workspace):
-    """A home directory or the filesystem root is not a workspace to walk."""
-    real = os.path.realpath(workspace)
+    """A home directory or the filesystem root is not a workspace to walk (hook_contract.too_broad)."""
+    contract = _modules()[2]
+    if contract is not None:
+        return contract.too_broad(workspace)
+    real = os.path.realpath(workspace)  # pragma: no cover - hook_contract ships next to this file
     return real in (os.path.realpath(os.path.expanduser('~')), os.path.abspath(os.sep))
 
 
-def _is_launch_description(path):
-    """A file named *.launch.py, or one that mentions generate_launch_description.
+ENTRY_POINT = 'generate_launch_description'
+
+
+def _identifiers(tree):
+    """Every name the syntax tree spells: defs, classes, names, attributes, imports, parameters."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield node.name
+        elif isinstance(node, ast.Name):
+            yield node.id
+        elif isinstance(node, ast.Attribute):
+            yield node.attr
+        elif isinstance(node, ast.alias):
+            yield node.name
+            if node.asname:
+                yield node.asname
+        elif isinstance(node, ast.arg):
+            yield node.arg
+
+
+def _is_launch_description(path, rel=None):
+    """A file named *.launch.py, or Python the launch check is meant for.
 
     A directory called launch also holds helper modules, node scripts and
     Python packages of that name. Those are not launch descriptions, and
     "generate_launch_description is missing" would be a guess about them.
+    The syntax tree decides, as the launch loader looks the name up once the
+    module has run: a module-level binding of generate_launch_description
+    counts; so does, in a `*_launch.py` file that imports launch and is not a
+    test (*rel*, the path relative to the package, decides; the file name
+    when not given), the name spelt in code, such as a nested or misspelt
+    def. A mention in a comment, string or docstring does not. Only a file
+    that cannot be decoded or parsed is judged by its text.
     """
     if path.name.endswith('.launch.py'):
         return True
@@ -93,12 +147,24 @@ def _is_launch_description(path):
         raw = path.read_bytes()
     except OSError:
         return False
+    encoding = _encoding()
     try:
-        return 'generate_launch_description' in _encoding().decode(raw, True)
-    except _encoding().DECODE_ERRORS:
+        source = encoding.decode(raw, True)
+    except encoding.DECODE_ERRORS:
         # A coding line Python rejects: the launch check says so, as it did
         # before files were decoded the way Python decodes them.
-        return 'generate_launch_description' in raw.decode('utf-8-sig', 'replace')
+        return ENTRY_POINT in raw.decode('utf-8-sig', 'replace')
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ENTRY_POINT in source  # broken launch code is reported, as before
+    workspace_checks, launch_validator, _contract = _modules()
+    if launch_validator.binds_entry_point(tree):
+        return True
+    if not path.name.endswith('_launch.py') or workspace_checks._is_test(
+            Path(rel) if rel is not None else Path(path.name)):
+        return False
+    return launch_validator.imports_launch(tree) and any(ENTRY_POINT in name for name in _identifiers(tree))
 
 
 def _encoding():
@@ -139,7 +205,11 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
     """
     issues = []
     for package in packages:
-        for path in workspace_checks.launch_files(package):
+        # The deadline is passed on: check_workspace has ended, and with it
+        # the limit the selection would otherwise read. No file is read for
+        # the selection once it has passed (complete is then False).
+        paths, complete = workspace_checks.launch_selection(package, deadline)
+        for path in paths:
             if deadline is not None and time.monotonic() >= deadline:
                 return issues, False
             try:
@@ -147,7 +217,7 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
             except OSError:
                 continue
             # The per-file limit holds here too; the report already names the file as not read.
-            if too_large or not _is_launch_description(path):
+            if too_large or not _is_launch_description(path, path.relative_to(package.root)):
                 continue
             for issue in launch_validator.validate_file(str(path)):
                 if issue.severity not in LAUNCH_SEVERITIES:
@@ -157,6 +227,8 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
                     'severity': issue.severity, 'check': 'launch', 'message': issue.message})
             if progress is not None:
                 progress(issues)
+        if not complete:
+            return issues, False
     return issues, True
 
 
@@ -307,14 +379,16 @@ class _Record:
     """What the run has finished, as snapshots: what the report holds if a later step stalls.
 
     Each value is replaced whole, never changed in place, and only under the
-    lock; nothing is read, parsed or sorted while the lock is held.
+    lock; nothing is read, parsed or sorted while the lock is held. *payload*,
+    the hook input that may carry the session's scope, is only read.
     """
 
-    def __init__(self):
+    def __init__(self, payload=None):
+        self.payload = payload
         self._lock = threading.Lock()
         self._values = {'issues': [], 'skipped': [], 'packages': 0, 'states': [], 'waiting': 0,
                         'stage': 'looking for packages', 'notes': [], 'workspaces': [], 'not_searched': [],
-                        'root': None, 'external': None}
+                        'root': None, 'external': None, 'session': None, 'bundle_version': None}
 
     def publish(self, **values):
         with self._lock:
@@ -326,12 +400,19 @@ class _Record:
 
 
 def _collect(workspace, deadline, record):
-    """The work of main(), published into *record* step by step."""
-    workspace_checks = _modules()[0]
+    """The work of main(), published into *record* step by step; main() reads nothing from the disk after it."""
+    workspace_checks, _launch_validator, contract = _modules()
+    # The two reads that are not of the workspace, and may wait on another
+    # disk, start first and each publish their own result, so that they have
+    # the whole run to arrive and no finding waits for them.
+    release = contract and contract.beside(
+        lambda: record.publish(bundle_version=contract.bundle_version()), 'skill release')
     scope = workspace_checks.Scope(defer_count=True)
-    root = Path(workspace).resolve()
+    root = Path(os.path.realpath(workspace))  # Path.resolve() raises on a link loop up to Python 3.12
     real = str(root)
-    record.publish(root=real)
+    session = _session_scope(record.payload, real, contract)
+    record.publish(root=real, session=session)
+    respelled = None if session is not None else _respelled_scope(record, real, contract)
 
     def found(packages):
         # What the finished search established: the same in every later snapshot.
@@ -370,16 +451,111 @@ def _collect(workspace, deadline, record):
     skipped = list(skipped)
     workspace_checks.count_unsearched(workspace, scope, skipped, deadline)
     record.publish(skipped=skipped, stage=None)
+    # The scope matters only when the report has no room for every finding.
+    for thread in (release, respelled if len(issues) > MAX_ISSUES else None):
+        if thread is not None:
+            thread.join(max(deadline - time.monotonic(), 0.0))
+
+
+_HEX_KEY = re.compile(r'[0-9a-f]{24}')
+_DIGEST_KEY = re.compile(r'/sha256/[0-9a-f]{64}')
+
+
+def _session_scope(payload, root, contract):
+    """The session's scope from the adapter (SCOPE_KEY), or None when it is absent, malformed or of another root.
+
+    {version: 1, root, packages: {record key: fingerprint}, packages_complete,
+    baseline: [key] or None, shown: [key]}. The form and the root are
+    checked; who sent it is not: it only changes which findings the limit
+    on listed findings keeps first (_kept). *root* is compared as text, the
+    adapter sends it with its links resolved: nothing is read from the disk
+    here, and no input raises. _respelled_scope reads another spelling.
+    """
+    scope = payload.get(SCOPE_KEY) if isinstance(payload, dict) else None
+    if (not isinstance(scope, dict) or contract is None or type(scope.get('version')) is not int
+            or scope['version'] != 1):
+        return None
+    packages, baseline, shown = scope.get('packages'), scope.get('baseline'), scope.get('shown')
+    if not (isinstance(scope.get('root'), str) and scope['root'] == root
+            and isinstance(packages, dict) and len(packages) <= contract.MAX_RECORDED_PACKAGES
+            and all((contract.package_path(key) or _DIGEST_KEY.fullmatch(key)) and isinstance(value, str)
+                    and len(value) <= 128 for key, value in packages.items())
+            and isinstance(scope.get('packages_complete'), bool)
+            and (baseline is None or (isinstance(baseline, list) and len(baseline) <= 4000
+                                      and all(isinstance(key, str) and _HEX_KEY.fullmatch(key) for key in baseline)))
+            and isinstance(shown, list) and len(shown) <= 4000
+            and all(isinstance(key, str) and _HEX_KEY.fullmatch(key) for key in shown)):
+        return None
+    return scope
+
+
+def _respelled_scope(record, root, contract):
+    """The thread that publishes the scope when its root is *root* in another spelling, or None without such a scope.
+
+    A workspace moved and linked since the start is still the session's. The
+    path is the scope's, so it may lie on another, slower disk (hook_contract.beside).
+    """
+    scope = record.payload.get(SCOPE_KEY) if isinstance(record.payload, dict) else None
+    named = scope.get('root') if isinstance(scope, dict) else None
+    if (not contract or not contract.can_be_path(named) or not os.path.isabs(named)
+            or _session_scope(record.payload, named, contract) is None):
+        return None
+
+    def resolve():
+        if os.path.realpath(named) == root:
+            record.publish(session=scope)
+    return contract.beside(resolve, 'scope root')
+
+
+def _kept(issues, ranked, scope, states, contract):
+    """The numbers of the findings the limit keeps, MAX_ISSUES of them.
+
+    Without a scope, the first of *ranked* (errors first, of one severity the
+    workspace's own first). With one, first the findings the session can be
+    held to and has not been given: in a package it changed since the start
+    (its fingerprint differs, or it is new when the start recorded every
+    package) or not reported at the start. All places of one finding are
+    kept or left together, but the first such finding is kept in part rather
+    than not at all. The rest are filled in the order of *ranked*.
+    """
+    if scope is None:
+        return ranked[:MAX_ISSUES]
+    now = contract.package_states({'package_state': states})
+    changed = contract.changed_packages(scope['packages'], now, scope['packages_complete'])
+    baseline = set(scope['baseline']) if scope['baseline'] is not None else None
+    shown = set(scope['shown'])
+    groups = {}
+    for number in ranked:
+        groups.setdefault(contract.finding_key(issues[number]), []).append(number)
+    kept = []
+    for key, numbers in groups.items():
+        held = contract.package_of(issues[numbers[0]].get('file'), now) in changed or (
+            baseline is not None and key not in baseline)
+        room = MAX_ISSUES - len(kept)
+        if key in shown or not held or room <= 0:
+            continue
+        if len(numbers) <= room:
+            kept.extend(numbers)
+        elif not kept:
+            kept.extend(numbers[:room])
+    taken = set(kept)
+    return kept + [number for number in ranked if number not in taken][:MAX_ISSUES - len(kept)]
 
 
 def main():
     """Print the report. True when a step had stalled and was left running (see run)."""
-    workspace = _resolve_workspace()
+    warnings.filterwarnings('ignore', category=SyntaxWarning)  # what Python says about the files under check
+    scoped = os.environ.get(SCOPE_ENV) == 'stdin'
+    payload = _read_input() if scoped or not os.environ.get('SKILL_WORKSPACE') else None
     deadline = time.monotonic() + TIME_LIMIT
-    workspace_checks = _modules()[0]
-    record = _Record()
+    workspace = _resolve_workspace(payload)
+    named = os.path.abspath(workspace)  # for a run stopped before it resolved the root
+    workspace_checks, _launch_validator, contract = _modules()
+    record = _Record(payload if scoped else None)
     finished = workspace_checks.leave_at(deadline + GRACE, lambda: _collect(workspace, deadline, record),
                                          'workspace check')
+    # From here on nothing is read from the disk and no path is resolved: a disk that is still slow would keep
+    # the whole report past the 12 seconds the adapter waits for it.
     report = record.snapshot()
     issues, skipped = report['issues'], report['skipped']
     if not finished:
@@ -391,7 +567,6 @@ def main():
                                  "not recorded"]
         skipped = skipped + [f"time limit reached: the run was stopped while {report['stage']}; what it had "
                              "found is reported"]
-    contract = _modules()[2]
     # Which findings are in external code, as the run decided it (a package
     # checked by itself is not external by its own name); before the search
     # finished, by the path alone.
@@ -403,12 +578,18 @@ def main():
     if len(issues) > MAX_ISSUES:
         # What is kept: errors before warnings, wherever their code comes from;
         # of one severity, the workspace's own before code taken from elsewhere
-        # (third_party, vendor, ...). What is kept stays in the order above.
+        # (third_party, vendor, ...). With the session's scope, what it can be
+        # held to and was not given yet goes first (_kept). What is kept stays
+        # in the order above, and an error is always among it when there is one.
         order = workspace_checks.SEVERITY_ORDER
         ranked = sorted(range(len(issues)), key=lambda number: (
             order.get(issues[number]['severity'], 3), bool(external(issues[number].get('file'))), number))
-        kept = set(ranked[:MAX_ISSUES])
-        outside = sum(1 for number in ranked[MAX_ISSUES:] if external(issues[number].get('file')))
+        kept = _kept(issues, ranked, report['session'], report['states'], contract)
+        if status == 'fail' and not any(issues[number]['severity'] == 'error' for number in kept):
+            kept = sorted(kept, key=ranked.index)[:-1] + [ranked[0]]
+        kept = set(kept)
+        outside = sum(1 for number in range(len(issues)) if number not in kept
+                      and external(issues[number].get('file')))
         skipped = skipped + [f'{len(issues) - MAX_ISSUES} further findings are not listed'
                              + (f' ({outside} of them in external code)' if outside else '')]
         issues = [issue for number, issue in enumerate(issues) if number in kept]
@@ -417,9 +598,8 @@ def main():
     print(json.dumps({
         'hook': HOOK,
         'version': contract.CONTRACT_VERSION if contract else VERSION,
-        'bundle_version': contract.bundle_version() if contract else None,
-        # Resolved by the run itself: past a stalled step the disk is not touched again.
-        'root': report['root'] or os.path.abspath(workspace),
+        'bundle_version': report['bundle_version'],
+        'root': report['root'] or named,
         'packages': report['packages'],
         'issues_count': len(issues),
         'issues': issues,

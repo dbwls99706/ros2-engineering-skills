@@ -121,7 +121,8 @@ private:
 
 ```cpp
 // Consumer side — the base controller (or a dedicated estop_gate node).
-// Two triggers, one handler: an explicit false OR a missed deadline.
+// One handler for every trigger: an explicit false, a missed deadline event, or a gap
+// that the next message ends.
 rclcpp::QoS qos(rclcpp::KeepLast(1));
 qos.reliable().deadline(500ms).lifespan(std::chrono::seconds(1));
 
@@ -134,8 +135,14 @@ options.event_callbacks.deadline_callback =
 permit_sub_ = create_subscription<std_msgs::msg::Bool>(
   "/safety/motion_permit", qos,
   [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+    const auto now = std::chrono::steady_clock::now();
+    // Judge the silence before recording this message: a watchdog timer that runs later
+    // sees only the new time. last_sample_ is a std::optional, set by either value: a
+    // `false` that arrives on time is a revocation, not a gap.
+    if (last_sample_ && now - *last_sample_ > 500ms) { engage_estop("permit gap"); }
+    last_sample_ = now;
     if (!msg->data) { engage_estop("permit revoked"); }
-    else { last_permit_ = std::chrono::steady_clock::now(); }
+    else { last_permit_ = now; }
   },
   options);
 ```
@@ -148,6 +155,7 @@ reset requests. A local receipt timestamp alone cannot distinguish a newly made
 decision from delayed data. Account for timestamp clock error when comparing age.
 Start the gate stopped, use a steady-clock watchdog even before the first sample,
 and keep a downstream controller watchdog for an executor or process that hangs.
+The callback judges the gap too, because that watchdog can run too late to see it.
 
 History semantics: [DDS reliability and history](https://fast-dds.docs.eprosima.com/en/v2.14.5/fastdds/dds_layer/core/policy/standardQosPolicies.html#historyqospolicy).
 
@@ -499,28 +507,104 @@ Key points:
 
 ### Verify the isolation
 
+Probe a harmless mock topic in an isolated test graph: its own `ROS_DOMAIN_ID`,
+localhost-only discovery, mock consumers, and a test keystore generated from a copy of
+the policy (`test_safety_policy.xml`) that protects, for example, `/test/motion_permit`
+the way the real policy protects `/safety/motion_permit`. Confirm the real topic, type
+and QoS of what you are modelling with `ros2 topic info -v` first:
+diff_drive_controller, for instance, subscribes to `~/cmd_vel` as
+`geometry_msgs/msg/TwistStamped` on Jazzy and later, not to `/cmd_vel` as `Twist`.
+
 ```bash
-# From a shell with NO enclave (or a wrong one): both must fail under Enforce
-ros2 topic pub --once /safety/motion_permit std_msgs/msg/Bool '{data: true}'
-ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}'
-# Expected: local rcl_init rejects missing/invalid enclave security artifacts
-# before participant creation, OR DDS rejects participant/topic access.
-# In either case, an authorized observer must see no unauthorized publisher
-# or delivered command; inspect the failing process and receiver evidence.
+# Isolated test graph only. Humble: ROS_LOCALHOST_ONLY=1 instead of the range variable.
+export ROS_DOMAIN_ID=73 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+# Generate the keystore after this export: sros2 writes the ROS_DOMAIN_ID in effect into
+# governance and permissions, so a keystore made for another domain denies every topic.
+TEST_KEYSTORE="$(mktemp -d)/keystore"
+ros2 security generate_artifacts -k "$TEST_KEYSTORE" -p test_safety_policy.xml
+export ROS_SECURITY_ENABLE=true ROS_SECURITY_STRATEGY=Enforce ROS_SECURITY_KEYSTORE=$TEST_KEYSTORE
+# ros2 topic verbs reject --ros-args; rcl reads the enclave from ROS_SECURITY_ENCLAVE_OVERRIDE.
+# Authorized observer: counts what reaches the protected subscriber's identity
+ROS_SECURITY_ENCLAVE_OVERRIDE=/estop_gate ros2 topic echo /test/motion_permit std_msgs/msg/Bool &
+# 1. Positive control: an enclave the policy allows, same type and QoS as the probe
+ROS_SECURITY_ENCLAVE_OVERRIDE=/safety_supervisor \
+  timeout 20 ros2 topic pub --once -w 1 /test/motion_permit std_msgs/msg/Bool '{data: false}'
+# 2. Probe: a valid enclave whose permissions do not allow this publication
+ROS_SECURITY_ENCLAVE_OVERRIDE=/teleop \
+  timeout 20 ros2 topic pub --once -w 1 /test/motion_permit std_msgs/msg/Bool '{data: false}'
 ```
 
-Local rejection is expected when [rcl security directory discovery](https://github.com/ros2/rcl/blob/jazzy/rcl/src/rcl/security.c)
-fails under Enforce: [rcl_init](https://github.com/ros2/rcl/blob/jazzy/rcl/src/rcl/init.c)
-returns before initializing the RMW context. DDS logs are not required for that
-failure path.
+Classify the probe with three outcomes, never two:
+
+```python
+# isolation_verdict.py — one unauthorized-publisher probe in the isolated test graph
+DELIVERED, DENIED, INCONCLUSIVE = 'DELIVERED', 'DENIED', 'INCONCLUSIVE'
+
+
+def isolation_verdict(control_delivered, same_environment, security_valid,
+                      probe_received, denial_evidence):
+    """control_delivered: the authorized control reached the observer.
+    same_environment: the probe used the control's domain, RMW, discovery, type and QoS.
+    security_valid: Enforce, a valid keystore and enclave; the probe's own enclave
+        initialised. The control's success says nothing about it.
+    probe_received: the observer received the probe's sample.
+    denial_evidence: in the probe's own output, the access-control plugin refused the
+        operation and the topic by name. An exit code, or a word such as "security"
+        or "permission denied", is not that evidence.
+    """
+    if probe_received:
+        return DELIVERED
+    if control_delivered and same_environment and security_valid and denial_evidence:
+        return DENIED
+    return INCONCLUSIVE
+```
+
+Take `security_valid` from the probe's enclave, not from the control: in the same
+environment, run the probe command on a mock topic its policy does allow (for example
+`/test/probe_allowed`, with `-w 0` because nothing subscribes). It must exit 0, and
+rcl's `Found security directory` line must name the probe's enclave in both runs.
+
+`denial_evidence` is the line in which the access-control plugin names the refused
+operation and topic. Fast DDS writes it to stdout on Humble and Jazzy and to stderr on
+Kilted and Lyrical, so keep both streams complete
+([endpoint check](https://github.com/eProsima/Fast-DDS/blob/v3.6.3/src/cpp/rtps/security/SecurityManager.cpp),
+[reasons](https://github.com/eProsima/Fast-DDS/blob/v3.6.3/src/cpp/security/accesscontrol/Permissions.cpp)):
+
+```text
+[rcl]: Found security directory: /tmp/test/keystore/enclaves/teleop
+[SECURITY Error] Error checking creation of local writer  (rt/test/motion_permit topic not found in allow rule. (./src/cpp/security/accesscontrol/Permissions.cpp:1212))
+Failed to create publisher: create_publisher() could not create data writer
+```
+
+`local writer` is a publisher (`local reader` is a subscription) and `rt/` is the DDS
+prefix of a ROS topic; for a DENY rule the reason reads `topic denied by deny rule`.
+These stay INCONCLUSIVE: the last line alone, a refusal of another topic or of a
+reader, `Not found topic access rule for topic ...` (the governance has no rule that
+covers it), `Grant is not valid at this time`, a missing security file, and
+`Permission denied` on a file. Another RMW words its refusal in its own way; without a
+line that names the topic, the probe is INCONCLUSIVE.
+
+A timeout alone is INCONCLUSIVE: a wrong domain, slow discovery, an RMW or keystore
+error, a probe that never initialised or an observer with different permissions all
+look the same. A denial is not always a timeout either: the DDS access-control plugin
+can refuse the publisher when it is created, so the probe exits with an error before
+it waits for a subscriber. A shell without an enclave fails earlier still, in local
+`rcl_init` when [rcl security directory discovery](https://github.com/ros2/rcl/blob/jazzy/rcl/src/rcl/security.c)
+fails under Enforce ([rcl_init](https://github.com/ros2/rcl/blob/jazzy/rcl/src/rcl/init.c)
+returns before initializing the RMW context); that only checks the shell's
+configuration and is INCONCLUSIVE for access control. QoS can also hide delivery: a
+`ros2 topic pub` publisher offers no deadline, so a subscriber that requests a 500 ms
+deadline never matches it on DDS RMWs, and rmw_zenoh does not report QoS
+incompatibility at all. A QoS compatibility check is never evidence of SROS2
+enforcement.
 
 Automate this check only with actuation disconnected, such as an isolated simulation.
 Treat HIL as physical whenever it can actuate hardware. On physical hardware, run it as an
 operator-approved test on a restrained platform (same rules as the stop-path
 checklist below); never as unattended CI or by an AI agent — if enforcement is
 broken, the spoofed permit or `/cmd_vel` goes through. A bringup check that
-*tries* to spoof the permit and fails provides direct runtime evidence that
-the policy is enforced.
+*tries* to spoof the permit is runtime evidence that the policy is enforced only
+when its verdict is DENIED.
 
 ## 5. Recovery and reset semantics
 

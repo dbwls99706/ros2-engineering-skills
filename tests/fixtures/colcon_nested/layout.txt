@@ -1,0 +1,6 @@
+# <package name> <path>: written as <path>/package.xml by the test
+a src/a
+ab src/ab
+b src/repo/b
+c src/c
+vendored src/a/vendored

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.10)
+project(atd_probe CXX)
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+add_library(atd_probe SHARED probe.cpp)
+ament_target_dependencies(atd_probe rclcpp)

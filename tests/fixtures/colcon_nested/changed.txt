@@ -1,0 +1,6 @@
+src/a/src/main.cpp
+src/ab/CMakeLists.txt
+src/repo/b/include/b/b.hpp
+src/repo/README.md
+src/a/vendored/x.cpp
+docs/notes.md
