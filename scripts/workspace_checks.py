@@ -5217,7 +5217,8 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
     paths = None if packages is None else [path for package in packages for path in package.files]
     # The QoS audit's own limit is larger; the limit of this check holds for
     # every file it reads, and only the files it reads are measured.
-    report = qos_audit.scan(root, paths, deadline, max_bytes=MAX_FILE_BYTES)  # pairs what it finds
+    # It judges every pair and keeps the ones reported below.
+    report = qos_audit.scan(root, paths, deadline, max_bytes=MAX_FILE_BYTES, pairs_kept=qos_audit.INCOMPATIBLE)
     for item in report.skipped:
         reason = item["reason"]
         if reason.startswith("larger than ") and MAX_FILE_BYTES >= 1024:
@@ -5247,8 +5248,6 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
         return _is_test(Path(file) if home is None else path.relative_to(home))
 
     for pair in report.pairs:
-        if pair["compatibility"] != qos_audit.INCOMPATIBLE:
-            continue
         if any(in_test(pair[side].rpartition(":")[0]) for side in ("publisher", "subscription")):
             continue  # tests build mismatched endpoints on purpose
         file, _, line = pair["subscription"].rpartition(":")

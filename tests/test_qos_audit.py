@@ -2234,3 +2234,60 @@ class TestAFileIsNotGoneThroughAgainForEachName:
         plain, changed, passed_on = scan(tmp_path).endpoints
         assert (plain.qos.reliability, changed.qos.reliability) == (qos_audit.RELIABLE, qos_audit.BEST_EFFORT)
         assert passed_on.qos is None and "passed to another call" in passed_on.reasons[0]
+
+
+class TestPairsThatACallerAsksFor:
+    """The workspace check reports only the incompatible pairs: a topic with hundreds of nodes has many others."""
+
+    BODY = ("def setup(node, unknown):\n"
+            + "".join(f"    node.create_publisher(String, '/t', {qos})\n" for qos in (
+                explicit(), explicit("BEST_EFFORT"), "unknown", "qos_profile_system_default"))
+            + f"    node.create_publisher(Image, '/t', {explicit('BEST_EFFORT')})\n"
+            + "".join(f"    node.create_subscription({kind}, '/t', print, {qos})\n" for kind, qos in (
+                ("String", explicit()), ("Image", explicit()), ("String", explicit("BEST_EFFORT")),
+                ("String", explicit("RELIABLE", "TRANSIENT_LOCAL")), ("LaserScan", explicit())))
+            + "    node.create_publisher(String, '/o', 1, qos_overriding_options=unknown)\n"
+            + f"    node.create_subscription(String, '/o', print, {explicit()})\n"
+            + "    node.create_publisher(String, '/alone', 1)\n    node.create_publisher(String, unknown, 1)\n")
+
+    @pytest.mark.parametrize("kept", [INCOMPATIBLE, COMPATIBLE, INDETERMINATE])
+    def test_every_pair_is_judged_and_the_rest_of_the_report_is_whole(self, tmp_path, kept):
+        write(tmp_path, "node.py", self.BODY, header=PY_HEADER)
+        whole, part = scan(tmp_path), qos_audit.scan(tmp_path, pairs_kept=kept)
+        expected = [pair for pair in whole.pairs if pair["compatibility"] == kept]
+        assert part.pairs == expected and 0 < len(expected) < len(whole.pairs)
+        for name in ("endpoints", "unpaired", "unresolved", "type_conflicts", "multi_type_topics", "skipped",
+                     "scanned_files", "cut_short"):
+            assert getattr(part, name) == getattr(whole, name), name
+
+    @pytest.mark.parametrize("use", [
+        qos_audit.AuditReport.counts, lambda report: report.exit_code(False), lambda report: report.exit_code(True),
+        lambda report: qos_audit.report_to_dict(report, False), lambda report: qos_audit.print_report(report, False)],
+        ids=["counts", "exit code", "strict exit code", "json", "text"])
+    def test_such_a_report_is_not_taken_for_the_whole_one(self, tmp_path, capsys, use):
+        write(tmp_path, "node.py", self.BODY, header=PY_HEADER)
+        use(scan(tmp_path))
+        capsys.readouterr()
+        with pytest.raises(ValueError, match=f"only the {INCOMPATIBLE} pairs"):
+            use(qos_audit.scan(tmp_path, pairs_kept=INCOMPATIBLE))
+        assert capsys.readouterr().out == ""
+
+    def test_the_time_limit_holds_for_pairs_that_are_not_kept(self, tmp_path, monkeypatch):
+        write(tmp_path, "node.py", "def setup(node):\n"
+              + f"    node.create_publisher(String, '/t', {explicit()})\n" * 20
+              + f"    node.create_subscription(String, '/t', print, {explicit()})\n" * 20, header=PY_HEADER)
+        judged, real = [], qos_audit._pair
+        monkeypatch.setattr(qos_audit, "_pair", lambda *args: judged.append(1) or real(*args))
+        monkeypatch.setattr(qos_audit, "_expired", lambda deadline: len(judged) > 100)
+        report = qos_audit.scan(tmp_path, pairs_kept=INCOMPATIBLE)
+        assert report.cut_short and len(judged) == 127 and report.pairs == []
+
+    def test_a_publisher_is_held_against_the_subscriptions_of_its_type(self, tmp_path, monkeypatch):
+        body = "from my_msgs import msg\ndef setup(node):\n" + "".join(
+            f"    node.create_publisher(msg.T{k}, '/t', 1)\n    node.create_subscription(msg.T{k}, '/t', print, 1)\n"
+            for k in range(60))
+        write(tmp_path, "node.py", body, header=PY_HEADER)
+        looks = []
+        monkeypatch.setattr(qos_audit, "_expired", lambda deadline: looks.append(1) and False)
+        assert len(scan(tmp_path).pairs) == 60
+        assert len(looks) < 10  # it looks at the clock once for 64 comparisons: 3600 would be 56 times

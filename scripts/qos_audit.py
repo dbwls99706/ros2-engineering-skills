@@ -1633,8 +1633,14 @@ class AuditReport:
     unresolved: list = field(default_factory=list)
     # True when a deadline stopped the scan or the pairing before the end.
     cut_short: bool = False
+    # The one compatibility whose pairs are kept (see scan); None keeps every pair.
+    pairs_kept: Optional[str] = None
 
     def counts(self) -> dict:
+        """The numbers of the summary; the exit code and both outputs rest on them."""
+        if self.pairs_kept is not None:
+            raise ValueError(f"only the {self.pairs_kept} pairs of this audit were kept: it is no whole report")
+
         def pair_count(relation: str, status: Optional[str]) -> int:
             return sum(1 for p in self.pairs if p["relation"] == relation and p["compatibility"] == status)
         return {
@@ -1697,17 +1703,19 @@ def _expired(deadline: Optional[float]) -> bool:
 
 
 def scan(root: Path, paths=None, deadline: Optional[float] = None,
-         max_bytes: Optional[int] = None) -> AuditReport:
+         max_bytes: Optional[int] = None, pairs_kept: Optional[str] = None) -> AuditReport:
     """Endpoints declared under *root*, paired.
 
     *paths*, when given, are the files to read instead of walking *root*;
     they are still shown relative to it. *deadline* is a time.monotonic()
     value: past it, reading and pairing stop and the report is cut_short.
     A file larger than *max_bytes* (MAX_FILE_BYTES when None) is not read,
-    and the report says so.
+    and the report says so. With *pairs_kept*, a compatibility such as
+    INCOMPATIBLE, every pair is judged and only those are kept, for a caller
+    that asks for no others: such a report has no counts, exit code or output.
     """
     limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
-    report = AuditReport(str(root))
+    report = AuditReport(str(root), pairs_kept=pairs_kept)
     base = root if root.is_dir() else root.parent
     for path in iter_files(root, report) if paths is None else paths:
         if _expired(deadline):
@@ -1804,17 +1812,20 @@ def pair_endpoints(report: AuditReport, deadline: Optional[float] = None) -> Non
             has_counterpart = endpoint.msg_type in common
             if not has_counterpart:
                 report.unpaired.append(endpoint)
+        subs_of: dict = {}
+        for sub in subs:
+            subs_of.setdefault(sub.msg_type, []).append(sub)
         compared = 0
         for pub in pubs:
-            for sub in subs:
+            for sub in subs_of.get(pub.msg_type, ()):
                 # One topic can hold hundreds of endpoints on each side.
                 compared += 1
                 if compared % 64 == 0 and _expired(deadline):
                     report.cut_short = True
                     return
-                if pub.msg_type != sub.msg_type:
-                    continue
-                report.pairs.append(_pair(relation, topic, pub, sub))
+                pair = _pair(relation, topic, pub, sub, report.pairs_kept)
+                if pair is not None:
+                    report.pairs.append(pair)
 
 
 def _type_set_gaps(unknown_type: list, dynamic: list, pub_types: set, sub_types: set) -> list:
@@ -1835,31 +1846,35 @@ def _type_set_gaps(unknown_type: list, dynamic: list, pub_types: set, sub_types:
     return gaps
 
 
-def _pair(relation: str, topic: str, pub: Endpoint, sub: Endpoint) -> dict:
+def _pair(relation: str, topic: str, pub: Endpoint, sub: Endpoint, kept: Optional[str] = None) -> Optional[dict]:
+    """The pair as the report holds it; None when *kept* names another compatibility than it has."""
+    overridden = pub.override_reason or sub.override_reason
+    result = None if pub.qos is None or sub.qos is None else evaluate(pub.qos, sub.qos)
+    compatibility = None if result is None else INDETERMINATE if overridden else result.status
+    if kept is not None and compatibility != kept:
+        return None
     pair: dict = {
         "relation": relation, "topic": topic, "msg_type": pub.msg_type,
         "publisher": pub.location, "subscription": sub.location,
-        "compatibility": None, "issues": [], "warnings": [], "reasons": [],
+        "compatibility": compatibility, "issues": [], "warnings": [], "reasons": [],
     }
     overrides = [e.override_reason for e in (pub, sub) if e.override_reason]
-    if pub.qos is None or sub.qos is None:
+    if result is None:
         # An unparsed declared QoS is a stronger uncertainty than a possible
         # override; keep it as not evaluated and carry the override reason.
         missing = [e for e in (pub, sub) if e.qos is None]
         pair["reasons"] = [f"{e.kind} {e.location}: " + "; ".join(e.reasons) for e in missing] + overrides
         pair["declared_baseline"] = None
         return pair
-    result = evaluate(pub.qos, sub.qos)
     if overrides:
         # Runtime overrides may replace the declared profile, so the declared
         # result is kept as a baseline and never reported as confirmed.
-        pair.update(compatibility=INDETERMINATE, reasons=overrides, declared_baseline={
+        pair.update(reasons=overrides, declared_baseline={
             "status": result.status, "issues": result.issues,
             "warnings": result.warnings, "reasons": result.reasons,
         })
         return pair
-    pair.update(compatibility=result.status, issues=result.issues,
-                warnings=result.warnings, reasons=result.reasons, declared_baseline=None)
+    pair.update(issues=result.issues, warnings=result.warnings, reasons=result.reasons, declared_baseline=None)
     return pair
 
 
