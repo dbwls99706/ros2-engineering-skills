@@ -8,6 +8,7 @@ held against the plain comparison of all of them.
 
 import ast
 import errno
+import json
 import os
 import random
 import re
@@ -21,6 +22,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import claude_hook  # noqa: E402
 import launch_validator  # noqa: E402
 import skill_validate_hook as validate  # noqa: E402
 import skill_workspace_hook as workspace_hook  # noqa: E402
@@ -869,3 +871,36 @@ def test_no_package_is_looked_up_once_the_report_is_full(count):
     assert workspace_hook._kept(issues, list(range(500)), scope, [
         {"package": "p", "path": "p", "fingerprint": "b", "tests": None}], contract) == list(range(40))
     assert len(looked) == 40
+
+
+# --------------------------------------------------- test runs of the session
+
+def test_a_command_is_read_and_a_path_resolved_once_for_all_the_packages(tmp_path, monkeypatch, count):
+    paths = [f"src/p{number}" for number in range(12)]
+    for path in paths:
+        files(tmp_path, f"{path}/test/test_a.py")
+    runs = [json.dumps({"kind": "pytest", "args": ["-q", f"{path}/test"], "cwd": str(tmp_path)}) for path in paths[:8]]
+    runs += ["{", "[]", json.dumps({"kind": "pytest", "args": [], "cwd": str(tmp_path / "gone")}),
+             json.dumps({"kind": "pytest", "args": ["src/p9/test", "--ignore=src/p9"], "cwd": str(tmp_path)}),
+             json.dumps({"kind": "colcon", "args": ["--packages-select", "p10", "p11"], "cwd": str(tmp_path)})]
+    states = [{"package": path[4:], "path": path, "fingerprint": "b", "tests": f"{path}/test", "workspace": ".",
+               "same_name": []} for path in paths]
+    monkeypatch.setattr(claude_hook, "_log_lines", lambda _log: runs)
+    monkeypatch.setattr(claude_hook, "_session_log", lambda *_args: None)
+    view = {"packages": {path: "a" for path in paths}, "whole": True, "packages_complete": True, "tests_shown": []}
+    resolved_paths, parsed = count(claude_hook.os.path, "realpath"), count(claude_hook.json, "loads")
+    asked = claude_hook.untested_packages({}, None, {"package_state": states, "not_searched": []}, view=view,
+                                          root=str(tmp_path))
+    # Only what no command reaches, one that leaves the tests out included.
+    assert [path for path, _name, _tests in asked] == ["src/p8", "src/p9"]
+    assert len({args[0] for args in resolved_paths}) == len(resolved_paths)
+    assert len([args for args in parsed if args[0] != "{"]) == len(runs) - 1
+
+
+def test_nothing_is_remembered_from_one_look_to_the_next(tmp_path):
+    run = json.dumps({"kind": "pytest", "args": ["src/p/test"], "cwd": str(tmp_path)})
+    files(tmp_path, "src/p/setup.py")
+    question = (run, str(tmp_path), "src/p", "p", "src/p/test")
+    assert not claude_hook._run_reaches(*question)  # the path is not there: pytest ran nothing
+    files(tmp_path, "src/p/test/test_a.py")
+    assert claude_hook._run_reaches(*question)

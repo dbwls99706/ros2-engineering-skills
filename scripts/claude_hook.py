@@ -15,6 +15,7 @@ Malformed input and internal failures are reported as skipped, not as passes.
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -1221,7 +1222,20 @@ def _inside(path, folder):
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
-def _colcon_reaches(cwd, root, package_path, place, unsearched):
+class _Known:
+    """What the record of test commands says and what the disk answers, each asked once.
+
+    For one look at the packages (untested_packages): every command is held
+    against each of them, and most paths are the same. Nothing outlasts it.
+    """
+
+    def __init__(self):
+        kept = functools.lru_cache(maxsize=4096)
+        self.loads = kept(json.loads)
+        self.realpath, self.isdir, self.exists = kept(os.path.realpath), kept(os.path.isdir), kept(os.path.exists)
+
+
+def _colcon_reaches(cwd, root, package_path, place, unsearched, known):
     """Whether `colcon test` started in *cwd* finds the package at *package_path* under its name.
 
     colcon searches the directory it is started in, recursively. The package
@@ -1235,29 +1249,32 @@ def _colcon_reaches(cwd, root, package_path, place, unsearched):
     _workspace, same = place if place is not None else (None, None)
     if not isinstance(cwd, str) or not isinstance(root, str) or same is None or unsearched is None:
         return False
-    top, base = os.path.realpath(root), os.path.realpath(cwd)
+    top, base = known.realpath(root), known.realpath(cwd)
     if not _inside(base, top) or not _inside(os.path.normpath(os.path.join(top, package_path)), base):
         return False
     return not any(_inside(os.path.normpath(os.path.join(top, other)), base) for other in same + unsearched)
 
 
-def _covers(run, root, package_path, name, tests=None, place=None, unsearched=None):
+def _covers(run, root, package_path, name, tests=None, place=None, unsearched=None, known=None):
     """Whether a recorded test command reaches the package: by its directory, a path, or its name.
 
     *place* and *unsearched* (from _package_places and _not_searched) say
-    where a colcon run finds the package by its name.
+    where a colcon run finds the package by its name; *known* holds what
+    earlier questions of the same look at the packages found out.
     """
+    known = known or _Known()
     if run == 'run':
         return True  # the record of an earlier release: some test command was issued
     try:
-        run = json.loads(run)
+        run = known.loads(run)
         kind, args, cwd = run['kind'], [str(word) for word in run['args']], run.get('cwd')
     except (ValueError, TypeError, KeyError):
         return False
     if not _read_whole(args):
         return False  # 1.12.1 kept a cut copy: a selection may be missing
     if kind == 'colcon':
-        return _colcon_selects(args, name) and _colcon_reaches(cwd, root, package_path, place, unsearched)
+        return _colcon_selects(args, name) and _colcon_reaches(
+            cwd, root, package_path, place, unsearched, known)
     if run.get('lost'):
         return False  # started after a cd this hook could not follow
     base = cwd if isinstance(cwd, str) else root
@@ -1265,9 +1282,9 @@ def _covers(run, root, package_path, name, tests=None, place=None, unsearched=No
         return True  # nothing to place the command with: do not ask again
     # The report's root has its links resolved, a session's directory may not:
     # every path is compared with its links resolved.
-    base, root = os.path.realpath(base), os.path.realpath(root)
-    package = os.path.realpath(os.path.join(root, package_path))
-    if os.path.isdir(package) and not os.path.isdir(base):
+    base, root = known.realpath(base), known.realpath(root)
+    package = known.realpath(os.path.join(root, package_path))
+    if known.isdir(package) and not known.isdir(base):
         return False  # a `cd` or `env -C` into a directory that is not there: nothing ran in it
     targets, ignored = [], []
     for option, word in _with_options(args):
@@ -1287,18 +1304,18 @@ def _covers(run, root, package_path, name, tests=None, place=None, unsearched=No
     # The word after a long option that is not known here may be its value: `--base-url http://localhost:8080/`.
     values = [word.split('::')[0] for option, word in zip(args, args[1:]) if re.fullmatch(r'--[^=]+', option)
               and not (_UNITTEST_OPTION.fullmatch(option) or _DISCOVER_OPTION.fullmatch(option))]
-    if os.path.isdir(package) and any(
+    if known.isdir(package) and any(
             ('/' in word or word.endswith('.py')) and not re.search(r'[*?[{~]', word)  # the shell's to expand
-            and word not in values and not os.path.exists(os.path.join(base, word)) for word in targets):
+            and word not in values and not known.exists(os.path.join(base, word)) for word in targets):
         return False  # a path that is not there: the run ends with an error, and pytest runs nothing at all
 
     def inside(path, folder):
         return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
     def place(word):
-        return os.path.realpath(os.path.join(base, word))
+        return known.realpath(os.path.join(base, word))
 
-    own_tests = os.path.realpath(os.path.join(root, tests)) if isinstance(tests, str) else package
+    own_tests = known.realpath(os.path.join(root, tests)) if isinstance(tests, str) else package
     if any(inside(own_tests, place(word)) for word in ignored):
         return False
     return any(inside(target, package) or inside(package, target)
@@ -1397,15 +1414,17 @@ def _could_run(run):
         return False
 
 
-def _run_reaches(line, *package):
+def _run_reaches(line, root, package_path, name, tests=None, place=None, unsearched=None, known=None):
     """_covers for one line of this session's record of test commands, which may be damaged.
 
     A line that is no JSON, that no shell could start (_could_run), or that
     names what can be no path here, reaches no package: the record lasts as
     long as the session, and resolving such a path would end every Stop of it.
     """
+    known = known or _Known()
     try:  # 'run': the record of an earlier release
-        return _covers(line, *package) and (line == 'run' or _could_run(json.loads(line)))
+        return _covers(line, root, package_path, name, tests, place, unsearched, known) and (
+            line == 'run' or _could_run(known.loads(line)))
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return False
 
@@ -1431,12 +1450,13 @@ def untested_packages(payload, state, report, pending=(), view=None, root=None):
     places, unsearched = _package_places(report), _not_searched(report)
     changed_now = changed_packages(view, now)
     touched = {package_of(issue.get('file'), now) for issue in pending}
-    changed, fixing = [], []
+    changed, fixing, known = [], [], _Known()
     for path, (name, _fingerprint, tests) in sorted(now.items()):
         # _covers resolves paths, so it is asked last, and only about these packages.
         if (not tests or path in told or hook_contract.record_key(path) in told
                 or not (path in changed_now or path in touched)
-                or any(_run_reaches(run, root, path, name, tests, places.get(path), unsearched) for run in runs)):
+                or any(_run_reaches(run, root, path, name, tests, places.get(path), unsearched, known)
+                       for run in runs)):
             continue
         (changed if path in changed_now else fixing).append((path, name, tests))
     return changed + fixing
