@@ -24,6 +24,7 @@ Checks performed:
 import argparse
 import ast
 import functools
+import itertools
 import os
 import re
 import sys
@@ -976,17 +977,33 @@ class LaunchFileVisitor(ast.NodeVisitor):
         """
         # Per name, the first line of each distinct condition fingerprint, in
         # order. Definitions under the same conditions decide the same way, so
-        # comparing with the first of them is comparing with every one, and a
-        # file with thousands of nodes of one name stays linear.
+        # comparing with the first of them is comparing with every one.
         seen: dict[str, dict[tuple, int]] = {}
         for name, ns, line, conds in self.node_names:
             earlier = seen.setdefault(f"{ns}/{name}", {})
-            candidates = [(first_line, first_conds)
-                          for first_conds, first_line in earlier.items()
-                          if not self._conditions_mutually_exclusive(first_conds, conds)]
+            verdict = self._beside(earlier, conds)
             earlier.setdefault(conds, line)
-            if candidates:
-                self._add_duplicate(name, ns, line, *self._verdict(candidates, conds))
+            if verdict:
+                self._add_duplicate(name, ns, line, *verdict)
+
+    def _beside(self, earlier: dict, conds: tuple) -> Optional[tuple]:
+        """What _verdict() says of a node under *conds* and those in *earlier* that do not exclude it, if any.
+
+        One under the same conditions settles it alone. Without one, no more
+        of them are looked at than the remark needs. Conditions can exclude
+        themselves (an If and an Unless of one expression): then no node under
+        them is built.
+        """
+        same_line = earlier.get(conds)
+        if same_line is not None and not self._conditions_mutually_exclusive(conds, conds):
+            return self._verdict([(same_line, conds)], conds)
+        beside = ((line, others) for others, line in earlier.items()
+                  if not self._conditions_mutually_exclusive(others, conds))
+        first = next(beside, None)
+        if first is None:
+            return None
+        return first[0], "warning", self._remark(
+            itertools.chain((first[1],), (others for _line, others in beside)), conds)
 
     def _add_duplicate(self, name: str, ns: str, line: int, first_line: int, severity: str, extra: str) -> None:
         if not _line_has_suppression(self.source, line):
@@ -1004,18 +1021,29 @@ class LaunchFileVisitor(ast.NodeVisitor):
             extra = (" (both guarded by the same condition)"
                      if any(kind not in _STRUCTURAL for kind, _ in conds) else "")
             return same[0], "error", extra
-        if all(_without_reach(first_conds) == _without_reach(conds)
-               for _, first_conds in candidates):
-            extra = (" (in different functions; the file does not show "
-                     "that both are used in one launch)")
-        elif all(self._flows_mutually_exclusive(first_conds, conds)
-                 for _, first_conds in candidates):
-            extra = (" (in different branches or return statements; "
-                     "only one of them is built per evaluation)")
+        return candidates[0][0], "warning", self._remark((first_conds for _, first_conds in candidates), conds)
+
+    def _remark(self, earlier: Iterator, conds: tuple) -> str:
+        """The remark on a node under *conds* beside nodes under each of the *earlier* conditions, none the same.
+
+        *earlier* is gone through once and only as far as the remark needs it:
+        to hold two branches against each other can take long.
+        """
+        reached = _without_reach(conds)
+        passed = []
+        for first_conds in earlier:
+            passed.append(first_conds)
+            if _without_reach(first_conds) != reached:
+                break
         else:
-            extra = (" (conditional; collides if the conditions are "
-                     "true simultaneously)")
-        return candidates[0][0], "warning", extra
+            return (" (in different functions; the file does not show "
+                    "that both are used in one launch)")
+        if all(self._flows_mutually_exclusive(first_conds, conds)
+               for first_conds in itertools.chain(passed, earlier)):
+            return (" (in different branches or return statements; "
+                    "only one of them is built per evaluation)")
+        return (" (conditional; collides if the conditions are "
+                "true simultaneously)")
 
 
 def _names_suppress(node: ast.AST) -> bool:

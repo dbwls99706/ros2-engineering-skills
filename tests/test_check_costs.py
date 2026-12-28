@@ -21,6 +21,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import launch_validator  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from tests.test_workspace_checks import found, make_package  # noqa: E402
 
@@ -517,3 +518,115 @@ def test_a_file_is_shown_once_for_all_its_qos_findings(tmp_path, count):
     issues = found(tmp_path, "qos-incompatible")
     assert len(issues) == 30 and {issue["file"] for issue in issues} == {"demo/demo/driver.py"}
     assert len(shown) == 2  # by the check for the publishers it names, and for the findings
+
+
+# ------------------------------------------------------ duplicate launch nodes
+
+LAUNCH_HEAD = ("from launch import LaunchDescription\nfrom launch.actions import GroupAction\n"
+               "from launch.conditions import IfCondition, UnlessCondition\nfrom launch_ros.actions import Node\n"
+               "from launch.substitutions import LaunchConfiguration\nflag = LaunchConfiguration('flag')\n")
+
+
+def duplicates(tmp_path, *items):
+    path = tmp_path / "demo.launch.py"
+    path.write_text(LAUNCH_HEAD + "def generate_launch_description():\n    return LaunchDescription([\n"
+                    + "".join(f"        {item},\n" for item in items) + "    ])\n")
+    return [(issue.line, issue.severity, issue.message) for issue in launch_validator.validate_file(str(path))
+            if "Duplicate" in issue.message]
+
+
+NODE = "Node(package='p', executable='foo', name='dup'{})"
+UNLESS, IF, OTHER = (NODE.format(f", condition={text}") for text in (
+    "UnlessCondition(flag)", "IfCondition(flag)", "IfCondition(LaunchConfiguration('b'))"))
+
+
+def test_conditions_that_exclude_themselves_build_no_node(tmp_path):
+    inside = f"GroupAction(condition=IfCondition(flag), actions=[{UNLESS}, {UNLESS}])"
+    assert duplicates(tmp_path, inside) == []
+    # An earlier node under other conditions is still compared with a later one that can be built.
+    text = "Duplicate node name 'dup' in namespace '' (first defined at line {}){}"
+    conditional = " (conditional; collides if the conditions are true simultaneously)"
+    assert duplicates(tmp_path, inside, OTHER) == [
+        (10, "warning", text.format(9, conditional))]
+    assert duplicates(tmp_path, OTHER, inside, OTHER) == [
+        (10, "warning", text.format(9, conditional)), (10, "warning", text.format(9, conditional)),
+        (11, "error", text.format(9, " (both guarded by the same condition)"))]
+    assert duplicates(tmp_path, IF, UNLESS, IF, UNLESS) == [
+        (11, "error", text.format(9, " (both guarded by the same condition)")),
+        (12, "error", text.format(10, " (both guarded by the same condition)"))]
+
+
+class Judge(launch_validator.LaunchFileVisitor):
+    """check_duplicates() over given (name, namespace, line, conditions)."""
+
+    def __init__(self, node_names):
+        self.node_names, self.said = node_names, []
+
+    def _add_duplicate(self, *said):
+        self.said.append(said)
+
+
+class CompareAll(Judge):
+    def _beside(self, earlier, conds):
+        beside = [(line, others) for others, line in earlier.items()
+                  if not self._conditions_mutually_exclusive(others, conds)]
+        if not beside or any(others == conds for _line, others in beside):
+            return self._verdict(beside, conds) if beside else None
+        without_reach = launch_validator._without_reach
+        if all(without_reach(others) == without_reach(conds) for _line, others in beside):
+            remark = "different functions"
+        elif all(self._flows_mutually_exclusive(others, conds) for _line, others in beside):
+            remark = "different branches"
+        else:
+            remark = "conditional"
+        return beside[0][0], "warning", remark
+
+
+CONDITIONS = [("if", "a"), ("unless", "a"), ("if", "b"), ("unless", "b"), ("flow", "if-1@x"), ("flow", "if-2@x"),
+              ("flow", "return@1@f"), ("flow", "return@2@f"), ("reach", "f"), ("reach", "g"), ("event", None)]
+
+
+def test_the_verdict_on_a_duplicate_is_that_of_all_the_earlier_nodes():
+    pick = random.Random(11)
+    kinds = set()
+    for _ in range(6000):
+        nodes = [("n", pick.choice(["", "a"]), line, tuple(pick.sample(CONDITIONS, pick.randint(0, 4))))
+                 for line in range(1, pick.randint(2, 14))]
+        judges = Judge(nodes), CompareAll(nodes)
+        for judge in judges:
+            judge.check_duplicates()
+        assert len(judges[0].said) == len(judges[1].said)
+        for said, expected in zip(*(judge.said for judge in judges)):
+            assert said[:-1] == expected[:-1] and expected[-1] in said[-1], nodes
+        kinds.update((severity, extra) for *_node, severity, extra in judges[0].said)
+    assert len(kinds) == 5
+
+
+def test_a_settled_verdict_ends_the_comparison(count):
+    def compared(size, conditions):
+        calls = count(launch_validator.LaunchFileVisitor, "_conditions_mutually_exclusive")
+        judge = Judge([("n", "", line, conditions(line)) for line in range(size)])
+        judge.check_duplicates()
+        assert len(judge.said) == size - 1
+        return len(calls)
+    assert compared(200, lambda line: (("if", f"c{line}"),)) == 199
+    assert compared(200, lambda line: (("if", "c"),)) == 199
+    assert compared(2, lambda line: ()) == 1
+
+
+@pytest.mark.parametrize("nodes, most", [
+    # Each in its own branch: every pair once.
+    ([(("flow", f"if-{line}@x"),) for line in range(60)], 60 * 59 / 2),
+    # In functions that nothing shows to be called: the branches do not matter.
+    ([(("flow", "else@x"), ("reach", f"f{line}")) for line in range(60)], 0),
+    # Two of one name, each in its own branch.
+    ([(("flow", "if-1@x"),), (("flow", "if-2@x"),)], 1),
+], ids=["branches", "functions", "a pair"])
+def test_no_two_branches_are_held_against_each_other_twice(count, nodes, most):
+    compared = count(launch_validator.LaunchFileVisitor, "_flows_mutually_exclusive")
+    reached = count(launch_validator, "_without_reach")
+    judge = Judge([("n", "", line, conds) for line, conds in enumerate(nodes)])
+    judge.check_duplicates()
+    assert len(reached) <= len(nodes) * (len(nodes) - 1) / 2 + len(nodes)
+    assert len(judge.said) == len(nodes) - 1 and {said[-2] for said in judge.said} == {"warning"}
+    assert len(compared) == most
