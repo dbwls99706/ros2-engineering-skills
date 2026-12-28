@@ -16,6 +16,19 @@ The skill covers workspace and package design, executors, DDS QoS, lifecycle,
 tf2, ros2_control, Nav2, MoveIt 2, perception, safety, runtime provenance, testing,
 and deployment. It distinguishes a plausible explanation from observed behavior.
 
+![Terminal output for a package that colcon build accepts. workspace_checks.py reports one error, a launch file that starts an executable setup.py does not define, and two warnings, a parameter file with no section for its node and a service name that differs by one letter.](docs/assets/workspace-check.svg)
+
+These are real findings for a small example package, shortened where marked. The
+check reads the source files and runs nothing; no finding does not mean the
+package is correct. In Claude Code the plugin runs it for you before a turn ends:
+
+```bash
+claude plugin marketplace add dbwls99706/ros2-engineering-skills
+claude plugin install ros2-engineering@ros2-engineering-skills
+```
+
+Other clients and the details are under [Installation](#installation).
+
 ## Why this exists
 
 A syntactically correct ROS 2 answer can still be operationally wrong: changing
