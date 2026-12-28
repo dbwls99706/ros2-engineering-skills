@@ -639,11 +639,12 @@ def check_content(content, filename='<input>', ast_entries=True, fragment=False,
                 issues.extend(_report(check, filename, first, distro) for first, _last in found)
                 continue
         flags = check.get('pattern_flags', 0)
-        matches = list(re.finditer(check['pattern'], content, flags))
-        for match in matches:
+        line_num, counted = 1, 0  # the line at *counted*; each pattern starts again at the top
+        for match in re.finditer(check['pattern'], content, flags):
             if _is_in_comment(content, match.start(), markers):
                 continue
-            line_num = content[:match.start()].count('\n') + 1
+            line_num += content.count('\n', counted, match.start())
+            counted = match.start()
             issues.append(_report(check, filename, line_num, distro))
     return issues
 

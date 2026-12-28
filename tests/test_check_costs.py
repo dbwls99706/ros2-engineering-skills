@@ -22,6 +22,7 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import launch_validator  # noqa: E402
+import skill_validate_hook as validate  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from tests.test_workspace_checks import found, make_package  # noqa: E402
 
@@ -630,3 +631,49 @@ def test_no_two_branches_are_held_against_each_other_twice(count, nodes, most):
     assert len(reached) <= len(nodes) * (len(nodes) - 1) / 2 + len(nodes)
     assert len(judge.said) == len(nodes) - 1 and {said[-2] for said in judge.said} == {"warning"}
     assert len(compared) == most
+
+
+# ------------------------------------------------------- the hooks on each edit
+
+def test_lines_are_counted_on_from_the_match_before(monkeypatch):
+    source = ("import rclpy\nimport time\ntime.sleep(1); time.sleep(2)\n# time.sleep(3)\n\u00e9 = 1  # \u6587\n"
+              "rclpy.spin_until_future_complete(a, b)\r\nROS_LOCALHOST_ONLY = 1\ntime.sleep(4)\n"
+              "rclpy.spin_until_future_complete(a, b)\n")
+    texts = [source, "\ufeff" + source, source.replace("\n", "\r\n"), source * 3, "    time.sleep(1)\n  time.sleep(2)"]
+    for text in texts:
+        plain = text.lstrip("\ufeff")
+        expected = []
+        for check in validate.ANTIPATTERN_CHECKS:
+            if check.get("ast_check") is None:
+                expected += [plain[:match.start()].count("\n") + 1 for match in re.finditer(
+                    check["pattern"], plain, check.get("pattern_flags", 0))
+                    if not validate._is_in_comment(plain, match.start())]
+        monkeypatch.setenv("ROS_DISTRO", "humble")
+        lines = [issue["line"] for issue in validate.check_content(text, "node.py")]
+        assert [line for line in lines if line in expected] == lines and len(lines) >= 2
+        assert sorted(lines) != lines or len(set(lines)) < 3  # each pattern starts at the top again
+
+
+class Counted(str):
+    """A text that notes how much of it is searched for line ends."""
+
+    def __new__(cls, text, spent):
+        self = super().__new__(cls, text)
+        self.spent = spent
+        return self
+
+    def __getitem__(self, place):
+        return Counted(str.__getitem__(self, place), self.spent)
+
+    def count(self, wanted, *place):
+        if wanted == "\n":
+            start, end = (*place, len(self))[:2] if place else (0, len(self))
+            self.spent.append(end - start)
+        return super().count(wanted, *place)
+
+
+def test_a_text_is_searched_for_line_ends_once(monkeypatch):
+    monkeypatch.setattr(validate.source_encoding, "strip_bom", lambda text: text)  # which would copy it
+    text = Counted("time.sleep(1)\n" * 200, [])
+    assert [issue["line"] for issue in validate.check_content(text, "node.py")] == list(range(1, 201))
+    assert 0 < sum(text.spent) <= len(text)
