@@ -23,6 +23,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import launch_validator  # noqa: E402
 import skill_validate_hook as validate  # noqa: E402
+import skill_workspace_hook as workspace_hook  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from tests.test_workspace_checks import found, make_package  # noqa: E402
 
@@ -764,3 +765,38 @@ def test_the_syntax_tree_does_not_outlast_the_check():
         validate._python_tree = real
     gc.collect()
     assert len(made) == 2 and [reference() for reference in made] == [None, None]
+
+
+# ---------------------------------------------------------- the workspace hook
+
+def test_what_follows_from_the_packages_is_worked_out_once(tmp_path, count):
+    for number in range(8):
+        make_package(tmp_path / f"ws{number}" / "src", name=f"demo{number}")
+    record = workspace_hook._Record()
+    grouped, external = count(checks, "units"), count(checks, "external_test")
+    snapshots, publish = [], record.publish
+    record.publish = lambda **values: publish(**values) or snapshots.append(record.snapshot())
+    workspace_hook._collect(str(tmp_path), workspace_hook.time.monotonic() + 60, record)
+    grouped = [args for args in grouped if args]
+    # The check itself asks for them too, once each: 3 and 3, however many packages there are.
+    assert len(grouped) <= 3 and len(external) <= 3
+    full = [snapshot for snapshot in snapshots if snapshot["packages"] == 8]
+    assert len(full) > 8 and all(snapshot["workspaces"] == [f"ws{number}" for number in range(8)] for snapshot in full)
+    first = full[0]
+    assert first["issues"] == [] and first["workspaces"] is not full[-1]["workspaces"]
+
+
+def test_packages_found_later_are_told_apart_from_those_before(tmp_path, monkeypatch):
+    for number in range(3):
+        make_package(tmp_path / f"ws{number}" / "src", name=f"demo{number}")
+    packages = checks.find_packages(tmp_path)
+
+    def survey(_workspace, _deadline, scope, record):
+        for known in (packages[:1], packages[:2], packages):
+            scope.progress([], [], known)
+            seen.append(record.snapshot()["workspaces"])
+        return [], [], packages[1:]
+    seen, record = [], workspace_hook._Record()
+    monkeypatch.setattr(workspace_hook, "_survey", survey)
+    workspace_hook._collect(str(tmp_path), workspace_hook.time.monotonic() + 60, record)
+    assert seen + [record.snapshot()["workspaces"]] == [["ws0"], ["ws0", "ws1"], ["ws0", "ws1", "ws2"], ["ws1", "ws2"]]

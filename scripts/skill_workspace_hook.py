@@ -414,12 +414,16 @@ def _collect(workspace, deadline, record):
     record.publish(root=real, session=session)
     respelled = None if session is not None else _respelled_scope(record, real, contract)
 
+    placed = {}  # what follows from the packages alone, worked out once for those the search found
+
     def found(packages):
         # What the finished search established: the same in every later snapshot.
+        if placed.get('packages') != tuple(packages):
+            placed.update(packages=tuple(packages), external=workspace_checks.external_test(packages),
+                          workspaces=sorted({Path(os.path.relpath(unit, real)).as_posix()
+                                             for unit in workspace_checks.units(packages)}))
         return {'notes': list(scope.info), 'not_searched': not_searched(list(scope.pruned)),
-                'workspaces': sorted({Path(os.path.relpath(unit, real)).as_posix()
-                                      for unit in workspace_checks.units(packages)}),
-                'external': workspace_checks.external_test(packages)}
+                'workspaces': list(placed['workspaces']), 'external': placed['external']}
 
     def checked(issues, skipped, packages):
         # Runs on this thread, the one that changes scope.unread: copying is safe.
