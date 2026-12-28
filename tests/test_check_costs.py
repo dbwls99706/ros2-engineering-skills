@@ -800,3 +800,72 @@ def test_packages_found_later_are_told_apart_from_those_before(tmp_path, monkeyp
     monkeypatch.setattr(workspace_hook, "_survey", survey)
     workspace_hook._collect(str(tmp_path), workspace_hook.time.monotonic() + 60, record)
     assert seen + [record.snapshot()["workspaces"]] == [["ws0"], ["ws0", "ws1"], ["ws0", "ws1", "ws2"], ["ws1", "ws2"]]
+
+
+def finding(file, message, line=1):
+    return {"file": file, "line": line, "severity": "warning", "check": "c", "message": message}
+
+
+def kept_as_before(issues, ranked, scope, states, contract):
+    """The rule, with the package of every finding looked up."""
+    now = contract.package_states({"package_state": states})
+    changed = contract.changed_packages(scope["packages"], now, scope["packages_complete"])
+    groups = {}
+    for number in ranked:
+        groups.setdefault(contract.finding_key(issues[number]), []).append(number)
+    kept = []
+    for key, numbers in groups.items():
+        held = contract.package_of(issues[numbers[0]].get("file"), now) in changed or (
+            scope["baseline"] is not None and key not in scope["baseline"])
+        room = workspace_hook.MAX_ISSUES - len(kept)
+        if key in scope["shown"] or not held or room <= 0:
+            continue
+        if len(numbers) <= room:
+            kept.extend(numbers)
+        elif not kept:
+            kept.extend(numbers[:room])
+    return kept + [number for number in ranked if number not in kept][:workspace_hook.MAX_ISSUES - len(kept)]
+
+
+def test_the_findings_that_are_kept_are_those_of_looking_every_package_up():
+    contract, pick = workspace_hook._modules()[2], random.Random(2)
+    for _ in range(1500):
+        paths = ["."] if pick.random() < .1 else [f"src/p{number}" for number in range(pick.randint(1, 4))]
+        paths += pick.choice([[], ["src/p0/inner"]])
+        states = [{"package": "p", "path": path, "fingerprint": pick.choice("ab"), "tests": None} for path in paths]
+        issues = [finding(pick.choice([f"{pick.choice(paths)}/x{pick.randint(0, 3)}.py", "other/y.py", None, 7,
+                                       "src/p0"]), str(pick.randint(0, pick.choice([2, 40]))))
+                  for _ in range(pick.randint(0, 90))]
+        keys = sorted({contract.finding_key(issue) for issue in issues})
+        some = [[key for key in keys if pick.random() < share] for share in (.3, .8)]
+        scope = {"packages": {path: pick.choice("ab") for path in paths if pick.random() < .7},
+                 "packages_complete": pick.random() < .5, "baseline": pick.choice([None, *some]),
+                 "shown": pick.choice([[], *some])}
+        ranked = pick.sample(range(len(issues)), len(issues))
+        assert workspace_hook._kept(issues, ranked, scope, states, contract) == kept_as_before(
+            issues, ranked, scope, states, contract)
+
+
+@pytest.mark.parametrize("changed, asked", [("p9", 200), (None, 0)], ids=["the last package", "none"])
+def test_the_package_of_a_file_is_looked_up_once(count, changed, asked):
+    contract = workspace_hook._modules()[2]
+    states = [{"package": f"p{number}", "path": f"p{number}", "fingerprint": "b", "tests": None}
+              for number in range(10)]
+    issues = [finding(f"p{number % 10}/f{number % 200}.py", str(number)) for number in range(1000)]
+    scope = {"packages": {f"p{number}": "a" if f"p{number}" == changed else "b" for number in range(10)},
+             "packages_complete": True, "baseline": [contract.finding_key(issue) for issue in issues], "shown": []}
+    looked = count(contract, "package_of")
+    kept = workspace_hook._kept(issues, list(range(1000)), scope, states, contract)
+    assert len(looked) <= asked and kept == ([number for number in range(1000) if number % 10 == 9][:40] if changed
+                                             else list(range(40)))
+
+
+def test_no_package_is_looked_up_once_the_report_is_full(count):
+    contract = workspace_hook._modules()[2]
+    issues = [finding(f"p/f{number}.py", str(number)) for number in range(500)]
+    scope = {"packages": {"p": "a"}, "packages_complete": True, "shown": [],
+             "baseline": [contract.finding_key(issue) for issue in issues]}
+    looked = count(contract, "package_of")
+    assert workspace_hook._kept(issues, list(range(500)), scope, [
+        {"package": "p", "path": "p", "fingerprint": "b", "tests": None}], contract) == list(range(40))
+    assert len(looked) == 40
