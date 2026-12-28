@@ -39,11 +39,13 @@ through getattr, globals() or a decorator, is not seen.
 
 import argparse
 import ast
+import functools
 import json
 import os
 import sys
 import time
 import warnings
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -407,6 +409,10 @@ class _Scope:
         # statements; imports nested in if/try/for/with are conditional.
         self.direct_imports: dict = {}
         self.imports: dict = {}  # the same for every import of the scope, the conditional ones too
+        # The calls and the nested scopes in the order of _scope_nodes(), kept
+        # so that the scope is gone through once.
+        self.calls: list = []
+        self.nested: list = []
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             for arg in args.posonlyargs + args.args + args.kwonlyargs:
@@ -427,6 +433,11 @@ class _Scope:
                     for name, target in _import_bindings(stmt):
                         self.direct_imports.setdefault(name, []).append((target, stmt.lineno))
         for child in _scope_nodes(node):
+            if isinstance(child, ast.Call):
+                self.calls.append(child)
+                continue
+            if isinstance(child, _NESTED_SCOPES):
+                self.nested.append(child)
             for name in _bound_names(child):
                 self.assign_counts[name] = self.assign_counts.get(name, 0) + 1
             if isinstance(child, (ast.Global, ast.Nonlocal)):
@@ -448,13 +459,13 @@ class _Scope:
         count = self.assign_counts.get(name, 0)
         if count == 0:
             return self.parent.import_target(name, line) if self.parent is not None else None
-        entries = self.direct_imports.get(name, [])
-        targets = {target for target, _ in entries}
-        if len(entries) != count or len(targets) != 1 or None in targets:
+        entries = self.direct_imports.get(name, ())
+        if len(entries) != count:
             return None
-        if min(import_line for _, import_line in entries) >= line:
+        target, first_line = entries[0]  # in the order of the body, so the first is the earliest
+        if first_line >= line or any(other != target for other, _line in entries):
             return None
-        return next(iter(targets))
+        return target
 
     def rclpy_target(self, name: str, line: int) -> Optional[str]:
         """Return the rclpy path every import of a name binds it to, conditional ones too, or None.
@@ -499,16 +510,51 @@ class _Scope:
             raise Unresolved(f"name '{name}' is assigned after use")
         return value
 
+    @functools.cached_property
+    def places(self) -> tuple:
+        """({id of a body statement: its index}, {name: index of the first statement that assigns it}).
+
+        Where the statements stand, not what a name holds at one of them.
+        """
+        body = getattr(self.node, "body", [])
+        bound: dict = {}
+        for index, stmt in enumerate(body):
+            for target in stmt.targets if isinstance(stmt, ast.Assign) else (
+                    [stmt.target] if isinstance(stmt, ast.AnnAssign) else []):
+                if isinstance(target, ast.Name):
+                    bound.setdefault(target.id, index)
+        return {id(stmt): index for index, stmt in enumerate(body)}, bound
+
+
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _children(node: ast.AST) -> list:
+    """What ast.iter_child_nodes() yields, without two generators for each node of a file.
+
+    Most nodes are names and constants. A constant holds no node and a name
+    only its context (load, store), which nothing here asks for as a node.
+    """
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return []
+    children = []
+    for name in node._fields:
+        value = getattr(node, name, None)
+        if isinstance(value, ast.AST):
+            children.append(value)
+        elif isinstance(value, list):
+            children += [item for item in value if isinstance(item, ast.AST)]
+    return children
+
 
 def _scope_nodes(scope: ast.AST):
     """Yield nodes lexically inside scope, not descending into nested scopes."""
-    stack = list(ast.iter_child_nodes(scope))
+    stack = _children(scope)
     while stack:
         node = stack.pop()
         yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(ast.iter_child_nodes(node))
+        if not isinstance(node, _NESTED_SCOPES):
+            stack += _children(node)
 
 
 def _import_bindings(node: ast.AST):
@@ -552,16 +598,31 @@ class PythonExtractor:
         self.path = path
         self.tree = ast.parse(source, filename=path)
         self.endpoints: list = []
-        self._parents = {id(child): parent for parent in ast.walk(self.tree)
-                         for child in ast.iter_child_nodes(parent)}
+        self._parents: dict = {}
         self._uses: dict = {}
         # name -> every module path an import in this file binds it to
         self._imports: dict = {}
-        for node in ast.walk(self.tree):
+        reads: dict = {}  # name -> every read of it in the module
+        self._stored: list = []  # every read of an attribute `qos_profile`
+        # One traversal for all of these, in the order of ast.walk(). What a
+        # read does with the object (_use) can be told once every parent is known.
+        pending = deque([self.tree])
+        while pending:
+            node = pending.popleft()
+            children = _children(node)
+            for child in children:
+                self._parents[id(child)] = node
+            pending += children
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for name, target in _import_bindings(node):
                     if target is not None:
                         self._imports.setdefault(name, set()).add(target)
+            elif isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load):
+                    reads.setdefault(node.id, []).append(node)
+            elif isinstance(node, ast.Attribute) and node.attr == "qos_profile" and isinstance(node.ctx, ast.Load):
+                self._stored.append(node)
+        self._reads_below: dict = {id(self.tree): reads}  # id of the module or a function -> _reads() of it
         self._tainted: Optional[dict] = None
         self._stored_reached: Optional[bool] = None
 
@@ -571,27 +632,30 @@ class PythonExtractor:
 
     def _visit(self, node: ast.AST, parent: Optional[_Scope]) -> None:
         scope = _Scope(node, parent)
-        for child in _scope_nodes(node):
-            if isinstance(child, ast.Call):
-                self._maybe_endpoint(child, scope)
-        for child in _scope_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                self._visit(child, scope)
-            elif isinstance(child, ast.ClassDef):
+        self._scope_endpoints(scope)
+        for child in scope.nested:
+            if isinstance(child, ast.ClassDef):
                 # Class bodies do not form closures for methods; methods see
                 # the module scope directly.
                 self._visit_class(child, scope)
+            else:
+                self._visit(child, scope)
 
     def _visit_class(self, node: ast.ClassDef, module_scope: _Scope) -> None:
         class_scope = _Scope(node, module_scope)
-        for child in _scope_nodes(node):
-            if isinstance(child, ast.Call):
-                self._maybe_endpoint(child, class_scope)
-        for child in _scope_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                self._visit(child, module_scope)
-            elif isinstance(child, ast.ClassDef):
+        self._scope_endpoints(class_scope)
+        for child in class_scope.nested:
+            if isinstance(child, ast.ClassDef):
                 self._visit_class(child, module_scope)
+            else:
+                self._visit(child, module_scope)
+
+    def _scope_endpoints(self, scope: _Scope) -> None:
+        for call in scope.calls:
+            self._maybe_endpoint(call, scope)
+        if scope.node is not self.tree:
+            # Its own calls are done, and little of what follows asks for its reads again.
+            self._reads_below.pop(id(scope.node), None)
 
     def _resolve(self, node: ast.AST, scope: _Scope, line: int, depth: int = 0,
                  chain: Optional[list] = None) -> ast.AST:
@@ -672,6 +736,20 @@ class PythonExtractor:
             return "alias", parent
         return "escapes", None
 
+    def _reads(self, root: ast.AST) -> dict:
+        """name -> every read of it under *root*, collected once for all the names."""
+        if id(root) not in self._reads_below:
+            # Of the functions only the one asked for last is kept: each holds a part of the same
+            # reads, and with the depth they would add up.
+            module = id(self.tree)
+            self._reads_below = {module: self._reads_below[module]}
+            reads: dict = {}
+            for node in ast.walk(root):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    reads.setdefault(node.id, []).append(node)
+            self._reads_below[id(root)] = reads
+        return self._reads_below[id(root)]
+
     def _object_uses(self, root: ast.AST, name: str) -> tuple:
         """(what modifies the object, whether it escapes) for a variable.
 
@@ -682,10 +760,7 @@ class PythonExtractor:
         key = (id(root), name)
         if key not in self._uses:
             modified, escapes = [], False
-            for node in ast.walk(root):
-                if not (isinstance(node, ast.Name) and node.id == name
-                        and isinstance(node.ctx, ast.Load)):
-                    continue
+            for node in self._reads(root).get(name, ()):
                 kind, detail = self._use(node)
                 if kind == "modified":
                     modified.append(detail)
@@ -792,10 +867,7 @@ class PythonExtractor:
         """
         if self._stored_reached is None:
             self._stored_reached = any(
-                isinstance(node, ast.Attribute) and node.attr == "qos_profile"
-                and isinstance(node.ctx, ast.Load)
-                and self._use(node)[0] in ("modified", "alias", "escapes")
-                for node in ast.walk(self.tree))
+                self._use(node)[0] in ("modified", "alias", "escapes") for node in self._stored)
         return self._stored_reached
 
     def _applied_changes(self, name: str, owner: _Scope, scope: _Scope,
@@ -832,20 +904,17 @@ class PythonExtractor:
                 if parent is owner.node:
                     break
                 node = parent
-            return next((i for i, stmt in enumerate(body) if stmt is node), None)
+            return statements.get(id(node))
 
+        statements, first_bound = owner.places
         use = position(call)
-        bound = next((i for i, stmt in enumerate(body)
-                      if isinstance(stmt, (ast.Assign, ast.AnnAssign))
-                      and any(isinstance(target, ast.Name) and target.id == name
-                              for target in (stmt.targets if isinstance(stmt, ast.Assign)
-                                             else [stmt.target]))), None)
+        bound = first_bound.get(name)
         if use is None or bound is None:
             raise changed
         applied = []
         for target in modified:
             stmt = self._parents.get(id(target))
-            index = next((i for i, candidate in enumerate(body) if candidate is stmt), None)
+            index = statements.get(id(stmt))
             # Only a plain `name.field = value` statement of this body is read.
             # Inside a branch, a loop or a nested function it may or may not
             # have run; an augmented assignment or a deletion is not a value,

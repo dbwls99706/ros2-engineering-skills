@@ -3086,6 +3086,22 @@ class TestQos:
             "demo/talker.py": endpoint_module(publisher=LATCHED), "demo/listener.py": both})] == [
             ("qos-late-joiner", "demo/demo/listener.py", 7)] * 2
 
+    def test_the_shown_path_is_worked_out_once_for_each_file(self, tmp_path, monkeypatch):
+        many = ENDPOINT_HEADER + "".join(f"    node.create_subscription(String, '/chatter', print, {VOLATILE})\n"
+                                         for _ in range(30))
+        talker = endpoint_module(publisher=LATCHED)
+        make_package(tmp_path, files={"demo/talker.py": talker,
+                                      "demo/best effort.py": talker.replace("/chatter", "/b"),
+                                      "demo/a.py": many, "demo/b.py": many.replace("/chatter", "/b")})
+        packages, worked_out, real = checks.find_packages(tmp_path), [], checks._relative
+        monkeypatch.setattr(checks, "_relative", lambda file, *args: worked_out.append(file) or real(file, *args))
+        for _ in range(2):  # and again in the next check: nothing is kept between two of them
+            worked_out.clear()
+            issues, _skipped = checks.check_qos(tmp_path, packages)
+            assert sorted(worked_out) == ["demo/demo/best effort.py", "demo/demo/talker.py"]
+        assert len(issues) == 60
+        assert "the publisher at demo/demo/best effort.py:7 keeps" in issues[-1]["message"]
+
     def test_late_joiner_comparison_stops_at_the_time_limit(self, tmp_path, monkeypatch):
         many = ENDPOINT_HEADER + "".join(f"    node.create_subscription(String, '/chatter', print, {VOLATILE})\n"
                                          for _ in range(64))

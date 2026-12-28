@@ -5227,10 +5227,15 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
         return [], ["time limit reached: QoS declarations were only partly compared, and none is reported"]
     issues = []
 
+    @functools.lru_cache(maxsize=None)
+    def shown_file(file: str) -> str:
+        """A file of the audit, shown as the findings show theirs: worked out once, not for each finding."""
+        return _relative(file, _real_path(root), packages or [])
+
     def place(location: str) -> str:
         """A file:line of the audit, shown as the findings show their files."""
         file, _, line = location.rpartition(":")
-        return f"{_relative(file, _real_path(root), packages)}:{line}" if packages and file else location
+        return f"{shown_file(file)}:{line}" if packages and file else location
 
     package_roots = {package.root for package in packages or ()}
 
@@ -5730,8 +5735,9 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
         qos: list = []
         for members in grouped.values():
             compared, missed = check_qos(root, members, deadline)
+            shown = {file: _relative(file, root, members) for file in {issue["file"] for issue in compared}}
             for issue in compared:
-                issue["file"] = _relative(issue["file"], root, members)
+                issue["file"] = shown[issue["file"]]
             qos.extend(compared)
             if missed:
                 # Cut short (the note says none is reported) or not available: one answer for the tree.
