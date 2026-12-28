@@ -373,6 +373,25 @@ def test_a_folder_is_listed_again_in_the_next_run(tmp_path):
     assert getattr(checks._LOCAL, "scope", None) is None
 
 
+# --------------------------------------------- callbacks, timers, launch files
+
+def test_a_shared_callback_and_its_definition_are_read_once(tmp_path, count):
+    subscriptions = "".join(f"        self.create_subscription(State, 't{number}', self.on_state, 10)\n"
+                            for number in range(20))
+    make_package(tmp_path, name="demo_msgs", setup=False, files={
+        "msg/State.msg": "int32 value\n", "demo_msgs/driver.py": ""})
+    make_package(tmp_path, depends=("rclpy", "demo_msgs"), files={"demo/driver.py": (
+        "import rclpy\nfrom demo_msgs.msg import State\nfrom rclpy.node import Node\n\n\nclass Driver(Node):\n"
+        "    def __init__(self):\n        super().__init__('driver')\n" + subscriptions
+        + "        self.create_subscription(State, 'last', self.on_other, 10)\n"
+          "    def on_state(self, msg):\n        self.x = msg.valeu\n"
+          "    def on_other(self, msg):\n        msg = msg.wrong\n")})
+    uses, read = count(checks, "_field_uses"), count(checks, "_find_interface")
+    issues = found(tmp_path, "interface-field")
+    assert [issue["line"] for issue in issues] == [31] * 20  # a finding for each subscription, as before
+    assert (len(uses), len(read)) == (2, 1)  # the second callback binds its parameter again: nothing is said
+
+
 def test_a_file_is_shown_once_for_all_its_qos_findings(tmp_path, count):
     pair = ("node.create_publisher(String, '/t{0}', QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))",
             "node.create_subscription(String, '/t{0}', print, QoSProfile(depth=1, "

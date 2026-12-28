@@ -5703,6 +5703,16 @@ def check_interface_fields(packages: list, package: Package, path: Path, names: 
                     imported.setdefault(alias.asname or alias.name, []).append(
                         (parts[0], parts[1], alias.name))
     issues = []
+
+    # Many subscriptions of a file may share a callback and a type: each is read once.
+    @functools.lru_cache(maxsize=None)
+    def interface(package_name: str, kind: str, name: str) -> tuple:
+        return _find_interface(packages, package_name, kind, name, names, unit, workspaces)
+
+    @functools.lru_cache(maxsize=None)
+    def field_uses(function: ast.AST, parameter: str) -> Optional[list]:
+        return _field_uses(function, parameter, tree)
+
     for cls in _nodes(tree):
         if not isinstance(cls, ast.ClassDef):
             continue
@@ -5726,13 +5736,13 @@ def check_interface_fields(packages: list, package: Package, path: Path, names: 
             found = methods.get(_self_attribute(_argument(call, 2, "callback")) or "", [])
             if len(found) != 1 or found[0].decorator_list or found[0].args.vararg:
                 continue
-            sections, origin = _find_interface(packages, known[0][0], kind, known[0][2], names, unit, workspaces)
+            sections, origin = interface(known[0][0], kind, known[0][2])
             parameters = [arg.arg for arg in found[0].args.posonlyargs + found[0].args.args][1:]
             if sections is None or len(sections) != (1 if kind == "msg" else 2) or len(
                     parameters) < len(sections):
                 continue
             for parameter, fields, part in zip(parameters, sections, ("request", "response")):
-                uses = _field_uses(found[0], parameter, tree)
+                uses = field_uses(found[0], parameter)
                 for attribute, line in uses or []:
                     if attribute in fields or attribute.startswith("_") or (
                             attribute in INTERFACE_MEMBERS):
