@@ -1,42 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1251" viewBox="0 0 760 743" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1292" viewBox="0 0 760 767" role="img" aria-labelledby="title desc">
   <title id="title">What the workspace check finds in a package that builds</title>
   <desc id="desc">A terminal. colcon build finishes. workspace_checks.py then prints one error and two warnings: a launch file starts an executable that setup.py does not define, a parameter file has no section for its node, and a service name differs by one letter.</desc>
-  <rect width="760" height="743" rx="14" fill="#0D2239"/>
+  <rect width="760" height="767" rx="14" fill="#0D2239"/>
   <path d="M0 46V14A14 14 0 0 1 14 0H746A14 14 0 0 1 760 14V46Z" fill="#15304F"/>
   <g fill="#5E86B0"><circle cx="28" cy="23" r="6"/><circle cx="50" cy="23" r="6"/><circle cx="72" cy="23" r="6"/></g>
-  <text x="380" y="29" text-anchor="middle" font-family="'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-size="16" fill="#9DB9D6">~/ros2_ws</text>
+  <text x="380" y="29" text-anchor="middle" font-family="'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-size="16" fill="#9DB9D6">terminal</text>
   <text x="36" y="112" font-family="'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-size="31" font-weight="700" fill="#F5F8FF">The build passes. The launch still fails.</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace" font-size="19">
-    <text x="36" y="164" fill="#D6E3F2">$ colcon build</text>
+    <text x="36" y="164" fill="#D6E3F2">$ cd ~/ros2_ws &amp;&amp; colcon build</text>
     <text x="36" y="192" fill="#8EA9C6">Summary: 1 package finished</text>
-    <text x="36" y="236" fill="#D6E3F2">$ python3 scripts/workspace_checks.py ~/ros2_ws</text>
+    <text x="36" y="232" fill="#D6E3F2">$ cd ~/ros2-engineering-skills</text>
+    <text x="36" y="260" fill="#D6E3F2">$ python3 scripts/workspace_checks.py ~/ros2_ws</text>
     <g class="finding">
-      <rect x="24" y="262" width="712" height="134" rx="8" fill="#3A1D2B"/>
-      <rect x="24" y="262" width="5" height="134" rx="2.5" fill="#FF8F8A"/>
-      <text x="42" y="293" fill="#FF8F8A" font-weight="700">ERROR</text>
-      <text x="138.5" y="293" fill="#9DB9D6" font-size="17">src/my_robot/launch/bringup.launch.py:12</text>
-      <text x="42" y="324" fill="#D6E3F2" font-size="18">executable 'mapper_node' is not a console script of my_robot</text>
-      <text x="42" y="351" fill="#D6E3F2" font-size="18">(setup.py defines: lidar_node, mapper);</text>
-      <text x="42" y="378" fill="#FFFFFF" font-size="18" font-weight="700">the launch fails when it starts this node.</text>
+      <rect x="24" y="286" width="712" height="134" rx="8" fill="#3A1D2B"/>
+      <rect x="24" y="286" width="5" height="134" rx="2.5" fill="#FF8F8A"/>
+      <text x="42" y="317" fill="#FF8F8A" font-weight="700">ERROR</text>
+      <text x="138.5" y="317" fill="#9DB9D6" font-size="17">src/my_robot/launch/bringup.launch.py:12</text>
+      <text x="42" y="348" fill="#D6E3F2" font-size="18">executable 'mapper_node' is not a console script of my_robot</text>
+      <text x="42" y="375" fill="#D6E3F2" font-size="18">(setup.py defines: lidar_node, mapper);</text>
+      <text x="42" y="402" fill="#FFFFFF" font-size="18" font-weight="700">the launch fails when it starts this node.</text>
     </g>
     <g class="finding">
-      <rect x="24" y="410" width="712" height="134" rx="8" fill="#33301F"/>
-      <rect x="24" y="410" width="5" height="134" rx="2.5" fill="#FFCB66"/>
-      <text x="42" y="441" fill="#FFCB66" font-weight="700">WARNING</text>
-      <text x="138.5" y="441" fill="#9DB9D6" font-size="17">src/my_robot/launch/bringup.launch.py:11</text>
-      <text x="42" y="472" fill="#D6E3F2" font-size="18">node 'lidar_node' is given config/params.yaml, which has no</text>
-      <text x="42" y="499" fill="#D6E3F2" font-size="18">section for that name (sections: lidar);</text>
-      <text x="42" y="526" fill="#FFFFFF" font-size="18" font-weight="700">its parameters stay at the defaults in the code.</text>
+      <rect x="24" y="434" width="712" height="134" rx="8" fill="#33301F"/>
+      <rect x="24" y="434" width="5" height="134" rx="2.5" fill="#FFCB66"/>
+      <text x="42" y="465" fill="#FFCB66" font-weight="700">WARNING</text>
+      <text x="138.5" y="465" fill="#9DB9D6" font-size="17">src/my_robot/launch/bringup.launch.py:11</text>
+      <text x="42" y="496" fill="#D6E3F2" font-size="18">node 'lidar_node' is given config/params.yaml, which has no</text>
+      <text x="42" y="523" fill="#D6E3F2" font-size="18">section for that name (sections: lidar);</text>
+      <text x="42" y="550" fill="#FFFFFF" font-size="18" font-weight="700">its parameters stay at the defaults in the code.</text>
     </g>
     <g class="finding">
-      <rect x="24" y="558" width="712" height="161" rx="8" fill="#33301F"/>
-      <rect x="24" y="558" width="5" height="161" rx="2.5" fill="#FFCB66"/>
-      <text x="42" y="589" fill="#FFCB66" font-weight="700">WARNING</text>
-      <text x="138.5" y="589" fill="#9DB9D6" font-size="17">src/my_robot/my_robot/mapper.py:9</text>
-      <text x="42" y="620" fill="#D6E3F2" font-size="18">this node calls the service 'start_scans', which nothing in</text>
-      <text x="42" y="647" fill="#D6E3F2" font-size="18">the workspace offers, while … offers 'start_scan' …</text>
-      <text x="42" y="674" fill="#FFFFFF" font-size="18" font-weight="700">If they are meant to be the same service, the names differ</text>
-      <text x="42" y="701" fill="#FFFFFF" font-size="18" font-weight="700">and the two never connect.</text>
+      <rect x="24" y="582" width="712" height="161" rx="8" fill="#33301F"/>
+      <rect x="24" y="582" width="5" height="161" rx="2.5" fill="#FFCB66"/>
+      <text x="42" y="613" fill="#FFCB66" font-weight="700">WARNING</text>
+      <text x="138.5" y="613" fill="#9DB9D6" font-size="17">src/my_robot/my_robot/mapper.py:9</text>
+      <text x="42" y="644" fill="#D6E3F2" font-size="18">this node calls the service 'start_scans', which nothing in</text>
+      <text x="42" y="671" fill="#D6E3F2" font-size="18">the workspace offers, while … offers 'start_scan' …</text>
+      <text x="42" y="698" fill="#FFFFFF" font-size="18" font-weight="700">If they are meant to be the same service, the names differ</text>
+      <text x="42" y="725" fill="#FFFFFF" font-size="18" font-weight="700">and the two never connect.</text>
     </g>
   </g>
 </svg>

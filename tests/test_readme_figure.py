@@ -137,10 +137,8 @@ def test_the_figure_shows_every_finding_and_no_other(printed):
 
 def test_the_figure_quotes_what_the_check_prints(printed):
     for (_severity, place, shown), (_same, _place, text) in zip(drawn(), printed):
-        at = 0
-        for part in shown.split("…"):
-            assert part.strip() in text[at:], (place, part)
-            at = text.index(part.strip(), at) + len(part.strip())
+        parts = [re.escape(part.strip()) for part in shown.split("…")]
+        assert re.fullmatch(".+".join(parts), text), (place, shown)
 
 
 def test_the_readme_shows_the_figure():
