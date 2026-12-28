@@ -5358,6 +5358,19 @@ def _node_modules(package: Package) -> list:
             and not _is_test(path.relative_to(package.root))]
 
 
+def _close(first: str, second: str, edits: int = 2) -> bool:
+    """Whether at most *edits* characters differ: _distance() of the two is no larger, told without working it out."""
+    if abs(len(first) - len(second)) > edits:
+        return False
+    for at, (a, b) in enumerate(zip(first, second)):
+        if a != b:
+            # What follows the first difference is a changed, an extra or a missing character.
+            return edits > 0 and (_close(first[at + 1:], second[at + 1:], edits - 1)
+                                  or _close(first[at + 1:], second[at:], edits - 1)
+                                  or _close(first[at:], second[at + 1:], edits - 1))
+    return True
+
+
 def _distance(first: str, second: str, limit: int = 2) -> int:
     """Edit distance, or limit + 1 once it is known to be larger."""
     if abs(len(first) - len(second)) > limit:
@@ -5386,7 +5399,7 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
     """
     endpoints = []
     unread: set = set()  # (kind, plain name or None, type or None) of the offers that are not all written out
-    texts: dict = {}
+    texts: list = []  # the files that may hold a name
 
     def cut() -> list:
         if skipped is not None:
@@ -5398,7 +5411,7 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
             return cut()
         for path in package.files:
             if path.suffix in TEXT_SUFFIXES:
-                texts[path] = None
+                texts.append(path)
         for path in _node_modules(package):
             source, tree = _source_tree(path)
             if tree is None or source is None or "rclpy" not in source:
@@ -5417,50 +5430,139 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
                         unread.add((kind, None if text is None else _plain(text), defined_as))
                     continue
                 endpoints.append((kind, role, _plain(text), text, kind_of, package, path, call.lineno))
-    issues = []
+    pairs = []  # an endpoint without a counterpart, and the one it may be meant for
+    created_in: dict = {}  # (kind, role, plain name) -> the files that create it
+    for entry in endpoints:
+        created_in.setdefault(entry[:3], set()).add(entry[6])
     for kind in ("topic", "service", "action"):
-        offered = {entry[2] for entry in endpoints if entry[0] == kind and entry[1] == "offer"}
-        lone_uses = [e for e in endpoints if e[0] == kind and e[1] == "use" and e[2] not in offered]
-        offers = [e for e in endpoints if e[0] == kind and e[1] == "offer"]
+        offered = _Offers(entry for entry in endpoints if entry[0] == kind and entry[1] == "offer")
+        lone_uses = [e for e in endpoints if e[0] == kind and e[1] == "use" and e[2] not in offered.names]
         for use in lone_uses:
             if _expired(deadline):
                 return cut()
-            near = [offer for offer in offers
-                    if offer[4] == use[4] and 1 <= _distance(use[2], offer[2]) <= 2
-                    and min(len(use[2]), len(offer[2])) >= 5
-                    and re.sub(r"\d", "", use[2]) != re.sub(r"\d", "", offer[2])]
-            if len({offer[2] for offer in near}) != 1:
+            near = offered.near(use, deadline)
+            if near is None:
+                return cut()
+            if len(near) != 1:
                 continue  # none, or more than one candidate: not decided
             if any((kind, name, type_name) in unread for name in (use[2], None) for type_name in (use[4], None)):
                 continue  # one that is not read may offer it
-            offer = near[0]
-            if _written_elsewhere(use, endpoints, texts):
-                continue
-            verb = {"topic": ("subscribes to", "publishes"), "service": ("calls", "offers"),
-                    "action": ("sends goals to", "serves")}[kind]
-            where = f"{_shown(offer[5], offer[6])}:{offer[7]}"
-            issues.append(_issue(
-                use[5], use[6], use[7], "warning", "name-mismatch",
-                f"this node {verb[0]} the {kind} '{use[3]}', which nothing in the workspace "
-                f"{verb[1]}, while {where} {verb[1]} '{offer[3]}' with the same type "
-                f"({use[4]}). If they are meant to be the same {kind}, the names differ and "
-                "the two never connect."))
+            pairs.append((use, near[0]))
+    quotes = _Quotes(texts, [use[2] for use, _offer in pairs])
+    issues = []
+    for use, offer in pairs:
+        elsewhere = quotes.elsewhere(use[2], created_in[use[:3]], deadline)
+        if elsewhere is None or _expired(deadline):
+            return cut()
+        if elsewhere:
+            continue
+        kind = use[0]
+        verb = {"topic": ("subscribes to", "publishes"), "service": ("calls", "offers"),
+                "action": ("sends goals to", "serves")}[kind]
+        where = f"{_shown(offer[5], offer[6])}:{offer[7]}"
+        issues.append(_issue(
+            use[5], use[6], use[7], "warning", "name-mismatch",
+            f"this node {verb[0]} the {kind} '{use[3]}', which nothing in the workspace "
+            f"{verb[1]}, while {where} {verb[1]} '{offer[3]}' with the same type "
+            f"({use[4]}). If they are meant to be the same {kind}, the names differ and "
+            "the two never connect."))
     return issues
 
 
-def _written_elsewhere(entry: tuple, endpoints: list, texts: dict) -> bool:
-    """The name is a quoted literal in a file other than the ones that create it."""
-    kind, role, plain = entry[0], entry[1], entry[2]
-    own = {e[6] for e in endpoints if e[0] == kind and e[1] == role and e[2] == plain}
-    pattern = re.compile(r"""['"]~?/?%s['"]""" % re.escape(plain))
-    for path in texts:
-        if path in own:
-            continue
-        if texts[path] is None:
-            texts[path] = _read(path) or ""
-        if pattern.search(texts[path]):
-            return True
-    return False
+class _Offers:
+    """The endpoints of one kind that offer a name, laid out to find the names one or two characters away."""
+
+    def __init__(self, entries):
+        self.names: set = set()
+        # type -> length -> name without its digits -> {name: the first endpoint that offers it}
+        self._laid_out: dict = {}
+        for entry in entries:
+            plain = entry[2]
+            self.names.add(plain)
+            if len(plain) >= 5:
+                self._laid_out.setdefault(entry[4], {}).setdefault(len(plain), {}).setdefault(
+                    re.sub(r"\d", "", plain), {}).setdefault(plain, entry)
+
+    def near(self, use: tuple, deadline: Optional[float]) -> Optional[list]:
+        """The first endpoint of each name that *use* may be a typing error of, of two names at most.
+
+        Names that differ in their digits only are numbered, not mistyped.
+        Two edits leave one third of a name as it is, so most others are told
+        apart without being compared; names that share a long beginning and
+        end are not. None past *deadline*.
+        """
+        plain, bare = use[2], re.sub(r"\d", "", use[2])
+        if len(plain) < 5:
+            return []
+        third = len(plain) // 3
+        parts = (plain[:third], plain[third:2 * third], plain[2 * third:])
+        near: list = []
+        looked = 0
+        for length in range(len(plain) - 2, len(plain) + 3):
+            for digitless, names in self._laid_out.get(use[4], {}).get(length, {}).items():
+                if digitless == bare:
+                    continue
+                for name, offer in names.items():
+                    looked += 1
+                    if looked % 256 == 0 and _expired(deadline):
+                        return None
+                    if (parts[0] in name or parts[1] in name or parts[2] in name) and _close(plain, name):
+                        near.append(offer)
+                        if len(near) == 2:
+                            return near
+        return near
+
+
+@dataclass
+class _Searched:
+    """A file that may quote the name of an endpoint."""
+
+    path: Path
+    text: Optional[str] = None  # None until the first name needs it
+    times: int = 0
+    quoted: Optional[frozenset] = None  # the spellings that it quotes, once it was taken apart
+
+
+class _Quotes:
+    """Which of the *names* asked about stand between quotation marks in the files *paths*.
+
+    A file is searched for a name as long as few are asked for, and taken
+    apart at its quotation marks once they are many. Each file is read when
+    the first name needs it.
+    """
+    FEW = 8
+
+    def __init__(self, paths, names):
+        self._files = [_Searched(path) for path in dict.fromkeys(paths)]
+        self._ways = frozenset(way for name in names for way in self._spellings(name))
+
+    @staticmethod
+    def _spellings(name: str) -> tuple:
+        return name, f"/{name}", f"~{name}", f"~/{name}"
+
+    def elsewhere(self, plain: str, own: set, deadline: Optional[float] = None) -> Optional[bool]:
+        """Whether a file other than *own*, the ones that create the name, quotes it. None past *deadline*."""
+        ways = self._spellings(plain)
+        pattern = re.compile(r"""['"]~?/?%s['"]""" % re.escape(plain))
+        # A literal ends at the next quotation mark, so a name that holds one is always searched for.
+        whole = "'" in plain or '"' in plain
+        for file in self._files:
+            if file.quoted is None or whole:
+                if file.path in own:
+                    continue
+                if _expired(deadline):
+                    return None
+                if file.text is None:
+                    file.text = _read(file.path) or ""
+                file.times += 1
+                if file.times <= self.FEW or whole:
+                    if plain in file.text and pattern.search(file.text):
+                        return True
+                    continue
+                file.quoted = self._ways.intersection(re.split("['\"]", file.text)[1:-1])
+            if file.quoted and not file.quoted.isdisjoint(ways) and file.path not in own:
+                return True
+        return False
 
 
 def _interface_fields(definition: str) -> list:
