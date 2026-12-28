@@ -727,3 +727,40 @@ def test_places_after_replace_all_are_those_of_going_through_every_replacement(t
         assert places[0] == moved_as_before(place, starts, len(old), len(new)), (text, first, old, new)
         kept += places[0] is not None
     assert kept > 200
+
+
+def test_one_walk_serves_the_checks_that_read_the_syntax_tree(count):
+    source = ("from launch_ros.actions import Node, LifecycleNode as L\nfrom other import Node as N\n"
+              "def generate_launch_description():\n    global a\n    x = Node(node_name='a', node_executable='b')\n"
+              "    return [L(node_name='b', node_namespace='c'), N(node_name='d'), dict(node_name='e'), x]\n")
+    walked = count(validate.ast, "walk")
+    issues = validate.check_content(source, "demo.launch.py")
+    whole = [args for args in walked if isinstance(args[0], ast.Module)]
+    assert [issue["line"] for issue in issues] == [4, 5, 5, 6, 6]
+    # One for the four checks; the resolver of the launch actions reads the tree for itself.
+    names = count(validate.ast, "walk")
+    launch_validator.import_names(whole[0][0])
+    assert len(whole) - len([args for args in names if isinstance(args[0], ast.Module)]) == 1
+
+
+def test_the_syntax_tree_does_not_outlast_the_check():
+    import gc
+    import weakref
+    made, real = [], validate._python_tree
+
+    class Tree(ast.Module):
+        pass
+
+    def tree(*args, **kwargs):
+        parsed = real(*args, **kwargs)
+        parsed.__class__ = Tree
+        made.append(weakref.ref(parsed))
+        return parsed
+    validate._python_tree = tree
+    try:
+        validate.check_content("import rclpy\ndef f():\n    global x\n", "node.py")
+        validate.edit_antipatterns("node.py", ("def f():\n    global x\n", [(0, 5)], [(0, 25)]))
+    finally:
+        validate._python_tree = real
+    gc.collect()
+    assert len(made) == 2 and [reference() for reference in made] == [None, None]

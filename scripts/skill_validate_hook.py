@@ -134,9 +134,9 @@ finally:
 #                    unset); if present, regex only runs when the filter
 #                    returns True. Use for advice that is wrong on older
 #                    distributions.
-#   ast_check      - callable(Python syntax tree, context=None) -> [(first
-#                    line, last line)] of the findings, or None when it
-#                    cannot decide. Where the text parses as Python this
+#   ast_check      - callable(_Code, context=None) -> [(first line, last
+#                    line)] of the findings, or None when it cannot decide;
+#                    the _Code holds the Python syntax tree as `tree`. Where the text parses as Python this
 #                    decides instead of `pattern`, which then serves only
 #                    text that does not. For an edit fragment, `context` is a
 #                    callable that gives the import names of the file the
@@ -185,7 +185,7 @@ ANTIPATTERN_CHECKS = [
         'pattern': (r'^[ \t]*global[ \t]+[^\W\d]\w*(?:[ \t]*,[ \t]*[^\W\d]\w*)*'
                     r'[ \t]*(?:[;#][^\n]*)?$'),
         'pattern_flags': re.MULTILINE,
-        'ast_check': lambda tree, context=None: _ast_globals(tree),
+        'ast_check': lambda code, context=None: _ast_globals(code),
         'message': 'Global variables break composition — store state as class members',
         'severity': 'warning',
         'file_filter': lambda fp: not _is_cpp_file(fp),
@@ -208,7 +208,7 @@ ANTIPATTERN_CHECKS = [
     },
     {
         'pattern': r'(?<![\w.])node_executable[ \t]*=(?!=)',
-        'ast_check': lambda tree, context=None: _ast_node_keyword(tree, 'node_executable', _NODE_KINDS, context),
+        'ast_check': lambda code, context=None: _ast_node_keyword(code, 'node_executable', _NODE_KINDS, context),
         'ast_cut': lambda tree: _ast_cut_keyword(tree, 'node_executable'),
         'message': 'node_executable is deprecated — use executable instead',
         'severity': 'warning',
@@ -221,7 +221,7 @@ ANTIPATTERN_CHECKS = [
     },
     {
         'pattern': r'(?<![\w.])node_name[ \t]*=(?!=)',
-        'ast_check': lambda tree, context=None: _ast_node_keyword(tree, 'node_name', _NAMED_KINDS, context),
+        'ast_check': lambda code, context=None: _ast_node_keyword(code, 'node_name', _NAMED_KINDS, context),
         'ast_cut': lambda tree: _ast_cut_keyword(tree, 'node_name'),
         'message': 'node_name is deprecated — use name instead',
         'severity': 'warning',
@@ -229,7 +229,7 @@ ANTIPATTERN_CHECKS = [
     },
     {
         'pattern': r'(?<![\w.])node_namespace[ \t]*=(?!=)',
-        'ast_check': lambda tree, context=None: _ast_node_keyword(tree, 'node_namespace', _NAMED_KINDS, context),
+        'ast_check': lambda code, context=None: _ast_node_keyword(code, 'node_namespace', _NAMED_KINDS, context),
         'ast_cut': lambda tree: _ast_cut_keyword(tree, 'node_namespace'),
         'message': 'node_namespace is deprecated — use namespace instead',
         'severity': 'warning',
@@ -246,10 +246,22 @@ _NAMED_KINDS: tuple[str, ...] = _NODE_KINDS + ('composable_node',)
 _PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
 
 
-def _ast_globals(tree):
+class _Code:
+    """A syntax tree under check, gone through once for all the checks that read it. It lasts as long as the check."""
+
+    def __init__(self, tree):
+        self.tree = tree
+
+    @functools.cached_property
+    def statements(self):
+        """Every `global` statement and every call, in the order of ast.walk()."""
+        return [node for node in ast.walk(self.tree) if isinstance(node, (ast.Global, ast.Call))]
+
+
+def _ast_globals(code):
     """(first, last line) of every `global` statement."""
     return [(node.lineno, getattr(node, 'end_lineno', None) or node.lineno)
-            for node in ast.walk(tree) if isinstance(node, ast.Global)]
+            for node in code.statements if isinstance(node, ast.Global)]
 
 
 @functools.lru_cache(maxsize=1)
@@ -258,21 +270,21 @@ def _call_names(tree, context):
     return launch_validator.import_names(tree, context() if context is not None else None)
 
 
-def _ast_node_keyword(tree, keyword, kinds, context=None):
+def _ast_node_keyword(code, keyword, kinds, context=None):
     """(first, last line) of *keyword*= passed to a launch_ros action of *kinds*; None without the resolver.
 
-    *context* is given when *tree* is an edit fragment: a callable that gives
+    *context* is given when *code* is an edit fragment: a callable that gives
     the import names of the file the fragment goes into (_names_on_disk). With
     the fragment's own they resolve the fragment's calls; where it gives
     None, the fragment's own names and the launch spellings decide alone.
     """
     if launch_validator is None:
         return None
-    calls = [(node, item) for node in ast.walk(tree) if isinstance(node, ast.Call)
+    calls = [(node, item) for node in code.statements if isinstance(node, ast.Call)
              for item in node.keywords if item.arg == keyword]
     if not calls:
         return []
-    names = _call_names(tree, context)
+    names = _call_names(code.tree, context)
     found = []
     for node, item in calls:
         if launch_validator.action_kind(node, names) in kinds:
@@ -616,9 +628,10 @@ def check_content(content, filename='<input>', ast_entries=True, fragment=False,
     content = source_encoding.strip_bom(content)
     markers = _comment_markers(filename)
     distro = _ros_distro()
-    tree = None
+    code = None
     if ast_entries and not _is_cpp_file(filename):
         tree = _python_tree(content)
+        code = _Code(tree) if tree is not None else None
     for check in ANTIPATTERN_CHECKS:
         file_filter = check.get('file_filter')
         if file_filter and not file_filter(filename):
@@ -631,11 +644,11 @@ def check_content(content, filename='<input>', ast_entries=True, fragment=False,
             if not ast_entries:
                 continue
             scope = (context or (lambda: None)) if fragment else None
-            found = ast_check(tree, scope) if tree is not None else None
+            found = ast_check(code, scope) if code is not None else None
             if found is not None:
                 cut = check.get('ast_cut')
                 if fragment and cut is not None:
-                    found = found + cut(tree)
+                    found = found + cut(code.tree)
                 issues.extend(_report(check, filename, first, distro) for first, _last in found)
                 continue
         flags = check.get('pattern_flags', 0)
@@ -667,6 +680,7 @@ def edit_antipatterns(path, applied, filename=None):
     tree = _python_tree(source_encoding.strip_bom(text), dedent=False)
     if tree is None:
         return [], False
+    code = _Code(tree)
     lines = {line for first, last in _line_spans(text, written) for line in range(first, last + 1)}
     shown = filename or path
     distro = _ros_distro()
@@ -676,7 +690,7 @@ def edit_antipatterns(path, applied, filename=None):
         file_filter = check.get('file_filter')
         if ast_check is None or (file_filter and not file_filter(shown)):
             continue
-        found = ast_check(tree)
+        found = ast_check(code)
         if found is None:
             return [], False
         issues.extend(_report(check, shown, first, distro) for first, last in found
