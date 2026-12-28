@@ -498,6 +498,15 @@ def test_what_a_program_declares_is_told_apart_from_what_every_node_accepts():
     assert unknown.names is None
 
 
+@pytest.mark.parametrize("remappings, asked", [([], 0), ([("/nowhere", "/x")], 1)], ids=["none", "each"])
+def test_names_a_program_uses_are_read_for_a_remapping_only(tmp_path, count, remappings, asked):
+    parameter_workspace(tmp_path, [f"n{number}" for number in range(10)], "'*':\n  ros__parameters: {}\n",
+                        DRIVER.format(body="        self.create_publisher(String, 'status', 10)"),
+                        remappings=remappings)
+    read = count(checks, "_names_used")
+    assert len(found(tmp_path, "remapping")) == 10 * asked and len(read) == asked
+
+
 def test_a_file_is_shown_once_for_all_its_qos_findings(tmp_path, count):
     pair = ("node.create_publisher(String, '/t{0}', QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))",
             "node.create_subscription(String, '/t{0}', print, QoSProfile(depth=1, "

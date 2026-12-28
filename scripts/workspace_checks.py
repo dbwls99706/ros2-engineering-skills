@@ -5261,6 +5261,7 @@ def check_launch_against_source(package: Package, nodes: list) -> list:
     """What a launch file assumes about a node of this package, against its source."""
     issues = []
     launch_text = {path: _read(path) or "" for path in {node.file for node in nodes}}
+    names_used = functools.lru_cache(maxsize=None)(_names_used)  # of each module, for all the nodes that run it
     for node in nodes:
         path = node_source(package, node)
         source, tree = _source_tree(path)
@@ -5268,10 +5269,10 @@ def check_launch_against_source(package: Package, nodes: list) -> list:
             continue
         program = _node_program(package, path)
         used: Optional[set] = None
-        if program is not None and not program.escapes and program.constructors:
+        if node.remappings and program is not None and not program.escapes and program.constructors:
             used = set()
             for _path, _source, module in program.files:
-                names = _names_used(module)
+                names = names_used(module)
                 if names is None:
                     used = None
                     break
