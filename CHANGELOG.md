@@ -285,6 +285,16 @@ Python package checks (`scripts/workspace_checks.py`):
   production subscription, and reported a late joiner where QoS overrides may
   change the policy. Test files, by the workspace's test-file rule, and
   endpoints whose QoS can be overridden are now left out.
+- Several checks did the same work again for each finding: endpoint names were
+  compared with all the others, a file was read as tokens for each timer, a
+  parameter file and the declarations of a program were gone through for each
+  node, a shared callback for each subscription, and every package was asked
+  for every imported module. In a large workspace that used up the time limit;
+  the check then said so, and the checks after it, QoS among them, did not
+  run. Each of these is now worked out once and looked up, or compared with
+  the few candidates that can match. The workspace hook no longer works out
+  again, for each step it records, which workspaces the packages belong to.
+  What the checks report is the same.
 
 Launch files (`scripts/launch_validator.py`, `scripts/workspace_checks.py`):
 
@@ -351,6 +361,15 @@ QoS guidance (`scripts/qos_checker.py`, `scripts/qos_audit.py`):
   by default, under either preallocated memory policy, not the full depth),
   the Connext default send window and the cause of reliable keep-all blocking,
   and Zenoh's `MANUAL_BY_TOPIC` and lifespan wording.
+- The QoS audit went through a Python file again for every variable that holds
+  a QoS profile, and through a function again for every use of a profile that
+  is changed after it is created. A file with several hundred of them, such as
+  a generated one, could use up the time of the workspace check, which then
+  reported no QoS finding and recorded no package state. Both are now indexed
+  instead of searched for each name or use. The workspace check judges every
+  pair as before but keeps only the incompatible ones, the ones it reports, so
+  that hundreds of nodes with matching QoS on one topic no longer take memory
+  for each pair.
 
 Package generator (`scripts/create_package.py`):
 

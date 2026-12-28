@@ -1,5 +1,6 @@
 """Tests for qos_audit.py - static QoS declaration audit."""
 
+import ast
 import contextlib
 import io
 import json
@@ -2099,3 +2100,194 @@ def test_options_none_sets_no_override(tmp_path):
     write(tmp_path, "demo/node.py", OVERRIDE_KINDS.format(options="None"))
     endpoint, = scan(tmp_path).endpoints
     assert (endpoint.override_reason, endpoint.override_kinds) == (None, None)
+
+
+SYNTAX = """
+import os, sys as system
+from rclpy.qos import qos_profile_sensor_data as sensor, QoSProfile
+from . import local
+@decorator(lambda x, *, y=1: (x, y))
+class Talker(Base, metaclass=Meta):
+    field: int = 3
+    async def run(self, /, a, *args, b=[z for z in range(3) if z], **kwargs):
+        global counter
+        async with self.lock as held, other:
+            total = await self.read() if a else {k: v for k, v in b}
+        try:
+            del total[1:2], held.x
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"{exc!r:>{a}}") from exc
+        finally:
+            (walrus := a @ b), a < b <= 3, not a, a and b, -a
+        match a:
+            case {"k": [1, *rest], **others} | Point(x=0) if rest:
+                yield from rest
+            case _:
+                return
+"""
+
+
+@pytest.mark.parametrize("source", [SYNTAX, SCRIPT.read_text(encoding="utf-8")], ids=["syntax", "qos_audit.py"])
+def test_one_traversal_gives_the_parents_and_children_that_ast_gives(source):
+    extractor = qos_audit.PythonExtractor("node.py", source)
+    nodes = list(ast.walk(extractor.tree))
+    leaves = (ast.Name, ast.Constant)  # all a name has below it is its context
+    assert all(qos_audit._children(node) == ([] if isinstance(node, leaves) else list(ast.iter_child_nodes(node)))
+               for node in nodes)
+    parents = {id(child): parent for parent in nodes if not isinstance(parent, leaves)
+               for child in ast.iter_child_nodes(parent)}
+    assert extractor._parents == parents
+
+
+class TestAFileIsNotGoneThroughAgainForEachName:
+    """A file with several hundred profile variables used up the time of the workspace check."""
+
+    @staticmethod
+    def visits(monkeypatch, tmp_path, body: str) -> float:
+        """How many times scan() looks at what is below a node, for each node of the file."""
+        path = write(tmp_path, "node.py", body, header=PY_HEADER)
+        nodes, seen = sum(1 for _ in ast.walk(ast.parse(path.read_text(encoding="utf-8")))), []
+        with monkeypatch.context() as patch:
+            for owner, name in ((qos_audit.ast, "iter_child_nodes"), (qos_audit, "_children")):
+                patch.setattr(owner, name, lambda node, real=getattr(owner, name): seen.append(1) or real(node))
+            report = scan(tmp_path)
+        assert [pair["compatibility"] for pair in report.pairs] == [INCOMPATIBLE] * (len(report.endpoints) // 2)
+        return len(seen) / nodes
+
+    @staticmethod
+    def module_profiles(count: int) -> str:
+        profiles = "".join(f"PUB{k} = {explicit('BEST_EFFORT')}\nSUB{k} = {explicit()}\n" for k in range(count))
+        return profiles + "def setup(node):\n" + "".join(
+            f"    node.create_publisher(String, '/t{k}', PUB{k})\n"
+            f"    node.create_subscription(String, '/t{k}', print, SUB{k})\n" for k in range(count))
+
+    @staticmethod
+    def changed_profiles(count: int) -> str:
+        return "def setup(node):\n" + "".join(
+            f"    pub{k} = {explicit()}\n    pub{k}.reliability = ReliabilityPolicy.BEST_EFFORT\n"
+            f"    node.create_publisher(String, '/t{k}', pub{k})\n"
+            f"    node.create_subscription(String, '/t{k}', print, {explicit()})\n" for k in range(count))
+
+    @staticmethod
+    def shared_profile(count: int) -> str:
+        return f"PUB = {explicit('BEST_EFFORT')}\nSUB = {explicit()}\ndef setup(node):\n" + "".join(
+            f"    node.create_publisher(String, '/t{k}', PUB)\n"
+            f"    node.create_subscription(String, '/t{k}', print, SUB)\n" for k in range(count))
+
+    @pytest.mark.parametrize("body, most", [
+        ("module_profiles", 2), ("changed_profiles", 3), ("shared_profile", 2)])
+    def test_the_nodes_visited_do_not_grow_with_the_names(self, monkeypatch, tmp_path, body, most):
+        few, many = (self.visits(monkeypatch, tmp_path, getattr(self, body)(count)) for count in (4, 80))
+        assert many <= few + 0.1 and many <= most, (few, many)
+
+    def test_the_statements_of_a_body_are_numbered_once(self, tmp_path, monkeypatch):
+        write(tmp_path, "node.py", "def setup(node):\n    qos = QoSProfile(depth=1)\n"
+              "    qos.reliability = ReliabilityPolicy.BEST_EFFORT\n"
+              + "".join(f"    node.create_publisher(String, '/t{k}', qos)\n" for k in range(50)), header=PY_HEADER)
+        numbered, real = [], enumerate
+        monkeypatch.setattr(qos_audit, "enumerate", lambda items: numbered.append(items) or real(items), raising=False)
+        assert {endpoint.qos.reliability for endpoint in scan(tmp_path).endpoints} == {qos_audit.BEST_EFFORT}
+        assert len([items for items in numbered if items and isinstance(items[0], ast.stmt)]) <= 2
+
+    def test_the_reads_of_one_function_at_a_time_are_kept(self):
+        # Whether an alias of a shared profile is changed is asked of every function, all of them at once.
+        depth = 12
+        source = PY_HEADER + "".join(
+            "    " * k + f"def f{k}(node):\n" + "    " * (k + 1) + f"a{k} = qos_profile_sensor_data\n"
+            for k in range(depth))
+        source += "    " * depth + "node.create_publisher(String, '/t', qos_profile_sensor_data)\n"
+        extractor = qos_audit.PythonExtractor("node.py", source)
+        kept, real = [], extractor._reads
+        extractor._reads = lambda root: (real(root), kept.append(len(extractor._reads_below)))[0]
+        assert len(extractor.run()) == 1 and len(kept) == depth and max(kept) == 2
+
+    @pytest.mark.parametrize("order", [1, -1], ids=["rclpy first", "rclpy last"])
+    def test_one_name_imported_from_two_modules_is_not_resolved(self, tmp_path, order):
+        imports = [f"from {module} import qos_profile_sensor_data as sensor\n" for module in (
+            "rclpy.qos", "my_robot.qos")][::order]
+        write(tmp_path, "node.py", "".join(imports) + "def setup(node):\n"
+              "    node.create_publisher(String, '/t', sensor)\n", header=PY_HEADER)
+        endpoint, = scan(tmp_path).endpoints
+        assert endpoint.qos is None and "name 'sensor' is reassigned" in endpoint.reasons[0]
+
+    def test_two_endpoints_of_one_line_keep_their_order(self, tmp_path):
+        write(tmp_path, "node.py", "def setup(node):\n    node.create_publisher(String, '/b', 1), "
+                                   "node.create_publisher(String, '/a', 1)\n"
+                                   "    return [node.create_publisher(String, '/d', node.create_publisher("
+                                   "String, '/c', 1))]\n", header=PY_HEADER)
+        assert [endpoint.topic for endpoint in scan(tmp_path).endpoints] == ["/a", "/b", "/d", "/c"]
+
+    def test_the_reads_of_a_function_are_let_go_after_it(self):
+        body = "".join("    " * depth + f"def f{depth}(node):\n" for depth in range(12))
+        source = PY_HEADER + body + "    " * 12 + f"qos = {explicit()}\n" + "    " * 12 + (
+            "node.create_publisher(String, '/t', qos)\n")
+        extractor = qos_audit.PythonExtractor("node.py", source)
+        assert len(extractor.run()) == 1 and list(extractor._reads_below) == [id(extractor.tree)]
+
+    def test_a_name_used_in_several_functions_is_judged_in_each(self, tmp_path):
+        # Reads are collected for each function: a change in one says nothing about the other.
+        body = "".join(f"def setup{k}(node):\n    qos = {explicit()}\n{change}"
+                       f"    node.create_publisher(String, '/t{k}', qos)\n"
+                       for k, change in enumerate(("", "    qos.reliability = ReliabilityPolicy.BEST_EFFORT\n",
+                                                   "    change(qos)\n")))
+        write(tmp_path, "node.py", body, header=PY_HEADER)
+        plain, changed, passed_on = scan(tmp_path).endpoints
+        assert (plain.qos.reliability, changed.qos.reliability) == (qos_audit.RELIABLE, qos_audit.BEST_EFFORT)
+        assert passed_on.qos is None and "passed to another call" in passed_on.reasons[0]
+
+
+class TestPairsThatACallerAsksFor:
+    """The workspace check reports only the incompatible pairs: a topic with hundreds of nodes has many others."""
+
+    BODY = ("def setup(node, unknown):\n"
+            + "".join(f"    node.create_publisher(String, '/t', {qos})\n" for qos in (
+                explicit(), explicit("BEST_EFFORT"), "unknown", "qos_profile_system_default"))
+            + f"    node.create_publisher(Image, '/t', {explicit('BEST_EFFORT')})\n"
+            + "".join(f"    node.create_subscription({kind}, '/t', print, {qos})\n" for kind, qos in (
+                ("String", explicit()), ("Image", explicit()), ("String", explicit("BEST_EFFORT")),
+                ("String", explicit("RELIABLE", "TRANSIENT_LOCAL")), ("LaserScan", explicit())))
+            + "    node.create_publisher(String, '/o', 1, qos_overriding_options=unknown)\n"
+            + f"    node.create_subscription(String, '/o', print, {explicit()})\n"
+            + "    node.create_publisher(String, '/alone', 1)\n    node.create_publisher(String, unknown, 1)\n")
+
+    @pytest.mark.parametrize("kept", [INCOMPATIBLE, COMPATIBLE, INDETERMINATE])
+    def test_every_pair_is_judged_and_the_rest_of_the_report_is_whole(self, tmp_path, kept):
+        write(tmp_path, "node.py", self.BODY, header=PY_HEADER)
+        whole, part = scan(tmp_path), qos_audit.scan(tmp_path, pairs_kept=kept)
+        expected = [pair for pair in whole.pairs if pair["compatibility"] == kept]
+        assert part.pairs == expected and 0 < len(expected) < len(whole.pairs)
+        for name in ("endpoints", "unpaired", "unresolved", "type_conflicts", "multi_type_topics", "skipped",
+                     "scanned_files", "cut_short"):
+            assert getattr(part, name) == getattr(whole, name), name
+
+    @pytest.mark.parametrize("use", [
+        qos_audit.AuditReport.counts, lambda report: report.exit_code(False), lambda report: report.exit_code(True),
+        lambda report: qos_audit.report_to_dict(report, False), lambda report: qos_audit.print_report(report, False)],
+        ids=["counts", "exit code", "strict exit code", "json", "text"])
+    def test_such_a_report_is_not_taken_for_the_whole_one(self, tmp_path, capsys, use):
+        write(tmp_path, "node.py", self.BODY, header=PY_HEADER)
+        use(scan(tmp_path))
+        capsys.readouterr()
+        with pytest.raises(ValueError, match=f"only the {INCOMPATIBLE} pairs"):
+            use(qos_audit.scan(tmp_path, pairs_kept=INCOMPATIBLE))
+        assert capsys.readouterr().out == ""
+
+    def test_the_time_limit_holds_for_pairs_that_are_not_kept(self, tmp_path, monkeypatch):
+        write(tmp_path, "node.py", "def setup(node):\n"
+              + f"    node.create_publisher(String, '/t', {explicit()})\n" * 20
+              + f"    node.create_subscription(String, '/t', print, {explicit()})\n" * 20, header=PY_HEADER)
+        judged, real = [], qos_audit._pair
+        monkeypatch.setattr(qos_audit, "_pair", lambda *args: judged.append(1) or real(*args))
+        monkeypatch.setattr(qos_audit, "_expired", lambda deadline: len(judged) > 100)
+        report = qos_audit.scan(tmp_path, pairs_kept=INCOMPATIBLE)
+        assert report.cut_short and len(judged) == 127 and report.pairs == []
+
+    def test_a_publisher_is_held_against_the_subscriptions_of_its_type(self, tmp_path, monkeypatch):
+        body = "from my_msgs import msg\ndef setup(node):\n" + "".join(
+            f"    node.create_publisher(msg.T{k}, '/t', 1)\n    node.create_subscription(msg.T{k}, '/t', print, 1)\n"
+            for k in range(60))
+        write(tmp_path, "node.py", body, header=PY_HEADER)
+        looks = []
+        monkeypatch.setattr(qos_audit, "_expired", lambda deadline: looks.append(1) and False)
+        assert len(scan(tmp_path).pairs) == 60
+        assert len(looks) < 10  # it looks at the clock once for 64 comparisons: 3600 would be 56 times

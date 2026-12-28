@@ -414,12 +414,16 @@ def _collect(workspace, deadline, record):
     record.publish(root=real, session=session)
     respelled = None if session is not None else _respelled_scope(record, real, contract)
 
+    placed = {}  # what follows from the packages alone, worked out once for those the search found
+
     def found(packages):
         # What the finished search established: the same in every later snapshot.
+        if placed.get('packages') != tuple(packages):
+            placed.update(packages=tuple(packages), external=workspace_checks.external_test(packages),
+                          workspaces=sorted({Path(os.path.relpath(unit, real)).as_posix()
+                                             for unit in workspace_checks.units(packages)}))
         return {'notes': list(scope.info), 'not_searched': not_searched(list(scope.pruned)),
-                'workspaces': sorted({Path(os.path.relpath(unit, real)).as_posix()
-                                      for unit in workspace_checks.units(packages)}),
-                'external': workspace_checks.external_test(packages)}
+                'workspaces': list(placed['workspaces']), 'external': placed['external']}
 
     def checked(issues, skipped, packages):
         # Runs on this thread, the one that changes scope.unread: copying is safe.
@@ -524,15 +528,25 @@ def _kept(issues, ranked, scope, states, contract):
     changed = contract.changed_packages(scope['packages'], now, scope['packages_complete'])
     baseline = set(scope['baseline']) if scope['baseline'] is not None else None
     shown = set(scope['shown'])
+    inside = {}  # file -> whether it lies in a changed package
+
+    def in_changed(file):
+        if not changed or not isinstance(file, str):
+            return False
+        if file not in inside:
+            inside[file] = contract.package_of(file, now) in changed
+        return inside[file]
+
     groups = {}
     for number in ranked:
         groups.setdefault(contract.finding_key(issues[number]), []).append(number)
     kept = []
     for key, numbers in groups.items():
-        held = contract.package_of(issues[numbers[0]].get('file'), now) in changed or (
-            baseline is not None and key not in baseline)
         room = MAX_ISSUES - len(kept)
-        if key in shown or not held or room <= 0:
+        if room <= 0:
+            break
+        if key in shown or not (baseline is not None and key not in baseline
+                                or in_changed(issues[numbers[0]].get('file'))):
             continue
         if len(numbers) <= room:
             kept.extend(numbers)

@@ -239,6 +239,8 @@ class Scope:
     # after each package is checked, so that a caller can keep what was
     # finished if a later step stalls. It must copy what it keeps.
     progress: Optional[Callable] = None
+    # folder -> the names in it (see _may_hold), listed once in a run.
+    listed: dict = field(default_factory=dict, repr=False, compare=False)
     # What the run tells besides its findings and gaps: that the tree holds
     # several workspaces, how to check without the limits. Nothing in it
     # makes the result partial.
@@ -2756,6 +2758,49 @@ def _line_of(text: str, key: str) -> int:
     return text.count("\n", 0, match.start()) + 1 if match else 1
 
 
+def _key_lines(text: str) -> dict:
+    """key -> the first line of *text* on which it is a key, as _line_of() finds it, for all the keys at once."""
+    lines: dict = {}
+    for number, line in enumerate(text.split("\n"), 1):
+        head, colon, _rest = line.partition(":")
+        if colon:
+            lines.setdefault(head.strip(" \t"), number)
+    return lines
+
+
+class _Sections:
+    """The node sections of one parameter file, looked up for every node that is given the file."""
+
+    def __init__(self, text: Optional[str], data: dict):
+        self.text = text or ""
+        self.values = _sections(data)
+        # A substitution in a section name is resolved when the launch runs.
+        self.decided = bool(self.values) and not any("$(" in key for key in self.values)
+        # The last token of a section stands for the last of the node's path,
+        # which is its name: last token -> [(place in the file, section)].
+        self._by_last: dict = {}
+        for place, key in enumerate(self.values):
+            last = key.rstrip("/").rpartition("/")[2]
+            self._by_last.setdefault("*" if last == "**" else last, []).append((place, key))
+        self._lines: Optional[dict] = None
+
+    def matching(self, name: str, namespace: Optional[str]) -> list:
+        """The sections that can apply to the node, in the order of the file."""
+        places = self._by_last.get(name, []) + (self._by_last.get("*", []) if name != "*" else [])
+        return [key for _place, key in sorted(places) if _section_matches(key, name, namespace)]
+
+    @functools.cached_property
+    def listed(self) -> str:
+        return ", ".join(sorted(self.values))
+
+    def line_of(self, key: str) -> int:
+        if ":" in key or "\n" in key or key != key.strip(" \t"):
+            return _line_of(self.text, key)
+        if self._lines is None:
+            self._lines = _key_lines(self.text)
+        return self._lines.get(key, 1)
+
+
 def check_parameter_files(package: Package, nodes: list) -> tuple:
     """A parameter file must have a section for the node it is given to."""
     issues, skipped = [], []
@@ -2763,7 +2808,8 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
     for path in package.files:
         if path.suffix in (".yaml", ".yml"):
             by_name.setdefault(path.name, []).append(path)
-    loaded: dict = {}
+    loaded: dict = {}  # path -> _Sections, or None for a file that holds none
+    declared_by: dict = {}  # entry module -> _Declared
     for node in nodes:
         source_path = node_source(package, node)
         source, tree = _source_tree(source_path)
@@ -2786,27 +2832,28 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                     skipped.append("parameter files: PyYAML is not installed")
                     continue
                 if path not in loaded:
-                    loaded[path] = _parameter_file(path)
-                text, data = loaded[path]
-                if not isinstance(data, dict):
+                    text, data = _parameter_file(path)
+                    loaded[path] = _Sections(text, data) if isinstance(data, dict) else None
+                sections = loaded[path]
+                if sections is None or not sections.decided:
                     continue
-                sections = _sections(data)
-                if not sections or any("$(" in key for key in sections):
-                    continue  # a substitution in a section name is resolved when the launch runs
-                matching = [key for key in sections if _section_matches(key, name, node.namespace)]
+                matching = sections.matching(name, node.namespace)
                 if not matching:
                     argument = _configuration(element, node.names)
                     origin = f" (the default of the launch argument '{argument}')" if argument else ""
                     issues.append(_issue(
                         package, node.file, node.line, "warning", "parameter-section",
                         f"node '{name}' is given {path.relative_to(package.root)}{origin}, which has no "
-                        f"section for that name (sections: {', '.join(sorted(sections))}); its "
+                        f"section for that name (sections: {sections.listed}); its "
                         "parameters stay at the defaults in the code."))
                     continue
                 program = _node_program(package, source_path)
-                declared = _program_parameters(program) if (
-                    program is not None and not program.escapes and program.constructors) else None
-                if declared is None or program is None:
+                if program is None or program.escapes or not program.constructors:
+                    continue
+                declared = declared_by.get(source_path)
+                if declared is None or declared.program is not program:  # past the deadline each is read anew
+                    declared = declared_by[source_path] = _Declared(program)
+                if declared.names is None:
                     continue
                 read = [str(path.relative_to(package.root)) for path, _text, _tree in program.files]
                 shown = read[:3] + ([f"{len(read) - 3} more"] if len(read) > 3 else [])
@@ -2816,18 +2863,17 @@ def check_parameter_files(package: Package, nodes: list) -> tuple:
                 # another robot that runs a node of this name: its parameters are not
                 # held against this node.
                 for key in [key for key in matching if _section_matches(key, name, node.namespace, 0)]:
-                    values = sections[key]["ros__parameters"]
+                    values = sections.values[key]["ros__parameters"]
                     if not isinstance(values, dict):
                         continue
                     unknown = sorted(str(param) for param, value in values.items()
-                                     if not _declares(declared | IMPLICIT_PARAMETERS, str(param))
-                                     and not isinstance(value, dict))
+                                     if not declared.holds(str(param)) and not isinstance(value, dict))
                     for param in unknown:
                         issues.append(_issue(
-                            package, path, _line_of(text or "", param), "warning",
+                            package, path, sections.line_of(param), "warning",
                             "parameter-name",
                             f"section '{key}' sets '{param}', which {readers}: "
-                            f"{', '.join(sorted(declared)) or 'nothing'}); the value is ignored."))
+                            f"{declared.listed}); the value is ignored."))
     return issues, sorted(set(skipped))
 
 
@@ -3099,16 +3145,20 @@ def check_dependencies(package: Package) -> list:
     return issues
 
 
-def _comment(source: str, first: int, last: int) -> str:
-    """Comment text on source lines *first*..*last* (1-based, inclusive)."""
-    parts = []
+def _comments(source: str) -> dict:
+    """line (1-based) -> the comments on it; none at all when the source cannot be read as tokens.
+
+    A line can hold two: the tokenizer counts lines by their line feeds, and a
+    lone carriage return ends a comment too.
+    """
+    found: dict = {}
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.COMMENT and first <= token.start[0] <= last:
-                parts.append(token.string)
+            if token.type == tokenize.COMMENT:
+                found.setdefault(token.start[0], []).append(token.string)
     except (tokenize.TokenError, IndentationError, SyntaxError):
-        return ""
-    return " ".join(parts)
+        return {}
+    return found
 
 
 def _self_attribute(node: Optional[ast.AST]) -> Optional[str]:
@@ -3810,6 +3860,25 @@ def _program_parameters(program: _Program) -> Optional[set]:
     return declared
 
 
+class _Declared:
+    """The parameters one program declares (None: not known), read once for all the nodes that run it."""
+
+    def __init__(self, program: _Program):
+        self.program = program
+        self.names = _program_parameters(program)
+        accepted = (self.names or set()) | IMPLICIT_PARAMETERS
+        self._accepted = accepted
+        self._any_namespace = tuple(entry[1:] for entry in accepted if entry.startswith("*."))
+
+    @functools.cached_property
+    def listed(self) -> str:
+        return ", ".join(sorted(self.names or ())) or "nothing"
+
+    def holds(self, key: str) -> bool:
+        """*key* names one of them; '*.name' stands for name under any namespace."""
+        return key in self._accepted or key.endswith(self._any_namespace)
+
+
 # Endpoints rclpy and rcl create for every node, with the constructor flag that
 # turns each off and its default (rclpy node.py, lifecycle/node.py,
 # parameter_service.py, logging_service.py, type_description_service.py,
@@ -3836,11 +3905,6 @@ _INTRINSIC_ENDPOINTS = (
     ("service", "~/get_transition_graph", "enable_communication_interface", True, "humble", True),
     ("topic", "~/transition_event", "enable_communication_interface", True, "humble", True),
 )
-
-
-def _declares(declared: set, key: str) -> bool:
-    """*key* names a declared parameter; '*.name' stands for name under any namespace."""
-    return key in declared or any(entry.startswith("*.") and key.endswith(entry[1:]) for entry in declared)
 
 
 def _flag(program: _Program, flag: str, default: bool) -> Optional[bool]:
@@ -3896,6 +3960,7 @@ def check_node_source(package: Package, path: Path) -> list:
     if tree is None or source is None or "rclpy" not in source:
         return []
     issues = []
+    comments: Optional[dict] = None  # of the whole file, read for its first timer
 
     def add(node, severity, check, message):
         issues.append(_issue(package, path, node.lineno, severity, check, message))
@@ -3929,7 +3994,9 @@ def check_node_source(package: Package, path: Path) -> list:
             period = call.args[0]
             if isinstance(period, ast.Constant) and isinstance(period.value, (int, float)) and not isinstance(
                     period.value, bool):
-                issue = _timer_period(call, float(period.value), source)
+                if comments is None:
+                    comments = _comments(source)
+                issue = _timer_period(call, float(period.value), comments)
                 if issue:
                     add(call, "warning", "timer-period", issue)
 
@@ -4281,6 +4348,30 @@ def _python_roots(packages: list, every: Optional[list] = None, unit: Optional[P
 _NOT_MODULES = set(RESOURCE_DIRS) | {"test", "tests", "scripts", "doc", "docs", "resource"}
 
 
+def _may_hold(folder: Path, *names: str) -> bool:
+    """Whether *folder* holds one of *names*, or may: False only when each is certain to be absent.
+
+    A folder is listed once in a run, instead of asked for every name. The
+    listing shows no absence where a name in the folder could not be asked
+    for: a folder can be listed without the right to search it. The case of a
+    name is left aside, and a name that is not ASCII leaves it open, since a
+    file system may take another spelling for the same name.
+    """
+    scope = _scope()
+    if scope is None or not all(name.isascii() for name in names):
+        return True
+    if folder not in scope.listed:
+        try:
+            os.stat(os.path.join(folder, "."))  # asks for the right to search; a Path would drop the dot
+            entries = os.listdir(folder)
+        except (OSError, ValueError):
+            entries = None
+        scope.listed[folder] = None if entries is None or not all(entry.isascii() for entry in entries) else (
+            frozenset(entry.lower() for entry in entries))
+    listed = scope.listed[folder]
+    return listed is None or any(name.lower() in listed for name in names)
+
+
 @functools.lru_cache(maxsize=8192)
 def _resolve_module(roots: tuple, module: str) -> Optional[Path]:
     """The one file *module* names; None when there is none or it cannot be read here.
@@ -4300,13 +4391,16 @@ def _resolve_module(roots: tuple, module: str) -> Optional[Path]:
     top = module.split(".")[0]
     found = []
     for root in () if top in _NOT_MODULES else workspace:
+        if top and not _may_hold(root, top, f"{top}.py"):
+            continue
         base = root.joinpath(*module.split("."))
         if _is_file(base.with_suffix(".py")):
             found.append(base.with_suffix(".py"))
         elif _is_file(base / "__init__.py"):
             found.append(base / "__init__.py")
     if not found and top not in _NOT_MODULES and (top in names or any(
-            _is_dir(root / folder / top) for root in workspace for folder in ("python", "src"))):
+            _may_hold(root, folder) and _is_dir(root / folder / top)
+            for root in workspace for folder in ("python", "src"))):
         return None
     for root in () if found else installed:
         base = root.joinpath(*module.split("."))
@@ -4922,9 +5016,10 @@ def _callback_signatures(package: Package, path: Path, tree: ast.AST) -> list:
     return issues
 
 
-def _timer_period(call: ast.Call, period: float, source: str) -> Optional[str]:
-    """A period that contradicts the rate written next to it."""
-    comment = _comment(source, call.lineno, getattr(call, "end_lineno", call.lineno) or call.lineno)
+def _timer_period(call: ast.Call, period: float, comments: dict) -> Optional[str]:
+    """A period that contradicts the rate written next to it, in the _comments() on the lines of the call."""
+    last = getattr(call, "end_lineno", call.lineno) or call.lineno
+    comment = " ".join(text for line in range(call.lineno, last + 1) for text in comments.get(line, ()))
     match = re.search(r"(\d+(?:\.\d+)?)\s*(hz|ms)\b", comment, re.I)
     if match is None:
         return None
@@ -5166,6 +5261,7 @@ def check_launch_against_source(package: Package, nodes: list) -> list:
     """What a launch file assumes about a node of this package, against its source."""
     issues = []
     launch_text = {path: _read(path) or "" for path in {node.file for node in nodes}}
+    names_used = functools.lru_cache(maxsize=None)(_names_used)  # of each module, for all the nodes that run it
     for node in nodes:
         path = node_source(package, node)
         source, tree = _source_tree(path)
@@ -5173,10 +5269,10 @@ def check_launch_against_source(package: Package, nodes: list) -> list:
             continue
         program = _node_program(package, path)
         used: Optional[set] = None
-        if program is not None and not program.escapes and program.constructors:
+        if node.remappings and program is not None and not program.escapes and program.constructors:
             used = set()
             for _path, _source, module in program.files:
-                names = _names_used(module)
+                names = names_used(module)
                 if names is None:
                     used = None
                     break
@@ -5217,7 +5313,8 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
     paths = None if packages is None else [path for package in packages for path in package.files]
     # The QoS audit's own limit is larger; the limit of this check holds for
     # every file it reads, and only the files it reads are measured.
-    report = qos_audit.scan(root, paths, deadline, max_bytes=MAX_FILE_BYTES)  # pairs what it finds
+    # It judges every pair and keeps the ones reported below.
+    report = qos_audit.scan(root, paths, deadline, max_bytes=MAX_FILE_BYTES, pairs_kept=qos_audit.INCOMPATIBLE)
     for item in report.skipped:
         reason = item["reason"]
         if reason.startswith("larger than ") and MAX_FILE_BYTES >= 1024:
@@ -5227,10 +5324,15 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
         return [], ["time limit reached: QoS declarations were only partly compared, and none is reported"]
     issues = []
 
+    @functools.lru_cache(maxsize=None)
+    def shown_file(file: str) -> str:
+        """A file of the audit, shown as the findings show theirs: worked out once, not for each finding."""
+        return _relative(file, _real_path(root), packages or [])
+
     def place(location: str) -> str:
         """A file:line of the audit, shown as the findings show their files."""
         file, _, line = location.rpartition(":")
-        return f"{_relative(file, _real_path(root), packages)}:{line}" if packages and file else location
+        return f"{shown_file(file)}:{line}" if packages and file else location
 
     package_roots = {package.root for package in packages or ()}
 
@@ -5242,8 +5344,6 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
         return _is_test(Path(file) if home is None else path.relative_to(home))
 
     for pair in report.pairs:
-        if pair["compatibility"] != qos_audit.INCOMPATIBLE:
-            continue
         if any(in_test(pair[side].rpartition(":")[0]) for side in ("publisher", "subscription")):
             continue  # tests build mismatched endpoints on purpose
         file, _, line = pair["subscription"].rpartition(":")
@@ -5354,6 +5454,19 @@ def _node_modules(package: Package) -> list:
             and not _is_test(path.relative_to(package.root))]
 
 
+def _close(first: str, second: str, edits: int = 2) -> bool:
+    """Whether at most *edits* characters differ: _distance() of the two is no larger, told without working it out."""
+    if abs(len(first) - len(second)) > edits:
+        return False
+    for at, (a, b) in enumerate(zip(first, second)):
+        if a != b:
+            # What follows the first difference is a changed, an extra or a missing character.
+            return edits > 0 and (_close(first[at + 1:], second[at + 1:], edits - 1)
+                                  or _close(first[at + 1:], second[at:], edits - 1)
+                                  or _close(first[at:], second[at + 1:], edits - 1))
+    return True
+
+
 def _distance(first: str, second: str, limit: int = 2) -> int:
     """Edit distance, or limit + 1 once it is known to be larger."""
     if abs(len(first) - len(second)) > limit:
@@ -5382,7 +5495,7 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
     """
     endpoints = []
     unread: set = set()  # (kind, plain name or None, type or None) of the offers that are not all written out
-    texts: dict = {}
+    texts: list = []  # the files that may hold a name
 
     def cut() -> list:
         if skipped is not None:
@@ -5394,7 +5507,7 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
             return cut()
         for path in package.files:
             if path.suffix in TEXT_SUFFIXES:
-                texts[path] = None
+                texts.append(path)
         for path in _node_modules(package):
             source, tree = _source_tree(path)
             if tree is None or source is None or "rclpy" not in source:
@@ -5413,50 +5526,139 @@ def check_names(packages: list, deadline: Optional[float] = None, skipped: Optio
                         unread.add((kind, None if text is None else _plain(text), defined_as))
                     continue
                 endpoints.append((kind, role, _plain(text), text, kind_of, package, path, call.lineno))
-    issues = []
+    pairs = []  # an endpoint without a counterpart, and the one it may be meant for
+    created_in: dict = {}  # (kind, role, plain name) -> the files that create it
+    for entry in endpoints:
+        created_in.setdefault(entry[:3], set()).add(entry[6])
     for kind in ("topic", "service", "action"):
-        offered = {entry[2] for entry in endpoints if entry[0] == kind and entry[1] == "offer"}
-        lone_uses = [e for e in endpoints if e[0] == kind and e[1] == "use" and e[2] not in offered]
-        offers = [e for e in endpoints if e[0] == kind and e[1] == "offer"]
+        offered = _Offers(entry for entry in endpoints if entry[0] == kind and entry[1] == "offer")
+        lone_uses = [e for e in endpoints if e[0] == kind and e[1] == "use" and e[2] not in offered.names]
         for use in lone_uses:
             if _expired(deadline):
                 return cut()
-            near = [offer for offer in offers
-                    if offer[4] == use[4] and 1 <= _distance(use[2], offer[2]) <= 2
-                    and min(len(use[2]), len(offer[2])) >= 5
-                    and re.sub(r"\d", "", use[2]) != re.sub(r"\d", "", offer[2])]
-            if len({offer[2] for offer in near}) != 1:
+            near = offered.near(use, deadline)
+            if near is None:
+                return cut()
+            if len(near) != 1:
                 continue  # none, or more than one candidate: not decided
             if any((kind, name, type_name) in unread for name in (use[2], None) for type_name in (use[4], None)):
                 continue  # one that is not read may offer it
-            offer = near[0]
-            if _written_elsewhere(use, endpoints, texts):
-                continue
-            verb = {"topic": ("subscribes to", "publishes"), "service": ("calls", "offers"),
-                    "action": ("sends goals to", "serves")}[kind]
-            where = f"{_shown(offer[5], offer[6])}:{offer[7]}"
-            issues.append(_issue(
-                use[5], use[6], use[7], "warning", "name-mismatch",
-                f"this node {verb[0]} the {kind} '{use[3]}', which nothing in the workspace "
-                f"{verb[1]}, while {where} {verb[1]} '{offer[3]}' with the same type "
-                f"({use[4]}). If they are meant to be the same {kind}, the names differ and "
-                "the two never connect."))
+            pairs.append((use, near[0]))
+    quotes = _Quotes(texts, [use[2] for use, _offer in pairs])
+    issues = []
+    for use, offer in pairs:
+        elsewhere = quotes.elsewhere(use[2], created_in[use[:3]], deadline)
+        if elsewhere is None or _expired(deadline):
+            return cut()
+        if elsewhere:
+            continue
+        kind = use[0]
+        verb = {"topic": ("subscribes to", "publishes"), "service": ("calls", "offers"),
+                "action": ("sends goals to", "serves")}[kind]
+        where = f"{_shown(offer[5], offer[6])}:{offer[7]}"
+        issues.append(_issue(
+            use[5], use[6], use[7], "warning", "name-mismatch",
+            f"this node {verb[0]} the {kind} '{use[3]}', which nothing in the workspace "
+            f"{verb[1]}, while {where} {verb[1]} '{offer[3]}' with the same type "
+            f"({use[4]}). If they are meant to be the same {kind}, the names differ and "
+            "the two never connect."))
     return issues
 
 
-def _written_elsewhere(entry: tuple, endpoints: list, texts: dict) -> bool:
-    """The name is a quoted literal in a file other than the ones that create it."""
-    kind, role, plain = entry[0], entry[1], entry[2]
-    own = {e[6] for e in endpoints if e[0] == kind and e[1] == role and e[2] == plain}
-    pattern = re.compile(r"""['"]~?/?%s['"]""" % re.escape(plain))
-    for path in texts:
-        if path in own:
-            continue
-        if texts[path] is None:
-            texts[path] = _read(path) or ""
-        if pattern.search(texts[path]):
-            return True
-    return False
+class _Offers:
+    """The endpoints of one kind that offer a name, laid out to find the names one or two characters away."""
+
+    def __init__(self, entries):
+        self.names: set = set()
+        # type -> length -> name without its digits -> {name: the first endpoint that offers it}
+        self._laid_out: dict = {}
+        for entry in entries:
+            plain = entry[2]
+            self.names.add(plain)
+            if len(plain) >= 5:
+                self._laid_out.setdefault(entry[4], {}).setdefault(len(plain), {}).setdefault(
+                    re.sub(r"\d", "", plain), {}).setdefault(plain, entry)
+
+    def near(self, use: tuple, deadline: Optional[float]) -> Optional[list]:
+        """The first endpoint of each name that *use* may be a typing error of, of two names at most.
+
+        Names that differ in their digits only are numbered, not mistyped.
+        Two edits leave one third of a name as it is, so most others are told
+        apart without being compared; names that share a long beginning and
+        end are not. None past *deadline*.
+        """
+        plain, bare = use[2], re.sub(r"\d", "", use[2])
+        if len(plain) < 5:
+            return []
+        third = len(plain) // 3
+        parts = (plain[:third], plain[third:2 * third], plain[2 * third:])
+        near: list = []
+        looked = 0
+        for length in range(len(plain) - 2, len(plain) + 3):
+            for digitless, names in self._laid_out.get(use[4], {}).get(length, {}).items():
+                if digitless == bare:
+                    continue
+                for name, offer in names.items():
+                    looked += 1
+                    if looked % 256 == 0 and _expired(deadline):
+                        return None
+                    if (parts[0] in name or parts[1] in name or parts[2] in name) and _close(plain, name):
+                        near.append(offer)
+                        if len(near) == 2:
+                            return near
+        return near
+
+
+@dataclass
+class _Searched:
+    """A file that may quote the name of an endpoint."""
+
+    path: Path
+    text: Optional[str] = None  # None until the first name needs it
+    times: int = 0
+    quoted: Optional[frozenset] = None  # the spellings that it quotes, once it was taken apart
+
+
+class _Quotes:
+    """Which of the *names* asked about stand between quotation marks in the files *paths*.
+
+    A file is searched for a name as long as few are asked for, and taken
+    apart at its quotation marks once they are many. Each file is read when
+    the first name needs it.
+    """
+    FEW = 8
+
+    def __init__(self, paths, names):
+        self._files = [_Searched(path) for path in dict.fromkeys(paths)]
+        self._ways = frozenset(way for name in names for way in self._spellings(name))
+
+    @staticmethod
+    def _spellings(name: str) -> tuple:
+        return name, f"/{name}", f"~{name}", f"~/{name}"
+
+    def elsewhere(self, plain: str, own: set, deadline: Optional[float] = None) -> Optional[bool]:
+        """Whether a file other than *own*, the ones that create the name, quotes it. None past *deadline*."""
+        ways = self._spellings(plain)
+        pattern = re.compile(r"""['"]~?/?%s['"]""" % re.escape(plain))
+        # A literal ends at the next quotation mark, so a name that holds one is always searched for.
+        whole = "'" in plain or '"' in plain
+        for file in self._files:
+            if file.quoted is None or whole:
+                if file.path in own:
+                    continue
+                if _expired(deadline):
+                    return None
+                if file.text is None:
+                    file.text = _read(file.path) or ""
+                file.times += 1
+                if file.times <= self.FEW or whole:
+                    if plain in file.text and pattern.search(file.text):
+                        return True
+                    continue
+                file.quoted = self._ways.intersection(re.split("['\"]", file.text)[1:-1])
+            if file.quoted and not file.quoted.isdisjoint(ways) and file.path not in own:
+                return True
+        return False
 
 
 def _interface_fields(definition: str) -> list:
@@ -5568,6 +5770,16 @@ def check_interface_fields(packages: list, package: Package, path: Path, names: 
                     imported.setdefault(alias.asname or alias.name, []).append(
                         (parts[0], parts[1], alias.name))
     issues = []
+
+    # Many subscriptions of a file may share a callback and a type: each is read once.
+    @functools.lru_cache(maxsize=None)
+    def interface(package_name: str, kind: str, name: str) -> tuple:
+        return _find_interface(packages, package_name, kind, name, names, unit, workspaces)
+
+    @functools.lru_cache(maxsize=None)
+    def field_uses(function: ast.AST, parameter: str) -> Optional[list]:
+        return _field_uses(function, parameter, tree)
+
     for cls in _nodes(tree):
         if not isinstance(cls, ast.ClassDef):
             continue
@@ -5591,13 +5803,13 @@ def check_interface_fields(packages: list, package: Package, path: Path, names: 
             found = methods.get(_self_attribute(_argument(call, 2, "callback")) or "", [])
             if len(found) != 1 or found[0].decorator_list or found[0].args.vararg:
                 continue
-            sections, origin = _find_interface(packages, known[0][0], kind, known[0][2], names, unit, workspaces)
+            sections, origin = interface(known[0][0], kind, known[0][2])
             parameters = [arg.arg for arg in found[0].args.posonlyargs + found[0].args.args][1:]
             if sections is None or len(sections) != (1 if kind == "msg" else 2) or len(
                     parameters) < len(sections):
                 continue
             for parameter, fields, part in zip(parameters, sections, ("request", "response")):
-                uses = _field_uses(found[0], parameter, tree)
+                uses = field_uses(found[0], parameter)
                 for attribute, line in uses or []:
                     if attribute in fields or attribute.startswith("_") or (
                             attribute in INTERFACE_MEMBERS):
@@ -5676,7 +5888,8 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     grouped = units(packages)
     workspaces = tuple(grouped)
     every = frozenset(package.name for package in packages)
-    _resolve_module.cache_clear()  # files may have changed since the last run in this process
+    scope.listed.clear()  # files may have changed since the last run in this process
+    _resolve_module.cache_clear()
     _module_names.cache_clear()
     _owner.cache_clear()
     _prefixes.cache_clear()
@@ -5730,8 +5943,9 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
         qos: list = []
         for members in grouped.values():
             compared, missed = check_qos(root, members, deadline)
+            shown = {file: _relative(file, root, members) for file in {issue["file"] for issue in compared}}
             for issue in compared:
-                issue["file"] = _relative(issue["file"], root, members)
+                issue["file"] = shown[issue["file"]]
             qos.extend(compared)
             if missed:
                 # Cut short (the note says none is reported) or not available: one answer for the tree.
