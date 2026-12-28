@@ -6,8 +6,11 @@ counted here, not timed. Where a check now looks at fewer candidates, it is
 held against the plain comparison of all of them.
 """
 
+import errno
+import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -214,6 +217,160 @@ def test_the_search_in_the_files_stops_at_the_time_limit(tmp_path, monkeypatch):
     assert checks.check_names(packages, 1.0, skipped) == []
     assert skipped == ["time limit reached: endpoint names were only partly compared, and none is reported"]
     assert "a.yaml" in read and "c.yaml" not in read
+
+
+# ------------------------------------------------------- modules of a package
+
+@pytest.fixture
+def scope():
+    """The scope of a run, as check_workspace() sets it."""
+    checks._LOCAL.scope = checks.Scope()
+    checks._resolve_module.cache_clear()
+    yield checks._LOCAL.scope
+    del checks._LOCAL.scope
+    checks._resolve_module.cache_clear()
+
+
+def resolved(roots, module_name, installed=()):
+    """What a run finds, held against the search that asks every folder for the file."""
+    key = (tuple(roots), tuple(installed), frozenset())
+    checks._resolve_module.cache_clear()
+    answer = checks._resolve_module(key, module_name)
+    kept, checks._LOCAL.scope = checks._LOCAL.scope, None  # without a run nothing is listed
+    try:
+        assert answer == checks._resolve_module.__wrapped__(key, module_name)
+    finally:
+        checks._LOCAL.scope = kept
+    return answer
+
+
+def files(root, *names):
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("")
+
+
+def test_a_module_is_looked_for_only_where_its_name_is(tmp_path, scope, count):
+    roots = [tmp_path / f"p{number}" for number in range(12)]
+    for number, root in enumerate(roots):
+        files(root, "setup.py", f"mod{number}/__init__.py", f"mod{number}/part.py")
+    key = (tuple(roots), (), frozenset())
+    asked = count(checks.os, "stat")
+    for number, root in enumerate(roots):
+        assert checks._resolve_module(key, f"mod{number}.part") == root / f"mod{number}" / "part.py"
+    assert len([args for args in asked if str(args[0]).startswith(str(tmp_path))]) <= 4 * len(roots)
+
+
+@pytest.mark.parametrize("name, written, expected", [
+    ("lib", ["lib.py"], "lib.py"), ("lib.a", ["lib/a.py"], "lib/a.py"), ("lib", ["lib/__init__.py"], "lib/__init__.py"),
+    ("lib.a", ["lib/a/__init__.py"], "lib/a/__init__.py"),
+    ("lib", ["lib/data.txt"], "installed/lib.py"),  # a namespace package holds no file: the installed one answers
+    ("lib", ["python/lib/__init__.py"], None), ("lib", ["src/lib/x.py"], None),  # kept elsewhere: not judged
+    ("", ["lib.py", "__init__.py"], "__init__.py"),  # `from . import x`
+    ("démo", ["démo.py"], "démo.py"), ("other", ["lib.py"], "installed/other.py")])
+def test_every_place_of_a_module_is_found_as_before(tmp_path, scope, name, written, expected):
+    root, bystander, installed = tmp_path / "root", tmp_path / "bystander", tmp_path / "installed"
+    files(root, *written)
+    files(bystander, "setup.py", "config/lib.yaml", "naïve.txt")
+    files(installed, "lib.py", "other.py")
+    answer = resolved([bystander, root], name, [installed])
+    if expected is None:
+        assert answer is None
+    else:
+        assert answer == (tmp_path if expected.startswith("installed/") else root) / expected
+
+
+def test_two_packages_with_one_module_and_a_link_to_it(tmp_path, scope):
+    files(tmp_path / "a", "lib/__init__.py")
+    files(tmp_path / "b", "setup.py")
+    try:
+        (tmp_path / "b" / "lib").symlink_to(tmp_path / "a" / "lib")
+        (tmp_path / "b" / "gone.py").symlink_to(tmp_path / "nowhere")
+    except OSError:
+        pytest.skip("no links here")
+    roots = [tmp_path / "a", tmp_path / "b"]
+    assert resolved(roots, "lib") == tmp_path / "a" / "lib" / "__init__.py"  # one file, by two names
+    assert resolved(roots, "gone") is None
+    files(tmp_path / "c", "lib.py")
+    assert resolved([*roots, tmp_path / "c"], "lib") is None  # two files: not decided
+
+
+def test_the_case_of_a_name_is_left_to_the_file_system(tmp_path, scope, monkeypatch):
+    """As on a disk for which Lib.py and lib.py are one name: the listing gives only the spelling it was made with."""
+    files(tmp_path, "Lib.py")
+    real = os.stat
+    monkeypatch.setattr(checks.os, "stat", lambda path, *args, **kwargs: real(
+        str(path).replace(os.sep + "lib.py", os.sep + "Lib.py"), *args, **kwargs))
+    assert resolved([tmp_path], "lib") == tmp_path / "lib.py"
+
+
+def test_a_name_that_is_not_ascii_leaves_it_open(tmp_path, scope):
+    files(tmp_path, "caf\u00e9.txt")
+    assert checks._may_hold(tmp_path, "lib")  # a file system may take two spellings for one name
+    assert checks._may_hold(tmp_path / "missing", "lib")
+    files(tmp_path / "plain", "a.txt")
+    assert not checks._may_hold(tmp_path / "plain", "lib") and checks._may_hold(tmp_path / "plain", "A.TXT")
+    assert checks._may_hold(tmp_path / "plain", "libr\u00e9")
+
+
+def test_a_folder_that_can_be_listed_but_not_searched_leaves_it_open(tmp_path, scope, monkeypatch):
+    """The right to search is asked of the folder itself, with the dot that a Path would drop."""
+    files(tmp_path / "locked", "setup.py")
+    files(tmp_path / "installed", "lib.py")
+    locked, real = str(tmp_path / "locked"), os.stat
+
+    def refuse(path, *args, **kwargs):
+        if str(path).startswith(locked + os.sep):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(checks.os, "stat", refuse)
+    # The workspace may hold it, so the installed copy does not answer for it.
+    assert resolved([tmp_path / "locked"], "lib", [tmp_path / "installed"]) == tmp_path / "locked" / "lib.py"
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="the permissions of POSIX")
+def test_a_folder_without_the_right_to_search_it_for_an_ordinary_user(scope):
+    """The same with the permissions themselves; root, which may search every folder, gives its rights up for it."""
+    folder = Path(tempfile.mkdtemp(prefix="listed-", dir="/tmp"))  # one that another user can reach
+    user = os.geteuid()
+    try:
+        files(folder / "locked", "setup.py")
+        files(folder / "installed", "lib.py")
+        for path in [folder, *folder.rglob("*")]:
+            if user == 0:
+                try:
+                    os.chown(path, 65534, 65534)
+                except OSError:
+                    pytest.skip("this root cannot give a file to another user")
+            path.chmod(0o755)
+        (folder / "locked").chmod(0o400)
+        if user == 0:
+            os.seteuid(65534)
+        try:
+            assert os.listdir(folder / "locked") == ["setup.py"]
+            os.stat(folder / "locked" / ".")  # a Path drops the dot: this asks for nothing in the folder
+            with pytest.raises(PermissionError):
+                os.stat(os.path.join(folder / "locked", "."))
+            answer = resolved([folder / "locked"], "lib", [folder / "installed"])
+        finally:
+            if user == 0:
+                os.seteuid(0)
+        assert answer == folder / "locked" / "lib.py"
+    finally:
+        (folder / "locked").chmod(0o700)
+        shutil.rmtree(folder)
+
+
+def test_a_folder_is_listed_again_in_the_next_run(tmp_path):
+    (tmp_path / "ws").mkdir()
+    package = make_package(tmp_path / "ws", files={"demo/driver.py": "import rclpy\nfrom demo.late import thing\n"})
+    scope = checks.Scope()
+    checks.check_workspace(tmp_path / "ws", scope=scope)
+    assert package in scope.listed
+    files(package, "extra.py")
+    checks.check_workspace(tmp_path / "ws", scope=scope)  # the same scope again
+    assert "extra.py" in scope.listed[package]
+    assert getattr(checks._LOCAL, "scope", None) is None
 
 
 def test_a_file_is_shown_once_for_all_its_qos_findings(tmp_path, count):

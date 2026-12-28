@@ -239,6 +239,8 @@ class Scope:
     # after each package is checked, so that a caller can keep what was
     # finished if a later step stalls. It must copy what it keeps.
     progress: Optional[Callable] = None
+    # folder -> the names in it (see _may_hold), listed once in a run.
+    listed: dict = field(default_factory=dict, repr=False, compare=False)
     # What the run tells besides its findings and gaps: that the tree holds
     # several workspaces, how to check without the limits. Nothing in it
     # makes the result partial.
@@ -4281,6 +4283,30 @@ def _python_roots(packages: list, every: Optional[list] = None, unit: Optional[P
 _NOT_MODULES = set(RESOURCE_DIRS) | {"test", "tests", "scripts", "doc", "docs", "resource"}
 
 
+def _may_hold(folder: Path, *names: str) -> bool:
+    """Whether *folder* holds one of *names*, or may: False only when each is certain to be absent.
+
+    A folder is listed once in a run, instead of asked for every name. The
+    listing shows no absence where a name in the folder could not be asked
+    for: a folder can be listed without the right to search it. The case of a
+    name is left aside, and a name that is not ASCII leaves it open, since a
+    file system may take another spelling for the same name.
+    """
+    scope = _scope()
+    if scope is None or not all(name.isascii() for name in names):
+        return True
+    if folder not in scope.listed:
+        try:
+            os.stat(os.path.join(folder, "."))  # asks for the right to search; a Path would drop the dot
+            entries = os.listdir(folder)
+        except (OSError, ValueError):
+            entries = None
+        scope.listed[folder] = None if entries is None or not all(entry.isascii() for entry in entries) else (
+            frozenset(entry.lower() for entry in entries))
+    listed = scope.listed[folder]
+    return listed is None or any(name.lower() in listed for name in names)
+
+
 @functools.lru_cache(maxsize=8192)
 def _resolve_module(roots: tuple, module: str) -> Optional[Path]:
     """The one file *module* names; None when there is none or it cannot be read here.
@@ -4300,13 +4326,16 @@ def _resolve_module(roots: tuple, module: str) -> Optional[Path]:
     top = module.split(".")[0]
     found = []
     for root in () if top in _NOT_MODULES else workspace:
+        if top and not _may_hold(root, top, f"{top}.py"):
+            continue
         base = root.joinpath(*module.split("."))
         if _is_file(base.with_suffix(".py")):
             found.append(base.with_suffix(".py"))
         elif _is_file(base / "__init__.py"):
             found.append(base / "__init__.py")
     if not found and top not in _NOT_MODULES and (top in names or any(
-            _is_dir(root / folder / top) for root in workspace for folder in ("python", "src"))):
+            _may_hold(root, folder) and _is_dir(root / folder / top)
+            for root in workspace for folder in ("python", "src"))):
         return None
     for root in () if found else installed:
         base = root.joinpath(*module.split("."))
@@ -5782,7 +5811,8 @@ def _check_workspace(root: Path, deadline: Optional[float], exclude, full: bool,
     grouped = units(packages)
     workspaces = tuple(grouped)
     every = frozenset(package.name for package in packages)
-    _resolve_module.cache_clear()  # files may have changed since the last run in this process
+    scope.listed.clear()  # files may have changed since the last run in this process
+    _resolve_module.cache_clear()
     _module_names.cache_clear()
     _owner.cache_clear()
     _prefixes.cache_clear()
