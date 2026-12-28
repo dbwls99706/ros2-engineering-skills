@@ -677,3 +677,53 @@ def test_a_text_is_searched_for_line_ends_once(monkeypatch):
     text = Counted("time.sleep(1)\n" * 200, [])
     assert [issue["line"] for issue in validate.check_content(text, "node.py")] == list(range(1, 201))
     assert 0 < sum(text.spent) <= len(text)
+
+
+def test_the_place_of_an_edit_is_looked_up_among_the_later_replacements(tmp_path, count):
+    path = tmp_path / "node.py"
+    path.write_text("".join(f"u{number}_\n" for number in range(20)) + "zz\n" * 300)
+    edits = [{"old_string": f"u{number}_\n", "new_string": f"v{number}__\n"} for number in range(20)]
+    edits.append({"old_string": "zz", "new_string": "yyy", "replace_all": True})
+    looked = count(validate.bisect, "bisect_right")
+    text, places, _written = validate._apply_edits(str(path), edits)
+    # The place and both ends of the text written of each of the 20 edits before.
+    assert len([args for args in looked if len(args[0]) == 300]) == 60
+    assert [text[start:end] for start, end in places[:-1]] == [edit["new_string"] for edit in edits[:-1]]
+    assert places[-1] is None and text.count("yyy") == 300
+
+
+def moved_as_before(place, starts, old, new):
+    """The rule for one place, over every replaced text in turn."""
+    start, end, moved = *place, 0
+    for at in starts:
+        if at + old <= start:
+            moved += new - old
+        elif at < end or at == start == end:
+            return None
+    return start + moved, end + moved
+
+
+def test_places_after_replace_all_are_those_of_going_through_every_replacement(tmp_path):
+    path, pick = tmp_path / "node.py", random.Random(9)
+    kept = 0
+    for _ in range(1500):
+        text = "".join(pick.choice(["a", "b", "ab", "\n", " ", "\u00e9"]) for _ in range(pick.randint(3, 16)))
+        path.write_text(text, encoding="utf-8")
+        spots = [spot for spot in ("a", "b", "ab", " ", "\n", "\u00e9") if text.count(spot) == 1]
+        if not spots:
+            continue
+        first = {"old_string": pick.choice(spots), "new_string": pick.choice(["", "a", "ab", "xb", "\n"])}
+        middle, (place, ), _written = validate._apply_edits(str(path), [first])
+        old = pick.choice([spot for spot in ("a", "b", "ab", " ", "\n", "x") if spot in middle] or ["\0"])
+        if old == "\0":
+            continue
+        new = pick.choice(["", "c", "ccc"])
+        starts, at = [], middle.find(old)
+        while at >= 0:
+            starts.append(at)
+            at = middle.find(old, at + len(old))
+        _text, places, _written = validate._apply_edits(str(path), [
+            first, {"old_string": old, "new_string": new, "replace_all": True}])
+        assert places[0] == moved_as_before(place, starts, len(old), len(new)), (text, first, old, new)
+        kept += places[0] is not None
+    assert kept > 200

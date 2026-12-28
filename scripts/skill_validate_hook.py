@@ -3994,15 +3994,12 @@ def _apply_edits(path, edits):
             if place is None:
                 continue
             start, end = place
-            moved = 0
-            for at in starts:
-                if at + len(old) <= start:
-                    moved += delta
-                elif at < end or (at == start == end):
-                    places[number] = None  # an edit changed text inside it
-                    break
+            before = bisect.bisect_right(starts, start - len(old))  # replaced texts that end by its start
+            following = starts[before] if before < len(starts) else None
+            if following is not None and (following < end or following == start == end):
+                places[number] = None  # an edit changed text inside it
             else:
-                places[number] = (start + moved, end + moved)
+                places[number] = (start + before * delta, end + before * delta)
         first = starts[0]
         text = text[:first] + new + text[first + len(old):] if len(starts) == 1 else text.replace(old, new)
         places.append((first, first + len(new)) if len(starts) == 1 else None)
