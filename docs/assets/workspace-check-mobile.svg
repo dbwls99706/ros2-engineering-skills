@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="519" viewBox="0 0 400 519" role="img" aria-labelledby="title desc">
+  <title id="title">What the workspace check finds in a package that builds</title>
+  <desc id="desc">colcon build finishes one package. workspace_checks.py then reports one error and two warnings: a launch file starts an executable that setup.py does not define, a parameter file has no section for its node, and a service name differs by one letter.</desc>
+  <rect width="400" height="519" rx="14" fill="#0D2239"/>
+  <text x="18" y="42" font-family="'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-size="28" font-weight="700" fill="#F5F8FF">The build passes.</text>
+  <text x="18" y="75" font-family="'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-size="28" font-weight="700" fill="#F5F8FF">The launch still fails.</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace" font-size="19" fill="#C5D5E6">
+    <text class="summary" x="18" y="107">colcon build: 1 package finished</text>
+    <text class="summary" x="18" y="131">workspace_checks.py:</text>
+    <text class="summary" x="18" y="155">1 error, 2 warnings</text>
+    <g class="finding">
+      <rect x="10" y="170" width="380" height="107" rx="7" fill="#3A1D2B"/>
+      <rect x="10" y="170" width="4" height="107" rx="2" fill="#FF8F8A"/>
+      <text x="24" y="194" font-weight="700" fill="#FF8F8A">ERROR</text>
+      <text x="382" y="194" text-anchor="end" fill="#9DB9D6">…/bringup.launch.py:12</text>
+      <text x="24" y="218">executable <tspan fill="#FFFFFF" font-weight="700">'mapper_node'</tspan> is not</text>
+      <text x="24" y="242">a console script … (setup.py</text>
+      <text x="24" y="266">defines: <tspan fill="#FFFFFF" font-weight="700">lidar_node, mapper</tspan>) …</text>
+    </g>
+    <g class="finding">
+      <rect x="10" y="286" width="380" height="107" rx="7" fill="#33301F"/>
+      <rect x="10" y="286" width="4" height="107" rx="2" fill="#FFCB66"/>
+      <text x="24" y="310" font-weight="700" fill="#FFCB66">WARNING</text>
+      <text x="382" y="310" text-anchor="end" fill="#9DB9D6">…/bringup.launch.py:11</text>
+      <text x="24" y="334">node <tspan fill="#FFFFFF" font-weight="700">'lidar_node'</tspan> is given</text>
+      <text x="24" y="358"><tspan fill="#FFFFFF" font-weight="700">config/params.yaml</tspan>, … has no</text>
+      <text x="24" y="382">section … (sections: <tspan fill="#FFFFFF" font-weight="700">lidar</tspan>) …</text>
+    </g>
+    <g class="finding">
+      <rect x="10" y="402" width="380" height="107" rx="7" fill="#33301F"/>
+      <rect x="10" y="402" width="4" height="107" rx="2" fill="#FFCB66"/>
+      <text x="24" y="426" font-weight="700" fill="#FFCB66">WARNING</text>
+      <text x="382" y="426" text-anchor="end" fill="#9DB9D6">…/mapper.py:9</text>
+      <text x="24" y="450">… the service <tspan fill="#FFFFFF" font-weight="700">'start_scans'</tspan>,</text>
+      <text x="24" y="474">which nothing … offers, while …</text>
+      <text x="24" y="498">offers <tspan fill="#FFFFFF" font-weight="700">'start_scan'</tspan> …</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="654" viewBox="0 0 838 428" role="img" aria-labelledby="title desc">
+  <title id="title">What the workspace check finds in a package that builds</title>
+  <desc id="desc">colcon build finishes one package. workspace_checks.py then reports one error and two warnings: a launch file starts an executable that setup.py does not define, a parameter file has no section for its node, and a service name differs by one letter.</desc>
+  <rect width="838" height="428" rx="14" fill="#0D2239"/>
+  <text x="28" y="55" font-family="'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-size="31" font-weight="700" fill="#F5F8FF">The build passes. The launch still fails.</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace" font-size="18" fill="#C5D5E6">
+    <text class="summary" x="28" y="88">colcon build: 1 package finished</text>
+    <text class="summary" x="28" y="113">workspace_checks.py: 1 error, 2 warnings</text>
+    <g class="finding">
+      <rect x="20" y="130" width="798" height="86" rx="8" fill="#3A1D2B"/>
+      <rect x="20" y="130" width="4" height="86" rx="2" fill="#FF8F8A"/>
+      <text x="34" y="154" font-weight="700" fill="#FF8F8A">ERROR</text>
+      <text x="810" y="154" text-anchor="end" fill="#9DB9D6">src/my_robot/launch/bringup.launch.py:12</text>
+      <text x="34" y="179">executable <tspan fill="#FFFFFF" font-weight="700">'mapper_node'</tspan> is not a console script of my_robot</text>
+      <text x="34" y="204">(setup.py defines: <tspan fill="#FFFFFF" font-weight="700">lidar_node, mapper</tspan>) …</text>
+    </g>
+    <g class="finding">
+      <rect x="20" y="226" width="798" height="86" rx="8" fill="#33301F"/>
+      <rect x="20" y="226" width="4" height="86" rx="2" fill="#FFCB66"/>
+      <text x="34" y="250" font-weight="700" fill="#FFCB66">WARNING</text>
+      <text x="810" y="250" text-anchor="end" fill="#9DB9D6">src/my_robot/launch/bringup.launch.py:11</text>
+      <text x="34" y="275">node <tspan fill="#FFFFFF" font-weight="700">'lidar_node'</tspan> is given <tspan fill="#FFFFFF" font-weight="700">config/params.yaml</tspan>, which has no section</text>
+      <text x="34" y="300">for that name (sections: <tspan fill="#FFFFFF" font-weight="700">lidar</tspan>) …</text>
+    </g>
+    <g class="finding">
+      <rect x="20" y="322" width="798" height="86" rx="8" fill="#33301F"/>
+      <rect x="20" y="322" width="4" height="86" rx="2" fill="#FFCB66"/>
+      <text x="34" y="346" font-weight="700" fill="#FFCB66">WARNING</text>
+      <text x="810" y="346" text-anchor="end" fill="#9DB9D6">src/my_robot/my_robot/mapper.py:9</text>
+      <text x="34" y="371">this node calls the service <tspan fill="#FFFFFF" font-weight="700">'start_scans'</tspan>, which nothing in the</text>
+      <text x="34" y="396">workspace offers, while … offers <tspan fill="#FFFFFF" font-weight="700">'start_scan'</tspan> …</text>
+    </g>
+  </g>
+</svg>
