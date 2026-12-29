@@ -16,10 +16,12 @@ The skill covers workspace and package design, executors, DDS QoS, lifecycle,
 tf2, ros2_control, Nav2, MoveIt 2, perception, safety, runtime provenance, testing,
 and deployment. It distinguishes a plausible explanation from observed behavior.
 
-<picture>
-  <source media="(min-width: 1012px)" srcset="docs/assets/workspace-check.svg">
-  <img src="docs/assets/workspace-check-mobile.svg" alt="A package builds, but workspace_checks.py finds an executable that setup.py does not define, a parameter file with no section for its node, and a service name that differs by one letter.">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(min-width: 1012px)" srcset="docs/assets/workspace-check.svg">
+    <img src="docs/assets/workspace-check-mobile.svg" alt="A package builds, but workspace_checks.py finds an executable that setup.py does not define, a parameter file with no section for its node, and a service name that differs by one letter.">
+  </picture>
+</p>
 
 Real findings for an example package, shortened where marked. An empty report does
 not prove that a package works. The Claude Code plugin runs the check before a
