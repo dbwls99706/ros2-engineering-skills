@@ -4,9 +4,20 @@ This is a runnable software experiment, not a report of a field deployment and
 not an output attributed to a model. It exercises the middleware behavior that
 motivates the skill's evidence-first QoS guidance.
 
+The experiment needs a DDS middleware, such as Fast DDS or Cyclone DDS: the mismatch comes
+from the request/offered rules of DDS. `rmw_zenoh_cpp` does not refuse a match because of
+QoS. To see which middleware (RMW) ROS 2 will use, run this in the sourced environment. It
+creates no node:
+
+```bash
+python3 -c "import rclpy; print(rclpy.get_rmw_implementation_identifier())"
+```
+
+An unset `RMW_IMPLEMENTATION` does not answer that: ROS 2 then uses its default.
+
 `examples/qos_roundtrip.py` creates a unique topic and a BEST_EFFORT publisher.
 A matching positive-control subscriber receives messages while a RELIABLE
-subscriber on the same topic cannot match that offered policy. The script then
+subscriber on the same topic cannot match that offered policy over DDS. The script then
 replaces the incompatible subscriber with BEST_EFFORT and requires live delivery.
 A timeout or failed positive control raises an error instead of being called a
 successful demonstration. The JSON result records before/after counters, RMW,
@@ -16,6 +27,15 @@ distribution, and the verification boundary.
 # Use the actual sourced distro; this example intentionally publishes test data.
 python3 examples/qos_roundtrip.py
 ```
+
+A successful run names the middleware in the `rmw` field of its result. A failed run ends
+with a Python error and may print no JSON:
+
+- `Expected incompatible subscriber received data` means that the middleware connected the
+  pair. With `rmw_zenoh_cpp` that is its normal behavior and not a defect. With a DDS
+  middleware, investigate it.
+- A failed positive control, a repaired subscriber without data, and any other error are
+  real failures with every middleware.
 
 Run in a disposable ROS container or isolated ROS domain. No actuator command,
 robot driver, hardware interface, `/cmd_vel`, or physical fault injection is

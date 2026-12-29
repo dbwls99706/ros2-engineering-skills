@@ -12,6 +12,7 @@ import pytest
 
 from scripts import hook_contract
 from scripts import validate_skill as contract
+from tests.doc_markdown import linked_files, paragraphs, read
 
 TODAY = date(2026, 9, 7)
 ROOT = Path(__file__).resolve().parents[1]
@@ -627,54 +628,137 @@ def test_release_summary_names_the_container_gate_result_of_every_distribution()
 
 
 def _installer_passages():
-    """(file, text) of each bullet of the newest release and each paragraph of the installer docs."""
+    """(file, text) of each bullet of the newest release and each paragraph a reader of the installer docs sees."""
     _summary, section = _latest_release()
     passages = [('CHANGELOG.md', ' '.join(item.split())) for item in re.split(r'^- ', section, flags=re.M)[1:]]
-    for name in ('README.md', 'docs/CLIENT_COMPATIBILITY.md'):
-        text = (ROOT / name).read_text(encoding='utf-8')
-        passages += [(name, ' '.join(paragraph.split())) for paragraph in re.split(r'\n\s*\n', text)]
+    for name in ('README.md', CLIENT_DOC):
+        passages += [(name, text) for text in paragraphs(read(name))]
     return passages
 
 
-def test_installer_docs_say_the_runtime_check_uses_the_python3_the_hooks_run():
-    # install.sh and install.ps1 check a copy with python3, the interpreter of
-    # every hook command, and warn that the hooks skip some or all of their
-    # checks with an older one, which is not supported.
+def _minimum_python():
+    """The oldest Python of the copy installers. Both check a copy with python3, the interpreter of every hook."""
+    found = {re.search(pattern, (ROOT / name).read_text(encoding='utf-8'), re.M).group(1) for name, pattern in (
+        ('install.sh', r'^MINIMUM_PYTHON="(3\.\d+)"$'), ('install.ps1', r"^\$MinimumPython = '(3\.\d+)'$"))}
+    assert len(found) == 1, found
     hooks = json.loads((ROOT / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
     assert {handler['command'].split()[0] for groups in hooks.values() for group in groups
             for handler in group['hooks']} == {'python3'}
-    found = _runtime_check_passages(_installer_passages())
-    # The README links to the client document instead. A passage it has all the same must be right too.
-    assert {name for name, _text in found} - {'README.md'} == {'CHANGELOG.md', 'docs/CLIENT_COMPATIBILITY.md'}
-    assert '](docs/CLIENT_COMPATIBILITY.md)' in (ROOT / 'README.md').read_text(encoding='utf-8')
-    for name, text in found:
-        assert _describes_the_runtime_check(text), (name, text)
+    return found.pop()
 
 
-def _runtime_check_passages(passages):
-    return [(name, text) for name, text in passages
-            if '`install.ps1`' in text and 'Python 3.10' in text
-            and ('the runtime check' in text or '`--help`' in text)]
+def _wrong_about_the_runtime_check(text, minimum):
+    """The sentences of a passage that contradict the installers.
+
+    Only sentences about an installer, the runtime check or the hooks are read, whether or not they name
+    the right version or interpreter. These are four facts, not an understanding of the text.
+    """
+    least, wrong, before = int(minimum.split('.')[1]), [], ''
+    for sentence in re.split(r'(?<=[.;:])\s+', text):
+        def says(pattern):
+            return re.findall(pattern, sentence)
+        versions = [int(minor) for minor in says(r'(?:older|earlier) than (?:Python )?3\.(\d+)')
+                    + says(r'3\.(\d+)(?:\+| (?:or|and) (?:later|newer|above))')]
+        versions += [int(minor) + 1 for minor in says(r'3\.(\d+) (?:or|and) (?:older|earlier|below)')]
+        old = says(r'\b(?:older|earlier) (?:than |(?:versions? of )?Python|one\b)') or [
+            minor for minor in says(r'\b3\.(\d+)') if int(minor) < least]
+        # install.ps1 alone takes `python`, and only where there is no python3.
+        fallback = (says(r'install\.ps1') and not says(r'install\.sh')
+                    and re.search(r'(?:without|no|missing) `python3`|`python3` is missing', before + sentence, re.I))
+        if says(r'\binstallers?\b|\binstall\.(?:sh|ps1)|\b(?:runtime|that) check\b|\bhooks?\b') and (
+                [minor for minor in versions if minor != least]
+                and says(r'support|requir|\bneed|\b(?:runtime|that) check\b|\bskip some\b|\bcopy\b')
+                or says(r'`python`') and not fallback
+                and says(r'\bcheck|\bfall|\bautomatic|\binstead\b|\bthen `python`')
+                or old and says(r'(?<!not )(?<!un)\b(?:support|works?\b)')
+                or old and says(r'\bhooks?\b(?:(?!\b(?:not|cannot|never)\b).)*(?<!some or )'
+                                r'\b(?:all|every)\b.*\bchecks?\b')):
+            wrong.append(sentence)
+        before = sentence
+    return wrong
 
 
-def _describes_the_runtime_check(text):
-    return ('with `python3`' in text and 'not supported' in text
-            and 'hooks skip some or all of their checks with it' in text
-            and '`python3`, then `python`' not in text)
+def _explains_the_runtime_check(text, minimum):
+    return ('with `python3`' in text and f'older than Python {minimum}' in text and 'not supported' in text
+            and 'hooks skip some or all of their checks with it' in text)
 
 
-@pytest.mark.parametrize('right,wrong', [
-    ('with `python3`', 'with `python`'),
-    ('which is not supported', 'which also works'),
-    ('hooks skip some or all of their checks with it', 'hooks run all of their checks with it'),
-    ('Both run that check with `python3`', 'Both run that check with `python3`, then `python`'),
+def _runtime_check_problems():
+    """(file, sentence) of what the documents say wrong, and (file, None) where the explanation is missing."""
+    passages, minimum = _installer_passages(), _minimum_python()
+    wrong = [(name, sentence) for name, text in passages for sentence in _wrong_about_the_runtime_check(text, minimum)]
+    # The README may leave the explanation to the client document.
+    return wrong + [(name, None) for name in ('CHANGELOG.md', CLIENT_DOC)
+                    if not [text for other, text in passages if other == name and '`install.ps1`' in text
+                            and _explains_the_runtime_check(text, minimum)]]
+
+
+CLIENT_DOC = 'docs/CLIENT_COMPATIBILITY.md'
+RUNTIME_CHECK = ('Both installers run the runtime check with `python3`. When it is older than Python 3.10, which is '
+                 'not supported, the hooks skip some or all of their checks with it.')
+
+
+def test_installer_docs_describe_the_runtime_check_as_the_installers_do_it():
+    assert _runtime_check_problems() == []
+    assert CLIENT_DOC in linked_files(read('README.md'))
+
+
+def _change(monkeypatch, name, old, new):
+    """Reading *name* gives *new* for *old*, or with *new* as a last paragraph when *old* is None."""
+    original = Path.read_text
+
+    def changed(path, *args, **kwargs):
+        text = original(path, *args, **kwargs)
+        if path != ROOT / name:
+            return text
+        if old is None:
+            return f'{text}\n\n{new}\n'
+        result, count = re.subn(r'\s+'.join(map(re.escape, old.split())), lambda _match: new, text)
+        assert count, old
+        return result
+    monkeypatch.setattr(Path, 'read_text', changed)
+
+
+@pytest.mark.parametrize('name,old,new,found', [
+    *[(name, *case) for name in ('CHANGELOG.md', CLIENT_DOC) for case in (
+        ('check with `python3`', 'check with `python`', '`python`'),
+        ('older than Python 3.10', 'older than Python 3.9', '3.9'),
+        ('which is not supported', 'which also works', 'works'),
+        ('hooks skip some or all of their checks', 'hooks run all of their checks', 'run all'),
+        ('check with `python3`', 'check with `python3`, then `python`', 'then `python`'),
+        ('which is not supported,', '', None))],
+    *[('README.md', None, *case) for case in (
+        (RUNTIME_CHECK.replace('python3', 'python'), '`python`'),
+        (RUNTIME_CHECK.replace('3.10', '3.9'), '3.9'),
+        (RUNTIME_CHECK.replace('python3', 'python').replace('3.10', '3.9'), '`python`'),
+        (RUNTIME_CHECK.replace('python3', 'python').replace('3.10', '3.9'), '3.9'),
+        ('`install.sh` and `install.ps1` run the runtime check with `python`.', '`python`'),
+        ('The installers also support Python 3.9.', '3.9'), ('The installers need Python 3.9 or newer.', '3.9'),
+        ('The installers support older versions of Python.', 'older versions'),
+        ('The installers do not support Python 3.10 and older.', '3.10 and older'),
+        ('With an older Python, the hooks run every check.', 'every check'),
+        ('If `python3` fails, the installers automatically use `python`.', 'automatically'))],
 ])
-def test_a_wrong_description_of_the_runtime_check_is_found_in_the_readme_too(right, wrong):
-    text = next(text for name, text in _runtime_check_passages(_installer_passages())
-                if name == 'docs/CLIENT_COMPATIBILITY.md')
-    assert right in text
-    changed = text.replace(right, wrong)
-    assert _runtime_check_passages([('README.md', changed)]) and not _describes_the_runtime_check(changed)
+def test_a_wrong_claim_about_the_runtime_check_is_found_in_the_document(monkeypatch, name, old, new, found):
+    _change(monkeypatch, name, old, new)
+    assert [where for where, sentence in _runtime_check_problems()
+            if where == name and (sentence is None if found is None else found in (sentence or ''))]
+
+
+@pytest.mark.parametrize('name,old,new', [
+    ('README.md', None, RUNTIME_CHECK), ('README.md', None, RUNTIME_CHECK.replace(' ', '\n')),
+    ('README.md', None, 'Without `python3`, `install.ps1` checks the copy with `python` 3.10 or later.'),
+    ('README.md', None, 'Python 3.9 and older are not supported by the installers.'),
+    ('README.md', None, 'With an older Python, the hooks do not run all of their checks.'),
+    ('README.md', None, 'The installer supports replacing an older installation.'),
+    ('README.md', None, 'For the installer, activate the environment, then use `python`.'),
+    ('README.md', None, 'Ubuntu 20.04 came with Python 3.8, and `python` works in a virtual environment.'),
+    ('README.md', None, f'<!-- {RUNTIME_CHECK.replace("3.10", "3.9")} -->'),
+    (CLIENT_DOC, 'Both run that check with', '\n\nBoth `install.sh` and `install.ps1` run that check with'),
+])
+def test_a_right_or_unrelated_statement_about_python_passes(monkeypatch, name, old, new):
+    _change(monkeypatch, name, old, new)
+    assert _runtime_check_problems() == []
 
 
 def test_installer_docs_say_what_verify_does_with_the_keys_convertfrom_json_refuses():

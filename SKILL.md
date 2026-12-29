@@ -118,9 +118,10 @@ boundary or owns hardware.
 ## High-impact checks
 
 - **No received data:** inspect offered and requested endpoint QoS, type, name,
-  namespace, domain, and discovery before prescribing a profile. A BEST_EFFORT
-  publisher cannot satisfy a RELIABLE subscriber. Compatible QoS alone does not
-  establish freshness, semantic validity, latency, or safe use.
+  namespace, domain, and discovery before prescribing a profile. With a DDS
+  middleware, a BEST_EFFORT publisher cannot satisfy a RELIABLE subscriber.
+  Compatible QoS alone does not establish freshness, semantic validity, latency,
+  or safe use.
 - **Callback waits:** asynchronous request plus returning from the callback is
   different from waiting synchronously in it. A separate callback group and
   enough executor workers may be needed for a synchronous wait. Do not call

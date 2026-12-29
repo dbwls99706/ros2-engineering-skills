@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.doc_markdown import prose, read
+
 ROOT = Path(__file__).resolve().parents[1]
 WIDE = "docs/assets/workspace-check.svg"
 NARROW = "docs/assets/workspace-check-mobile.svg"
@@ -196,8 +198,8 @@ def test_the_text_is_inside_the_figure_and_large_enough_to_read(figure):
         assert float(text.get("y")) < height, "".join(text.itertext())
 
 
-# What Markdown shows as code: a fence, an indented block after an empty line, and text in backticks.
-CODE = re.compile(r"^ {0,3}(```|~~~).*?^ {0,3}\1|(?<=\n\n) {4}.*?(?=\n\n)|`[^`]+`", re.MULTILINE | re.DOTALL)
+# Markdown also shows an indented block after an empty line as code. prose() leaves out the other code.
+INDENTED = re.compile(r"(?<=\n\n) {4}.*?(?=\n\n)", re.DOTALL)
 
 
 class Pictures(HTMLParser):
@@ -221,9 +223,8 @@ class Pictures(HTMLParser):
 
 def test_the_readme_shows_the_figure_for_the_width_of_the_window():
     """A narrow window gets the img; without the media condition every window would get the source."""
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
     page = Pictures()
-    page.feed(CODE.sub("", readme))
+    page.feed(INDENTED.sub("", prose(read("README.md"))))
     ours = [picture for picture in page.found
             if any(value in (WIDE, NARROW) for _tag, attributes in picture for value in attributes.values())]
     assert len(ours) == 1

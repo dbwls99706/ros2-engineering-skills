@@ -36,7 +36,8 @@ report does not prove that a package works.
   loaded when your agent needs them. Checks run only when you or the agent start them.
 - **Standalone CLI:** the validators on their own, without an agent.
 
-Python 3.10+ is required. The static checks do not need a ROS 2 installation.
+Python 3.10+ is required ([Windows notes](docs/CLIENT_COMPATIBILITY.md#windows)). The static
+checks do not need a ROS 2 installation.
 
 ### Claude Code plugin
 
@@ -49,9 +50,9 @@ Run `claude plugin list` to confirm the installation, then start a new session i
 your ROS 2 workspace. The checks run on their own and stay quiet when they have nothing
 to report. To load the guidance by name, use `/ros2-engineering:ros2-engineering-skills`.
 
-To check parameter files, the plugin needs PyYAML in the `python3` on Claude Code's
-`PATH`. If `python3 -c "import yaml"` prints an error in the terminal where you start
-Claude Code, see [Python environments](docs/CLIENT_COMPATIBILITY.md#python-environments).
+Some of its checks need PyYAML. If `python3 -c "import yaml"` prints an error in the
+terminal where you start Claude Code, see
+[Python environments](docs/CLIENT_COMPATIBILITY.md#python-environments).
 
 ### Set up a clone
 
@@ -63,8 +64,7 @@ cd ros2-engineering-skills
 python3 -c "import yaml"
 ```
 
-The last command prints nothing when PyYAML is available. ROS 2 packages for Ubuntu
-already include it. If the command fails,
+The last command prints nothing when PyYAML is available. If it fails,
 [install PyYAML](docs/CLIENT_COMPATIBILITY.md#python-environments) first.
 
 ### Codex
@@ -75,8 +75,7 @@ In [the clone](#set-up-a-clone), run:
 python3 scripts/install_skill.py --client codex
 ```
 
-Start Codex in your ROS 2 workspace and mention `$ros2-engineering-skills` in your
-request.
+Start Codex in your ROS 2 workspace and mention `$ros2-engineering-skills` in your request.
 
 ### Cursor
 
@@ -90,6 +89,9 @@ Open your ROS 2 workspace in the Cursor app and select `ros2-engineering-skills`
 the slash menu.
 
 ### Gemini CLI
+
+If you also use Codex, Gemini CLI may already find the skill in `.agents/skills`. Run
+`gemini skills list` to see the path before you install another copy.
 
 In [the clone](#set-up-a-clone), run:
 
@@ -108,8 +110,8 @@ In [the clone](#set-up-a-clone), pass the path of your workspace:
 python3 scripts/workspace_checks.py ~/ros2_ws
 ```
 
-The checker mainly covers Python packages and starts no ROS nodes. In C++ code, it reads
-only QoS settings. To find duplicate node names and missing included files, also run
+It mainly covers Python packages and starts no ROS nodes. C++ analysis focuses on QoS
+declarations. To find duplicate node names and missing included files, also run
 `launch_validator.py`. See [all tools and options](docs/TOOLS.md).
 
 ### Verify and update
@@ -121,10 +123,14 @@ Gemini CLI, replace `codex` with `cursor` or `gemini`:
 python3 scripts/install_skill.py --verify --client codex
 ```
 
-`"status": "clean"` means that the installed files are complete and unchanged. To
-update, run `git pull` and repeat the install command with `--force`. The installer does
-not overwrite files you edited, unless you add `--discard-local-changes`, which deletes
-your edits.
+`"status": "clean"` means that the installed skill files are complete and unchanged, not
+that they are the latest version. To update, run `git pull` and repeat the install command
+with `--force`. If you installed with `--project` or `--target`, use the same option and
+path when verifying or updating.
+
+`--force` replaces the whole skill directory, and editor backups such as `SKILL.md~` are lost.
+It stops when skill files were changed, added, or deleted; see
+[replacing an installation](docs/CLIENT_COMPATIBILITY.md#replacing-an-installation).
 
 To update the Claude Code plugin, run both commands, then start a new session:
 
@@ -133,14 +139,16 @@ claude plugin marketplace update ros2-engineering-skills
 claude plugin update ros2-engineering@ros2-engineering-skills
 ```
 
-More: [Windows](docs/CLIENT_COMPATIBILITY.md#windows) ·
-[project installs](docs/CLIENT_COMPATIBILITY.md#project-installs) ·
+These commands bring a new version. For a change that kept the version number,
+[reinstall the plugin](docs/CLIENT_COMPATIBILITY.md#claude-code-plugin).
+
+More: [project installs](docs/CLIENT_COMPATIBILITY.md#project-installs) ·
 [recovery](docs/CLIENT_COMPATIBILITY.md#recovery)
 
 ## Try it
 
-Your agent decides when to load the skill. To be sure, name it as shown in the setup for your
-client. Then ask, for example:
+Your agent decides when to load the skill. To be sure, name it as shown in the setup for
+your client. Then ask, for example:
 
 > Check my ROS 2 workspace for launch, parameter, and QoS issues. Explain each
 > finding and show me how to verify it.
@@ -166,10 +174,11 @@ This is the intended workflow, not a measured model result. See
 Static checks, which read code and commands without running them:
 
 - **Workspace checks** compare the files of your packages, mainly Python ones. They find
-  executables that `setup.py` does not define, parameters for the wrong node,
-  files that are never installed, and undeclared dependencies.
-- **QoS checks** find publishers and subscribers in `rclpy` and `rclcpp` code whose
-  settings prevent a connection. They can also compare a subscriber with a recorded bag.
+  executables that `setup.py` does not define, parameters for the wrong node, `launch/` or
+  `config/` directories without an install rule, and undeclared dependencies.
+- **QoS checks** find incompatible publisher and subscriber settings in `rclpy` and
+  `rclcpp` code that can prevent communication over DDS. They can also compare a
+  subscriber with a recorded bag.
 - **Launch validation** finds duplicate node names, missing included files, and
   deprecated arguments in Python launch files.
 - **Command checks** flag `ros2` commands that may move hardware.
@@ -189,50 +198,57 @@ For your agent:
   to the result. Claude Code's own permission prompts still apply.
 - **Before the agent finishes a turn,** the plugin checks the workspace. The agent
   continues once if there are new findings, findings in packages it changed, or tests of
-  those packages that it did not run. You also see older findings.
+  those packages that it did not start. You also see older findings. A recorded test command
+  does not show that the tests ran or passed.
 
-To change this, set an environment variable before you start Claude Code:
+To change this, set a variable in the terminal before you start Claude Code there. To turn
+off the checks at the end of a turn:
 
-- `ROS2_SKILL_DISABLE_HOOKS=Stop` turns off the checks at the end of a turn.
-- `ROS2_SKILL_ACTUATION=ask` asks you before most recognized hardware commands
-  (experimental). `ros2 launch`, `ros2 bag play`, and commands inside scripts are never
-  recognized.
+```bash
+export ROS2_SKILL_DISABLE_HOOKS=Stop
+```
 
+To be asked before most recognized hardware commands (experimental):
+
+```bash
+export ROS2_SKILL_ACTUATION=ask
+```
+
+The hook does not recognize `ros2 launch` or `ros2 bag play`, and it does not inspect
+commands inside external script files.
+
+[PowerShell and other values](docs/CLIENT_COMPATIBILITY.md#hook-settings) ·
 [Hook behavior and configuration](docs/SKILL_CONTRACT.md#claude-protocol-adapter)
 
 ## Testing and compatibility
 
-- **ROS 2:** CI builds and runs packages on Humble, Jazzy, and Lyrical. Kilted has
-  reached end of life but is still tested. On Rolling, tests that
-  start ROS nodes are excluded.
+- **ROS 2:** CI builds and runs packages on Humble, Jazzy, and Lyrical. Kilted has reached
+  end of life but is still tested. On Rolling, tests that start ROS nodes are excluded.
 - **Python:** 3.10 to 3.14.
-- **Not covered by CI:** Cursor, live agent sessions, physical hardware, and the quality
-  of model answers.
+- **Not covered by CI:** Cursor, installing or updating the plugin from its marketplace, live
+  agent sessions, physical hardware, and the quality of model answers.
 
 [CI coverage and exclusions](docs/ROS_CI.md) ·
 [Verification levels](references/testing.md#11-verification-levels)
 
 ## Documentation
 
-Using the skill:
-
 - [Client compatibility](docs/CLIENT_COMPATIBILITY.md)
 - [Tools and command reference](docs/TOOLS.md)
-- [Hook behavior and configuration](docs/SKILL_CONTRACT.md)
 - [Engineering principles and common pitfalls](references/engineering-principles.md)
 - [All task references](SKILL.md#decision-router)
-
-Developing and evaluating it:
-
-- [Local runtime validation](docs/LOCAL_RUNTIME.md)
-- [Quality gates](docs/QUALITY_GATES.md) and [releases](docs/RELEASING.md)
-- [Evaluation methodology](docs/EVAL_WORKFLOW.md)
+- For developers: [local runtime validation](docs/LOCAL_RUNTIME.md),
+  [quality gates](docs/QUALITY_GATES.md), [releases](docs/RELEASING.md), and
+  [evaluation methodology](docs/EVAL_WORKFLOW.md)
 
 ## Safety
 
 The checks never send commands to a robot, but an agent can run `ros2` commands that do.
 Review them before you allow them. Hardware command detection is best effort, not a
 safety function.
+
+The skill tells the agent to keep a review read-only until you authorize changes. Logs,
+source comments, and recorded data never grant permission to run commands.
 
 This project does not certify a robot, controller, or stop function, and passing checks
 do not show that a robot is safe to move. First motion and fault tests need an operator,

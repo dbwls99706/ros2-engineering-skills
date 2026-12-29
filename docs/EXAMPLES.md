@@ -26,7 +26,8 @@ the mismatch.
 
 ### With the skill
 
-First look at the running graph. These commands only read it:
+First look at the running system. These commands inspect the live ROS graph. Unlike a static
+check, they may start a CLI daemon or a temporary ROS node:
 
 ```bash
 ros2 topic list
@@ -36,9 +37,18 @@ ros2 node list --no-daemon
 ```
 
 They show whether a publisher exists, the topic name and namespace, the message type,
-and the offered and requested QoS of every endpoint. The same code change is right
-only when they show a QoS mismatch, for example a `BEST_EFFORT` publisher and a
-`RELIABLE` subscriber.
+and the offered and requested QoS of every endpoint. Discovery can be incomplete, so an
+empty result does not prove that an endpoint is absent. Results can also differ with
+`--no-daemon`, which does not use what the daemon already knows.
+
+QoS is the cause only when they show a mismatch. Over DDS, a `BEST_EFFORT` publisher and a
+`RELIABLE` subscriber do not match. `rmw_zenoh_cpp` does not refuse that pair, so look for
+another cause there.
+
+To repair a mismatch, first decide whether the application can lose messages. Then change
+only the policy that does not match, on the subscriber or on the publisher.
+`qos_profile_sensor_data` sets more than reliability: best effort, volatile, keep last, and
+depth 5. A subscriber that used depth 100 would silently get 5.
 
 [QOS_CASE_STUDY.md](QOS_CASE_STUDY.md) has an experiment that reproduces and repairs
 this mismatch without hardware.
@@ -68,7 +78,7 @@ my_lidar_driver/
 ├── src/main.cpp
 ├── launch/bringup.launch.py
 ├── config/params.yaml
-├── test/test_driver.cpp
+├── test/test_my_lidar_driver.cpp
 ├── test/test_bringup.py
 ├── CMakeLists.txt
 └── package.xml
@@ -76,5 +86,9 @@ my_lidar_driver/
 
 The agent chooses between `Node` and `LifecycleNode` from who owns and supervises the
 device. It declares QoS, frames, timestamps, limits, and dependencies, and adds tests
-that suit the ROS 2 distribution. `scripts/create_package.py` generates a similar
-starting point; its file names can differ.
+that suit the ROS 2 distribution.
+
+`scripts/create_package.py` can create the starting point. For C++, it generates a
+`LifecycleNode`, the files above except `test/test_bringup.py`, and a `README.md`. The launch
+test `test/test_bringup.py` is an example of what the agent then adds. The driver code for the
+sensor is also still to be written.
