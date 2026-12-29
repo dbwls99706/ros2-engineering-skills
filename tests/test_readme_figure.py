@@ -1,4 +1,7 @@
-"""The figure at the top of the README shows what the workspace check really prints.
+"""The figures at the top of the README show what the workspace check really prints.
+
+There is one for wide windows and one for narrow ones, where the text of the first
+would be too small to read.
 
 The package below builds, and its launch file fails: `colcon build` ends with 0
 on Humble, Jazzy, Kilted, Lyrical and Rolling, and `ros2 launch` then stops at the
@@ -9,12 +12,22 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ElementTree
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-FIGURE = ROOT / "docs" / "assets" / "workspace-check.svg"
+WIDE = "docs/assets/workspace-check.svg"
+NARROW = "docs/assets/workspace-check-mobile.svg"
+SVG = "{http://www.w3.org/2000/svg}"
+# The least width in pixels that GitHub gives each figure, on the page of the repository: in a window of
+# 1012 pixels, and in one of 320. From 768 pixels a sidebar takes part of the window.
+COLUMNS = {WIDE: 570, NARROW: 254}
+# What each finding is about, in the order of the output: the wrong name, the fault, what it is compared with.
+NAMES = [("'mapper_node'", "is not a console script", "setup.py", "lidar_node, mapper"),
+         ("'lidar_node'", "config/params.yaml", "has no section", "sections: lidar"),
+         ("'start_scans'", "which nothing", "'start_scan'")]
 
 NODE = """import rclpy
 from rclpy.node import Node
@@ -104,15 +117,23 @@ def write_workspace(root):
         path.write_text(text, encoding="utf-8")
 
 
-def drawn():
-    """[(severity, place, text)] of the findings in the figure; what it leaves out is marked with an ellipsis."""
+def visible(element):
+    return ["".join(text.itertext()).strip() for text in element.iter(f"{SVG}text")]
+
+
+def drawn(figure):
+    """[(severity, place, text)] of the findings in a figure; what it leaves out is marked with an ellipsis."""
     findings = []
-    for group in ElementTree.parse(FIGURE).getroot().iter("{http://www.w3.org/2000/svg}g"):
+    for group in ElementTree.parse(ROOT / figure).getroot().iter(f"{SVG}g"):
         if group.get("class") == "finding":
-            severity, place, *lines = ("".join(text.itertext()).strip()
-                                       for text in group.iter("{http://www.w3.org/2000/svg}text"))
+            severity, place, *lines = visible(group)
             findings.append((severity, place, " ".join(lines)))
     return findings
+
+
+def quotes(shown, text):
+    """Whether *shown* is *text*, or *text* with an ellipsis for each part that is left out."""
+    return re.fullmatch(".+".join(re.escape(part.strip()) for part in shown.split("…")), text) is not None
 
 
 @pytest.fixture(scope="module")
@@ -130,17 +151,87 @@ def printed(tmp_path_factory):
     return [match.groups() for match in found]
 
 
-def test_the_figure_shows_every_finding_and_no_other(printed):
-    assert len(printed) == 3
-    assert [finding[:2] for finding in drawn()] == [finding[:2] for finding in printed]
+@pytest.mark.parametrize("figure", [WIDE, NARROW])
+def test_the_figure_shows_every_finding_and_no_other(figure, printed):
+    findings = drawn(figure)
+    assert len(printed) == len(findings) == 3
+    for (severity, place, shown), (printed_severity, printed_place, text) in zip(findings, printed):
+        assert severity == printed_severity
+        assert quotes(place, printed_place), (place, printed_place)
+        assert quotes(shown, text), (shown, text)
 
 
-def test_the_figure_quotes_what_the_check_prints(printed):
-    for (_severity, place, shown), (_same, _place, text) in zip(drawn(), printed):
-        parts = [re.escape(part.strip()) for part in shown.split("…")]
-        assert re.fullmatch(".+".join(parts), text), (place, shown)
+@pytest.mark.parametrize("figure", [WIDE, NARROW])
+def test_the_figure_names_what_is_wrong_and_why(figure):
+    for (_severity, place, shown), names in zip(drawn(figure), NAMES):
+        for name in names:
+            # Not as a part of a longer name.
+            assert re.search(rf"(?<!\w){re.escape(name)}(?!\w)", shown), (place, name, shown)
+        assert re.search(r"\w+\.py:\d+$", place), place
 
 
-def test_the_readme_shows_the_figure():
+@pytest.mark.parametrize("figure", [WIDE, NARROW])
+def test_the_figure_sums_up_the_build_and_the_check(figure, printed):
+    severities = [severity for severity, _place, _text in printed]
+    assert (severities.count("ERROR"), severities.count("WARNING")) == (1, 2)
+    text = " ".join(visible(ElementTree.parse(ROOT / figure).getroot()))
+    assert text.startswith("The build passes. The launch still fails. colcon build: 1 package finished "
+                           "workspace_checks.py: 1 error, 2 warnings ")
+
+
+@pytest.mark.parametrize("figure", [WIDE, NARROW])
+def test_the_text_is_inside_the_figure_and_large_enough_to_read(figure):
+    root = ElementTree.parse(ROOT / figure).getroot()
+    _left, _top, width, height = map(float, root.get("viewBox").split())
+    assert not [element for element in root.iter() if {"display", "visibility", "opacity"} & set(element.attrib)]
+    body = root.find(f"{SVG}g")
+    size = float(body.get("font-size"))
+    assert size * COLUMNS[figure] / width >= 12
+    for text in body.iter(f"{SVG}text"):
+        assert text.get("font-size") is None
+        # A character of a monospace font is about 0.6 of the font size wide.
+        length = 0.61 * size * len("".join(text.itertext()))
+        start = float(text.get("x")) - (length if text.get("text-anchor") == "end" else 0)
+        assert 0 <= start and start + length <= width, "".join(text.itertext())
+        assert float(text.get("y")) < height, "".join(text.itertext())
+
+
+# What Markdown shows as code: a fence, an indented block after an empty line, and text in backticks.
+CODE = re.compile(r"^ {0,3}(```|~~~).*?^ {0,3}\1|(?<=\n\n) {4}.*?(?=\n\n)|`[^`]+`", re.MULTILINE | re.DOTALL)
+
+
+class Pictures(HTMLParser):
+    """Collects the <picture> elements of a page: [[(tag, attributes) of each source and img]]."""
+
+    def __init__(self):
+        super().__init__()
+        self.found, self.open = [], False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "picture":
+            self.found.append([])
+            self.open = True
+        elif self.open and tag in ("source", "img"):
+            self.found[-1].append((tag, dict(attrs)))
+
+    def handle_endtag(self, tag):
+        if tag == "picture":
+            self.open = False
+
+
+def test_the_readme_shows_the_figure_for_the_width_of_the_window():
+    """A narrow window gets the img; without the media condition every window would get the source."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert readme.count("(docs/assets/workspace-check.svg)") == 1
+    page = Pictures()
+    page.feed(CODE.sub("", readme))
+    ours = [picture for picture in page.found
+            if any(value in (WIDE, NARROW) for _tag, attributes in picture for value in attributes.values())]
+    assert len(ours) == 1
+    assert [tag for tag, _attributes in ours[0]] == ["source", "img"]
+    source, img = (attributes for _tag, attributes in ours[0])
+    assert source.get("srcset") == WIDE
+    window = re.fullmatch(r"\(min-width: (\d+)px\)", source.get("media") or "")
+    assert window and 1012 <= int(window.group(1)) <= 1280
+    assert img.get("src") == NARROW
+    assert (img.get("alt") or "").strip()
+    assert (ROOT / WIDE).is_file() and (ROOT / NARROW).is_file()
