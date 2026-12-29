@@ -117,6 +117,14 @@ def test_the_claude_code_link_leads_to_the_plugin():
         assert PLUGIN[1][-1] == f"{marketplace['plugins'][0]['name']}@{marketplace['name']}"
 
 
+def test_every_picture_has_a_text_alternative():
+    """GitHub makes a link of a picture; without the text a screen reader has no name for it."""
+    pictures = re.findall(r'<img\b[^>]*>', prose(read('README.md')))
+    assert pictures
+    for picture in pictures:
+        assert re.search(r'\balt="[^"]+"', picture), picture
+
+
 def test_the_names_a_visitor_types_are_right():
     readme = read('README.md')
     assert f'`/ros2-engineering:{SKILL}`' in section('Claude Code')

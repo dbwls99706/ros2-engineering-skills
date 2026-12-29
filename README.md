@@ -1,4 +1,4 @@
-# <img src="docs/assets/title-logo.svg" width="45" height="36" align="top" alt="">ros2-engineering-skills
+# <img src="docs/assets/title-logo.svg" width="45" height="36" align="top" alt="Logo">ros2-engineering-skills
 
 [![Test](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml/badge.svg)](https://github.com/dbwls99706/ros2-engineering-skills/actions/workflows/test.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
