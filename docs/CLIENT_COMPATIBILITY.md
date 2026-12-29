@@ -461,10 +461,10 @@ command line report it as missing its entry point. Name real launch files
 The hooks read these variables from the environment in which Claude Code was started. A
 running session does not see a later change.
 
-| Variable | Values |
-|---|---|
-| `ROS2_SKILL_ACTUATION` | `advise` (default), `ask`, or `off`; any other value means `advise`. See [Actuation commands](#actuation-commands) |
-| `ROS2_SKILL_DISABLE_HOOKS` | `SessionStart`, `PreToolUse`, `Stop`, or `all`; separate several names with commas. An unknown name is ignored without a message |
+- `ROS2_SKILL_ACTUATION`: `advise` (default), `ask`, or `off`. Any other value means
+  `advise`. See [Actuation commands](#actuation-commands).
+- `ROS2_SKILL_DISABLE_HOOKS`: `SessionStart`, `PreToolUse`, `Stop`, or `all`. Separate several
+  names with commas. An unknown name is ignored without a message.
 
 In Bash, `export` is needed, because a plain `NAME=value` line does not reach a program that
 is started later. `export` lasts for that terminal; `unset ROS2_SKILL_ACTUATION` restores
