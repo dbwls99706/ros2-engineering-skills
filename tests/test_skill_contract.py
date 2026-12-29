@@ -643,14 +643,38 @@ def test_installer_docs_say_the_runtime_check_uses_the_python3_the_hooks_run():
     hooks = json.loads((ROOT / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
     assert {handler['command'].split()[0] for groups in hooks.values() for group in groups
             for handler in group['hooks']} == {'python3'}
-    found = [(name, text) for name, text in _installer_passages()
-             if '`install.ps1`' in text and 'Python 3.10' in text
-             and ('the runtime check' in text or '`--help`' in text)]
-    assert {name for name, _text in found} == {'CHANGELOG.md', 'README.md', 'docs/CLIENT_COMPATIBILITY.md'}
+    found = _runtime_check_passages(_installer_passages())
+    # The README links to the client document instead. A passage it has all the same must be right too.
+    assert {name for name, _text in found} - {'README.md'} == {'CHANGELOG.md', 'docs/CLIENT_COMPATIBILITY.md'}
+    assert '](docs/CLIENT_COMPATIBILITY.md)' in (ROOT / 'README.md').read_text(encoding='utf-8')
     for name, text in found:
-        assert 'with `python3`' in text and 'not supported' in text, (name, text)
-        assert 'hooks skip some or all of their checks with it' in text, (name, text)
-        assert '`python3`, then `python`' not in text, (name, text)
+        assert _describes_the_runtime_check(text), (name, text)
+
+
+def _runtime_check_passages(passages):
+    return [(name, text) for name, text in passages
+            if '`install.ps1`' in text and 'Python 3.10' in text
+            and ('the runtime check' in text or '`--help`' in text)]
+
+
+def _describes_the_runtime_check(text):
+    return ('with `python3`' in text and 'not supported' in text
+            and 'hooks skip some or all of their checks with it' in text
+            and '`python3`, then `python`' not in text)
+
+
+@pytest.mark.parametrize('right,wrong', [
+    ('with `python3`', 'with `python`'),
+    ('which is not supported', 'which also works'),
+    ('hooks skip some or all of their checks with it', 'hooks run all of their checks with it'),
+    ('Both run that check with `python3`', 'Both run that check with `python3`, then `python`'),
+])
+def test_a_wrong_description_of_the_runtime_check_is_found_in_the_readme_too(right, wrong):
+    text = next(text for name, text in _runtime_check_passages(_installer_passages())
+                if name == 'docs/CLIENT_COMPATIBILITY.md')
+    assert right in text
+    changed = text.replace(right, wrong)
+    assert _runtime_check_passages([('README.md', changed)]) and not _describes_the_runtime_check(changed)
 
 
 def test_installer_docs_say_what_verify_does_with_the_keys_convertfrom_json_refuses():

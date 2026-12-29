@@ -10,25 +10,41 @@ metadata. The Claude Code plugin additionally registers session hooks. Copying
 a full checkout into a skill directory is not necessarily knowledge-only:
 Claude Code recognizes `.claude-plugin/plugin.json` there as a plugin after
 applicable trust checks. Use the copy installer below for an intentionally
-hook-free installation. It never changes settings or tool permissions.
+hook-free installation. It leaves out the plugin manifests and the hook
+registration, and it never changes settings or tool permissions. The installed
+files and the validators do not need the plugin.
 
 ```bash
-python3 -m pip install -r requirements.txt
+git clone https://github.com/dbwls99706/ros2-engineering-skills.git
+cd ros2-engineering-skills
+python3 -c "import yaml"   # an error here means that PyYAML is missing
 python3 scripts/install_skill.py --client codex --dry-run
 python3 scripts/install_skill.py --client codex
 python3 scripts/install_skill.py --client claude --project /path/to/project
 python3 scripts/install_skill.py --client cursor
 python3 scripts/install_skill.py --client gemini
+python3 scripts/install_skill.py --verify --client codex
 ```
 
-All commands start in a trusted checkout. Use a virtual environment when the
-host Python requires one. Python 3.10+ and PyYAML are required by this installer.
-On Windows use `py -3` instead of `python3` where appropriate. Existing targets
-need `--force`; replacement is staged and checked before the old skill moves:
-the staged copy must pass the portable validator, import every bundled script,
-and start each command-line tool with `--help`.
-`--target` names the complete final skill directory, not its parent. Nested
-symlinks and replacing arbitrary non-skill directories are deliberately refused.
+Run only the lines for your client. All commands start in a trusted checkout.
+Python 3.10+ and PyYAML are required by this installer; see
+[Python environments](#python-environments) when PyYAML is missing.
+
+### Windows
+
+Use `py -3` instead of `python3` where appropriate.
+
+### Project installs
+
+`--project /path/to/project` installs the skill in that project instead of your home
+directory. `--target` names the complete final skill directory, not its parent.
+
+### Replacing an installation
+
+Existing targets need `--force`; replacement is staged and checked before the old
+skill moves: the staged copy must pass the portable validator, import every bundled
+script, and start each command-line tool with `--help`. Nested symlinks and replacing
+arbitrary non-skill directories are deliberately refused.
 
 Each installation carries `INSTALL_PROVENANCE.json` (schema 1): the source
 version, the source Git commit when the bundle was installed from a checkout,
@@ -58,7 +74,8 @@ not clean, which includes every installation made before the manifest existed;
 checkout is never replaced (see below), and a directory whose manifest is a
 valid record of another skill has to be removed by hand.
 The manifest is a snapshot for detecting accidental or local drift, not a
-signed attestation. The installer does not search for custom installation
+signed attestation: it cannot show that nobody tampered with an installation on
+purpose, because the manifest and the files can be edited together. The installer does not search for custom installation
 locations; name a non-default directory with `--target`.
 
 The legacy `install.sh` and `install.ps1` remain full-checkout copy/link tools.
@@ -144,12 +161,56 @@ and end the turn, then look for `ROS 2 validation:` output and a new plugin
 data directory. Sessions started before a link or manifest change keep the hook
 configuration they read at start-up; restart them. Use
 `scripts/install_skill.py` for a hook-free knowledge-only copy.
+
+### Recovery
+
 Portable installs are serialized with a sibling `.ros2-engineering-skills.install-lock`
 directory. After an interrupted process, remove that lock only after confirming
 no installer is still running. If replacement and rollback both fail, the error
 identifies a `.skill-backup-*/previous` directory containing the old installation;
 it is deliberately not automatically deleted. A `backup_retained` field on a
 successful result means old-backup cleanup failed, not that installation failed.
+
+## Python environments
+
+Up to three Python interpreters can be involved, and each needs its own PyYAML:
+
+| What runs | Which Python it uses | Without PyYAML |
+|---|---|---|
+| Installer and command-line tools | The `python3` of your terminal, or of the virtual environment that is active there | The installer stops; the workspace check skips parameter files and says so |
+| Claude Code plugin hooks | The `python3` on the `PATH` that Claude Code was started with | Parameter files and Nav2 YAML files are not checked, and the report says so |
+| Validators that your agent runs, in any client | The `python3` that the agent's shell finds | The workspace check skips parameter files and says so |
+
+Test the interpreter in question with `python3 -c "import yaml"`. No output means
+that PyYAML is available. For the validators that your agent runs, ask the agent to
+run this command: its shell may not use the virtual environment of your terminal.
+
+**Ubuntu, with or without ROS 2.** `sudo apt install python3-yaml` adds PyYAML to the
+system Python, `/usr/bin/python3`. That is enough where `command -v python3` prints
+this path. With conda, pyenv, or an active virtual environment, install PyYAML in that
+Python instead. ROS 2 packages already depend on
+it, so a machine with ROS 2 installed from packages usually has it. On Ubuntu 22.04
+this is version 5.4.1, older than `requirements.txt` asks for; the Humble container
+in CI runs the Python tests with it.
+
+**Virtual environment.** Use one where the system Python refuses `pip install`, as on
+Ubuntu 24.04. Do not override that protection with `--break-system-packages`. Create
+the environment in the checkout:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+```
+
+On Ubuntu, `python3 -m venv` needs the `python3-venv` package. Run the installer and
+the tools while the environment is active.
+
+**Virtual environment and the plugin.** The hooks see that environment only when
+Claude Code is started from a terminal in which it is active. Started anywhere else,
+for example from a desktop launcher, they run another `python3`, and PyYAML in `.venv`
+does not help. Install PyYAML for the Python that the hooks use, or start Claude Code
+inside the environment.
 
 ## Discovery and explicit invocation
 
@@ -165,7 +226,8 @@ The shared `.agents/skills` directory is also documented by Cursor and Gemini.
 Cursor's skills page now lives on `docs.grok.com`, where the product is called
 Grok Build. The Cursor row is what that page gives for its Agents Window; for
 its Terminal UI the page gives `.grok/skills` and `~/.grok/skills` and not
-`.cursor/skills`, and names `~/.agents/skills` as the one directory both read.
+`.cursor/skills`, and names `~/.agents/skills` as the one directory both read. For the Terminal UI, install
+with `--client portable`, which uses that directory.
 Gemini gives `.agents` precedence over `.gemini` within the same scope. Avoid
 multiple copies with the same name; inspect the resolved path, not just the name.
 Codex discovers project skills along the path from the working directory to the
@@ -182,10 +244,17 @@ environment, and capture the selected path and revision there.
 ```bash
 claude plugin marketplace add dbwls99706/ros2-engineering-skills
 claude plugin install ros2-engineering@ros2-engineering-skills
+claude plugin marketplace update ros2-engineering-skills
+claude plugin update ros2-engineering@ros2-engineering-skills
 claude plugin validate . --strict
 claude --plugin-dir . plugin details ros2-engineering@inline
 ```
 
+The first two commands install the plugin. The next two update it: without the first of
+them, Claude Code 2.1.358 compared the plugin with its old copy of the marketplace and
+called it up to date. Inside Claude Code, the first two commands are
+`/plugin marketplace add dbwls99706/ros2-engineering-skills` and
+`/plugin install ros2-engineering@ros2-engineering-skills`.
 Run the last two commands from a trusted checkout for local development, not as
 proof that every marketplace cache is current. CI pins the tested client version;
 newer client behavior needs a separate recorded check. This repository uses the

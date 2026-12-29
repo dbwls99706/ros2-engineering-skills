@@ -501,7 +501,8 @@ the filesystem root are not searched. In a directory with no `package.xml` under
 it the check reports nothing and nothing is said; the adapter keeps only the
 session's record in its cache, so other projects are left alone.
 
-The same checks run by hand, in any client, without the time limit:
+`launch_validator.py` makes the `launch` check. The other checks run by hand, in any
+client, without the time limit:
 
 ```bash
 python3 scripts/workspace_checks.py path/to/workspace

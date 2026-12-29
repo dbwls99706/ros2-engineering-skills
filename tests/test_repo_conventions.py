@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -43,18 +44,29 @@ def test_ci_uses_standard_plugin_locations():
     assert '.claude/hooks/' not in workflow
 
 
-def test_readme_preserves_before_after_examples():
-    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
-    assert '## Before / After' in readme
-    assert '<th width="50%">Without this skill</th>' in readme
-    assert '<th width="50%">With this skill loaded</th>' in readme
-    prompts = (
-        "My ROS 2 subscriber isn't receiving any sensor messages.",
-        'Create a C++ driver package for my LiDAR sensor.',
-    )
-    for prompt in prompts:
-        assert prompt in readme
-    assert 'ros2 topic info /camera/image_raw -v' in readme
+def test_workflow_examples_are_kept_and_reachable_from_the_readme():
+    examples = (ROOT / 'docs' / 'EXAMPLES.md').read_text(encoding='utf-8')
+    _intro, qos, driver = re.split(r'^## .*$', examples, flags=re.MULTILINE)
+    # Each example has its prompt, a common answer and the answer with the skill.
+    prompts = {
+        "My ROS 2 subscriber isn't receiving any sensor messages.": qos,
+        'Create a C++ driver package for my LiDAR sensor.': driver,
+    }
+    for prompt, text in prompts.items():
+        quote, without, with_skill = re.split(r'^### .*$', text, flags=re.MULTILINE)
+        assert '> ' + prompt in quote
+        assert re.findall(r'^### (.*)$', text, re.MULTILINE) == ['Without the skill', 'With the skill']
+        assert '```' in without and '```' in with_skill
+    # The guess comes first in one, the look at the running graph in the other.
+    assert 'qos_profile_sensor_data' in qos.split('### With the skill')[0]
+    for command in ('ros2 topic list', 'ros2 topic type /camera/image_raw',
+                    'ros2 topic info /camera/image_raw -v', 'ros2 node list --no-daemon'):
+        assert command in qos.split('### With the skill')[1].split('```')[1].splitlines()
+    for path in ('src/my_lidar_driver_node.cpp', 'launch/bringup.launch.py', 'config/params.yaml',
+                 'test/test_driver.cpp', 'test/test_bringup.py'):
+        assert path in driver.split('### With the skill')[1] and path not in driver.split('### With the skill')[0]
+    assert 'not measured model outputs' in ' '.join(examples.split())
+    assert '](docs/EXAMPLES.md)' in (ROOT / 'README.md').read_text(encoding='utf-8')
 
 
 def _check_sources_commands(name):
