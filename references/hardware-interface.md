@@ -1524,34 +1524,69 @@ parameters), `my_robot_driver/MyRobotHardware` the plugin, `my_robot_driver::MyR
 
 ## 7. Serial, CAN, and EtherCAT communication patterns
 
+These are driver sketches. They show how to report a failure and how not to take old
+data for new. They do not replace the device manual, and none of them stops a robot
+safely: that needs a device watchdog or a safety circuit (`references/safety-estop.md`).
+
 ### Serial protocol best practices
 
+`Serial`, `FrameParser`, `Protocol` and `Frame` stand for your device code. The class
+relies on this contract:
+
+- `Serial::read_byte()` returns at once, with `std::nullopt` when no byte is waiting.
+- `Serial::write()` returns the number of bytes the driver accepted, or a negative value.
+- `encode_position_commands()` returns `std::nullopt` when it cannot encode the commands.
+- The parser checks the checksum, and the device copies the request's sequence number
+  into its answer.
+
 ```cpp
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <thread>
+#include <vector>
+
 class SerialTransport
 {
 public:
-  // Non-blocking read with timeout
-  std::optional<Frame> read_frame(std::chrono::milliseconds timeout)
+  enum class WriteResult { kAccepted, kEncodeFailed, kWriteFailed, kPartialWrite };
+
+  // Bounded synchronous polling: the calling thread waits here for up to about `timeout`.
+  // Only the answer to `sequence` is returned.
+  std::optional<Frame> read_reply(std::uint8_t sequence, std::chrono::microseconds timeout)
   {
-    auto start = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - start < timeout) {
-      if (auto byte = serial_.read_byte()) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (const auto byte = serial_.read_byte()) {
         parser_.feed(*byte);
         if (parser_.has_frame()) {
-          return parser_.extract_frame();
+          Frame frame = parser_.extract_frame();
+          if (frame.sequence == sequence) {
+            return frame;
+          }
+          // The late answer to an earlier request: drop it and keep waiting
         }
       } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));  // Avoid busy-wait
+        std::this_thread::sleep_for(std::chrono::microseconds(100));  // Avoid a busy wait
       }
     }
-    return std::nullopt;  // Timeout — caller decides how to handle
+    return std::nullopt;  // No answer to this request in time
   }
 
-  // Batched write — send all joint commands in one frame
-  bool write_commands(const std::vector<double> & commands)
+  // All joint commands in one frame
+  WriteResult write_commands(const std::vector<double> & commands, std::uint8_t sequence)
   {
-    auto frame = protocol_.encode_position_commands(commands);
-    return serial_.write(frame.data(), frame.size()) == frame.size();
+    const auto frame = protocol_.encode_position_commands(commands, sequence);
+    if (!frame || frame->empty()) {
+      return WriteResult::kEncodeFailed;  // Nothing was sent
+    }
+    const std::ptrdiff_t accepted = serial_.write(frame->data(), frame->size());
+    if (accepted <= 0) {
+      return WriteResult::kWriteFailed;  // No byte was accepted
+    }
+    return static_cast<std::size_t>(accepted) == frame->size() ?
+      WriteResult::kAccepted : WriteResult::kPartialWrite;
   }
 
 private:
@@ -1561,123 +1596,437 @@ private:
 };
 ```
 
+**Results:**
+
+- `kAccepted` means that the driver took the bytes, not that the device received or
+  executed the command.
+- After `kPartialWrite` the device may hold half a frame. Do not simply send the frame
+  again from the start: the device can read the new bytes as the rest of the old frame.
+  Resynchronize as the protocol defines, for example with an idle gap or a break.
+
+**Old answers:** a complete frame with a correct checksum can still be old.
+
+- *Request and answer:* after a timeout, the rest of the old answer can arrive during the
+  next call. The sequence number is what rejects it. Clearing the parser is not enough,
+  because old bytes can also wait in the driver or on the wire. An 8-bit number repeats
+  after 256 requests. A protocol without such a number cannot tell an old answer from a
+  new one; keep that limit in the driver's documentation.
+- *Continuous stream:* there is no request to match. Store the arrival time of each
+  sample, read to the newest complete frame, and reject a sample older than the maximum
+  age you allow. After an error, skip to the next frame start with a valid checksum.
+- An answer that matches can still hold NaN or an impossible value. Check values separately.
+
 **Timing discipline:**
 
-- The ros2_control `read()` and `write()` are called by the controller manager
-  at a fixed rate. Your serial communication must complete within one cycle.
-- If serial read takes longer than the cycle period, you get jitter. Solutions:
-  - Use a separate thread for serial I/O with a shared buffer
-  - Increase baud rate
-  - Reduce message size
-  - Lower the controller manager update rate
+- `read_byte()` does not block, but `read_reply()` does. The controller manager calls
+  `read()` and `write()` once per cycle, so a 10 ms timeout can miss ten cycles at 1 kHz. The
+  timeout is not a hard limit either: the sleep and the scheduler can end later.
+- For a real-time loop, do the serial I/O in a separate non-real-time thread and hand over
+  the newest sample (`references/realtime.md`). `read()` then never waits, but it still
+  has to check the age of the sample and notice when the thread stops.
+- A higher baud rate, shorter messages, or a lower update rate reduce the time per cycle.
 
 ### CAN bus pattern (SocketCAN)
+
+Linux only, and classical CAN only: up to 8 data bytes. CAN FD needs `canfd_frame` and the
+`CAN_RAW_FD_FRAMES` socket option.
 
 ```cpp
 #include <linux/can.h>
 #include <linux/can/raw.h>
-#include <sys/socket.h>
-#include <sys/ioctl.h>
 #include <net/if.h>
-#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <string>
 
 class CanBus
 {
 public:
-  ~CanBus() { if (sock_ >= 0) { close(sock_); sock_ = -1; } }
+  enum class ReadResult { kFrame, kNoData, kError };
 
+  CanBus() = default;
+  ~CanBus() { close(); }
+  // One object owns the socket. Without this, a copy would close it a second time.
+  CanBus(const CanBus &) = delete;
+  CanBus & operator=(const CanBus &) = delete;
+
+  // A second call closes the first socket
   bool init(const std::string & interface)
   {
-    sock_ = socket(PF_CAN, SOCK_RAW, CAN_RAW);
-    if (sock_ < 0) { return false; }
-    // Set non-blocking
-    if (fcntl(sock_, F_SETFL, O_NONBLOCK) < 0) { close(sock_); sock_ = -1; return false; }
-    // Bind to interface
-    struct ifreq ifr{};
-    std::strncpy(ifr.ifr_name, interface.c_str(), IFNAMSIZ - 1);
-    if (ioctl(sock_, SIOCGIFINDEX, &ifr) < 0) { close(sock_); sock_ = -1; return false; }
-    struct sockaddr_can addr{};
-    addr.can_family = AF_CAN;
-    addr.can_ifindex = ifr.ifr_ifindex;
-    if (bind(sock_, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-      close(sock_); sock_ = -1; return false;
+    close();
+    if (interface.empty() || interface.size() >= IFNAMSIZ) {
+      return false;  // A shortened name could be another interface
+    }
+    sock_ = ::socket(PF_CAN, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, CAN_RAW);
+    if (sock_ < 0) {
+      return false;
+    }
+    ifreq request{};
+    std::memcpy(request.ifr_name, interface.c_str(), interface.size() + 1);
+    sockaddr_can address{};
+    address.can_family = AF_CAN;
+    if (::ioctl(sock_, SIOCGIFINDEX, &request) < 0) {
+      close();
+      return false;
+    }
+    address.can_ifindex = request.ifr_ifindex;
+    if (::bind(sock_, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) < 0) {
+      close();
+      return false;
     }
     return true;
   }
 
-  bool send(uint32_t id, const uint8_t * data, uint8_t len)
+  // length 0 sends a frame without data. A 29-bit id needs CAN_EFF_FLAG.
+  // true: the frame was queued. It does not mean that a device received it.
+  bool send(std::uint32_t id, const std::uint8_t * data, std::size_t length)
   {
-    if (len > CAN_MAX_DLEN) { return false; }  // Prevent buffer overflow
-    struct can_frame frame{};
+    // size_t: with a uint8_t parameter, a length of 256 would arrive here as 0
+    if (length > CAN_MAX_DLEN || (length > 0 && data == nullptr)) {
+      return false;
+    }
+    can_frame frame{};
     frame.can_id = id;
-    frame.can_dlc = len;
-    std::memcpy(frame.data, data, len);
-    return ::write(sock_, &frame, sizeof(frame)) == sizeof(frame);
+    frame.can_dlc = static_cast<__u8>(length);
+    if (length > 0) {
+      std::memcpy(frame.data, data, length);
+    }
+    return ::write(sock_, &frame, sizeof(frame)) == static_cast<ssize_t>(sizeof(frame));
   }
 
-  std::optional<can_frame> receive()
+  // `frame` changes only for kFrame
+  ReadResult receive(can_frame & frame)
   {
-    struct can_frame frame{};
-    auto n = ::read(sock_, &frame, sizeof(frame));
-    if (n < 0) { return std::nullopt; }         // Error (EAGAIN for non-blocking = no data)
-    if (n != sizeof(frame)) { return std::nullopt; }  // Partial read
-    return frame;
+    can_frame received{};
+    const ssize_t count = ::read(sock_, &received, sizeof(received));
+    if (count == static_cast<ssize_t>(sizeof(received))) {
+      frame = received;
+      return ReadResult::kFrame;
+    }
+    return count < 0 && errno == EAGAIN ? ReadResult::kNoData : ReadResult::kError;
   }
+
+  void close()
+  {
+    if (sock_ >= 0) {
+      ::close(sock_);
+      sock_ = -1;
+    }
+  }
+
+private:
+  int sock_ = -1;
 };
 ```
 
+- `kNoData` is normal between frames. `kError` is not: the interface can be down or the
+  socket closed.
+- Linux reports an interface that is down only once. After that `receive()` returns
+  `kNoData`, as on a quiet bus. `init()` also succeeds while the interface is down. So store
+  the arrival time of the last frame of each `can_id`, and reject a value older than the
+  maximum age you allow.
+- The kernel queues frames, so one `receive()` returns the oldest. Read until `kNoData` to
+  reach the newest, with a limit per cycle, and check `can_id` and `can_dlc` before you
+  use the data.
+
 ### EtherCAT pattern (SOEM)
 
+This example is for SOEM 2.0.0, a fixed line of slaves, and PDO data that starts and ends
+on a byte boundary. Hot Connect, distributed clocks, mailbox (SDO) setup, overlapped and
+packed mapping, and recovery of a lost slave are left out. SOEM 1.4.0 is different: its
+header is `soem/ethercat.h`, `ecx_config_init()` has a second argument, and the global
+`ec_*` functions and `ec_slave[]`, removed in 2.0.0, are the usual API. Do not mix the two.
+
 ```cpp
-#include <soem/ethercat.h>
+#include <net/if.h>
+#include <soem/soem.h>  // SOEM 2.0.0
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+// EtherCAT process data is little-endian, and the code below copies the bytes unchanged
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "add byte swapping for this host");
+
+// One entry per slave in bus order, from the ESI file and the PDO assignment you use
+struct ExpectedSlave
+{
+  std::uint32_t vendor_id;
+  std::uint32_t product_code;
+  std::uint32_t revision;
+  std::uint32_t output_bytes;  // Master to slave, 0 = none
+  std::uint32_t input_bytes;   // Slave to master, 0 = none
+};
 
 class EtherCATBus
 {
 public:
-  bool init(const std::string & ifname, int expected_slaves)
+  enum class Exchange { kOk, kSendFailed, kNoFrame, kWrongWorkingCounter };
+
+  explicit EtherCATBus(std::vector<ExpectedSlave> expected) : expected_(std::move(expected)) {}
+  ~EtherCATBus() { close(); }
+  EtherCATBus(const EtherCATBus &) = delete;
+  EtherCATBus & operator=(const EtherCATBus &) = delete;
+
+  // Ends in SAFE_OP: inputs are valid, and the slaves do not apply outputs yet
+  bool init(const std::string & ifname)
   {
-    if (ec_init(ifname.c_str()) <= 0) { return false; }
-    if (ec_config_init(FALSE) < expected_slaves) {
-      ec_close();
+    close();
+    if (expected_.empty() || ifname.empty() || ifname.size() >= IFNAMSIZ) {
       return false;
     }
-    // Map PDO (Process Data Objects)
-    ec_config_map(&io_map_);
-    // Set all slaves to SAFE_OP, then OP
-    ec_statecheck(0, EC_STATE_SAFE_OP, EC_TIMEOUTSTATE);
-    ec_slave[0].state = EC_STATE_OPERATIONAL;
-    ec_writestate(0);
-    ec_statecheck(0, EC_STATE_OPERATIONAL, EC_TIMEOUTSTATE);
-    return ec_slave[0].state == EC_STATE_OPERATIONAL;
+    if (ecx_init(&context_, ifname.c_str()) <= 0) {
+      ecx_close(&context_);  // A failed ecx_init() can leave its socket open
+      return false;
+    }
+    open_ = true;
+    if (!slaves_match() || !mapping_matches() || !reached(EC_STATE_SAFE_OP, 4 * EC_TIMEOUTSTATE)) {
+      close();
+      return false;
+    }
+    return true;
   }
 
-  void process_cycle()
+  // First write outputs from a fresh measurement: they take effect in OP.
+  // Can block for about two seconds.
+  bool enter_operational()
   {
-    ec_send_processdata();
-    ec_receive_processdata(EC_TIMEOUTRET);  // Deterministic timing critical
+    // Slaves can refuse OP until they have received process data
+    const Exchange first = exchange();
+    if (first == Exchange::kSendFailed || first == Exchange::kNoFrame) {
+      close();
+      return false;
+    }
+    context_.slavelist[0].state = EC_STATE_OPERATIONAL;
+    ecx_writestate(&context_, 0);
+    for (int i = 0; i < 40; ++i) {
+      exchange();
+      if (reached(EC_STATE_OPERATIONAL, 50000)) {
+        if (exchange() == Exchange::kOk) {
+          return true;
+        }
+        break;
+      }
+    }
+    close();
+    return false;
   }
 
-  // Access PDO data via mapped memory (io_map_)
+  // One send and one receive. Call it once per control cycle.
+  Exchange exchange(int timeout_us = EC_TIMEOUTRET)
+  {
+    inputs_valid_ = false;
+    if (!open_ || ecx_send_processdata(&context_) <= 0) {
+      return Exchange::kSendFailed;
+    }
+    const int working_counter = ecx_receive_processdata(&context_, timeout_us);
+    if (working_counter < 0) {
+      return Exchange::kNoFrame;
+    }
+    if (working_counter != expected_working_counter_) {
+      return Exchange::kWrongWorkingCounter;
+    }
+    inputs_valid_ = true;
+    return Exchange::kOk;
+  }
+
+  // Slaves count from 1. Empty after a failed exchange or outside the slave's inputs.
   template<typename T>
-  T read_input(int slave, int offset) {
-    return *reinterpret_cast<T*>(ec_slave[slave].inputs + offset);
+  std::optional<T> read_input(std::size_t slave, std::size_t offset) const
+  {
+    if (!inputs_valid_ || slave < 1 || slave > expected_.size()) {
+      return std::nullopt;
+    }
+    const ec_slavet & s = context_.slavelist[slave];
+    if (!fits<T>(s.Ibytes, offset)) {
+      return std::nullopt;
+    }
+    T value;
+    std::memcpy(&value, s.inputs + offset, sizeof(T));  // The address may be unaligned
+    return value;
   }
 
+  // Changes the local copy only; the next exchange() sends it
   template<typename T>
-  void write_output(int slave, int offset, T value) {
-    *reinterpret_cast<T*>(ec_slave[slave].outputs + offset) = value;
+  bool write_output(std::size_t slave, std::size_t offset, T value)
+  {
+    if (!open_ || slave < 1 || slave > expected_.size()) {
+      return false;
+    }
+    const ec_slavet & s = context_.slavelist[slave];
+    if (!fits<T>(s.Obytes, offset)) {
+      return false;
+    }
+    std::memcpy(s.outputs + offset, &value, sizeof(T));
+    return true;
   }
 
-  void close() { ec_close(); }
+  // Requests INIT, so the slaves leave OP. This is not a stop: stop the drives first.
+  void close()
+  {
+    if (open_) {
+      context_.slavelist[0].state = EC_STATE_INIT;
+      ecx_writestate(&context_, 0);
+      ecx_close(&context_);
+    }
+    open_ = false;
+    inputs_valid_ = false;
+  }
 
 private:
-  char io_map_[4096];
+  template<typename T>
+  static bool fits(std::size_t available, std::size_t offset)
+  {
+    static_assert(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, "use a plain number type");
+    return offset <= available && sizeof(T) <= available - offset;  // offset + size could overflow
+  }
+
+  // Exact number, identity and order, checked before any process data is sent
+  bool slaves_match()
+  {
+    if (ecx_config_init(&context_) <= 0 ||
+      static_cast<std::size_t>(context_.slavecount) != expected_.size())
+    {
+      return false;
+    }
+    for (std::size_t i = 0; i < expected_.size(); ++i) {
+      const ec_slavet & s = context_.slavelist[i + 1];  // Entry 0 stands for all slaves
+      if (s.eep_man != expected_[i].vendor_id || s.eep_id != expected_[i].product_code ||
+        s.eep_rev != expected_[i].revision)
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool mapping_matches()
+  {
+    // Outputs, inputs, and at most one mailbox status byte per slave
+    std::size_t capacity = expected_.size();
+    for (const ExpectedSlave & e : expected_) {
+      capacity += static_cast<std::size_t>(e.output_bytes) + e.input_bytes;
+    }
+    io_map_.assign(capacity, 0);
+    const int mapped = ecx_config_map_group(&context_, io_map_.data(), 0);
+    if (mapped <= 0 || static_cast<std::size_t>(mapped) > capacity) {
+      return false;
+    }
+    for (std::size_t i = 0; i < expected_.size(); ++i) {
+      const ec_slavet & s = context_.slavelist[i + 1];
+      if (!region_matches(s.outputs, s.Obits, s.Ostartbit, expected_[i].output_bytes) ||
+        !region_matches(s.inputs, s.Ibits, s.Istartbit, expected_[i].input_bytes))
+      {
+        return false;
+      }
+    }
+    const ec_groupt & group = context_.grouplist[0];
+    expected_working_counter_ = 2 * group.outputsWKC + group.inputsWKC;
+    return expected_working_counter_ > 0;
+  }
+
+  // Whole bytes, the expected size, and inside io_map_
+  bool region_matches(
+    const std::uint8_t * start, std::uint32_t bits, std::uint8_t start_bit,
+    std::uint32_t bytes) const
+  {
+    if (bits % 8 != 0 || bits / 8 != bytes) {
+      return false;
+    }
+    if (bytes == 0) {
+      return true;
+    }
+    const std::uint8_t * end = io_map_.data() + io_map_.size();
+    return start_bit == 0 && start >= io_map_.data() && start < end &&
+           bytes <= static_cast<std::size_t>(end - start);
+  }
+
+  bool reached(ec_state state, int timeout_us)
+  {
+    ecx_statecheck(&context_, 0, state, timeout_us);
+    return context_.slavelist[0].state == state;  // Unlike the return value, has the error flag
+  }
+
+  std::vector<ExpectedSlave> expected_;
+  std::vector<std::uint8_t> io_map_;
+  ecx_contextt context_{};  // Large: do not put this object on the stack
+  int expected_working_counter_ = 0;
+  bool open_ = false;
+  bool inputs_valid_ = false;
 };
 ```
 
-Integration with ros2_control: call `process_cycle()` in `read()`, then extract encoder values from PDO inputs. In `write()`, write command values to PDO outputs, then `process_cycle()` sends them. EtherCAT requires deterministic timing -- pair with PREEMPT_RT and CPU isolation (see `references/realtime.md`).
+**IO map size:** `ecx_config_map_group()` takes a pointer but no size, and returns the size
+only after mapping. A big fixed buffer is a guess. Here the size comes from the expected
+slaves. In the 2.0.0 source the call computes addresses and does not access the buffer, so
+a check before the first exchange is in time. This is how that version works, not a
+documented promise. Check it again when you change the version.
+
+**What the checks do not prove:**
+
+- Two slaves of the same model, swapped on the cable, look equal. Give each one an alias
+  address or compare serial numbers, and confirm on the machine which axis each one moves.
+- Equal PDO sizes can hide a different PDO content. Compare the PDO assignment too, for
+  example over SDO.
+- A correct working counter means that the expected number of reads and writes took place.
+  It does not prove which device answered, that a slave measured a new value, or that the
+  machine is safe. Many devices offer a status word or a counter for this.
+- `kOk` does not prove that the slaves are still in OP. In SAFE_OP the counter can be right
+  while the outputs have no effect. Check the status word of the device in every cycle.
+- `ecx_send_processdata()` does not report a broken link. It shows up as `kNoFrame` if no
+  frame comes back, or as `kWrongWorkingCounter` if the break is further down the line.
+
+**Integration with ros2_control:**
+
+- `on_configure()`: call `init()`, then `exchange()` to check the inputs. The slaves stay in
+  SAFE_OP. If a device does not count its outputs before OP, `exchange()` returns
+  `kWrongWorkingCounter` here and the example gives no inputs; adapt that check to the device.
+- `on_activate()`: call `exchange()` again, because the joints can have moved. Without `kOk`
+  and a finite position for every joint, return `FAILURE`. Set the command interfaces and the
+  outputs to these positions, and only then call `enter_operational()`. Zeros, or the command
+  or outputs of an earlier activation, can be a real command. If the drive has an enable
+  command, give it after OP is reached, and set both again from a new measurement just before
+  it. Set `motion_enabled_`
+  last. If `enter_operational()` or a later step fails, return `ERROR`, not `FAILURE`: the
+  bus is closed or the slaves are in OP, so the component must be configured again.
+- `on_deactivate()`: set `motion_enabled_` to false, write the stop outputs, and call
+  `exchange()` until the status word confirms the stop. Set a time limit, and return `ERROR`
+  when it ends. The device and its mode decide what a stop is: often a control word, or zero
+  velocity in a velocity mode. In a position mode, 0 is a target. Not calling `write()` stops
+  nothing: `read()` also runs while INACTIVE and sends the last outputs again. For the
+  watchdog of the slave, that is normal traffic.
+- `on_cleanup()`, `on_shutdown()`, `on_error()`: if the bus is open, stop in the same way, but
+  in `on_error()` with one `exchange()` and no waiting. Then call `close()`, also when the
+  stop failed, and report that failure (section 2). `close()` only requests INIT; what the
+  drive does when it leaves OP depends on the device.
+- `read()`: call `exchange()` once, then `read_input()`. If the result is not `kOk`,
+  `read_input()` returns nothing, because the map can hold old or partly new data. Do not
+  publish the last values as new; return `ERROR` or count the failure (section 10).
+- `write()`: call only `write_output()`, only while `motion_enabled_` is true, and only with
+  finite commands (section 2). The next
+  `read()` sends the values, one cycle later. A second `exchange()` in `write()` would double
+  the bus traffic.
+- `init()` and `enter_operational()` can block for seconds: keep them out of `read()` and
+  `write()`. In a transition they also hold up `read()` and `write()` of the other components
+  (section 5), which does not stop their motion. They return only `false` and close the bus. To find the cause, log the step that
+  failed, and before `close()` call `ecx_readstate()` and log `state` and `ALstatuscode` of
+  each slave.
+- `timeout_us` applies to each frame. A large map, or a slave without LRW support, needs
+  several frames. The number of frames times `timeout_us` must stay below the control period.
+  The default `EC_TIMEOUTRET` is 2 ms, which is two cycles at 1 kHz.
+- In OP, keep the exchange running, or the watchdog of the slave can end OP. This needs
+  steady timing; see `references/realtime.md` for PREEMPT_RT and CPU isolation.
 
 ## 8. Configuration and parameter loading
 
