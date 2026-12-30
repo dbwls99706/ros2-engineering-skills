@@ -63,7 +63,8 @@ if [[ "$probe" != "$expected" ]]; then
 fi
 
 # Preserve the existing Rolling exclusion, without calling it a runtime pass.
-# Hardware plugin loading and interface tests still execute on every distro.
+# Hardware object and interface package tests still execute on every distro. The
+# hardware test creates its object with std::make_shared; pluginlib loads nothing.
 test_pkgs=(test_cpp_pkg test_component_pkg test_iface_pkg test_hw_pkg)
 pytest_extra=()
 if [[ "$ROS_DISTRO" == rolling ]]; then
@@ -71,19 +72,12 @@ if [[ "$ROS_DISTRO" == rolling ]]; then
     pytest_extra=(--deselect test/test_test_py_pkg.py::test_node_creation)
     echo '[EXCLUDED] Rolling rclcpp/rclpy init, node discovery, and QoS runtime gates'
 fi
-echo '=== CTest / generated hardware plugin tests ==='
+echo '=== CTest / generated C++, interface and hardware object tests ==='
 colcon test --executor sequential --event-handlers console_direct+ \
     --packages-select "${test_pkgs[@]}"
 colcon test-result --verbose
-# test-result also succeeds when there is no result: every generated gtest has to have run.
-for package in "${test_pkgs[@]}"; do
-    [[ "$package" == test_iface_pkg ]] && continue  # interfaces only, the generator writes no gtest
-    result="$WS/build/$package/test_results/$package/test_$package.gtest.xml"
-    if ! grep -q '<testcase .*result="completed"' "$result"; then
-        printf 'No gtest of %s was run: %s\n' "$package" "$result" >&2
-        exit 1
-    fi
-done
+# test-result also succeeds when a result is missing: every generated gtest has to have run.
+python3 "$ROOT/tests/check_generated_gtests.py" "$WS/build" "${test_pkgs[@]}"
 
 source "$WS/install/setup.bash"
 echo '=== Generated QoS event example: imports, containers, signatures ==='

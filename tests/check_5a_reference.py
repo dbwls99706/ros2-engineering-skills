@@ -23,8 +23,10 @@ import xml.etree.ElementTree as ET
 
 try:
     from tests.doc_fences import brace_body, fences, strip_cpp
+    from tests.gate_isolation import refused
 except ImportError:  # run as a script: python3 tests/check_5a_reference.py
     from doc_fences import brace_body, fences, strip_cpp
+    from gate_isolation import refused
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'ros2_5a'
 DISTRO = os.environ.get('ROS_DISTRO', '')
@@ -690,7 +692,7 @@ def main(argv):
     if argv[:1] == ['prepare'] and len(argv) == 2:
         return prepare(argv[1])
     if argv[:1] == ['graph'] and len(argv) == 2:
-        return graph(argv[1])
+        return 1 if refused() else graph(argv[1])
     print(__doc__, file=sys.stderr)
     return 2
 

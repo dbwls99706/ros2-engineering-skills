@@ -65,6 +65,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests.gate_isolation import refused  # noqa: E402
 from tests.sros2_evidence import local_refusal  # noqa: E402
 
 PACKAGE = 'sros2_probe'
@@ -505,6 +506,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--observer', help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args()
+    if refused():
+        return 1
     if args.observer:
         print(json.dumps(observer_main(args.observer)), flush=True)
         return 0

@@ -1424,6 +1424,10 @@ class TestOnProcessExitCompletionGate:
         assert 'exit-code-gated `OnProcessExit` handler from section 4' in section
         assert "arguments=['joint_state_broadcaster', 'arm_controller'," in section
         assert '--controller-manager-timeout' in section
+        # The complete launch file is in one place, and this spawner does not activate anything either.
+        assert "'--inactive'," in section
+        assert '`references/hardware-interface.md` section 8' in section
+        assert 'def generate_launch_description' not in section
 
 
 # ---------------------------------------------------------------------------

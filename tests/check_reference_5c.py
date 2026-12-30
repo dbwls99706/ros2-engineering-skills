@@ -35,7 +35,8 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from tests.doc_fences import fences, join_continuations  # noqa: E402
-from tests.stubs_5c import FIXTURE  # noqa: E402
+from tests.gate_isolation import refused  # noqa: E402
+from tests.stubs_5c import FIXTURE, moveit_blocks, moveit_unit  # noqa: E402
 
 DISTRO = os.environ.get('ROS_DISTRO', '')
 PREFIX = '/opt/ros/%s' % DISTRO
@@ -57,6 +58,8 @@ def _one(name, lang, marker):
 
 
 def _isolate():
+    if refused():
+        sys.exit(1)
     os.environ.setdefault('ROS_DOMAIN_ID', str(random.randint(20, 90)))
 
 
@@ -304,12 +307,6 @@ _MGI_INCLUDES = '''#if __has_include(<moveit/move_group_interface/move_group_int
 #include <moveit/move_group_interface/move_group_interface.h>
 #endif
 '''
-_PSI_INCLUDES = '''#if __has_include(<moveit/planning_scene_interface/planning_scene_interface.hpp>)
-#include <moveit/planning_scene_interface/planning_scene_interface.hpp>
-#else
-#include <moveit/planning_scene_interface/planning_scene_interface.h>
-#endif
-'''
 
 
 def _python_names():
@@ -429,11 +426,9 @@ def _cpp_units():
         units.append(('cartesian_humble_form', block.where, 'c++', humble, True))
     else:
         units.append(('cartesian', block.where, 'c++', current, True))
-        block = _one('manipulation.md', 'cpp', 'void pick(')
-        units.append(('pick', block.where, 'c++', _MGI_INCLUDES + _PSI_INCLUDES
-                      + 'extern geometry_msgs::msg::Pose object_pose;\n'
-                      'extern moveit::planning_interface::PlanningSceneInterface psi;\n'
-                      'extern moveit_msgs::msg::AttachedCollisionObject attached_object;\n' + block.code, True))
+
+    blocks = moveit_blocks()  # raises when the pick() block is not found
+    units.append(('moveit_blocks', blocks['pick'].where, 'c++', moveit_unit(blocks, DISTRO == 'humble'), True))
 
     imu = _one('micro-ros.md', 'c', 'define RCSOFTCHECK')
     checks = [line for line in join_continuations(imu.code).splitlines() if line.startswith('#define RC')]

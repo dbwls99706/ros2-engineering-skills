@@ -64,14 +64,11 @@ jobs:
           unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS
           gemini --version | tee "$out/gemini-version.txt"
           (cd "$work" && timeout 60 gemini skills list) | tee "$out/gemini-before.txt"
-          if grep -Fq 'ros2-engineering-skills' "$out/gemini-before.txt"; then
-            echo 'Negative control unexpectedly discovered the skill' >&2
-            exit 1
-          fi
+          python tests/check_client_listings.py gemini "$out/gemini-before.txt" absent
           python scripts/install_skill.py --client gemini
           (cd "$work" && timeout 60 gemini skills list) | tee "$out/gemini-after.txt"
-          grep -Fx 'ros2-engineering-skills [Enabled]' "$out/gemini-after.txt"
-          grep -F "$HOME/.gemini/skills/ros2-engineering-skills" "$out/gemini-after.txt"
+          python tests/check_client_listings.py gemini "$out/gemini-after.txt" \
+            "$HOME/.gemini/skills/ros2-engineering-skills/SKILL.md"
       - name: Upload discovery evidence
         if: always()
         uses: actions/upload-artifact@v6

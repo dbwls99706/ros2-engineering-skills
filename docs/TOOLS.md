@@ -1,0 +1,389 @@
+# Tools and command reference
+
+Every tool is a Python script in `scripts/`. Run the commands on this page from the
+root of [a clone](../README.md#set-up-a-clone) of this repository, not from your ROS 2
+workspace. The Claude Code plugin keeps its own copy of the scripts, so clone the repository
+when you want to run a tool by hand. By default, the plugin adds no files to your workspace;
+[`SKILL_RUNS_LOG`](#skill_stop_hookpy) changes that.
+
+Python 3.10 or later is needed, and PyYAML for the checks that read YAML; see
+[Python environments](CLIENT_COMPATIBILITY.md#python-environments). Only building and
+running packages needs ROS 2. Every tool prints its options with `--help`, except the
+two hook scripts named below, which start their check.
+
+## Common commands
+
+Replace the example paths with your own. With the default settings, the commands in this
+section only read your files, except for the one that creates a package. The check of changed
+files also writes a log when [`SKILL_RUNS_LOG`](#skill_stop_hookpy) is set.
+
+Check a workspace:
+
+```bash
+# Compare the files of a workspace with each other
+python3 scripts/workspace_checks.py ~/ros2_ws
+
+# The same without one directory, and with the full report
+python3 scripts/workspace_checks.py ~/ros2_ws --exclude artifacts --full
+
+# Pair the publishers and subscribers of a workspace
+python3 scripts/qos_audit.py ~/ros2_ws/src
+
+# Check a Python launch file, or scan a directory for Python launch files
+python3 scripts/launch_validator.py ~/ros2_ws/src
+
+# Check one source file
+python3 scripts/skill_validate_hook.py --file ~/ros2_ws/src/my_robot/my_robot/node.py
+
+# Check changed launch, package, and Nav2 files (all of them without Git)
+SKILL_WORKSPACE=~/ros2_ws python3 scripts/skill_stop_hook.py
+```
+
+These tools do not all skip the same directories; see each tool below. Point each one at the
+source tree that you intend to check.
+
+Compare two QoS profiles. This example reports a DDS reliability mismatch on purpose and exits
+with 1:
+
+```bash
+python3 scripts/qos_checker.py --pub best_effort --sub reliable
+```
+
+An invalid profile also exits with 1. In a script, add `--json` and read `compatible`: invalid
+input prints no JSON.
+
+Create a package. This command writes files: a C++ package in `~/ros2_ws/src/my_driver`, and
+that directory as well if it does not exist:
+
+```bash
+python3 scripts/create_package.py my_driver --type cpp --dest ~/ros2_ws/src
+```
+
+Inspect a command. The tool reads the string and never executes it. With the default settings,
+it reports the second one as a command that can move hardware:
+
+```bash
+python3 scripts/skill_validate_hook.py --command 'ros2 topic list'
+python3 scripts/skill_validate_hook.py --command 'ros2 topic pub /cmd_vel geometry_msgs/msg/Twist "{}"'
+```
+
+`workspace_checks.py` exits with 1 when it reports an error, with 2 when the path is
+not a directory, and with 0 otherwise. Warnings alone do not change the exit status.
+`skill_validate_hook.py` exits with 1 for an error, such as a destructive command. A
+hardware command is only a warning and exits with 0, so read
+[`actuation.status`](#skill_validate_hookpy) in the output.
+
+## Static checks
+
+These tools read files. They start no ROS nodes and build nothing.
+
+### `workspace_checks.py`
+
+Compares declarations between the files of packages, mainly Python ones: console scripts,
+install rules (also in `CMakeLists.txt`), parameter files, `package.xml`, remappings, QoS,
+`rclpy` keywords and callback signatures, endpoint names, and interface fields. It also
+finds a few plain Python defects: a method without `self`, a `while` that cannot end, and
+a name that a module does not define.
+
+It reads files and never runs the code. It follows imports and simple names, but it does
+not judge most values that the code computes. C++ analysis focuses on QoS declarations. XML
+and YAML launch files are not analyzed.
+
+Install rules are checked for whole directories. A `config/` directory that the launch file
+needs and no rule mentions is reported. When a rule installs only `config/other.yaml`, a
+missing `config/params.yaml` is not. After a build, look for the files in the install space.
+
+Before it reports a misspelled endpoint name, the check looks for that name in quotes in the
+other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.h`), YAML,
+XML, and JSON. A match, even in a comment, can hide the warning, because the tool cannot tell
+how the name is used there. Other files, such as `.xacro` or a source outside every package,
+are not searched.
+
+Some checks use rules common to the supported ROS 2 distributions: a callback signature or
+an `rclpy` keyword is reported only when it fails on all of them. Import and interface
+findings can also reflect the package version installed in your environment. For example,
+`from launch_ros.actions import PushROSNamespace` gives a warning when the installed
+`launch_ros` is from Humble, and none when it is from Jazzy.
+
+It skips every directory that holds a `COLCON_IGNORE`, `AMENT_IGNORE`, or `CATKIN_IGNORE` file,
+and each directory given with `--exclude`. `--full` lifts the limits on the number of packages
+and files, but not these exclusions.
+
+Run `launch_validator.py` as well: the Claude Code plugin adds its errors to this check,
+but this command does not, also with `--full`. No finding is not a pass. The
+[skill contract](SKILL_CONTRACT.md#workspace-check) lists each check.
+
+### `qos_audit.py`
+
+Pairs the publishers and subscribers in `rclpy` and `rclcpp` code by topic and message
+type, and compares their QoS under the request/offered rules of DDS.
+
+It compares endpoints across the input tree, except for what is listed under "Directories"
+below. Run it separately for workspaces that are deployed independently; `workspace_checks.py`
+keeps workspaces with their own `src/` apart.
+
+- **Topic names.** A pair is confirmed only when both sides use the same absolute name,
+  such as `/scan`. The same relative (`scan`) or private (`~/scan`) name gives a potential
+  pair, because namespaces and remappings are not resolved. `/scan` and `scan` are never
+  paired.
+- **Values it cannot resolve** are reported as unresolved and never guessed. A Python
+  profile that is modified after construction is not judged from its constructor.
+- **`qos_overrides` in YAML files** are listed as candidates and not applied.
+- **Directories.** It skips `build`, `install`, `log`, `.git`, `__pycache__`, and
+  `node_modules`. It has no option to exclude others and ignores `COLCON_IGNORE`. It does not
+  descend into symlinked directories, and does not say so: pass the linked directory itself to
+  check its contents. A symlink to a single file is read. `skipped_files` in the `--json` output
+  lists a directory that it could not open.
+
+It exits with 1 for a confirmed QoS incompatibility or type conflict, with 2 when the path
+cannot be read, and with 0 otherwise. So 0 does not mean that all endpoints are compatible, or
+that every file below the path was read.
+
+With `--strict`, each of these also gives 1:
+
+- a potential pair, also a compatible one;
+- an endpoint with an unresolved topic, type, or QoS, with or without a counterpart;
+- a pair that was not compared, or whose result depends on a system default or an override. This
+  is common: a profile given as a plain depth, such as `10`, leaves liveliness to the middleware;
+- a possible type conflict;
+- a file or directory it could not read, and a file with publishers, subscribers, or
+  `qos_overrides` that it could not parse;
+- a path without Python, C++, or YAML files.
+
+An endpoint without a counterpart is only listed as unpaired. When its values are resolved, it
+does not change the exit status: `/scan` in one file and `scan` in another give 0, also with
+`--strict`.
+
+### `qos_checker.py`
+
+Compares an offered QoS profile with a requested one. The verdict and the exit status
+follow the request/offered rules of DDS. `--dds-vendor zenoh` only adds a warning and
+changes neither:
+
+- `--pub best_effort --sub reliable`: `INCOMPATIBLE`, exit status 1.
+- `--pub best_effort --sub reliable --dds-vendor zenoh`: `INCOMPATIBLE`, exit status 1.
+- `--pub reliable --sub reliable --dds-vendor zenoh`: `COMPATIBLE`, exit status 0.
+
+`rmw_zenoh_cpp` does not refuse a match because of QoS, so two endpoints can match there
+although this tool reports `INCOMPATIBLE`. With any middleware, a match still needs the
+same topic and type, discovery, and a working network. It says nothing about delivery,
+latency, or how recent the data is.
+
+### `rosbag2_qos_checker.py`
+
+Compares the QoS recorded in a bag with a subscriber's, under the same rules of DDS. Give the
+subscriber's profile with `--sub`:
+
+```bash
+python3 scripts/rosbag2_qos_checker.py path/to/metadata.yaml --sub reliable
+```
+
+Without `--sub`, the tool lists the recorded profiles and compares nothing, so an exit status
+of 0 says nothing about compatibility.
+
+With `--sub`, it exits with 1 when the DDS rules make a recorded publisher incompatible with
+the subscriber. A topic is inconclusive when no mismatch is established and a deciding policy
+is unknown. That gives 1 only with `--strict`, which needs `--sub`.
+
+An input error also exits with 1, with or without `--sub`: a missing file, invalid YAML, a file
+without a list of topics, or an invalid `--sub` profile. The tool then writes the reason to
+stderr and prints no JSON. In a script, look for the JSON before you read 1 as a mismatch. An
+empty list of topics is a valid bag and gives 0. Options that do not fit together exit with 2.
+
+It judges the publishers as they were recorded. What `ros2 bag play` offers can differ.
+
+### `launch_validator.py`
+
+Finds selected defects in Python launch files, such as duplicate node names. It does not start
+the launch file.
+
+A directory scan checks every `*.launch.py` file, and a `*_launch.py` file when it looks like
+launch code. It skips `build`, `install`, `log`, `node_modules`, `__pycache__`, and hidden
+directories, but not those with `COLCON_IGNORE`.
+
+It does not descend into symlinked directories either: pass the linked directory itself to check
+its contents. A symlink to a single launch file is checked. A directory that it cannot open is
+skipped without a message, so an exit status of 0 covers only the number of files it reports.
+
+Only Python launch files are supported. A scan skips XML and YAML launch files. If you pass one
+directly, it is read as Python and the errors are misleading.
+
+### `skill_validate_hook.py`
+
+Inspects source files and command strings, including `ros2` commands that can move
+hardware. It is a best-effort guard, not a security or safety boundary. When it runs as
+a hook, it gives source advice only with confirmed ROS context, and it refuses
+destructive commands such as `rm -rf /`.
+
+`actuation.status` says what is known about moving hardware. An exit status of 0 does not mean
+that a command is safe.
+
+- `detected`: at least one finding, with `confidence` `high` or `low`.
+- `not_evaluated`: no finding, but at least a part could not be judged.
+- `none`: no finding, and nothing that the analysis knows it could not judge.
+- `off`: this analysis is turned off. The other checks, such as the one for destructive
+  commands, still run.
+
+A command can hold both a finding and a part that could not be judged. Then `status` is
+`detected`, and `reasons` lists what was not judged, so read the three fields together. In `ask`
+mode, the plugin asks for a high-confidence finding and for any part that was not judged, also
+beside a low-confidence finding. A low-confidence finding alone is only reported.
+
+The analysis works from names, so `none` is no permission to run a command. It misses, among
+others, the spawners of `controller_manager` started with `ros2 run`, a GPIO or PID controller
+whose name does not end in `controller`, and topics of your own application. See the
+[known gaps](SKILL_CONTRACT.md#commands-that-can-move-hardware).
+
+The manual check also honors `ROS2_SKILL_ACTUATION=off`. `ask` changes nothing here: only the
+Claude Code plugin asks for confirmation.
+
+## Package generation and launch
+
+### `create_package.py`
+
+Generates C++, Python, interface, and hardware interface packages. Build the result in
+the target distribution.
+
+- A C++ package gets a `LifecycleNode`. A Python package gets a plain `Node` unless you add
+  `--lifecycle`. Both get a launch file, parameters, and node tests, but no launch test.
+- It rejects names that it can show will not build or import. It prints a note when a
+  name check depends on the host and cannot decide.
+- `--force` overwrites every file that the selected options generate, including your edits,
+  and does not warn about them. Commit or back up your changes first. Other files are kept.
+- `--force` never deletes files. When it finds the files of an earlier generation that the
+  selected options no longer create, such as after dropping `--robots`, it writes nothing
+  and lists them. Adding an option does not stop it.
+- `--sros2` adds one SROS2 enclave per launched process, for C++ and Python packages.
+
+### `launch_supervisor.py`
+
+Runs an authorized launch file and handles SIGINT itself. It needs POSIX and a sourced
+ROS 2 environment. It starts real processes, and it is not a hardware stop.
+
+## Claude Code hooks
+
+The plugin starts these scripts. [SKILL_CONTRACT.md](SKILL_CONTRACT.md#claude-protocol-adapter)
+describes their behavior and output.
+
+### `claude_hook.py`
+
+Adapts the reports to Claude Code's hook transport. It never grants permissions. When the
+agent is about to finish, it can continue the turn once, to hand over workspace findings
+and tests of changed packages. It can ask for confirmation when
+`ROS2_SKILL_ACTUATION=ask` is set.
+
+It no longer asks for the tests of a package once it has seen a command that starts them. The
+command is recorded before it runs, so the record does not show whether it was allowed, ran, or
+passed. Read the test output for that.
+
+It asks only for Python tests: files named `test_*.py` or `*_test.py` directly in the `test/` or
+`tests/` directory of a package. The usual ament lint tests, such as `test_flake8.py`, do not
+count. It does not find C++ tests or tests in subdirectories, so a turn that ends without this
+request does not show that a package has no tests, builds, or passes them. The
+[skill contract](SKILL_CONTRACT.md#workspace-check) has the details.
+
+With a usable session record, the same workspace finding is handed to the agent at most
+once. A finding previously shown only to you can be handed over later if its package
+changes during the session.
+
+### `skill_workspace_hook.py`
+
+Combines the cross-file checks of `workspace_checks.py` with the errors of
+`launch_validator.py`. It is a report, not a gate: it exits with 0 also when its `status` is
+`fail`. Its size and time are limited, and a partial run says so. It has no `--help`.
+
+`ROS2_SKILL_WORKSPACE_EXCLUDE` leaves directories out of this check only.
+
+### `skill_stop_hook.py`
+
+Checks the launch, package, and Nav2 files that Git lists as modified or untracked, also in
+submodules and repositories inside the workspace. In a clean repository there is nothing
+to check.
+
+Files that belong to no repository are candidates whether they changed or not, and so are all
+files when Git is missing or cannot answer. Depth, time, and skipped directories such as
+`build/` limit the search, and a run that ends early says so.
+
+It is advisory and does not replace a build. It has no `--help`.
+
+Automatic runs skip launch files and package manifests that do not belong to ROS. Setting
+`SKILL_WORKSPACE` turns this filter off, so unrelated files such as `deploy.launch.py` or a
+PEAR `package.xml` can then produce findings.
+
+`SKILL_RUNS_LOG` makes it append to a log. Leave it unset or blank for read-only work:
+
+- `1`, `true`, or `yes`, in any letter case, writes `.skill-runs.log` in the root of the workspace.
+- Any other value is a file path. An absolute path is used as it is, and a relative one starts at
+  that root. `0`, `false`, and `off` do not turn the log off: each creates a file of that name.
+
+A log that cannot be written is not reported. It does not change the result of the check.
+
+## Installation
+
+### `install_skill.py`
+
+Installs and verifies the portable skill. It changes no client settings and registers no
+hooks. Unlike `create_package.py --force`, its `--force` replaces the whole directory and
+stops when it detects local changes; see
+[replacing an installation](CLIENT_COMPATIBILITY.md#replacing-an-installation).
+
+### `validate_skill.py`
+
+Checks the metadata, local paths, and packaging of this repository or of an installed copy.
+It does not show that a client activates the skill. With `--check-sources` it also checks
+the recorded review dates of the sources. A date in the past means that the planned review
+is due, not that the content is wrong or a link is broken.
+
+For this repository:
+
+```bash
+python3 scripts/validate_skill.py --check-sources
+```
+
+For an installed copy, give the path of its directory:
+
+```bash
+python3 scripts/validate_skill.py --root /path/to/ros2-engineering-skills --installed --portable --check-sources
+```
+
+Without `--check-sources`, a copy with an overdue review passes. With `--overdue warn`, the
+review is reported as a warning.
+
+## Evaluation and maintenance
+
+These tools are for developing the skill. None of them runs a model.
+
+### `eval_runner.py`
+
+Checks the evaluation fixtures, or scores supplied text by its words. It does not judge
+whether an answer is correct. See [EVAL_WORKFLOW.md](EVAL_WORKFLOW.md).
+
+Run parity evaluations in a clone. `--parity` writes a history file under `evals/history/`,
+also when there is no data to score. In an installed copy, that file counts as a local change
+and stops a normal update.
+
+### `verify_eval_capture.py`
+
+Requires complete paired captures whose hashes match. It checks integrity, not
+authenticity or quality. See [EVIDENCE_CAPTURE.md](EVIDENCE_CAPTURE.md).
+
+```bash
+python3 scripts/verify_eval_capture.py /path/to/capture.json --suite evals/benchmark_suite.json
+```
+
+### `benchmark_capture.py`
+
+Fills the paired manifest, fixes the run order, builds blinded grading sheets, and
+scores pairs. It grades nothing itself. See [BENCHMARK_RUNBOOK.md](BENCHMARK_RUNBOOK.md).
+
+### `measure_context.py`
+
+Counts the selected skill body with named tokenizers. Client wrappers and references
+that are loaded on demand are not included. See [CONTEXT_BUDGET.md](CONTEXT_BUDGET.md).
+
+## Version numbers
+
+The JSON `version` that the three hooks print is the version of the report contract, not
+of the skill. It changes only when that contract changes. A tool's own `--version`, where it
+has one, follows the same rule for its interface. `bundle_version` is the release of the
+installed copy that wrote the report, or `null` when it cannot be read.

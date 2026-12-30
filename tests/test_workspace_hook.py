@@ -1,5 +1,6 @@
 """Tests for skill_workspace_hook.py - the report on a whole ROS 2 workspace."""
 
+import collections
 import io
 import json
 import os
@@ -882,6 +883,31 @@ class TestSessionScope:
         states = [{'package': 'mine', 'path': 'src/mine', 'fingerprint': 'new', 'tests': None}]
         kept = hook._kept(many + other, list(range(51)), scope, states, contract)
         assert kept[:40] == list(range(40))
+
+    @pytest.mark.parametrize('old,new,with_scope,without', [
+        # {finding: places}: those the start reported, then new ones; e is an error, the others are warnings.
+        ({}, {'a': 41}, {'a': 40}, {'a': 40}),
+        ({}, {'a': 39, 'b': 2}, {'a': 39, 'b': 1}, {'a': 39, 'b': 1}),  # b does not fit whole; the room is then filled
+        ({}, {'a': 39, 'b': 2, 'c': 1}, {'a': 39, 'c': 1}, {'a': 39, 'b': 1}),
+        ({'e': 1}, {'a': 40}, {'e': 1, 'a': 39}, {'e': 1, 'a': 39}),  # an error takes the last place
+        ({'e': 41}, {'a': 1}, {'e': 39, 'a': 1}, {'e': 40}),
+    ])
+    def test_what_a_report_keeps_of_more_than_forty(self, tmp_path, monkeypatch, capsys, old, new, with_scope, without):
+        contract = hook._modules()[2]
+        issues = [{'file': f'src/demo/{name}.py', 'line': line, 'check': 'c', 'message': name,
+                   'severity': 'error' if name == 'e' else 'warning'}
+                  for name, places in {**old, **new}.items() for line in range(places)]
+        scope = {'packages': {}, 'packages_complete': False, 'shown': [],
+                 'baseline': [contract.finding_key(issue) for issue in issues if issue['message'] in old]}
+        for session, kept in ((scope, with_scope), (None, without)):
+            monkeypatch.setattr(hook, '_collect', lambda _workspace, _deadline, record: record.publish(
+                issues=issues, session=session, root=str(tmp_path)))
+            monkeypatch.setenv('SKILL_WORKSPACE', str(tmp_path))
+            monkeypatch.delenv(hook.SCOPE_ENV, raising=False)
+            hook.main()
+            report = json.loads(capsys.readouterr().out)
+            assert collections.Counter(issue['message'] for issue in report['issues']) == kept
+            assert report['status'] == ('fail' if 'e' in old else 'pass')
 
     # What json.loads gives for each: the adapter's scope arrives as JSON.
     @pytest.mark.parametrize('changes', [

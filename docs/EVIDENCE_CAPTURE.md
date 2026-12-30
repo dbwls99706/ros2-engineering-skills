@@ -4,8 +4,13 @@
 
 `evals/eval.yaml` and its expected answers are regression fixtures.
 `evals/benchmark_suite.json` preregisters a paired experiment using existing
-prompts and semantic criteria. `evals/trigger_cases.json` preregisters positive,
-negative, explicit, and implicit loading cases. Neither file is a model result.
+prompts and semantic criteria: seven quality cases, three trials each, with the
+plugin on and off, which makes 21 pairs and 42 fresh sessions.
+`evals/trigger_cases.json` preregisters 34 loading cases: 18 implicit positives, 12
+implicit negatives, and one explicit invocation for each of four clients. The separate
+[diagnostic review suite](../evals/diagnostics/README.md) preregisters six synthetic
+offline-analysis cases. None of these files is a model result, and the repository
+contains no captures and no improvement percentages.
 No synthetic output in a unit test may be published as a real capture.
 
 The existing `eval_runner.py` has a lexical scoring heuristic. Word overlap can

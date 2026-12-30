@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="160" viewBox="0 0 200 160" role="img" aria-labelledby="title">
+  <title id="title">ros2-engineering-skills logo</title>
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5EAAFF"/><stop offset="1" stop-color="#307CFB"/></linearGradient>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#112C4A"/><stop offset="1" stop-color="#091A2F"/></linearGradient>
+  </defs>
+  <rect width="160" height="160" rx="32" fill="url(#background)"/>
+  <g transform="translate(17 40) scale(0.95)" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M26 0H9V86H26" stroke="#F6FAFF" stroke-width="12"/>
+    <path d="m48 17 28 26-28 26" stroke="url(#accent)" stroke-width="13"/>
+    <g fill="#4E9BFF"><circle cx="101" cy="31" r="7"/><circle cx="122" cy="31" r="7"/><circle cx="101" cy="57" r="7"/><circle cx="122" cy="57" r="7"/></g>
+  </g>
+</svg>

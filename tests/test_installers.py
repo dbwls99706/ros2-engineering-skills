@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.doc_markdown import prose, read
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = ROOT / 'install.sh'
 INSTALL_PS1 = ROOT / 'install.ps1'
@@ -222,8 +224,7 @@ def test_powershell_installer_needs_the_python_the_readme_requires():
     needed = re.search(r'^\s*\$MinimumPython\s*=\s*\'(\d+\.\d+)\'\s*$',
                        INSTALL_PS1.read_text(encoding='utf-8'), re.MULTILINE)
     assert needed, 'install.ps1 must declare $MinimumPython'
-    assert re.search(r'Python (\d+\.\d+)\+ is required',
-                     (ROOT / 'README.md').read_text(encoding='utf-8')).group(1) == needed.group(1)
+    assert re.search(r'Python (\d+\.\d+)\+ is required', prose(read('README.md'))).group(1) == needed.group(1)
 
 
 def test_shell_installer_needs_the_python_the_readme_requires():
@@ -231,8 +232,7 @@ def test_shell_installer_needs_the_python_the_readme_requires():
     needed = re.search(r'^MINIMUM_PYTHON="(\d+\.\d+)"$',
                        INSTALL_SH.read_text(encoding='utf-8'), re.MULTILINE)
     assert needed, 'install.sh must declare MINIMUM_PYTHON'
-    assert re.search(r'Python (\d+\.\d+)\+ is required',
-                     (ROOT / 'README.md').read_text(encoding='utf-8')).group(1) == needed.group(1)
+    assert re.search(r'Python (\d+\.\d+)\+ is required', prose(read('README.md'))).group(1) == needed.group(1)
 
 
 def test_link_install(tmp_path):

@@ -65,8 +65,9 @@ rejects duplicate keys, nonstandard JSON numbers, malformed working directories,
 and non-Boolean Stop flags, and invokes
 only fixed bundled validators with a timeout. It neither executes the inspected
 shell command nor grants permission with `permissionDecision: allow`. It
-continues a turn in one case only: once per session, to hand the model the
-findings of the workspace check when it is about to finish.
+continues a turn only when the model is about to finish, and then once: to hand
+it findings of the workspace check and the tests of changed packages. Each
+finding and each package is handed over once per session.
 
 | Event / result | Transport behavior |
 |---|---|
@@ -91,8 +92,9 @@ findings of the workspace check when it is about to finish.
 
 PreToolUse sees what is about to be written, and the changed-file check at
 Stop sees which launch and package files were touched. Neither reads the
-workspace as a whole. `scripts/workspace_checks.py` does, together with the
-errors of the launch validator. Nothing is built, imported or run.
+workspace as a whole. The workspace hook does: it combines the cross-file checks
+of `scripts/workspace_checks.py` with the errors of `scripts/launch_validator.py`.
+Nothing is built, imported or run.
 
 The plugin runs it twice. When a new conversation starts it records what is
 reported and says nothing. When the model is about to finish it runs again and
@@ -112,7 +114,8 @@ sorts what is still reported and has not been given in this session:
   changes that package later, the finding is handed to the model then.
 
 Without the record from the start, nothing can be told apart, and every
-finding is handed over once, as before. A repeated Stop never continues the
+finding is handed over once, as before. That is also so when
+`ROS2_SKILL_DISABLE_HOOKS` turns off only SessionStart. A repeated Stop never continues the
 turn, and the same finding is not given twice in a session. Only what was
 actually given counts as given: a finding left out by a limit of the handover
 comes back at the next Stop. A finding reported at several lines of one file
@@ -128,27 +131,39 @@ A start that saw the whole of a workspace with no package is recorded, so a
 package made in the session counts as new; a home directory and the filesystem
 root are not recorded, and a record made for another checked root is not used.
 
-A start that was not seen whole (a limit, a file that could not be read, the
-time) cannot say which findings and packages were there: something it did not
-list may have been there all along. Then no finding is called new and no
-package counts as made in the session. A package whose files were all listed
-both at the start and now still counts as changed when its fingerprint
-differs, so a session that edits its sources is held to them even when an
-archive beside them makes the start partial. A package listed whole at one end
-only is neither changed nor unchanged. A record written by 1.10.0 or earlier
-is read as a partial start, and none of its findings is carried over: its keys
-do not say which copy of a package a finding came from, so such a finding is
-shown to the user once more rather than hidden.
+The record says two things apart. What the start did not list may have been
+there all along, so each is needed for its own answer:
+
+- `baseline_complete`: no limit and no unread file kept a finding out of the
+  list. Without it, no finding is called new. Missing PyYAML does not count: when
+  it is installed later in the session, old parameter findings are called new.
+- `packages_complete`: every package was recorded with its fingerprint. Without
+  it, no package counts as made in the session.
+
+A start cut by a limit on packages or files, by the time, or by a file that could not be
+read has neither. A start cut only by the limit of 40 listed findings lacks just the first:
+a package made later is still known as the session's, and its findings are handed over like
+those of any changed package. A package whose files were all listed both at the start and
+now still counts as changed when its fingerprint differs, so a session that edits its
+sources is held to them even when an archive beside them cuts the start short. A package
+listed whole at one end only is neither changed nor unchanged. A record written by 1.10.0 or
+earlier is read as a partial start, and none of its findings is carried over: its keys do
+not say which copy of a package a finding came from, so such a finding is shown to the user
+once more rather than hidden.
 
 The same handover names the tests of packages the session changed. The
 workspace report carries, for each package, a fingerprint of its files (path,
 size and modification time; nothing is read) and the directory of its own
-tests, if it has any besides the lint tests (`package_state`); a package with
+Python tests (`package_state`); a package with
 more files than the limit, or a directory that could not be listed, has none.
+That directory is `test/` or `tests/` at the top of the package, when a file
+directly in it is named `test_*.py` or `*_test.py` and is not a lint test
+(`test_copyright.py`, `test_flake8.py`, `test_pep257.py`, `test_xmllint.py`,
+`test_mypy.py`). Only one is recorded, `test/` when both qualify. C++ tests and
+tests in subdirectories are not found, so no request is made for them.
 A package whose fingerprint differs from the one recorded when the
-conversation started, or that did not exist then (when the start listed every
-package; a start cut only by the limit on listed findings still did), counts as
-changed, and so does a package that holds a finding handed
+conversation started, or that did not exist then (with `packages_complete`),
+counts as changed, and so does a package that holds a finding handed
 over now: the turn continues only once, so the tests of what is
 about to be fixed are named in the same handover. If such a package has tests
 and no test command of the session reached it, the handover names the tests
@@ -286,8 +301,8 @@ relative to the workspace and separated like `PATH`, that the hook does not
 search; a path is matched as a whole, not by name or pattern. Markers and the
 variable narrow this check only: the check of the files a session changed is
 not affected. Setting `SKILL_WORKSPACE` instead also narrows that check and
-turns off its ROS context filter for launch-named files, so it is not the way
-to leave an archive out.
+turns off its ROS context filters for launch-named files and `package.xml`, so it
+is not the way to leave an archive out.
 
 A folder that holds several workspaces side by side (worktrees, each with its
 own `src/`) is checked in one run as several workspaces. A package belongs to
@@ -328,28 +343,40 @@ every package. Whether one continues the turn is decided as for any other
 finding.
 
 Where a limit applies, what is kept and how it is shown are decided apart.
-What is kept: errors before warnings wherever their code comes from, and of
-one severity the workspace's own before external code. How it is shown: as
-above. When the report holds more than 40 findings, an error is therefore
-never left out for a warning, the line that says how many were left out says
-how many of them are external, and `status` is decided on every finding, also
-those left out. The handover keeps and gives the findings that continue the
-turn errors first, the workspace's own before external ones of the same
-severity; when they are shown to the user instead (`advise`, or no record of
-the session that can be kept), they are chosen the same way and shown with
-external code under its line. An archived copy without such a name is excluded with
-`ROS2_SKILL_WORKSPACE_EXCLUDE`; one with its own `src/` is a workspace of its
-own and no longer counts as a second package of the same name.
+How it is shown: as above. A report keeps at most 40 findings:
+
+- Without a valid session scope (see below), it keeps errors before warnings
+  wherever their code comes from, and of one severity the workspace's own
+  before external code.
+- With a valid scope, there are two steps. First come the findings that the
+  session can be held to and has not been given, errors before warnings. The
+  places of one finding are taken together, and a finding that does not fit is
+  passed over; only when the first one alone has more than 40 places, 40 of
+  them are taken. Then the room that is left is filled place by place in the
+  order used without a scope, so a finding that was passed over can still be
+  kept in part.
+
+`status` is decided on every finding, also those left out. When it is `fail` and
+no error was kept, an error takes the last place. One new warning can therefore
+displace an old error, but never the only one. The line that says how many were
+left out says how many of them are external.
+
+The limit on what the model is given is another one (see Limits). The handover keeps and
+gives the findings that continue the turn errors first, the workspace's own before external
+ones of the same severity; when they are shown to the user instead (`advise`, or no record
+of the session that can be kept), they are chosen the same way and shown with external code
+under its line. An archived copy without such a name is excluded with
+`ROS2_SKILL_WORKSPACE_EXCLUDE`; one with its own `src/` is a workspace of its own and no
+longer counts as a second package of the same name.
 
 The adapter tells the workspace hook what the session can be held to. When
 `ROS2_SKILL_SCOPE=stdin` is set, the hook reads `ros2_skill_scope` (with its
 own `version`) from its input: the packages recorded at the start, whether
 that list was complete (`packages_complete`), the findings reported then and
 those already given. The adapter sets both and never passes on such a key
-from the client. With it, the 40 findings the report keeps are first those
-the session can be held to and has not been given, and an error is among them
-whenever the status fails; without the variable the input is not read for
-it. The scope counts only for the checked root: its `root` is compared with the
+from the client. It only changes which 40 findings a longer report keeps, as
+described above; without the variable the input is not read for it. The scope
+counts only for the checked root: its `root` is compared with the
 root the run resolved. Another spelling of it (a link) is resolved beside the
 run, within the time limit, and matters only when the run found more than 40
 findings. A scope that is malformed, that names another root or no path at all,
@@ -399,7 +426,7 @@ a class of another library with the name of a launch one is not.
 
 | Check | Reported when |
 |---|---|
-| `install-rules` | A `launch/`, `config/` or similar directory that a launch file needs has no entry in `setup.py` or `CMakeLists.txt`. A `data_files` list written out in `setup()` is read on its own, so the word elsewhere in `setup.py` (`install_requires`, `find_packages(exclude=...)`) does not count as an entry; `data_files` in `setup.cfg` or `pyproject.toml` counts too |
+| `install-rules` | A `launch/`, `config/` or similar directory that a launch file needs has no entry in `setup.py` or `CMakeLists.txt`. Whether an entry covers every file of the directory is not judged: with a rule for `config/other.yaml` alone, a missing `config/params.yaml` is not reported. A `data_files` list written out in `setup()` is read on its own, so the word elsewhere in `setup.py` (`install_requires`, `find_packages(exclude=...)`) does not count as an entry; `data_files` in `setup.cfg` or `pyproject.toml` counts too |
 | `launch-executable` | A launch `Node` of the package names an executable the package does not install: console and GUI scripts of `setup.py`, `setup.cfg` or `pyproject.toml`, `scripts=`, or `data_files` into `lib/<package>`, with what `append()`, `extend()`, `insert()` or `+=` adds to that list later. A `setup.py` without the `entry_points` keyword declares none, and the other places decide. A package whose executables cannot all be read is not judged. The main cases are `**kwargs`, `cmdclass` in any setup file, a setup file that cannot be read, and scripts, entry points or files for `lib/<package>` that are not written out: a computed list in `setup.py` (also one a function returns, as in `data_files=package_files(data_files, ['launch/'])`), `file:` or `attr:` in `setup.cfg`, `dynamic` in `pyproject.toml`, or a glob pattern. Where the keyword is missing, the same holds for a `setup()` that is not setuptools' own, more than one `setup()` call, a keyword that is not known to leave the scripts unchanged (`pbr=`, `distclass=`), a `data_files` list that is bound again or put into another list, another build backend, or a build requirement other than setuptools and wheel. A `data_files` destination counts by its first directory: one under `share/` that is completed with `%`, `.format()`, `pathlib`, `os.path.join()` or a loop variable leaves the package judged, one under `lib/` or `./` does not. A destination held in a name is read this way only when nothing else in `setup.py` binds that name, unless it is written out whole |
 | `entry-point` | A console script points at a module or function the package does not contain. Any module-level binding counts, `entry_points` is read as Python builds it (`**`, the last of repeated keys), and a module that takes hold of its own namespace (`globals()`, `sys.modules[...]`, the module object) other than by a plain read is not judged: storing it, returning it or handing it to other code counts, even when that code only reads it. A module that calls `setattr()` on a module, or writes a module's `__dict__`, is not judged either, whether it has that module from an import, `importlib.import_module()`, `__import__()` or `inspect.getmodule()`; `setattr()` on another object, such as `self` or a message, does not count unless its name is also bound to a module. A module that calls `exec()` is not judged unless `exec()` is given only dictionaries written out in the call (`{}`, `dict()`) or names that one plain assignment (`names = {}`, without an annotation) binds to such a dictionary |
 | `parameter-section` | A parameter file given to a node, directly or as the default of the launch argument it reads, has no section that applies to the node. A section applies to the node whose fully qualified name it matches: `demo` is `/demo` and does not apply to `/robot1/demo`, `*` stands for one token and `**` for any number. A `namespace` written with a leading slash is taken as the whole namespace; a relative one, or none, may sit under namespaces pushed around the node, which is allowed for. Section and package names are compared as written, and a parameter file held in a launch variable is read like one written inline. The `default=` of a `LaunchConfiguration` counts only for an argument the launch file neither declares nor sets. A file whose name a template completes (`'%s_params.yaml' % robot`) is not judged |
@@ -425,34 +452,35 @@ a class of another library with the name of a launch one is not.
 | `qos-incompatible`, `qos-late-joiner` | A declared publisher and subscription cannot connect under the request/offered rules of DDS (the message says that `rmw_zenoh_cpp` connects them), or a subscription cannot receive the retained sample of a TRANSIENT_LOCAL publisher: it is VOLATILE, or it is TRANSIENT_LOCAL and BEST_EFFORT, which Fast DDS and Cyclone DDS serve no past samples. A late joiner is not reported for a pair that cannot connect, for an endpoint in a test file, or where QoS overrides may change the policy, and it names the publisher |
 | `launch` | An error from `launch_validator.py`; its warnings and information are left out. Nodes of one name that variables hold are compared where the launch description places them. When the validator cannot tell that place in a launch file that pushes a namespace, it gives a warning, which is left out here |
 
-What it cannot see: most of logic. The last four rows of the table are plain
-Python defects that can be read off one function or one import; they are a
-small part of what goes wrong in code, chosen because each can be decided
-without running anything. Units, timing, thresholds, what a value means, an
-edge case that is not handled, C++ nodes (only their QoS declarations are
-read), XML and YAML launch files and anything computed at run time are not
-seen. No finding is not a pass.
+What it cannot see: most of logic. Some checks find plain Python defects that can
+be read off one function or one import, such as `missing-self`, `invariant-loop`
+and `import-name`; they are a small part of what goes wrong in code, chosen
+because each can be decided without running anything. Units, timing,
+thresholds, what a value means, an edge case that is not handled, C++ nodes
+(their QoS declarations are compared, and endpoint names in quotes are searched
+for, see below), XML and YAML launch files and anything computed at run time are
+not seen. No finding is not a pass.
 
-Input the check cannot decide is left alone, never guessed: a computed name or
-namespace, `*args` or `**kwargs`, a node class with a base other than `Node` or
-`LifecycleNode` unless the table says how it is read (rclpy's experimental
-`AsyncNode` has methods of the same names with other parameters), a callback
-group or `MultiThreadedExecutor` in the module, `entry_points` that is not a
-literal, a parameter file name that matches more than one file, a node that
-also receives inline parameters, and test code. Where distributions differ,
-only what fails in all of them is reported: a subscription callback with two
-parameters works from Jazzy on, and a timer callback with a parameter annotated
-`TimerInfo` works from Kilted on, so neither is a finding. A near-miss name is
-not reported when the name is written in any other file of the workspace,
-because a C++ node, a parameter file or a remapping may be its counterpart. A
-loop is not judged when a nested function names what its condition reads, when
-the container was passed to a call, given another name or came from outside the
-function, or when the body has a `break`, `return`, `raise` or `try`. An import
-is not judged inside `try` or `if`, when the module has a star import,
-`__getattr__` or writes to its own namespace, when it is compiled or a
-namespace package, or when two modules of that name are found. A `launch/` or
-`config/` directory with an `__init__.py` is not taken for the module of that
-name.
+Input the check cannot decide is left alone, never guessed: a computed name or namespace,
+`*args` or `**kwargs`, a node class with a base other than `Node` or `LifecycleNode` unless
+the table says how it is read (rclpy's experimental `AsyncNode` has methods of the same
+names with other parameters), a callback group or `MultiThreadedExecutor` in the module,
+`entry_points` that is not a literal, a parameter file name that matches more than one file,
+a node that also receives inline parameters, and test code. Where distributions differ, a
+callback signature or an `rclpy` keyword is reported only when it fails in all of them
+(`import-name` and `interface-field` read what is installed, see the table): a subscription
+callback with two parameters works from Jazzy on, and a timer callback with a parameter
+annotated `TimerInfo` works from Kilted on, so neither is a finding. A near-miss name is not
+reported when the name stands in quotes in another file of the scanned packages, because a C++
+node, a parameter file or a remapping may be its counterpart. Python, `.cpp`, `.cc`, `.cxx`,
+`.hpp`, `.h`, YAML, XML and JSON files are searched, and a match in a comment counts as
+well. A loop is not judged when a nested function names what its condition reads, when the
+container was passed to a call, given another name or came from outside the function, or
+when the body has a `break`, `return`, `raise` or `try`. An import is not judged inside
+`try` or `if`, when the module has a star import, `__getattr__` or writes to its own
+namespace, when it is compiled or a namespace package, or when two modules of that name are
+found. A `launch/` or `config/` directory with an `__init__.py` is not taken for the module
+of that name.
 
 Why at the end. Given the findings when the conversation starts, a model fixes
 what is listed and stops reading the rest of the workspace. In informal trials
@@ -501,13 +529,19 @@ the filesystem root are not searched. In a directory with no `package.xml` under
 it the check reports nothing and nothing is said; the adapter keeps only the
 session's record in its cache, so other projects are left alone.
 
-The same checks run by hand, in any client, without the time limit:
+To run both kinds of checks by hand, in any client and without the time limit, use both
+tools: `workspace_checks.py` for the cross-file checks and `launch_validator.py` for the
+`launch` check. `--full` does not add the launch check:
 
 ```bash
 python3 scripts/workspace_checks.py path/to/workspace
 python3 scripts/workspace_checks.py path/to/workspace --json
 python3 scripts/workspace_checks.py path/to/workspace --exclude artifacts --full
+python3 scripts/launch_validator.py path/to/workspace/src --severity error
 ```
+
+Together they need not give what the hook reports: the hook has the limits above and keeps
+findings by session, and `launch_validator.py` follows neither ignore markers nor `--exclude`.
 
 `--exclude DIR` (repeatable) leaves a directory out, as the variable does for
 the hook. `--full` lifts the limits on packages and on files per package; a
@@ -652,8 +686,9 @@ A name that cannot be judged stays not evaluated when the request sets no
 such parameter, and it is reported beside a low-confidence `activate`, so
 `ask` still asks. A request from `--stdin`, one that is not literal, longer
 than 4096 characters, not valid YAML or of another shape than the request (no
-mapping, or a field of the wrong kind), and any request when PyYAML is missing,
-is not evaluated. A mapping that leaves the fields out sets nothing and is no
+mapping, or a field of the wrong kind), and, when PyYAML is missing, any request
+that has to be read, is not evaluated. A name or type that decides alone and the
+turtlesim names need no PyYAML. A mapping that leaves the fields out sets nothing and is no
 finding. Also not evaluated is
 `ros2 param load`, whose file is not read, and a `std_msgs` or
 `example_interfaces` `Bool` published to a name with an action verb, which
@@ -716,6 +751,23 @@ what it found and says so: `too many embedded commands are not inspected`,
 `the analysis stopped at its time budget`. The destructive-command check uses
 none of this, so no bound changes its verdicts.
 
+Known gaps, where `status` is `none` and `ask` does not ask:
+
+- `ros2 run` is judged by a word with `teleop` in it and by the command in its
+  `--prefix`, not by what the program does. `spawner`, `unspawner`,
+  `hardware_spawner` and `ros2_control_node` of `controller_manager` are not
+  recognized, although they can activate or stop controllers and hardware.
+- The command topic of a controller is recognized when the name of the
+  controller ends in `controller` or the message type is a motion type.
+  `/gpio_controller/commands` and `/pid_controller/reference` are found; a GPIO
+  controller named `gpio` (`/gpio/commands`) and a PID controller named `pid`
+  (`/pid/reference`) are not.
+- A topic of one application, such as `/safety/motion_permit`, is not known to
+  the check.
+
+So `none` is no permission to run a command, and `ask` is neither an approval
+step for every command nor a physical safety boundary.
+
 This is advice, not a safety function. It matches names, so a renamed topic, an
 alias, or a script that publishes is not seen, and a command without the literal
 text `ros2` is not analyzed at all. It reads POSIX shell syntax only: separators,
@@ -755,7 +807,9 @@ confirmation for high-confidence findings and whenever part of the command could
 not be read, even beside a low-confidence finding, while a low-confidence finding
 with nothing unread stays advisory; `off` disables the analysis. `ask` never grants a permission, a destructive-command block still
 wins, and if the hook itself fails or times out the client proceeds without
-asking. See [client compatibility](CLIENT_COMPATIBILITY.md#actuation-commands)
+asking, except that it can block the call on Windows without Git Bash
+([when a hook fails](CLIENT_COMPATIBILITY.md#when-a-hook-fails)). See
+[client compatibility](CLIENT_COMPATIBILITY.md#actuation-commands)
 for what has and has not been observed in a real client.
 
 Stop does not use `additionalContext`: on newer clients that field can continue
@@ -788,13 +842,13 @@ keyword arguments cut out of a call, so a lone assignment such as
 passed through an alias that only the file imports (`RosNode`) is reported only
 while the file on disk is at most 1 MiB and parses.
 
-Stop validates a launch-named file under the same per-file rule: a valid ROS
-package above it, or a launch import or `generate_launch_description` in its own
-text. A ROS package elsewhere in the repository does not put an unrelated
-`deploy.launch.py` in scope, and the manifest is read from disk, so one committed
-earlier still scopes a launch file added beside it. Naming the workspace with
-`SKILL_WORKSPACE` validates every launch-named file. The validation functions are
-unchanged; only the selection for automatic runs is.
+Stop validates a launch-named file under the same per-file rule: a valid ROS package above
+it, or a launch import or `generate_launch_description` in its own text. A ROS package
+elsewhere in the repository does not put an unrelated `deploy.launch.py` in scope, and the
+manifest is read from disk, so one committed earlier still scopes a launch file added beside
+it. Naming the workspace with `SKILL_WORKSPACE` turns this filter off, and the one for
+`package.xml` below: every launch-named file and every manifest that was selected is
+validated. The validation functions are unchanged; only the selection for automatic runs is.
 
 Stop selects existing Git-modified/untracked candidates before validation; a
 documentation-only change needs no Python directory walk. The changes inside
@@ -818,7 +872,7 @@ hides, are not checked, and no note says so.
 The Git set includes pre-existing user changes and excludes already committed
 changes; it is not a record of which files the agent edited in this session.
 
-A `package.xml` is checked when it has the shape of a ROS manifest (a
+In an automatic run, a `package.xml` is checked when it has the shape of a ROS manifest (a
 `package` root whose only plain attribute is `format` 1 to 3, or no format with
 an `ament_*` or `catkin` build), and left alone when it is another kind, such
 as PEAR or PECL. When the file does not tell, for example because it does not

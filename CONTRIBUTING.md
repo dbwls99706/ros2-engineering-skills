@@ -68,6 +68,16 @@ When changing a distribution-sensitive claim, record:
 Prefer conditional wording over universal claims when middleware, package
 version, hardware, executor, or transport details affect the result.
 
+## Repository layout
+
+| Path | Role |
+|---|---|
+| `SKILL.md`, `references/`, `docs/` | The guidance: router, task references, contracts |
+| `scripts/` | [Tools](docs/TOOLS.md), hook scripts, and the modules they share |
+| `.claude-plugin/`, `hooks/`, `agents/`, `install.sh`, `install.ps1` | Client and installation integration |
+| `examples/` | The runnable QoS experiment |
+| `tests/`, `evals/`, `.github/` | Development and verification of this repository |
+
 ## Skill structure
 
 - Keep the root `SKILL.md` concise and under 500 lines.

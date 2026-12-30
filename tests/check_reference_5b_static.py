@@ -3,20 +3,24 @@
 
 1. realtime.md: every realtime_tools fence labelled for the installed major
    compiles with -Werror against the installed headers (unlabelled = all majors).
-2. hardware-interface.md (ros2_control 4.x and later; the doc says the examples
-   are written against Jazzy): the SystemInterface example and the chainable
-   controller compile with -Werror=deprecated-declarations.
+2. hardware-interface.md: the complete classes named in HARDWARE_EXAMPLES compile
+   with -Werror=deprecated-declarations on the ros2_control majors they are written
+   for, and are not abstract. Only the vendor device library is a test double. This
+   checks the API, not plugin loading or behaviour.
 3. security.md: rotate_certs.sh's bundle_for_robot/check_bundle run on a keystore
    made by `ros2 security`, with real openssl; robot A's bundle passes, and
    copying only the enclave directory (the old deployment) fails the check.
 4. system-bringup.md: the heartbeat watchdog compiles with -Werror against the
    installed rclcpp; its behaviour is executed in tests/test_safety_reference.py.
+5. deployment.md: the driver with its main() compiles with -Werror; the device library and
+   sd-daemon.h are doubles. Its behaviour is executed in tests/test_deployment_examples.py.
 
 Exit 77 with "SKIP: unreleased <apt-package>" only when a needed package is
 recorded as having no apt candidate for this distro.
 """
 
 import concurrent.futures
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -29,7 +33,8 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from tests.doc_fences import fences  # noqa: E402
+from tests.doc_fences import fences, strip_cpp  # noqa: E402
+from tests import test_deployment_examples as deployment  # noqa: E402
 from tests.test_realtime_reference import ALL_MAJORS, _named_majors, _wrap  # noqa: E402
 from tests.test_safety_reference import watchdog_fence  # noqa: E402
 
@@ -74,8 +79,8 @@ def include_flags():
 
 
 def compile_snippet(name, code, extra, standard):
-    work = Path(tempfile.mkdtemp(prefix='5b-%s-' % name))
-    source = work / (name + '.cpp')
+    work = Path(tempfile.mkdtemp(prefix='5b-compile-'))
+    source = work / 'example.cpp'
     source.write_text(code, encoding='utf-8')
     command = ['g++', '-std=' + standard, '-fsyntax-only', '-Wall', '-Wextra'] + extra + [
         str(source)] + include_flags()
@@ -99,17 +104,93 @@ def realtime_jobs(major):
     return jobs
 
 
-def hardware_jobs(shim_dir):
+@dataclass(frozen=True)
+class Example:
+    """One complete class of hardware-interface.md and what identifies its fence."""
+
+    name: str
+    base: str
+    defines: str       # a member that this example is about
+    majors: tuple      # ros2_control majors the class is written for
+    after: tuple = ()  # examples that come first in the same source file
+
+
+SYSTEM_BASE = 'hardware_interface::SystemInterface'
+HARDWARE_EXAMPLES = {
+    'system': Example('MyRobotHardware', SYSTEM_BASE, 'on_activate', (4, 5, 6)),
+    'custom-interface': Example('MyRobotHardwareWithDiagnostics', 'MyRobotHardware',
+                                'export_unlisted_state_interface_descriptions', (4, 5, 6), ('system',)),
+    'chainable': Example('VelocityPidController', 'controller_interface::ChainableControllerInterface',
+                         'update_and_write_commands', (4, 5, 6)),
+    'gpio': Example('GpioHardware', SYSTEM_BASE, 'write', (4, 5, 6)),
+    'humble': Example('MyRobotHardwareHumble', SYSTEM_BASE, 'export_command_interfaces', (2,)),
+}
+# The header that the document tells the reader to write next to the classes.
+DEVICE_HEADER = 'my_robot_driver/robot_device.hpp'
+DEVICE_CLASS = 'RobotDevice'
+
+
+class SelectionError(Exception):
+    """The document does not hold exactly the fence that a label stands for."""
+
+
+def _fence_defining(label, name, cpp_fences):
+    found = [f for f in cpp_fences if re.search(r'\bclass\s+%s\b[^;{]*\{' % name, strip_cpp(f.code))]
+    if not found:
+        raise SelectionError('%s: missing, no fence defines class %s' % (label, name))
+    if len(found) > 1:
+        raise SelectionError('%s: duplicate, class %s is defined at %s' % (
+            label, name, ', '.join(f.where for f in found)))
+    return found[0]
+
+
+def select_example(label, cpp_fences):
+    """The only fence that holds the labelled class, or SelectionError with the reason."""
+    example = HARDWARE_EXAMPLES[label]
+    fence = _fence_defining(label, example.name, cpp_fences)
+    code = strip_cpp(fence.code)
+    for what, pattern in (
+            ('derive from ' + example.base, r'\bclass\s+%s\b[^;{]*:\s*public\s+%s\s*\{' % (example.name, example.base)),
+            ('define %s()' % example.defines, r'\b%s\s*\(' % example.defines)):
+        if not re.search(pattern, code):
+            raise SelectionError('%s: wrong fence, class %s at %s does not %s' % (
+                label, example.name, fence.where, what))
+    return fence
+
+
+def example_source(label, cpp_fences):
+    """One source file: the fences the class needs, then the check that each class is complete."""
+    code, checks = [], []
+    for name in HARDWARE_EXAMPLES[label].after + (label,):
+        code.append(select_example(name, cpp_fences).code)
+        checks.append('static_assert(!std::is_abstract_v<%s>, "an abstract class cannot be a plugin");\n'
+                      % HARDWARE_EXAMPLES[name].name)
+    # The class may live in one of the document's namespaces or outside of them.
+    using = '#include <type_traits>\n' + ''.join(
+        'namespace %s {}\nusing namespace %s;\n' % (name, name) for name in ('my_robot_driver', 'my_controllers'))
+    return '\n'.join(code + [using] + checks)
+
+
+def write_device_header(include_dir, cpp_fences):
+    """Put the documented device header where the examples include it from."""
+    path = Path(include_dir) / DEVICE_HEADER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_fence_defining('device-header', DEVICE_CLASS, cpp_fences).code, encoding='utf-8')
+
+
+def hardware_jobs(shim_dir, major, cpp_fences):
+    labels = [label for label, example in HARDWARE_EXAMPLES.items() if major in example.majors]
+    if not labels:
+        raise SelectionError('no hardware-interface.md example is written for ros2_control %d.x' % major)
+    write_device_header(shim_dir, cpp_fences)
+    where = {label: select_example(label, cpp_fences).where.replace(':', '-') for label in labels}
     jobs = []
-    for fence in fences('cpp', files=['hardware-interface.md']):
-        if ('class MyRobotHardware : public hardware_interface::SystemInterface' in fence.code
-                or 'public controller_interface::ChainableControllerInterface' in fence.code):
-            jobs.append(('hardware-%s' % fence.where.replace(':', '-'), fence.code,
-                         ['-Werror=deprecated-declarations', '-Wno-unused-parameter',
-                          '-I', str(shim_dir)]))
-    if len(jobs) != 2:
-        print('FAIL: expected the SystemInterface and chainable controller fences, got %d' % len(jobs))
-        sys.exit(1)
+    for label in labels:
+        if any(label in HARDWARE_EXAMPLES[other].after for other in labels):
+            continue  # compiled, and named in the log, together with the example that follows it
+        names = HARDWARE_EXAMPLES[label].after + (label,)
+        jobs.append((' and '.join('hardware-%s-%s' % (n, where[n]) for n in names), example_source(label, cpp_fences),
+                     ['-Werror=deprecated-declarations', '-Wno-unused-parameter', '-I', str(shim_dir)]))
     return jobs
 
 
@@ -117,6 +198,14 @@ def watchdog_jobs():
     fence = watchdog_fence()
     return [('watchdog-%s' % fence.where.replace(':', '-'), fence.code,
              ['-Werror', '-Wno-unused-parameter'])]
+
+
+def driver_jobs(shim_dir):
+    code = deployment.sources()
+    for path in (path for path in code if path.startswith('include/')):
+        (shim_dir / 'my_robot_driver' / Path(path).name).write_text(code[path], encoding='utf-8')
+    flags = [flag for name in ('device', 'systemd') for flag in ('-I', str(deployment.STUB / name))]
+    return [('deployment-driver', code[deployment.MAIN], ['-Werror', '-I', str(shim_dir)] + flags)]
 
 
 def rotation_functions():
@@ -183,15 +272,14 @@ def main():
     rc_major = int(versions['hardware_interface'].split('.')[0])
     standard = 'c++20' if rc_major >= 5 else 'c++17'
     shim = Path(tempfile.mkdtemp(prefix='5b-shim-'))
-    (shim / 'my_robot_driver').mkdir()
-    shutil.copy(ROOT / 'tests/fixtures/hwi_stub/include/my_robot_driver/serial_protocol.hpp',
-                shim / 'my_robot_driver/serial_protocol.hpp')
-    jobs = realtime_jobs(rt_major) + watchdog_jobs()
-    if rc_major >= 4:
-        jobs += hardware_jobs(shim)
-    else:
-        print('NOTE: hardware-interface.md examples target ros2_control 4.x and later; '
-              'ros2_control %s is checked by the mock-hardware gate only' % versions['hardware_interface'])
+    # The vendor device library is the only part that the documents do not contain.
+    shutil.copytree(ROOT / 'tests/fixtures/hwi_stub/include/my_robot_driver', shim / 'my_robot_driver')
+    try:
+        jobs = (realtime_jobs(rt_major) + watchdog_jobs() + driver_jobs(shim)
+                + hardware_jobs(shim, rc_major, fences('cpp', files=['hardware-interface.md'])))
+    except SelectionError as error:
+        print('FAIL: hardware-interface.md: %s' % error)
+        return 1
     ok = True
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
         for name, code, stderr in pool.map(lambda job: compile_snippet(job[0], job[1], job[2], standard),

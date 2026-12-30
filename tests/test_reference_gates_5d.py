@@ -201,14 +201,21 @@ def test_motion_step_accepts_a_moving_and_a_stationary_robot(monkeypatch):
 # The controller loading example --------------------------------------------------
 
 CASE = '<testcase classname="t" name="test_joint_state_broadcaster_active" time="1.0">%s</testcase>'
+SKIP, FAILURE, ERROR = (CASE % f'<{tag} message="no" />' for tag in ('skipped', 'failure', 'error'))
 
 
-def run_controller_step(monkeypatch, tmp_path, cases, returncode=0):
-    """The step with a launch_test that exits with this status after these test cases."""
+def launch_report(*runs):
+    """What launch_testing/junitxml.py writes (the same file from Humble to Rolling): a suite for each launch."""
+    return '<testsuites name="n">%s</testsuites>' % ''.join(
+        '<testsuite name="launch_tests" tests="%d" failures="%d" errors="%d" skipped="%d">%s</testsuite>' % (
+            *(cases.count(tag) for tag in ('<testcase', '<failure', '<error', '<skipped')), cases) for cases in runs)
+
+
+def run_controller_step(monkeypatch, tmp_path, report, returncode=0):
+    """The step with a launch_test that writes this report (None: none) and exits with this status."""
     def spawn(cmd, **_kwargs):
-        if '--junit-xml' in cmd:
-            Path(cmd[cmd.index('--junit-xml') + 1]).write_text(
-                '<testsuites><testsuite name="launch_tests">%s</testsuite></testsuites>' % cases)
+        if '--junit-xml' in cmd and report is not None:
+            Path(cmd[cmd.index('--junit-xml') + 1]).write_text(report)
         return SimpleNamespace(communicate=lambda: ('output of launch_test', None), returncode=returncode,
                                poll=lambda: returncode)
 
@@ -217,18 +224,31 @@ def run_controller_step(monkeypatch, tmp_path, cases, returncode=0):
     gate.step_controller_loading_root()
 
 
-@pytest.mark.parametrize('cases', [
-    '', CASE % '<skipped message="no"/>', CASE.replace('broadcaster_active', 'other') % '',
-], ids=['no-test', 'skipped', 'other-test'])
-def test_controller_step_needs_the_documented_test_to_have_run(monkeypatch, tmp_path, cases):
-    with pytest.raises(AssertionError, match='launch_test ran'):
-        run_controller_step(monkeypatch, tmp_path, cases)
+@pytest.mark.parametrize('report,reason', [
+    (launch_report(''), 'launch_test ran'),
+    (launch_report(), 'launch_test ran'),
+    (launch_report(CASE.replace('broadcaster_active', 'other') % ''), 'launch_test ran'),
+    (launch_report(SKIP), 'launch_test ran'),
+    (launch_report(FAILURE), 'launch_test ran'),
+    (launch_report(ERROR), 'launch_test ran'),
+    (launch_report(SKIP, CASE % ''), 'launch_test ran'),
+    (launch_report(FAILURE + CASE % ''), 'launch_test ran'),
+    (launch_report(CASE % '', CASE % ''), 'launch_test ran'),
+    (launch_report(CASE % '').replace('skipped="0"', 'skipped="1"'), "launch_test ran .*'skipped': '1'"),
+    (launch_report(CASE % '')[:-5], 'no readable report'),
+    ('', 'no readable report'),
+    (None, 'no readable report'),
+], ids=['no-test', 'no-suite', 'other-test', 'skipped', 'failure', 'error', 'skipped-then-passed',
+        'failed-then-passed', 'passed-twice', 'skipped-subtest', 'cut-off', 'empty-file', 'no-file'])
+def test_controller_step_needs_the_documented_test_to_have_passed_once(monkeypatch, tmp_path, report, reason):
+    with pytest.raises(AssertionError, match=reason):
+        run_controller_step(monkeypatch, tmp_path, report)
 
 
 def test_controller_step_accepts_the_passed_test_only_with_exit_0(monkeypatch, tmp_path):
-    run_controller_step(monkeypatch, tmp_path, CASE % '')
+    run_controller_step(monkeypatch, tmp_path, launch_report(CASE % ''))
     with pytest.raises(AssertionError, match='output of launch_test'):
-        run_controller_step(monkeypatch, tmp_path, CASE % '', returncode=1)
+        run_controller_step(monkeypatch, tmp_path, launch_report(CASE % ''), returncode=1)
 
 
 # The lifecycle step ------------------------------------------------------------
@@ -282,3 +302,108 @@ def test_lifecycle_step_needs_both_answers(monkeypatch, verb, answer):
 def test_lifecycle_step_asks_once_when_the_node_is_found(monkeypatch):
     asked = run_lifecycle_step(monkeypatch, lambda verb, _spin: (0, LIFECYCLE_ANSWERS[verb]))
     assert sorted(verb for verb, _ in asked) == ['get', 'list']
+
+
+# The list of steps ---------------------------------------------------------------
+
+# What each step has to do first, written down apart from the gate: {step: (helper, what tells it apart)}.
+STEP_ACTIONS = {
+    'bag_regression_block': ('_bag_block_run', 'real ros2'),
+    'bag_regression_recorder_killed': ('_bag_block_run', 'ros2 shim'),
+    'controller_loading_root': ('_controller_loading', ''),
+    'controller_loading_namespaced': ('_controller_loading', 'robot_1'),
+    'sim_motion_mock_odometry': ('_sim_motion', True),
+    'health_monitor_sim_time': ('_fence', 'class HealthMonitor'),
+    'lifecycle_get_and_list': ('_spawn', gate.LIFECYCLE_NODE),
+    'bag_files_offline': ('check_bags', None),
+}
+
+
+class Reached(Exception):
+    """A step came to the helper that does its work."""
+
+
+def steps_of_the_gate(monkeypatch, tmp_path, failing=(), hanging=()):
+    """(exit status of the gate, [(step, its first action)]); a step in *failing* exits 1,
+    one in *hanging* does not end.
+
+    main() runs as it is, and its children run in this process up to their first action."""
+    started = []
+
+    def reach(module, name, detail):
+        def helper(*args, **kwargs):
+            raise Reached(name, detail(*args, **kwargs))
+        monkeypatch.setattr(module, name, helper)
+
+    def child(command, **_kwargs):
+        assert Path(command[1]) == Path(gate.__file__)
+        status = 1
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, 'argv', command[1:])
+            try:
+                gate.main()
+            except Reached as reached:
+                started.append((command[-1], reached.args))
+                status = int(command[-1] in failing)
+            except (KeyError, AssertionError) as error:
+                started.append((command[-1], repr(error)))
+
+        def wait(timeout=None):
+            if command[-1] in hanging and timeout is not None:
+                raise TimeoutError
+            return status
+        return SimpleNamespace(pid=None, wait=wait)
+
+    from tests import check_reference_tools_5d as tools
+    reach(gate, '_bag_block_run', lambda _work, extra_path=None: 'ros2 shim' if extra_path else 'real ros2')
+    reach(gate, '_controller_loading', lambda namespace: namespace)
+    reach(gate, '_sim_motion', lambda moves: moves)
+    reach(gate, '_fence', lambda _name, _lang, *needles: needles[0])
+    reach(gate, '_spawn', lambda command: command[-1])
+    reach(tools, 'check_bags', lambda _path: None)
+    install(monkeypatch, {'rclpy': {}, 'rclpy.executors': {'SingleThreadedExecutor': None},
+                          'std_srvs': {}, 'std_srvs.srv': {'Trigger': None}})
+    for name in ('C5D_STATE', 'C5D_REAL_ROS2'):
+        monkeypatch.setenv(name, '')  # the step sets them: restored after the test
+    monkeypatch.setattr(gate, 'refused', lambda: False)
+    monkeypatch.setattr(gate.shutil, 'which', lambda name: name)
+    monkeypatch.setattr(gate.tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.setattr(gate, 'signal', SimpleNamespace(signal=lambda *_args: None, SIGTERM=None, SIGKILL=None))
+    monkeypatch.setattr(gate.os, 'killpg', lambda *_args: None)
+    monkeypatch.setattr(gate, 'subprocess', SimpleNamespace(
+        Popen=child, run=lambda *_args, **_kwargs: SimpleNamespace(returncode=0), TimeoutExpired=TimeoutError))
+    monkeypatch.setattr(sys, 'argv', [gate.__file__])
+    return gate.main(), started
+
+
+def test_the_gate_runs_each_step_once_and_as_what_it_is_named_for(monkeypatch, tmp_path):
+    status, started = steps_of_the_gate(monkeypatch, tmp_path)
+    assert status == 0 and sorted(started, key=str) == sorted(STEP_ACTIONS.items(), key=str)
+
+
+@pytest.mark.parametrize('step', STEP_ACTIONS)
+def test_one_failed_step_fails_the_gate(monkeypatch, tmp_path, capsys, step):
+    status, started = steps_of_the_gate(monkeypatch, tmp_path, failing=(step,))
+    assert status == 1 and len(started) == len(STEP_ACTIONS)
+    assert f'FAILED: {step}: 1\n' in capsys.readouterr().out
+
+
+def test_a_step_that_does_not_end_fails_the_gate(monkeypatch, tmp_path, capsys):
+    step = gate.STEPS[0][0]
+    status, started = steps_of_the_gate(monkeypatch, tmp_path, hanging=(step,))
+    assert status == 1 and len(started) == len(STEP_ACTIONS)
+    assert f'FAILED: {step}: timed out after' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('edit', [
+    lambda patch: patch.setattr(gate, 'STEPS', gate.STEPS[-1:]),
+    lambda patch: patch.setattr(gate, 'STEPS', gate.STEPS[1:]),
+    lambda patch: patch.setattr(gate, 'STEPS', gate.STEPS + gate.STEPS[:1]),
+    lambda patch: patch.setattr(gate, 'STEPS', gate.STEPS[:-1] + (('bag_files', 12),)),
+    lambda patch: patch.setattr(gate, 'step_health_monitor_sim_time', gate.step_lifecycle_get_and_list),
+    lambda patch: patch.setattr(gate, 'step_controller_loading_namespaced', gate.step_controller_loading_root),
+    lambda patch: patch.setattr(gate, 'step_bag_files_offline', lambda: None),
+], ids=['only-the-last', 'one-gone', 'twice', 'wrong-name', 'another-step', 'root-for-namespaced', 'empty-step'])
+def test_a_changed_list_of_steps_is_noticed(monkeypatch, tmp_path, edit):
+    edit(monkeypatch)
+    assert sorted(steps_of_the_gate(monkeypatch, tmp_path)[1], key=str) != sorted(STEP_ACTIONS.items(), key=str)

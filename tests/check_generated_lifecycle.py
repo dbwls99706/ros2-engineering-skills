@@ -11,6 +11,7 @@ import json
 import re
 import sys
 import time
+import traceback
 import uuid
 
 
@@ -161,29 +162,41 @@ def exercise(node_class, scenario, rate=50.0):
 
 
 def check_plain_rates(package):
+    """A rate counts as refused when the generated module itself raises a ValueError that names
+    the parameter, before it asks for a timer. Any other error is a failure of the node."""
     import rclpy
     from rclpy.context import Context
     from rclpy.parameter import Parameter
 
     module = importlib.import_module(f'{package}.{package}_node')
     name = ''.join(part.capitalize() for part in package.split('_')) + 'Node'
-    node_class = getattr(module, name)
+    timers = []
+
+    class RecordedNode(getattr(module, name)):
+        def create_timer(self, *args, **kwargs):
+            timers.append(args)
+            return super().create_timer(*args, **kwargs)
+
     records = []
     for rate in (0.0, -1.0, float('nan'), float('inf'), 1e-300, 1e300, 17.0):
         context = Context()
         rclpy.init(context=context)
         node = None
+        timers.clear()
         try:
             rejected = False
             try:
-                node = node_class(context=context,
-                                  parameter_overrides=[Parameter('publish_rate', value=rate)])
-            except ValueError:
+                node = RecordedNode(context=context,
+                                    parameter_overrides=[Parameter('publish_rate', value=rate)])
+            except ValueError as error:
+                *_, (frame, _) = traceback.walk_tb(error.__traceback__)
+                if frame.f_globals is not vars(module) or 'publish_rate' not in str(error):
+                    raise
                 rejected = True
             if rate == 17.0:
-                if rejected or node.timer.timer_period_ns != int(1e9 / rate):
+                if rejected or not timers or node.timer.timer_period_ns != int(1e9 / rate):
                     raise RuntimeError('Valid plain-node timer was not created correctly')
-            elif not rejected:
+            elif not rejected or timers:
                 raise RuntimeError('Invalid plain-node rate reached timer construction')
             records.append({'case': 'plain-rate', 'rate': repr(rate), 'status': 'pass'})
         except Exception as exc:

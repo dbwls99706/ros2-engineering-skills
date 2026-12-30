@@ -304,6 +304,7 @@ def hang(work):
     time.sleep(60)
 
 gate.DISTRO, gate.PREFIX = 'jazzy', pathlib.Path(sys.argv[1])
+gate.refused = lambda: False
 gate.check_deadline_events = lambda: print('the first check printed this')
 gate.check_health_poll = hang
 gate.main()
@@ -319,26 +320,40 @@ gate.main()
 
 # --- the other checks of check_reference_5b_safety and check_reference_5b_static ---
 
-@pytest.mark.parametrize('while_publishing, publish_takes, code', [
-    (0, 0.0, 0), (3, 0.0, 1), (3, 0.25, 0),
-], ids=['on-time', 'events-without-a-gap', 'events-after-a-stall'])
-def test_deadline_events_count_only_after_a_missed_deadline(monkeypatch, while_publishing, publish_takes, code):
-    # The first spins after a publication report while_publishing events, later ones the real deadline.
-    clock, callbacks, published_at, spins = [100.0], [], [], []
+def run_deadline_probe(monkeypatch, delivers=10**9, pending=0, publish_takes=0.0, misses=True, stall=0.0):
+    """check_deadline_events() with the real probe on a stand-in rclpy, in simulated time.
+
+    The subscription gets the first *delivers* samples. *pending* events are ready while the
+    probe publishes; with *stall* the executor reaches them only that long after the last
+    publication. With *misses*, DDS reports a deadline missed every 0.2 s after the last sample.
+    """
+    clock, callbacks, queue, sent, state = [100.0], {}, [], [], {}
 
     def spin_once(node, timeout_sec):
-        clock[0] += 0.05
-        if published_at:
-            spins.append(clock[0])
-            if len(spins) <= while_publishing or clock[0] - published_at[-1] > 0.2:
-                callbacks[0](object())
+        stopped, state['seen'] = state['seen'] == len(sent), len(sent)
+        if queue:
+            clock[0] += 0.01
+            queue.pop()
+            state['due'] = clock[0] + 0.2
+            return callbacks['sample'](None)
+        if sent and state['pending'] and (stopped or not stall):
+            clock[0] += stall
+            state['pending'] -= 1
+            return callbacks['event'](None)
+        clock[0] += timeout_sec
+        if misses and state['due'] is not None and clock[0] >= state['due']:
+            state['due'] += 0.2
+            callbacks['event'](None)
 
     def publish(message):
         clock[0] += publish_takes
-        published_at.append(clock[0])
+        sent.append(clock[0])
+        if len(sent) <= delivers:
+            queue.append(message)
 
-    node = SimpleNamespace(create_subscription=lambda *_, **__: None,
-                           create_publisher=lambda *_: SimpleNamespace(publish=publish))
+    node = SimpleNamespace(
+        create_subscription=lambda _type, _topic, callback, _qos, event_callbacks: callbacks.update(sample=callback),
+        create_publisher=lambda *_: SimpleNamespace(publish=publish))
 
     def module(name, **names):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
@@ -349,13 +364,67 @@ def test_deadline_events_count_only_after_a_missed_deadline(monkeypatch, while_p
     module('rclpy.duration', Duration=lambda **_: None)
     module('rclpy.qos', QoSProfile=lambda **_: None, ReliabilityPolicy=SimpleNamespace(RELIABLE=1),
            QoSCompatibility=compat, qos_check_compatible=lambda *_: (compat.ERROR, ''))
-    module('rclpy.event_handler', SubscriptionEventCallbacks=lambda deadline: callbacks.append(deadline))
+    module('rclpy.event_handler', SubscriptionEventCallbacks=lambda deadline: callbacks.update(event=deadline))
     module('std_msgs', msg=None)
     module('std_msgs.msg', Empty=lambda: None)
-    module('time', monotonic=lambda: clock[0])
-    with pytest.raises(SystemExit) as stopped:
-        exec(compile(safety.DEADLINE_PROBE, 'DEADLINE_PROBE', 'exec'), {'__name__': '__main__'})
-    assert stopped.value.code == code
+
+    def run(argv, **_):
+        clock[0] = 100.0
+        del queue[:], sent[:]
+        state.update(pending=pending, due=None, seen=0)
+        output = io.StringIO()
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+            patch.setattr(sys, 'argv', argv[2:])
+            patch.setattr(sys, 'stdout', output)
+            exec(compile(argv[2], 'DEADLINE_PROBE', 'exec'), {'__name__': '__main__'})
+        return done(0, output.getvalue())
+    monkeypatch.setattr(safety, 'subprocess', SimpleNamespace(run=run))
+    return safety.check_deadline_events()
+
+
+@pytest.mark.parametrize('world, reason', [
+    ({}, None),
+    ({'pending': 3}, 'an event came while samples arrived in time'),
+    ({'pending': 3, 'publish_takes': 0.25}, None),
+    ({'delivers': 0}, 'received nothing'),
+    ({'delivers': 0, 'pending': 3, 'publish_takes': 0.25}, 'received nothing'),
+    ({'delivers': 1}, 'an event came while samples arrived in time'),
+    ({'misses': False}, 'no new event'),
+    ({'misses': False, 'pending': 1, 'stall': 0.3}, 'no new event'),
+    ({'misses': False, 'pending': 1, 'stall': 1.3}, 'never idle'),
+    ({'pending': 1, 'stall': 0.3}, None),
+], ids=['on-time', 'events-without-a-gap', 'events-after-a-stall', 'no-sample', 'no-sample-but-events',
+        'delivery-stops-early', 'no-event-after-the-stop', 'only-an-old-event-handled-late',
+        'executor-stalled-after-the-stop', 'old-event-then-new-ones'])
+def test_deadline_events_count_only_after_a_missed_deadline(monkeypatch, capsys, world, reason):
+    assert run_deadline_probe(monkeypatch, **world) is (reason is None), capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert all(rmw in printed for rmw in safety.DDS_RMWS)
+    assert reason is None or printed.count(reason) == len(safety.DDS_RMWS), printed
+
+
+def deadline_record(**changes):
+    """What the probe prints on a healthy run: five samples, idle, then two missed deadlines."""
+    return {'log': [['sample', 10.0 + i / 10] for i in range(5)] + [['idle', 10.4], ['event', 10.6], ['event', 10.8]],
+            'sent': [10.0 + i / 10 for i in range(5)], 'started': 9.9, 'stopped': 10.45,
+            'compatibility': 'ERROR', **changes}
+
+
+@pytest.mark.parametrize('changes, reason', [
+    ({}, None),
+    ({'log': [['event', 9.5]] + deadline_record()['log']}, 'before the first sample'),
+    # Pending since before the stop, and handled late: the executor was busy all the time.
+    ({'log': [e for e in deadline_record()['log'] if e[0] != 'idle']}, 'never idle'),
+    # Handled after an idle wait, but before a deadline can have passed since the last sample.
+    ({'log': deadline_record()['log'][:6] + [['event', 10.5]]}, 'no new event'),
+    # The samples came only after the stop.
+    ({'started': 9.0, 'sent': [9.1], 'stopped': 9.2}, 'received nothing'),
+    ({'compatibility': 'OK'}, 'default publisher'),
+], ids=['healthy', 'event-first', 'no-idle-wait', 'event-too-early', 'samples-too-late', 'qos-compatible'])
+def test_deadline_record_is_judged_by_its_times(changes, reason):
+    wrong, _ = safety.judge_deadline(deadline_record(**changes))
+    assert wrong is None if reason is None else reason in wrong
 
 
 ECHO = ('header:\n  frame_id: \'\'\nstatus:\n- level: "\\x03"\n  name: /robot/sensors\n  message: Stale\n'
@@ -378,6 +447,20 @@ def test_health_poll_must_judge_the_stale_item(monkeypatch, tmp_path, level, jud
     monkeypatch.setattr(safety, 'time', SimpleNamespace(sleep=lambda seconds: None))
     monkeypatch.setattr(safety.os, 'killpg', lambda pid, sig: None)
     assert safety.check_health_poll(tmp_path) is expected
+
+
+@pytest.mark.parametrize('names, expected', [
+    ('lidar_driver: scan', True),
+    ('/robot/sensors/lidar_driver: scan', True),
+    ('/robot, /robot/sensors/lidar_driver: scanner, /robot/sensors/lidar_driver: scan', True),
+    ('/robot/sensors/lidar_driver: scanner', False),
+    ('/robot/sensors/front_lidar_driver: scan', False),
+    ('/robot/sensors/lidar_driver: scan/raw', False),
+    ('/robot, /robot/sensors/lidar_driver: scanner, /robot/motors/motor_driver: status', False),
+    ('other', False),
+])
+def test_health_poll_item_is_a_whole_name(names, expected):
+    assert safety.poll_failed('ERROR/STALE: %s\n' % names, 'lidar_driver: scan') is expected
 
 
 REFUSED_COPY = 'rclpy._rclpy_pybind11.RCLError: error creating node: %s\n' % NO_FILES

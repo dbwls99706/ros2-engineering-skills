@@ -17,7 +17,10 @@ Everything else is permissive: it only has to accept what the blocks use.
 """
 
 import json
+import re
 from pathlib import Path
+
+from tests.doc_fences import fences, strip_cpp
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / 'fixtures' / 'upstream_5c.json').read_text(encoding='utf-8'))
 DISTROS = ('humble', 'jazzy', 'kilted', 'lyrical', 'rolling')
@@ -388,19 +391,54 @@ def build_ros_tree(distro, root):
 
 
 _MOVEIT_COMMON = r'''#pragma once
+#include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
-namespace geometry_msgs { namespace msg { struct Pose { struct { double x{0}, y{0}, z{0}; } position; }; } }
+// Every call that can fail prints its name; call number stub::fail_at (from 1) fails.
+namespace stub {
+inline int fail_at = 0;
+inline int count = 0;
+inline int32_t error_code = 99999;     // what a failed plan(), move() or execute() returns
+inline double failed_fraction = -1.0;  // what a failed computeCartesianPath() returns
+inline bool call(const std::string & name) { std::puts(name.c_str()); return ++count != fail_at; }
+}
+namespace rclcpp { struct Node { using SharedPtr = std::shared_ptr<Node>; }; }
+namespace geometry_msgs { namespace msg {
+struct Point { double x{0}, y{0}, z{0}; };
+struct Quaternion { double x{0}, y{0}, z{0}, w{1}; };
+struct Pose { Point position; Quaternion orientation; };
+} }
+namespace shape_msgs { namespace msg {
+struct SolidPrimitive { static constexpr uint8_t BOX = 1; uint8_t type{0}; std::vector<double> dimensions; };
+} }
 namespace moveit_msgs { namespace msg {
-struct RobotTrajectory {};
-struct MoveItErrorCodes {};
+struct RobotTrajectory { std::string stub_path; };
+// MoveItErrorCodes.msg: 1 is success; 0 and every other value is not.
+struct MoveItErrorCodes { static constexpr int32_t SUCCESS = 1, FAILURE = 99999; int32_t val{0}; };
 struct Constraints {};
+struct CollisionObject {
+  static constexpr int8_t ADD = 0;
+  struct { std::string frame_id; } header;
+  std::string id;
+  std::vector<shape_msgs::msg::SolidPrimitive> primitives;
+  std::vector<geometry_msgs::msg::Pose> primitive_poses;
+  int8_t operation{0};
+};
+struct AttachedCollisionObject { std::string link_name; CollisionObject object; std::vector<std::string> touch_links; };
 } }
 namespace moveit { namespace core {
 struct RobotModel {}; using RobotModelConstPtr = std::shared_ptr<const RobotModel>;
 struct RobotState {}; using RobotStatePtr = std::shared_ptr<RobotState>;
+// moveit_error_code.h 2.5.10, .hpp 2.12.4 and 2.15.3: true only for SUCCESS, and only when asked for a bool.
+struct MoveItErrorCode : moveit_msgs::msg::MoveItErrorCodes {
+  MoveItErrorCode(int code = 0) { val = code; }  // NOLINT: implicit, as upstream
+  explicit operator bool() const { return val == SUCCESS; }
+  bool operator==(const int c) const { return val == c; }
+  bool operator!=(const int c) const { return val != c; }
+};
 } }
 namespace robot_trajectory {
 class RobotTrajectory {
@@ -414,34 +452,81 @@ public:
 '''
 
 # MoveGroupInterface: 2.5.10 move_group_interface.h L743/L759; 2.12.4 move_group_interface.hpp L764-795.
+# The target setters return bool; plan(), move() and execute() return MoveItErrorCode (2.5.10, 2.12.4, 2.15.3).
 _MGI = r'''#pragma once
 #include <moveit/common_stub.hpp>
-extern double g_stub_fraction;
-extern int g_stub_executed;
 namespace moveit { namespace planning_interface {
 class MoveGroupInterface {
 public:
+  struct Plan {};
+  MoveGroupInterface(const rclcpp::Node::SharedPtr &, const std::string & group) : name_(group) {}
   const std::string & getName() const { return name_; }
   moveit::core::RobotModelConstPtr getRobotModel() const { return nullptr; }
-  moveit::core::RobotStatePtr getCurrentState(double = 1) const { return std::make_shared<moveit::core::RobotState>(); }
+  moveit::core::RobotStatePtr getCurrentState(double = 1) const
+  { return call("getCurrentState") ? std::make_shared<moveit::core::RobotState>() : nullptr; }
 #if MOVEIT_DROP_JUMP
   [[deprecated("Drop jump_threshold")]] double computeCartesianPath(
     const std::vector<geometry_msgs::msg::Pose> & w, double s, double, moveit_msgs::msg::RobotTrajectory & t,
     bool a = true, moveit_msgs::msg::MoveItErrorCodes * e = nullptr) { return computeCartesianPath(w, s, t, a, e); }
-  double computeCartesianPath(const std::vector<geometry_msgs::msg::Pose> &, double,
-    moveit_msgs::msg::RobotTrajectory &, bool = true, moveit_msgs::msg::MoveItErrorCodes * = nullptr)
-  { return g_stub_fraction; }
+  double computeCartesianPath(const std::vector<geometry_msgs::msg::Pose> & w, double,
+    moveit_msgs::msg::RobotTrajectory & t, bool = true, moveit_msgs::msg::MoveItErrorCodes * = nullptr)
+  { return path(w, t); }
 #else
-  double computeCartesianPath(const std::vector<geometry_msgs::msg::Pose> &, double, double,
-    moveit_msgs::msg::RobotTrajectory &, bool = true, moveit_msgs::msg::MoveItErrorCodes * = nullptr)
-  { return g_stub_fraction; }
+  double computeCartesianPath(const std::vector<geometry_msgs::msg::Pose> & w, double, double,
+    moveit_msgs::msg::RobotTrajectory & t, bool = true, moveit_msgs::msg::MoveItErrorCodes * = nullptr)
+  { return path(w, t); }
 #endif
-  int execute(const moveit_msgs::msg::RobotTrajectory &) { ++g_stub_executed; return 0; }
-  void setNamedTarget(const std::string &) {}
-  void setPoseTarget(const geometry_msgs::msg::Pose &) {}
-  int move() { return 0; }
+  void setPlanningTime(double) {}
+  void setNumPlanningAttempts(unsigned int) {}
+  void setMaxVelocityScalingFactor(double) {}
+  void setMaxAccelerationScalingFactor(double) {}
+  void setPlanningPipelineId(const std::string &) {}
+  void setPlannerId(const std::string &) {}
+  bool setNamedTarget(const std::string & name) { return call("setNamedTarget " + name); }
+  bool setJointValueTarget(const std::vector<double> &) { return call("setJointValueTarget"); }
+  bool setPoseTarget(const geometry_msgs::msg::Pose & pose) { return call("setPoseTarget " + height(pose)); }
+  moveit::core::MoveItErrorCode plan(Plan &) { return code(call("plan")); }
+  moveit::core::MoveItErrorCode move() { return code(call("move")); }
+  moveit::core::MoveItErrorCode execute(const Plan &) { return code(call("execute plan")); }
+  moveit::core::MoveItErrorCode execute(const moveit_msgs::msg::RobotTrajectory & t)
+  { return code(call("execute " + t.stub_path)); }
 private:
-  std::string name_{"arm"};
+  bool call(const std::string & what) const { return stub::call(name_ + ": " + what); }
+  static moveit::core::MoveItErrorCode code(bool ok)
+  { return ok ? moveit::core::MoveItErrorCode::SUCCESS : stub::error_code; }
+  static std::string height(const geometry_msgs::msg::Pose & pose)
+  { char text[32]; std::snprintf(text, sizeof(text), "%.2f", pose.position.z); return text; }
+  double path(const std::vector<geometry_msgs::msg::Pose> & w, moveit_msgs::msg::RobotTrajectory & t) const
+  {
+    const std::string name = height(w.front()) + "->" + height(w.back());
+    const bool ok = call("path " + name);
+    if (ok || stub::failed_fraction >= 0.0) { t.stub_path = name; }  // a partial path is returned too
+    return ok ? 1.0 : stub::failed_fraction;
+  }
+  std::string name_;
+};
+} }
+'''
+
+# PlanningSceneInterface: applyCollisionObject and applyAttachedCollisionObject return the success field of the
+# ApplyPlanningScene response, true also after a rejected attachment; getAttachedObjects returns the attached
+# objects among the ids, none when its service call fails (planning_scene_interface.cpp 2.5.10, 2.12.4, 2.15.3).
+_PSI = r'''#pragma once
+#include <map>
+#include <moveit/common_stub.hpp>
+namespace moveit { namespace planning_interface {
+class PlanningSceneInterface {
+public:
+  bool applyCollisionObject(const moveit_msgs::msg::CollisionObject & o) { return stub::call("scene: add " + o.id); }
+  bool applyAttachedCollisionObject(const moveit_msgs::msg::AttachedCollisionObject & o)
+  { return stub::call("scene: attach " + o.object.id); }
+  std::map<std::string, moveit_msgs::msg::AttachedCollisionObject> getAttachedObjects(
+    const std::vector<std::string> & ids = {})
+  {
+    std::map<std::string, moveit_msgs::msg::AttachedCollisionObject> found;
+    if (stub::call("scene: is attached " + ids.at(0))) { found[ids[0]].object.id = ids[0]; }
+    return found;
+  }
 };
 } }
 '''
@@ -455,7 +540,7 @@ public:
   TimeOptimalTrajectoryGeneration(const double path_tolerance = 0.1, const double resample_dt = 0.1,
                                   const double min_angle_change = 0.001) {}
   bool computeTimeStamps(robot_trajectory::RobotTrajectory &, const double = 1.0, const double = 1.0) const
-  { return true; }
+  { return stub::call("computeTimeStamps"); }
 };
 }
 '''
@@ -468,6 +553,7 @@ def build_moveit_tree(version, root):
     mgi = _MGI.replace('MOVEIT_DROP_JUMP', '1' if jazzy else '0')
     names = {
         'moveit/move_group_interface/move_group_interface': mgi,
+        'moveit/planning_scene_interface/planning_scene_interface': _PSI,
         'moveit/trajectory_processing/time_optimal_trajectory_generation': _TOTG,
         'moveit/robot_trajectory/robot_trajectory': '#pragma once\n#include <moveit/common_stub.hpp>\n',
     }
@@ -476,6 +562,71 @@ def build_moveit_tree(version, root):
         if jazzy:
             _write(root, base + '.hpp', text)
     return Path(root)
+
+
+_MOVEIT_CALL = re.compile(
+    r'(?:\.|->)\s*(?:plan|move|execute|computeCartesianPath|getCurrentState|set\w*Target|apply\w+)\(')
+# How to call the blocks that define a function; it must report failure to its caller.
+_MOVEIT_FUNCTIONS = {'pick': 'pick(arm, gripper, grasp_confirmed) == PickResult::kSuccess',
+                     'add_table': 'add_table(psi)'}
+
+
+def moveit_blocks():
+    """Name to block for each manipulation.md C++ block that calls MoveIt: the name of the function the
+    block defines, else its line."""
+    blocks = {}
+    for block in fences('cpp', ['manipulation.md']):
+        if _MOVEIT_CALL.search(strip_cpp(block.code)):
+            defined = [name for name in _MOVEIT_FUNCTIONS if re.search(r'^[^\n=]*\b%s\(' % name, block.code, re.M)]
+            name = defined[0] if defined and defined[0] not in blocks else 'line_%d' % block.line
+            blocks[name] = block
+    missing = sorted(set(_MOVEIT_FUNCTIONS) - set(blocks))
+    if missing:
+        raise LookupError('manipulation.md: no C++ block defines %s' % ', '.join(missing))
+    return blocks
+
+
+def moveit_unit(blocks, humble=False):
+    """One C++ source with a function run_<name>() for each block. It calls next_step() after the block,
+    which a block must not reach when one of its calls failed."""
+    includes, functions = [], []
+    for name, block in blocks.items():
+        includes += [line for line in block.code.splitlines()
+                     if line.startswith('#include') and '_interface/' not in line]
+        code = '\n'.join('' if line.startswith('#include') else line for line in block.code.splitlines())
+        if humble:  # the form the Cartesian block gives for Humble: jump_threshold before the trajectory
+            code = re.sub(r'(computeCartesianPath\(\s*\w+,\s*[\w.]+,)', r'\1 0.0,', code)
+        line = '#line %d "manipulation.md"\n' % block.line
+        if name in _MOVEIT_FUNCTIONS:
+            functions.append(line + code)
+            code, line = 'if (!(%s)) { return; }' % _MOVEIT_FUNCTIONS[name], ''
+        functions.append('void run_%s(RUN_PARAMETERS)\n{\n{\n%s%s\n}\nnext_step();\n}' % (name, line, code))
+    return _MOVEIT_UNIT % ('\n'.join(includes), '\n'.join(functions))
+
+
+_MOVEIT_UNIT = r'''#include <functional>
+#include <memory>
+#include <vector>
+#if __has_include(<moveit/move_group_interface/move_group_interface.hpp>)
+#include <moveit/move_group_interface/move_group_interface.hpp>
+#include <moveit/planning_scene_interface/planning_scene_interface.hpp>
+#else
+#include <moveit/move_group_interface/move_group_interface.h>
+#include <moveit/planning_scene_interface/planning_scene_interface.h>
+#endif
+%s
+extern geometry_msgs::msg::Pose object_pose;
+extern moveit::planning_interface::PlanningSceneInterface psi;
+extern moveit_msgs::msg::AttachedCollisionObject attached_object;
+void next_step();
+#define RUN_PARAMETERS \
+  rclcpp::Node::SharedPtr node, moveit::planning_interface::MoveGroupInterface & arm, \
+  moveit::planning_interface::MoveGroupInterface & gripper, const std::function<bool()> & grasp_confirmed, \
+  moveit::planning_interface::MoveGroupInterface & move_group, const geometry_msgs::msg::Pose & current_pose, \
+  const geometry_msgs::msg::Pose & target_pose, moveit_msgs::msg::RobotTrajectory & trajectory, \
+  double path_tolerance, double max_velocity_scaling, double max_acceleration_scaling
+%s
+'''
 
 
 # micro-ROS C stubs. The rclc executor model follows executor.c at 4.0.2/6.1.2

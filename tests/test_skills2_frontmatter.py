@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.doc_markdown import read, source_versions
 from tests.test_skill_contract import bundle as contract_bundle  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,8 +176,22 @@ class TestVersionConsistency:
                             changelog, re.MULTILINE)
         assert release is not None
         assert release.group(1) == skill_version
-        assert f'Source version: **{skill_version}**' in (
-            ROOT / 'README.md').read_text(encoding='utf-8')
+        assert source_versions(read('README.md')) == [skill_version]
+
+    @pytest.mark.parametrize('readme, seen', [
+        ('Source version: **1.2.3** ([release notes](CHANGELOG.md#123---2026-01-01))', ['1.2.3']),
+        ('Text.\n\nThe source version is in the notes. Source\nversion:   1.2.3.\n', ['1.2.3']),
+        ('**Source version:** [1.2.3](CHANGELOG.md) <!-- Source version: **1.2.2** -->', ['1.2.3']),
+        ('Source version: **1.2.2** <!-- Source version: **1.2.3** -->', ['1.2.2']),
+        ('<!--\nSource version: **1.2.3**\n-->\n', []),
+        ('```text\nSource version: **1.2.3**\n```\n', []),
+        ('Source version: **1.2.3**\n\n## Notes\n\nSource version: **1.2.2**\n', ['1.2.3', '1.2.2']),
+        ('Source version: **1.2.3-rc1**', ['1.2.3-rc1']),
+        ('Source version: **1.2.30**', ['1.2.30']),
+        ('<p title="Source version: 1.2.3">Text</p>', []),
+    ])
+    def test_only_the_visible_source_version_counts(self, readme, seen):
+        assert source_versions(readme) == seen
 
     def test_hook_report_versions_are_independent_but_consistent(self, tmp_path):
         hook_versions = {

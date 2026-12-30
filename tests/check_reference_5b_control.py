@@ -13,8 +13,12 @@ with three position joints and commands 2.0 rad to each:
 
 GenericSystem mirrors the (limited) command into the position state, so
 /joint_states shows what the limiter let through.
+
+The topic and node names are the defaults that any robot uses, so this runs only in the
+container of tests/run_ros2_tests.sh, on a ROS domain where nothing else is.
 """
 
+import math
 import os
 from pathlib import Path
 import signal
@@ -24,11 +28,17 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests.gate_isolation import refused  # noqa: E402
+
 DISTRO = os.environ.get('ROS_DISTRO', '')
 PREFIX = Path('/opt/ros') / DISTRO
 UNRELEASED = Path(os.environ.get('GATE_UNRELEASED', '/opt/ros2-test-unreleased.txt'))
 JOINTS = ['j_revolute', 'j_continuous', 'j_continuous_bounded']
 COMMAND = 2.0
+FRESH_S = 1.0  # age of the state that is judged; the broadcaster publishes at 100 Hz
 
 URDF = '''<?xml version="1.0"?>
 <robot name="limits_probe">
@@ -106,7 +116,56 @@ def expected(major):
             'Enforcing command limits is enabled')
 
 
+def state_fault(message):
+    """What makes one JointState unusable for JOINTS, or None. NaN velocity and effort are normal here."""
+    names = list(message.name)
+    if len(set(names)) != len(names):
+        return 'duplicate names %r' % names
+    missing = [joint for joint in JOINTS if joint not in names]
+    if missing:
+        return 'no %s' % ', '.join(missing)
+    if len(message.position) != len(names):
+        return '%d positions for %d names' % (len(message.position), len(names))
+    for field in ('velocity', 'effort'):  # may be empty
+        if len(getattr(message, field)) not in (0, len(names)):
+            return '%d %s values for %d names' % (len(getattr(message, field)), field, len(names))
+    position = dict(zip(names, message.position))
+    if not all(math.isfinite(position[joint]) for joint in JOINTS):
+        return 'a position is not finite: %r' % position
+    return None
+
+
+def judge_states(messages, commanded, now, want):
+    """What is wrong with the JointStates received, or None.
+
+    commanded and now are the ROS times (ns) of the first command and of the end of the settling
+    time. The broadcaster stamps each message with the same system clock. Every message stamped
+    after the command has to be complete by itself; the last one must be fresh and hold *want*.
+    """
+    stamped = [(m.header.stamp.sec * 10**9 + m.header.stamp.nanosec, m) for m in messages]
+    after = [(stamp, m) for stamp, m in stamped if stamp > commanded]
+    if not after:
+        return 'no joint state from after the first command (%d from before)' % len(messages)
+    for _, message in after:
+        fault = state_fault(message)
+        if fault:
+            return 'unusable joint state after the command: ' + fault
+    stamp, last = after[-1]
+    age = (now - stamp) / 1e9
+    if abs(age) > FRESH_S:
+        return 'the last joint state is %.1f s old at the end of the settling time' % age
+    got = {joint: last.position[list(last.name).index(joint)] for joint in JOINTS}
+    print('commanded %.1f, joint_states %r, expected %r (%d messages after the command, the last %.3f s old)'
+          % (COMMAND, got, want, len(after), age))
+    if any(abs(got[joint] - want[joint]) >= 1e-6 for joint in JOINTS):
+        return 'the limiter let other values through than expected'
+    return None
+
+
 def main():
+    domain = os.environ.get('GATE_DOMAIN_ID', '61')
+    if refused(int(domain)):
+        return 1
     if not DISTRO or not PREFIX.is_dir():
         print('FAIL: source a ROS distribution first')
         return 1
@@ -123,8 +182,7 @@ def main():
     # typesupport predates the released controller_manager_msgs, and the spawner
     # aborts with an undefined has_buffer_fields_* symbol. The limiter under test
     # does not depend on the middleware.
-    env = dict(os.environ, ROS_DOMAIN_ID=os.environ.get('GATE_DOMAIN_ID', '61'),
-               RMW_IMPLEMENTATION='rmw_cyclonedds_cpp')
+    env = dict(os.environ, ROS_DOMAIN_ID=domain, RMW_IMPLEMENTATION='rmw_cyclonedds_cpp')
     os.environ.update(ROS_DOMAIN_ID=env['ROS_DOMAIN_ID'], RMW_IMPLEMENTATION=env['RMW_IMPLEMENTATION'])
     log = open(work / 'cm.log', 'w+')
     manager = subprocess.Popen(
@@ -138,12 +196,8 @@ def main():
     # Humble subscribes to ~/robot_description, Jazzy and later to /robot_description.
     for topic in ('/robot_description', '/controller_manager/robot_description'):
         node.create_publisher(String, topic, latched).publish(description)
-    states = {}
-
-    def on_state(message):
-        states.update(zip(message.name, message.position))
-
-    node.create_subscription(JointState, '/joint_states', on_state, 10)
+    states = []
+    node.create_subscription(JointState, '/joint_states', lambda message: states.append(message), 10)
     command = node.create_publisher(Float64MultiArray, '/forward_position_controller/commands', 10)
     try:
         for controller in ('joint_state_broadcaster', 'forward_position_controller'):
@@ -160,13 +214,17 @@ def main():
                 log.seek(0)
                 print(log.read()[-3000:])
                 return 1
+        commanded = node.get_clock().now().nanoseconds
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline:   # settle: the limiter may step per cycle
             command.publish(Float64MultiArray(data=[COMMAND] * len(JOINTS)))
             rclpy.spin_once(node, timeout_sec=0.1)
-        got = {j: states.get(j) for j in JOINTS}
-        print('commanded %.1f, joint_states %r, expected %r' % (COMMAND, got, want))
-        ok = all(got[j] is not None and abs(got[j] - want[j]) < 1e-6 for j in JOINTS)
+        wrong = judge_states(states, commanded, node.get_clock().now().nanoseconds, want)
+        if wrong is None and manager.poll() is not None:
+            wrong = 'the controller_manager ended early (exit %s)' % manager.returncode
+        ok = wrong is None
+        if wrong:
+            print('FAIL: ' + wrong)
         log.flush()
         log.seek(0)
         text = log.read()
@@ -182,9 +240,11 @@ def main():
     finally:
         node.destroy_node()
         rclpy.shutdown()
-        os.killpg(manager.pid, signal.SIGINT)
         try:
+            os.killpg(manager.pid, signal.SIGINT)
             manager.wait(timeout=10)
+        except ProcessLookupError:
+            pass  # it ended early and nothing of its group is left
         except subprocess.TimeoutExpired:
             os.killpg(manager.pid, signal.SIGKILL)
         log.close()

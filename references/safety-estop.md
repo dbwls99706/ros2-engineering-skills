@@ -196,13 +196,19 @@ the sources have a defined order, then apply the stop decision at a final gate.
 
 ### twist_mux priority configuration
 
+This is the stand-alone form, without a collision monitor. It is not enough next to Nav2:
+`navigation_launch.py` also publishes `/cmd_vel` by default, past this mux and gate (on
+Humble from the smoother and the behavior server, later from the monitor and the docking
+server; table in `references/navigation.md` section 7). With Nav2, use the integrated chain
+below.
+
 ```yaml
 # config/twist_mux.yaml
 twist_mux:
   ros__parameters:
     topics:
       navigation:
-        topic: /cmd_vel_nav        # Nav2 output
+        topic: /cmd_vel_nav        # controller output: not smoothed or collision-checked
         timeout: 0.5
         priority: 10
       teleop:
@@ -249,6 +255,92 @@ ros2 topic info /cmd_vel -v
 
 On a secured system, enforce this ownership: only the gate's
 enclave gets publish permission on `/cmd_vel` (Section 4).
+
+### Integrated chain with Nav2's Collision Monitor
+
+The mux and gate above, and the collision monitor in `references/navigation.md`
+("Nav2 Collision Monitor"), are stand-alone examples. Started together unchanged, the
+mux takes a command that was never checked, and `/cmd_vel` gets several publishers.
+When navigation and teleop both need collision checking, connect them like this:
+
+| Node | Reads | Publishes |
+|---|---|---|
+| Nav2 `controller_server`, `behavior_server`, `docking_server`, `following_server` | - | `/cmd_vel_nav` |
+| `velocity_smoother` | `/cmd_vel_nav` | `/cmd_vel_smoothed` |
+| `teleop` | - | `/cmd_vel_teleop` |
+| `twist_mux` | `/cmd_vel_smoothed`, `/cmd_vel_teleop` | `/cmd_vel_selected` |
+| `collision_monitor` | `/cmd_vel_selected` | `/cmd_vel_monitored` |
+| `estop_gate` | `/cmd_vel_monitored` | `/cmd_vel` |
+
+Only these keys change; keep the locks, polygons, sources and other Nav2 parameters:
+
+```yaml
+# Integrated chain: differences from the stand-alone examples and Nav2's parameter file
+twist_mux:
+  ros__parameters:
+    use_stamped: true              # not on Humble, where the mux and Nav2 are Twist only
+    topics:
+      navigation:
+        topic: /cmd_vel_smoothed   # smoothed, not yet collision-checked
+collision_monitor:
+  ros__parameters:
+    cmd_vel_in_topic: "cmd_vel_selected"
+    cmd_vel_out_topic: "cmd_vel_monitored"
+    enable_stamped_cmd_vel: true   # not on Humble
+behavior_server:
+  ros__parameters:
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "wait"]  # no assisted_teleop
+```
+
+Nav2's launch file publishes `cmd_vel` from more nodes than the monitor covers. Remap
+them around the include (`nav2_launch` from `references/navigation.md` section 1), and
+return `LaunchDescription([nav2])` there instead of `[nav2_launch]`:
+
+```python
+from launch.actions import GroupAction
+from launch_ros.actions import SetRemap
+
+nav2 = GroupAction([   # these rules come before the ones inside the included file
+    SetRemap('cmd_vel', 'cmd_vel_nav'),                # docking, following; Humble: behaviors
+    SetRemap('cmd_vel_smoothed', 'cmd_vel_smoothed'),  # Humble: keeps the smoother off cmd_vel
+    nav2_launch,
+])
+```
+
+- **One monitor.** From Jazzy on, Nav2's launch already starts one: put the two topic keys
+  in the Nav2 parameter file, and do not start a second. With the default keys, the remap
+  above would send its output back to the smoother. Humble's launch starts none: start
+  `collision_monitor_node.launch.py` from `nav2_collision_monitor` with your `params_file`
+  and, on a real robot, `use_sim_time:=false` (its default is true). Teleop now also stops
+  when the monitor is not active.
+- **One path for teleop.** Nav2's `assisted_teleop` behavior also reads `cmd_vel_teleop`.
+  While its action runs it repeats the last command with no age limit, so the robot can keep
+  moving after the operator's messages end. The plugin list above leaves it out.
+- **One message type.** Nothing in the chain converts, and a mismatch connects nothing.
+  `use_stamped` is true by default in twist_mux 4.5 (Jazzy and later), but Nav2's
+  `enable_stamped_cmd_vel` is false by default on Jazzy. Set both, on every Nav2 node
+  that sends or reads velocity, and match teleop, gate and driver.
+- **Silence is a normal input to the gate.** The monitor publishes only when a command
+  arrives, and zeros for at most `stop_pub_timeout`. The mux lock and a dead monitor also
+  end in silence. The command-age check must turn it into the driver's stop; do not latch
+  an incident for it, because an idle robot looks the same.
+- **A recent message is not a recent decision.** The smoother repeats its last input for up
+  to `velocity_timeout`. `Twist` and `TwistStamped` carry no source generation, and the mux
+  and monitor accept nothing else: use the source-enable protocol of Section 5.
+- **The monitor makes the last change to the velocity.** The gate forwards it unchanged or
+  stops. Keep the smoother upstream: after the monitor it would ramp down an obstacle stop.
+- **An obstacle stop is not latched.** Motion resumes without a reset when the polygon is
+  clear. If that needs approval, the gate or the supervisor must require it.
+- **Operator near an obstacle.** With enough points inside, a `stop` or `approach` polygon
+  gives zero in every direction, so it also blocks teleop that would move away. How the
+  operator gets out (polygon shapes, velocity polygons on Jazzy and later, a supervised
+  recovery mode) is a decision for each robot. Do not solve it with a teleop path around
+  the monitor. Its `~/toggle` service (Jazzy 1.3.14, Lyrical 1.5.4) switches the polygons off
+  for every source: restrict who may call it.
+
+The monitor and the gate are software filters, not safety functions. They do not replace
+the independent safety chain in Section 1. The topics and remaps were checked against the
+package sources, not on a running ROS system or a robot.
 
 ### Zero on a topic is not a stopped robot
 
@@ -386,7 +478,9 @@ safety topics writable by exactly one identity.
 
 Keystore creation, enclave generation, and signing are covered in
 `references/security.md` §2; permissions XML structure in §5. What follows is the
-safety-specific policy.
+safety-specific policy, for the integrated chain in Section 3. Without a collision monitor,
+remove its enclave, let the gate read `cmd_vel_selected`, and give the mux its stand-alone
+navigation input.
 
 ### Threat model for the stop path
 
@@ -436,7 +530,7 @@ safety-specific policy.
           </topics>
           <topics subscribe="ALLOW">
             <topic>safety/motion_permit</topic>
-            <topic>cmd_vel_selected</topic>
+            <topic>cmd_vel_monitored</topic>
           </topics>
           <services reply="ALLOW">
             <service>estop_gate/reset</service>
@@ -453,9 +547,26 @@ safety-specific policy.
             <topic>cmd_vel_selected</topic>
           </topics>
           <topics subscribe="ALLOW">
-            <topic>cmd_vel_nav</topic>
+            <topic>cmd_vel_smoothed</topic>
             <topic>cmd_vel_teleop</topic>
             <topic>safety/estop_active</topic>
+          </topics>
+        </profile>
+      </profiles>
+    </enclave>
+
+    <!-- The monitor reads the selected command and its sensors; it never writes cmd_vel. -->
+    <enclave path="/collision_monitor">
+      <profiles>
+        <profile ns="/" node="collision_monitor">
+          <topics publish="ALLOW">
+            <topic>cmd_vel_monitored</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>cmd_vel_selected</topic>
+            <topic>scan</topic>
+            <topic>tf</topic>
+            <topic>tf_static</topic>
           </topics>
         </profile>
       </profiles>
@@ -483,7 +594,14 @@ safety-specific policy.
 This safety-specific fragment gives the named ACK and reset routes in both
 directions. Add only the application's actual hardware feedback, infrastructure
 and authorized start/source-generation interfaces; then generate and verify the
-effective DDS grants. It is not a complete policy for unspecified nodes.
+effective DDS grants. It is not a complete policy for unspecified nodes: the monitor also
+needs its lifecycle services and bond, publish grants for its marker, polygon
+(`visualize: true`) and state topics, and `reply` for its `~/toggle` service where it has
+one. Grant `request` on that service to nobody or to one named enclave. Nav2 and teleop
+need enclaves that publish velocity only on their own topics in Section 3. An enclave
+belongs to a process. In a composed Nav2 the monitor shares one with the controller and the
+docking server, so the policy cannot keep them apart; run the monitor in its own process
+for that.
 Service policy syntax: [SROS2 client/server example](https://github.com/ros2/sros2/blob/jazzy/sros2/test/policies/add_two_ints.policy.xml).
 
 Key points:
