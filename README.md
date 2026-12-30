@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/dbwls99706/ros2-engineering-skills?style=social)](https://github.com/dbwls99706/ros2-engineering-skills/stargazers)
 
-Source version: **1.13.0** ([release notes](CHANGELOG.md#1130---2026-12-28))
+Source version: **1.13.1** ([release notes](CHANGELOG.md#1131---2026-12-30))
 
 **ROS 2 guidance and checks for AI coding agents:** Claude Code, Codex, Cursor, and
 Gemini CLI.
