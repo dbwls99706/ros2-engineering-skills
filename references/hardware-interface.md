@@ -86,7 +86,7 @@ When creating a `<ros2_control>` tag, you must specify the `type`:
 
 - **Humble → Jazzy**: Remove `export_*_interfaces()` overrides, delete manual `std::vector<double>` members, switch to `set_state()`/`get_command()` helpers, rename `get_state()`→`get_lifecycle_state()` for lifecycle methods
 - **Jazzy → Kilted**: Update `on_init()` to accept `HardwareComponentInterfaceParams`, replace `thread_priority` with `async_params`
-- **Kilted → ros2_control 6.12+ (Lyrical and Rolling, both at 6.14.0)**: the deprecated manual export overrides and the `double*` handle constructor are gone; code that still overrides them no longer compiles (see the 6.12 note below)
+- **Kilted → ros2_control 6.12+ (Lyrical at 6.14.0, Rolling at 6.15.0)**: the deprecated manual export overrides and the `double*` handle constructor are gone; code that still overrides them no longer compiles (see the 6.12 note below)
 
 ## 2. Writing a hardware interface plugin
 
@@ -111,7 +111,7 @@ The framework provides maps to access interfaces:
 > - **Handle copy/move deleted:** `CommandInterface` and `StateInterface` handles can no longer be copied or moved. Store them by reference or pointer; passing by value will not compile.
 > - **Multiple data type support:** Interfaces are no longer limited to `double`. The framework supports additional data types (e.g., `bool`, `int`), enabling richer GPIO and sensor modeling without encoding everything as a `double`.
 
-**ros2_control 6.12 (2026-10-07; Lyrical and Rolling ship 6.14.0):**
+**ros2_control 6.12 (2026-10-07; Lyrical ships 6.14.0, Rolling 6.15.0):**
 ros-controls/ros2_control #3610 removed the deprecated `export_state_interfaces()` /
 `export_command_interfaces()` overrides and the `Handle(prefix, interface, double*)`
 constructor; 6.11 still carries them. Code that still overrides them fails to compile
@@ -545,8 +545,11 @@ Controller chaining (Jazzy+) allows controllers to feed their output into other 
 
 Example: a velocity PID controller that accepts references from a
 joint_trajectory_controller. Written against Jazzy 4.50.0 (control_toolbox 4.11.1);
-the same calls compile on Kilted 5.21.0 (control_toolbox 5.11.1) and Lyrical/Rolling
-6.14.0 (control_toolbox 6.6.0). Name the anti-windup strategy: a default-constructed
+the same calls compile on Kilted 5.21.0 (control_toolbox 5.11.1), Lyrical 6.14.0 and
+Rolling 6.15.0 (both control_toolbox 6.6.0). Since 6.15.0 `auto_declare()` is deprecated;
+`declare_parameter()` replaces it but throws when the parameter is already declared.
+
+Name the anti-windup strategy: a default-constructed
 `AntiWindupStrategy` is `UNDEFINED` in 4.11.1, so `Pid` rejects those gains and
 `compute_command()` throws; 5.11.1 and 6.6.0 default to `NONE`. Humble's chaining API
 differs and is not covered here.
@@ -566,7 +569,11 @@ class VelocityPidController : public controller_interface::ChainableControllerIn
 public:
   controller_interface::CallbackReturn on_init() override
   {
-    joint_names_ = auto_declare<std::vector<std::string>>("joints", std::vector<std::string>());
+    // Already declared when the controller's YAML file sets it: declaring it again throws.
+    if (!get_node()->has_parameter("joints")) {
+      get_node()->declare_parameter("joints", std::vector<std::string>());
+    }
+    joint_names_ = get_node()->get_parameter("joints").as_string_array();
     // Explicit type: the default is UNDEFINED in control_toolbox 4.11.1 (Jazzy).
     control_toolbox::AntiWindupStrategy antiwindup;
     antiwindup.type = control_toolbox::AntiWindupStrategy::NONE;

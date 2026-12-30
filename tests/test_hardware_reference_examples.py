@@ -638,6 +638,35 @@ def test_nan_reference_writes_no_command(tmp_path, major):
     assert float(writes.group(2)) != 0.0
 
 
+DECLARE = """    if (!get_node()->has_parameter("joints")) {
+      get_node()->declare_parameter("joints", std::vector<std::string>());
+    }
+"""
+
+
+@needs_compiler
+@pytest.mark.parametrize('major', [4, 6])
+@pytest.mark.parametrize('from_yaml', [True, False])
+def test_controller_starts_with_and_without_joints_in_its_yaml(tmp_path, major, from_yaml):
+    """The framework has already declared what the YAML file sets, and a second declaration throws."""
+    main = CHAIN_HARNESS.split('  controller.stub_export_references')[0] + (
+        '  std::printf("joints=%zu\\n", controller.state_interface_configuration().names.size());\n  return 0;\n}\n')
+    if not from_yaml:
+        main = re.sub(r'.*stub_set_parameter.*\n', '', main)
+    code = _fence_containing(CHAIN_MARKER).code
+    result, binary = _compile(tmp_path, code + main, 'chain_init', major=major, warnings=('-Werror',))
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert _run(binary).strip() == f'joints={2 if from_yaml else 0}'
+
+    # Control: without the question, the declaration throws exactly when the YAML file has the value.
+    assert DECLARE in code
+    unguarded = code.replace(DECLARE, DECLARE.splitlines(keepends=True)[1])
+    result, binary = _compile(tmp_path, unguarded + main, 'chain_twice', major=major)
+    assert result.returncode == 0, result.stderr[-3000:]
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    assert (run.returncode != 0) is from_yaml, run.stdout + run.stderr
+
+
 PID_DEFAULT_STRATEGY = r'''
 #include <control_toolbox/pid.hpp>
 int main()

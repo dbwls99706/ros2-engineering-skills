@@ -1,7 +1,7 @@
 // Signatures transplanted from ros2_control controller_interface 4.50.0
 // (HWI_STUB_ROS2_CONTROL=4) and 6.14.0 (=6):
 // - controller_interface_base.hpp: on_init() = 0 (4.50.0 L196, 6.14.0 L199),
-//   auto_declare (4.50.0 L294, 6.14.0 L297), command_interfaces_ / state_interfaces_
+//   auto_declare (4.50.0 L294, 6.14.0 L297; [[deprecated]] in 6.15.0 L317), command_interfaces_ / state_interfaces_
 //   (4.50.0 L408/L423, 6.14.0 L411/L426).
 // - chainable_controller_interface.hpp: on_export_reference_interfaces() is
 //   [[deprecated]] in 4.50.0 (L101-104) and absent in 6.14.0;
@@ -10,6 +10,9 @@
 //   (4.50.0 L181, 6.14.0 L147).
 // - loaned_*_interface.hpp: get_optional<T>(max_tries) and [[nodiscard]]
 //   set_value(value, max_tries); get_value() deprecated in 4.50.0, absent in 6.14.0.
+// - The node declares every parameter that is set from outside (controller_interface_base.hpp,
+//   automatically_declare_parameters_from_overrides), and rclcpp throws when a parameter is
+//   declared twice.
 // stub_* members are test hooks, not upstream API.
 #pragma once
 
@@ -17,11 +20,25 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "hardware_interface/handle.hpp"
 #include "hwi_stub/base.hpp"
+
+namespace rclcpp
+{
+class Parameter
+{
+public:
+  explicit Parameter(const std::vector<std::string> & value) : value_(value) {}
+  std::vector<std::string> as_string_array() const { return value_; }
+
+private:
+  std::vector<std::string> value_;
+};
+}  // namespace rclcpp
 
 namespace rclcpp_lifecycle
 {
@@ -33,7 +50,22 @@ public:
   rclcpp::Logger get_logger() const { return rclcpp::Logger(); }
   rclcpp::Clock::SharedPtr get_clock() const { return clock_; }
 
+  bool has_parameter(const std::string & name) const { return parameters_.count(name) != 0; }
+  std::vector<std::string> declare_parameter(
+    const std::string & name, const std::vector<std::string> & default_value)
+  {
+    if (!parameters_.emplace(name, default_value).second) {
+      throw std::runtime_error("parameter '" + name + "' has already been declared");
+    }
+    return default_value;
+  }
+  rclcpp::Parameter get_parameter(const std::string & name) const
+  {
+    return rclcpp::Parameter(parameters_.at(name));
+  }
+
 private:
+  std::map<std::string, std::vector<std::string>> parameters_;
   std::string name_;
   rclcpp::Clock::SharedPtr clock_ = std::make_shared<rclcpp::Clock>();
 };
@@ -130,15 +162,18 @@ public:
   std::shared_ptr<const rclcpp_lifecycle::LifecycleNode> get_node() const { return node_; }
 
   template <typename ParameterT>
+#if HWI_STUB_ROS2_CONTROL >= 6
+  [[deprecated("Declare parameters with generate_parameter_library or get_node()->declare_parameter() instead.")]]
+#endif
   auto auto_declare(const std::string & name, const ParameterT & default_value)
   {
-    auto it = stub_parameters_.find(name);
-    return it == stub_parameters_.end() ? default_value : ParameterT(it->second);
+    return node_->has_parameter(name) ? ParameterT(node_->get_parameter(name).as_string_array())
+                                      : ParameterT(node_->declare_parameter(name, default_value));
   }
 
   void stub_set_parameter(const std::string & name, const std::vector<std::string> & value)
   {
-    stub_parameters_[name] = value;
+    node_->declare_parameter(name, value);
   }
 
   // Loans one state and one command interface per configured name, in order.
@@ -175,7 +210,6 @@ protected:
 private:
   std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_ =
     std::make_shared<rclcpp_lifecycle::LifecycleNode>("velocity_pid");
-  std::map<std::string, std::vector<std::string>> stub_parameters_;
   std::vector<hardware_interface::StateInterface::SharedPtr> stub_states_;
   std::vector<hardware_interface::CommandInterface::SharedPtr> stub_commands_;
 };
