@@ -2,6 +2,156 @@
 
 All notable changes are documented here.
 
+## 1.13.1 - 2026-12-30
+
+Source bundle version 1.13.1. This release corrects the reference examples
+and the documents, and makes the README shorter. Update if you, or an agent,
+wrote code from the `ros2_control`, serial, CAN, EtherCAT, real-time, launch,
+deployment, navigation, manipulation or micro-ROS references of 1.13.0 or
+earlier, and compare that code with the new examples: the update does not
+change it. Some of the old examples did not compile, and some could send an
+old or invalid command after a fault. To update the Claude Code plugin, run
+`claude plugin marketplace update ros2-engineering-skills` and then `claude
+plugin update ros2-engineering@ros2-engineering-skills`; without the first
+command the second can report the old version as up to date. No script, hook
+or installer changes, so what the checks report and refuse is the same as in
+1.13.0, and so are all tool versions, the packages that
+`scripts/create_package.py` writes and the hook-report contract, 1.10.0. Not
+run for this release: the hardware interface, controller, serial, CAN,
+EtherCAT and driver examples on a running ROS system, where they were only
+compiled and run against test doubles; any hardware, CAN or EtherCAT device; a
+MoveIt motion; any microcontroller; Gazebo itself; the preregistered model
+benchmark; and the hooks in a real client session. The ROS container gates run
+in CI, which reports each one as executed, skipped or excluded per
+distribution; a skipped or excluded distribution is not counted as passed.
+Every reference gate is executed on Humble, Jazzy, Kilted and Lyrical; on
+Rolling the gates that start nodes are excluded and the others are executed;
+none is skipped. Every step of the core suite is executed on Humble, Jazzy,
+Kilted and Lyrical; on Rolling the steps that create a node or load the DDS
+middleware are excluded and the others are executed.
+
+### Fixed
+
+Hardware interface (`references/hardware-interface.md`):
+
+- The system example became active with a partial frame or a NaN, went on
+  sending commands when the state could not be published, closed the port on
+  some paths without asking the device to stop, and reported a failed stop as
+  success. It now activates only with a complete, finite measurement, sends
+  nothing in a cycle without a fresh state, and asks for a stop before it
+  closes the port on every path. If that stop or the close fails, the component
+  ends in FINALIZED and the controller manager has to be restarted.
+- Joint lists that are empty or name a joint twice, an empty port, a baud rate
+  such as `115200oops` and interfaces that are not `double` are refused before
+  the device is opened.
+- Humble had no complete example, and its export used storage that did not
+  exist yet. It now has a class of its own. The differences between Humble,
+  Jazzy, Kilted, Lyrical and Rolling in constructors, `init()`, interface
+  export, handles, asynchronous hardware and `on_error()` are in tables.
+- The controller example uses `declare_parameter()`, because
+  `auto_declare()` is deprecated since `ros2_control` 6.15.0. It refuses
+  duplicate joints, drops old references when it is activated, and shows how the
+  plugin is registered. For a period that is not positive or a result that is
+  not finite it writes nothing. That is not a stop: the last command stays.
+- The SocketCAN example did not compile and sent a frame of 256 bytes as an
+  empty one. The serial example took a late answer for a new one and an
+  encoding failure for success. The EtherCAT example did not compile with SOEM
+  2.x and checked only a minimum number of devices, not which ones they are or
+  the size of the process data. They are replaced; EtherCAT is written for SOEM
+  2.0.0 and does not compile with 1.4.0.
+- The launch example had no `robot_state_publisher` and activated the hardware
+  at once, as did the one in `references/launch-system.md`, which now refers to
+  this one. It uses mock hardware by default and, together with the new
+  `controllers.yaml`, leaves the hardware unconfigured and the controllers
+  inactive until an operator activates them; a table gives the steps. Copy both
+  files: without that setting the hardware is still activated at the start.
+- On Humble the recovery steps activated the hardware while the old controllers
+  still wrote commands. The steps now differ by distribution, check the
+  controllers first and leave the decision to the operator.
+- Separate `<ros2_control>` components do not isolate faults, the joint limiter
+  does not cover every command, and the parallel gripper controller always needs
+  a position command interface; the text said otherwise. The trajectory example
+  sets `goal_time` to 1.0, because 0.0 waits without limit up to Kilted and gives
+  no extra time on Lyrical and Rolling.
+
+Deployment and bring-up (`references/deployment.md`,
+`references/system-bringup.md`):
+
+- The lifecycle driver example went back to active after a stop that the device
+  had not confirmed, so a control loop could send the last velocity again. After
+  an unconfirmed stop, a command that is not finite or a command source that
+  falls silent, it now sends no more velocity and requests a stop, again in each
+  cycle while the port is open and the device has not answered. Motion needs a
+  new activation, and after an unconfirmed stop first a check at the robot and a
+  reset of the fault.
+- The shutdown advice relied on lifecycle callbacks that do not run: on SIGINT
+  or SIGTERM `rclcpp` only shuts its context down, so stopping the service sent
+  the motor no stop request. The driver example has a `main()` that handles the
+  signals and stops the device first. Add this to a driver built from the old
+  example.
+- The restart limit of the systemd unit did not work as written, because systemd
+  ignores `StartLimitIntervalSec=` in `[Service]`. Comments behind a value became
+  part of it, and a watchdog was set on a start script that cannot feed it.
+- The OTA script recorded a version although the update had failed or another
+  image was running. It records one only after its containers run the right
+  image and pass the health check. The tag is now in `image.env`: remove
+  `IMAGE_TAG` from `.env` and set `COMPOSE_ENV_FILES` for every other `docker
+  compose` command, or it can select the old version. This needs Docker Compose
+  2.23 or newer. Exit status 2 now also means that the update was refused before
+  any container changed.
+- The boot check could fail on a healthy robot because of `nounset` and
+  `pipefail`. A unit that was only ordered `After=` the check, as the old comment
+  advised, started even when the check had failed: it also needs `Requires=`.
+  The diagnostics poll took an empty array or an unknown level for healthy; it
+  now exits with 2.
+
+Navigation, manipulation, micro-ROS and real time:
+
+- With Nav2's own launch file, velocity commands could reach the robot past the
+  mux and the stop gate. `references/safety-estop.md` now has one chain for
+  Nav2, teleop, the collision monitor and the gate, and
+  `references/navigation.md` lists what Nav2 connects on each distribution.
+- The MoveIt pick example went on after a failed step. It stops at the first one
+  and returns it, and it asks for a check of the grasp.
+- The micro-ROS example passed a NaN or infinite velocity to the motors. It sets
+  the motor output to zero and latches the stop.
+- The serial example in `references/realtime.md` passed a whole sample through
+  an atomic and said that this never blocks, but an atomic of that size can use
+  a lock. The serial thread now hands over the newest finite sample through a
+  `realtime_tools` box, and `read()` returns an error when that sample is too old.
+
+Client and contract documents:
+
+- `docs/CLIENT_COMPATIBILITY.md` said that a tool call always goes on when a hook
+  fails; on Windows without Git Bash it can be blocked. It now also has commands
+  to update the Claude Code plugin or reinstall it in its scope, to see which
+  copy of the skill Gemini CLI uses, and to set and remove the hook settings in
+  PowerShell.
+- `docs/SKILL_CONTRACT.md` describes which findings the workspace hook keeps when
+  there are more than 40, which tests are found and which hardware commands the
+  check does not recognize, such as `ros2 run controller_manager spawner`. The
+  behavior is unchanged.
+- `SKILL.md` and `docs/QOS_CASE_STUDY.md` limit the rule that a BEST_EFFORT
+  publisher and a RELIABLE subscriber do not connect to DDS middleware.
+
+### Changed
+
+- The README has a short introduction, one setup section per client and links to
+  the details. The examples moved to `docs/EXAMPLES.md`, the tools to
+  `docs/TOOLS.md`, and the installation and hook settings to
+  `docs/CLIENT_COMPATIBILITY.md`. A figure at the top shows what the workspace
+  check finds. The anchors `#before--after`, `#verification-levels`,
+  `#why-this-exists`, `#where-the-guidance-lives`, `#ci-scope`,
+  `#evaluation-scope`, `#independent-local-ros-acceptance`,
+  `#verify-installation-and-run-tools`, `#safety-contribution-and-maintenance`
+  and `#knowledge-only-skill-codex-claude-code-cursor-gemini-cli` are gone;
+  `#installation`, `#claude-code-plugin` and `#what-is-included` still work.
+- The tests compile or run more of the examples of the references, not all of
+  them, and compare the commands, options and links of the documents with the
+  tools. The reference gates of the container suite need one valid result for
+  each declared gate and refuse to start a node without network isolation.
+- `docs/RELEASING.md` explains which commit a CI run tested.
+
 ## 1.13.0 - 2026-12-28
 
 Source bundle version 1.13.0. An audit of 1.12.1, and the reviews that
