@@ -13,6 +13,7 @@ report. When COVERAGE_FILE is set, part 1 writes its data to <that file>.1 and
 so on; `coverage combine` joins them.
 """
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,15 +23,48 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 
+# Seconds of the files that take 15 s or more in the unit test job. To refresh them, add up the times of the test
+# cases of each file in the pytest-results-*.xml of its unit-evidence artifacts and take the median of the runs.
+# Only the proportions matter. A new or much larger file has an estimate until then; a file that is not here counts by
+# its size.
+SECONDS = {
+    'test_action_reference_runtime.py': 16,
+    'test_actuation_commands.py': 63,
+    'test_benchmark_capture.py': 17,
+    'test_create_package.py': 29,
+    'test_deployment_examples.py': 25,
+    'test_destructive_commands.py': 16,
+    'test_docs_tf_sensor_5c.py': 17,
+    'test_generator_edge_cases.py': 24,
+    'test_hardware_reference_examples.py': 90,
+    'test_hook_protocol.py': 43,
+    # Most of its time is PowerShell, which the ROS containers do not have.
+    'test_installers.py': 182 if shutil.which('pwsh') else 45,
+    'test_launch_validator.py': 35,
+    'test_portable_installer.py': 33,
+    'test_qos_property.py': 16,
+    'test_rosbag2_qos_checker.py': 25,
+    'test_stop_scope.py': 16,
+    'test_workspace_checks.py': 21,
+    'test_workspace_hook.py': 76,
+    'test_workspace_units.py': 30,
+}
+BYTES_PER_SECOND = 11500  # of the other files, in the same runs
+
+
+def seconds(path):
+    """About how long this test file takes."""
+    return SECONDS.get(path.name) or path.stat().st_size / BYTES_PER_SECOND
+
 
 def split(files, parts):
-    """*files* in *parts* lists of about the same size in bytes, which is near enough to the time they take."""
+    """*files* in *parts* lists that take about the same time."""
     lists = [[] for _ in range(parts)]
-    sizes = [0] * parts
-    for path in sorted(files, key=lambda path: (-path.stat().st_size, path.name)):
-        least = sizes.index(min(sizes))
+    times = [0] * parts
+    for path in sorted(files, key=lambda path: (-seconds(path), path.name)):
+        least = times.index(min(times))
         lists[least].append(path)
-        sizes[least] += path.stat().st_size
+        times[least] += seconds(path)
     return [sorted(paths) for paths in lists if paths]
 
 

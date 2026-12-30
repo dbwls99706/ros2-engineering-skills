@@ -56,20 +56,11 @@ jobs:
         run: claude plugin validate . --strict
       - name: Verify loaded plugin components
         run: |
-          claude --plugin-dir . plugin list --json | tee /tmp/plugin-list.json
-          python3 - <<'PYCODE'
-          import json
-          from pathlib import Path
-
-          data = json.loads(Path('/tmp/plugin-list.json').read_text())
-          assert 'ros2-engineering' in json.dumps(data)
-          PYCODE
-          claude --plugin-dir . plugin details ros2-engineering@inline \
-            | tee /tmp/plugin-details.txt
-          grep -F 'ros2-engineering-skills' /tmp/plugin-details.txt
-          grep -F 'SessionStart' /tmp/plugin-details.txt
-          grep -F 'PreToolUse' /tmp/plugin-details.txt
-          grep -F 'Stop' /tmp/plugin-details.txt
+          set -euo pipefail
+          claude --plugin-dir . plugin list --json | tee "$RUNNER_TEMP/plugin-list.json"
+          claude --plugin-dir . plugin details ros2-engineering@inline | tee "$RUNNER_TEMP/plugin-details.txt"
+          python3 tests/check_client_listings.py claude \
+            "$RUNNER_TEMP/plugin-list.json" "$RUNNER_TEMP/plugin-details.txt"
 
   unit-tests:
     runs-on: ubuntu-latest

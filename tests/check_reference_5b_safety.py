@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Tier B node gate for 5b: watchdog, diagnostics and SROS2 claims on an isolated graph.
 
-Every check uses mock topics in its own ROS_DOMAIN_ID; nothing actuates.
+Every check uses mock topics in its own ROS_DOMAIN_ID; nothing actuates. The isolation is
+the container of tests/run_ros2_tests.sh: tests/gate_isolation.py refuses a direct run.
 
 1. system-bringup.md (R07): on Fast DDS and Cyclone DDS a requested-deadline event
-   does not fire before the first sample, and fires after the publisher stops.
+   does not fire before the first sample, and fires after the publisher stops. The
+   subscriber must have received samples, and an event counts as one after the stop only
+   when the executor was idle since the last sample and the deadline has passed.
 2. safety-estop.md (R08): a publisher with default QoS and a subscriber requesting a
    500 ms deadline are QoS-incompatible on DDS RMWs. QoS only: this is never
    recorded as SROS2 evidence.
@@ -25,6 +28,7 @@ Every check uses mock topics in its own ROS_DOMAIN_ID; nothing actuates.
    security files it misses.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -44,6 +48,7 @@ sys.path.insert(0, str(ROOT))
 
 from tests.check_reference_5b_static import rotation_functions  # noqa: E402
 from tests.doc_fences import fences  # noqa: E402
+from tests.gate_isolation import refused  # noqa: E402
 from tests.sros2_evidence import local_refusal, plain, security_directories  # noqa: E402
 from tests.test_safety_reference import isolation_commands, isolation_setup, publication  # noqa: E402
 
@@ -54,11 +59,12 @@ DDS_RMWS = ['rmw_fastrtps_cpp', 'rmw_cyclonedds_cpp']
 ENCLAVE = 'ROS_SECURITY_ENCLAVE_OVERRIDE'
 PROBE_ALLOWED = '/test/probe_allowed'  # POLICY lets the probe publish this mock topic
 
+DEADLINE = 0.2  # seconds, requested by the probe's subscription
 DEADLINE_PROBE = r'''
-import sys, time
+import json, sys, time
 import rclpy
 from rclpy.duration import Duration
-from rclpy.qos import QoSProfile, ReliabilityPolicy, QoSCompatibility, qos_check_compatible
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_check_compatible
 try:
     from rclpy.event_handler import SubscriptionEventCallbacks
 except ImportError:  # Humble
@@ -67,35 +73,37 @@ from std_msgs.msg import Empty
 
 rclpy.init()
 node = rclpy.create_node('deadline_probe')
-events = []
-qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, deadline=Duration(seconds=0.2))
-node.create_subscription(Empty, '/test/heartbeat', lambda m: None, qos,
-                         event_callbacks=SubscriptionEventCallbacks(deadline=events.append))
-end = time.monotonic() + 1.2
-while time.monotonic() < end:
-    rclpy.spin_once(node, timeout_sec=0.05)
-before = len(events)
-publisher = node.create_publisher(Empty, '/test/heartbeat', qos)
-sent = []
-end = time.monotonic() + 0.5
-while time.monotonic() < end:
-    publisher.publish(Empty())
-    sent.append(time.monotonic())
-    rclpy.spin_once(node, timeout_sec=0.05)
-after_start = len(events)
-# An event is right here only when this process itself stalled past the deadline.
-gap = max(b - a for a, b in zip(sent, sent[1:] + [time.monotonic()]))
-end = time.monotonic() + 1.2
-while time.monotonic() < end:
-    rclpy.spin_once(node, timeout_sec=0.05)
-after_stop = len(events)
+log = []  # (what, when the executor of this process handled it)
+qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                 deadline=Duration(seconds=float(sys.argv[1])))
+node.create_subscription(
+    Empty, '/test/heartbeat', lambda message: log.append(('sample', time.monotonic())), qos,
+    event_callbacks=SubscriptionEventCallbacks(deadline=lambda info: log.append(('event', time.monotonic()))))
+
+
+def spin(seconds, publish=None):
+    sent, end = [], time.monotonic() + seconds
+    while time.monotonic() < end:
+        if publish:
+            publish(Empty())
+            sent.append(time.monotonic())
+        handled, start = len(log), time.monotonic()
+        rclpy.spin_once(node, timeout_sec=0.05)
+        # Waited to the timeout and handled nothing: nothing was pending at the start of the wait.
+        if len(log) == handled and time.monotonic() - start >= 0.04:
+            log.append(('idle', start))
+    return sent
+
+
+spin(1.2)
+started = time.monotonic()
+sent = spin(0.5, node.create_publisher(Empty, '/test/heartbeat', qos).publish)
+stopped = time.monotonic()
+spin(1.2)
 compat, reason = qos_check_compatible(
     QoSProfile(depth=1), QoSProfile(depth=1, deadline=Duration(seconds=0.5)))
-print('events before first sample=%d, while publishing=%d (longest gap %.3f s), after stop=%d; '
-      'qos default-pub/500ms-sub=%s' % (before, after_start, gap, after_stop, compat.name))
-ok = (before == 0 and (after_start == 0 or gap >= 0.2) and after_stop > after_start
-      and compat == QoSCompatibility.ERROR)
-sys.exit(0 if ok else 1)
+print(json.dumps({'log': log, 'sent': sent, 'started': started, 'stopped': stopped,
+                  'compatibility': compat.name}))
 '''
 
 POLICY = '''<?xml version="1.0" encoding="UTF-8"?>
@@ -135,15 +143,55 @@ def env_for(domain, **extra):
     return env
 
 
+def judge_deadline(record):
+    """(what is wrong or None, the facts) in the record that DEADLINE_PROBE printed.
+
+    Times are those of the handling executor, not of DDS, so an event handled late can be an
+    old one. It is new when an idle wait after the last sample showed that nothing was pending.
+    """
+    times = {what: [at for kind, at in record['log'] if kind == what] for what in ('sample', 'event', 'idle')}
+    started, stopped, sent = record['started'], record['stopped'], record['sent']
+    samples, events = times['sample'], times['event']
+    received = [at for at in samples if started <= at <= stopped]
+    early = [at for at in events if at < started]
+    during = [at for at in events if started <= at <= stopped]
+    # An event is right while publishing only when this process itself stalled past the deadline.
+    gap = max((b - a for a, b in zip(sent, sent[1:] + [stopped])), default=0.0)
+    last = max(samples, default=stopped)
+    drained = min((at for at in times['idle'] if at >= last), default=None)
+    after = [at for at in events if at > stopped]
+    new = [at for at in after if drained is not None and at > drained and at >= last + DEADLINE]
+    span = 'none' if not samples else '%.3f to %.3f s' % (min(samples) - started, last - started)
+    facts = ('published=%d, received meanwhile=%d (samples at %s); events before publishing=%d, '
+             'while publishing=%d (longest gap %.3f s), after stop=%d, of these new=%d; '
+             'qos default-pub/500ms-sub=%s' % (len(sent), len(received), span, len(early), len(during), gap,
+                                               len(after), len(new), record['compatibility']))
+    for wrong, reason in (
+            (early, 'an event came before the first sample'),
+            (not received, 'the subscription received nothing while the publisher was publishing'),
+            (during and gap < DEADLINE, 'an event came while samples arrived in time'),
+            (drained is None, 'the executor was never idle after the last sample, so no event is known to be new'),
+            (not new, 'no new event came after the deadline that follows the last sample'),
+            (record['compatibility'] != 'ERROR', 'a default publisher satisfies a 500 ms deadline')):
+        if wrong:
+            return reason, facts
+    return None, facts
+
+
 def check_deadline_events():
     ok = True
     for index, rmw in enumerate(DDS_RMWS):
-        result = subprocess.run([sys.executable, '-c', DEADLINE_PROBE], capture_output=True,
-                                text=True, timeout=30,
+        result = subprocess.run([sys.executable, '-c', DEADLINE_PROBE, str(DEADLINE)],
+                                capture_output=True, text=True, timeout=30,
                                 env=env_for(71 + index, RMW_IMPLEMENTATION=rmw))
-        print('%s %s: %s%s' % ('OK' if result.returncode == 0 else 'FAIL', rmw,
-                               result.stdout.strip(), result.stderr if result.returncode else ''))
-        ok = ok and result.returncode == 0
+        if result.returncode == 0:
+            wrong, facts = judge_deadline(json.loads(result.stdout.splitlines()[-1]))
+        else:
+            wrong, facts = 'the probe exited %d' % result.returncode, result.stdout + result.stderr
+        print('%s %s: %s' % ('FAIL' if wrong else 'OK', rmw, facts))
+        if wrong:
+            print('  ' + wrong)
+        ok = ok and wrong is None
     print('NOTE: the QoS result above is a QoS check only, never SROS2 evidence')
     return ok
 
@@ -156,6 +204,13 @@ def aggregated_level(echoed, item):
     """The level of an item in the first /diagnostics_agg message `ros2 topic echo` printed."""
     message = yaml.safe_load(echoed.split('\n---', 1)[0]) or {}
     return next((s['level'] for s in message.get('status', []) if s['name'].endswith('/' + item)), None)
+
+
+def poll_failed(printed, item):
+    """True when fleet_health_poll.py named this item, under any aggregator path, as ERROR/STALE."""
+    reason = re.search(r'^ERROR/STALE: (.*)$', printed, re.M)
+    return reason is not None and any(
+        name == item or name.endswith('/' + item) for name in reason.group(1).split(', '))
 
 
 def check_health_poll(work):
@@ -204,8 +259,7 @@ while True:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
     # Exit 1 is also what a crashed script returns: the poll must name the item it judged.
-    reason = re.search(r'^ERROR/STALE: (.*)$', judged.stdout, re.M)
-    named = reason is not None and item in reason.group(1)
+    named = poll_failed(judged.stdout, item)
     print('ros2 topic echo --once rc=%d (level of %r: %r); fleet_health_poll.py rc=%d: %s'
           % (echo.returncode, item, level, judged.returncode, judged.stdout.strip()))
     ok = echo.returncode == 0 and level == stale_level and judged.returncode == 1 and named
@@ -410,6 +464,8 @@ def check_bundle_enforce(work):
 def main():
     # gate_or_skip sends stdout to a file and ends a slow gate with SIGTERM: keep what it printed.
     sys.stdout.reconfigure(line_buffering=True)
+    if refused():
+        return 1
     if not DISTRO or not PREFIX.is_dir():
         print('FAIL: source a ROS distribution first')
         return 1

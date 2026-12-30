@@ -18,6 +18,13 @@ uniquely named `docker-container` builder, loads the completed image, inspects i
 and executes the suite in a fresh `--init --network none` container. All names are
 owned by that invocation; cleanup does not prune unrelated Docker resources.
 
+The gates of the reference suite that create nodes use ordinary topic and node names, so they
+refuse to start outside such a container (`tests/gate_isolation.py`): an interface other than
+loopback is up, no container mark is present, or one of the serial, I2C, SPI, GPIO, and USB
+device files that it looks for is. The limiter gate also refuses when something already uses
+its ROS domain. This is no proof of isolation. A robot process in the same network namespace
+would still be reachable, and neither `ROS_DOMAIN_ID` nor `ROS_LOCALHOST_ONLY` separates it.
+
 Image build, container execution, and cleanup have bounded deadlines. A build
 failure, runtime failure, or timeout returns nonzero. An exporter printing `DONE`
 is not sufficient: the build command must return zero, the image must be present,
@@ -41,9 +48,11 @@ and decide whether to retire the job; do not edit the tests to keep it green.
 
 The runtime suite executes the repository Python tests (`tests/run_unit_tests.py`
 runs them in four processes at once, each test file in one of them), generates all four
-package types, compiles them with testing enabled, runs CTest, checks its
-results and requires one of every generated gtest, runs the generated Python
-tests, validates both launch directories, and checks all seven QoS presets.
+package types, compiles them with testing enabled, runs CTest and checks its
+results. Each gtest the generator writes must be completed exactly once, without a
+skip or a failure. The hardware test creates its object directly; it does not load
+the plugin through pluginlib. The suite then runs the generated Python tests,
+validates both launch directories, and checks all seven QoS presets.
 Stable distributions additionally run live node discovery and the
 positive-control QoS mismatch/repair experiment.
 
@@ -77,12 +86,15 @@ claim that native `ros2 launch` shutdown was fixed; see the
 
 Rolling retains the pre-existing source-overlay workaround and explicit
 rclcpp/rclpy initialization, node discovery, and QoS runtime exclusions. Its
-interface and hardware-plugin tests still run. Passing applicable Rolling gates
+interface and hardware object tests still run. Passing applicable Rolling gates
 is not an L3 DDS claim, and the exclusions are not automatically waived.
 
 ## Evidence and interpretation
 
-The runner prints its evidence directory. Override it with `ROS_TEST_LOG_DIR`.
+Each run writes to a new directory and prints its path. `ROS_TEST_LOG_DIR` sets the
+parent directory; earlier runs in it are neither read nor deleted. A passing
+reference run must also have a valid `gate-results.tsv` from its own container.
+Other collected files are diagnostic: failing to copy one does not change the result.
 CI uploads a separate `ros2-evidence-<distro>` artifact on success or failure.
 It includes build/runtime logs, Docker and Buildx versions, image/container
 inspection, an exit-code file, and, when the container reached those stages,

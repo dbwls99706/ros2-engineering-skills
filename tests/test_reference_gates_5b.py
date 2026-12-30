@@ -12,6 +12,9 @@ GATES = ROOT / 'tests/reference_gates/5b-control-safety.sh'
 PACKAGES = ROOT / 'tests/ros2_reference_packages.txt'
 BUDGET = 270          # 5b share of the reference suite, seconds
 PER_GATE_OVERHEAD = 25  # 10 s kill grace + 15 s start/teardown (tests/test_ros2_ci.py)
+CHECKERS = [('5b-control-mock', 'node', 'tests/check_reference_5b_control.py'),
+            ('5b-safety-runtime', 'node', 'tests/check_reference_5b_safety.py'),
+            ('5b-static', 'tool', 'tests/check_reference_5b_static.py')]
 
 
 def declared():
@@ -39,9 +42,14 @@ def creates_node(path, seen=None):
     return False
 
 
+def test_5b_gates_start_the_checker_they_are_named_for():
+    assert sorted((name, kind, checker.relative_to(ROOT).as_posix())
+                  for name, kind, _, checker in declared()) == CHECKERS
+
+
 def test_5b_gates_fit_their_budget():
     gates = declared()
-    assert len(gates) == 3
+    assert len(gates) == len(CHECKERS)
     assert sum(limit + PER_GATE_OVERHEAD for _, _, limit, _ in gates) <= BUDGET
 
 

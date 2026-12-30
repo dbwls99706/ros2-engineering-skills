@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests.doc_fences import fences  # noqa: E402
+from tests.gate_isolation import refused  # noqa: E402
 
 STEP_GRACE_S = 3
 # (name, limit seconds). Literal values: tests/test_ros2_ci.py reads them.
@@ -247,11 +248,19 @@ CONTROLLERS = '''/**/controller_manager:
 
 
 def _judge_launch_test(returncode, out, report):
-    """launch_test exits 0 for a skipped test and for no test at all: its JUnit report has to
-    hold the documented test, and hold it as passed."""
+    """launch_test exits 0 for a skipped test and for no test at all: its JUnit report has to hold
+    the documented test once, and hold it as passed. Two launches give two cases of one name. A
+    skipped subTest leaves no mark on its case, only in the counters of the suite."""
     assert returncode == 0, out[-3000:]
-    cases = {case.get('name'): [child.tag for child in case] for case in ET.parse(report).iter('testcase')}
-    assert cases == {'test_joint_state_broadcaster_active': []}, f'launch_test ran {cases}\n{out[-3000:]}'
+    try:
+        root = ET.parse(report).getroot()
+    except (OSError, ET.ParseError) as error:
+        raise AssertionError(f'no readable report of launch_test: {error}\n{out[-3000:]}') from error
+    cases = [(case.get('name'), [child.tag for child in case]) for case in root.iter('testcase')]
+    counters = {kind: suite.get(kind) for suite in root.iter('testsuite')
+                for kind in ('failures', 'errors', 'skipped') if suite.get(kind) != '0'}
+    assert cases == [('test_joint_state_broadcaster_active', [])] and not counters, \
+        f'launch_test ran {cases} {counters}\n{out[-3000:]}'
 
 
 def _controller_loading(namespace):
@@ -470,6 +479,8 @@ def run_step(name):
 
 
 def main():
+    if refused():
+        return 1
     if len(sys.argv) == 3 and sys.argv[1] == '--step':
         run_step(sys.argv[2])
         return 0

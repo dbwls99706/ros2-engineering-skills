@@ -14,7 +14,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 
-from tests import run_unit_tests
+from tests import check_generated_gtests, run_unit_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(os.name != 'posix' or not shutil.which('timeout'),
@@ -35,23 +35,30 @@ case "${1:-}:${2:-}" in
     buildx:build) phase=build ;;
     image:inspect) phase=inspect ;;
     run:*) phase=run ;;
+    cp:*) phase=cp ;;
 esac
 if [[ "$phase" == build ]]; then echo '#18 DONE -- synthetic output, not command success'; fi
 if [[ "$phase" == "$DOCKER_FAIL" ]]; then exit "$DOCKER_CODE"; fi
+if [[ "$phase" == cp ]]; then
+    if [[ "$2" == *:/ws/gate-results.tsv && -n "$DOCKER_GATES" ]]; then printf "$DOCKER_GATES" > "$3"; else exit 1; fi
+fi
 printf 'synthetic Docker %s\\n' "$*"
 ''', encoding='utf-8')
     docker.chmod(0o755)
     env = {**os.environ, 'PATH': str(binary) + os.pathsep + os.environ['PATH'],
            'DOCKER_CALLS': str(tmp_path / 'calls.jsonl'), 'ROS_TEST_LOG_DIR': str(tmp_path / 'logs')}
 
-    def run(*distros, failure='', code=23):
+    def run(*distros, failure='', code=23, gates=''):
         suite = {'ROS_TEST_SUITE': os.environ['ROS_TEST_SUITE']} if 'ROS_TEST_SUITE' in os.environ else {}
         result = subprocess.run(['bash', str(ROOT / 'tests/run_ros2_tests.sh'), *distros],
-                                env={**env, **suite, 'DOCKER_FAIL': failure, 'DOCKER_CODE': str(code)},
+                                env={**env, **suite, 'DOCKER_FAIL': failure, 'DOCKER_CODE': str(code),
+                                     'DOCKER_GATES': gates},
                                 capture_output=True, text=True, timeout=15)
         path = Path(env['DOCKER_CALLS'])
         calls = [line.rstrip('\t').split('\t') for line in path.read_text().splitlines()] if path.exists() else []
-        return result, calls, tmp_path / 'logs'
+        # The directory of this run, a new one in ROS_TEST_LOG_DIR.
+        evidence = re.search(r'^ROS test evidence: (.+)$', result.stdout, re.M)
+        return result, calls, evidence and Path(evidence.group(1))
     return run
 
 
@@ -172,16 +179,28 @@ sys.exit(run_unit_tests.main(['2', *sys.argv[2:], '-p', 'no:cacheprovider'], Pat
 """
 
 
-@pytest.mark.parametrize('count', [2, 4])
-def test_the_parts_of_the_unit_tests_hold_every_file_once(count):
+def test_the_parts_of_the_unit_tests_hold_every_file_once():
     files = sorted((ROOT / 'tests').rglob('test_*.py'))
-    parts = run_unit_tests.split(files, count)
-    assert len(parts) == count and sorted(sum(parts, [])) == files
+    for count in (2, 4):
+        parts = run_unit_tests.split(files, count)
+        assert len(parts) == count and sorted(sum(parts, [])) == files
     collected = subprocess.run(
         [sys.executable, '-m', 'pytest', 'tests/', '--collect-only', '-q', '-p', 'no:cacheprovider'],
         cwd=ROOT, capture_output=True, text=True)
     assert {line.split('::')[0] for line in collected.stdout.splitlines() if '::' in line} <= {
         path.relative_to(ROOT).as_posix() for path in files}
+
+
+def test_the_slow_unit_test_files_are_spread_over_the_parts(tmp_path):
+    """A small file can be the slowest one: its size does not say how long it takes."""
+    assert set(run_unit_tests.SECONDS) <= {path.name for path in (ROOT / 'tests').rglob('test_*.py')}
+    slowest = sorted(run_unit_tests.SECONDS, key=run_unit_tests.SECONDS.get)[-4:]
+    for name in slowest:
+        (tmp_path / name).write_text('')
+    for number in range(8):
+        (tmp_path / f'test_other_{number}.py').write_text('#' * 50000)
+    parts = run_unit_tests.split(tmp_path.glob('*.py'), 4)
+    assert all(len({path.name for path in paths} & set(slowest)) == 1 for paths in parts), parts
 
 
 @pytest.mark.parametrize('second,status', [('assert True', 0), ('assert False', 1)])
@@ -349,14 +368,19 @@ def test_reference_gate_limits_fit_the_reference_suite_budget():
     assert sum(limit + 10 + startup_and_teardown for *_, limit in declared) <= suite_limit
 
 
-def _gate_lib(tmp_path, script, distro='humble', unreleased=''):
+def _gate_lib(tmp_path, gates, distro='humble', unreleased='', after=':'):
+    """(result, rows) of a run of this gate file, with the shell commands *after* before the summary."""
     (tmp_path / 'unreleased.txt').write_text(unreleased)
     results = tmp_path / 'results.tsv'
+    (tmp_path / 'gates').mkdir(exist_ok=True)
+    (tmp_path / 'gates/gates.sh').write_text(gates + '\n')
     body = f"""set -eo pipefail
 export ROS_DISTRO={distro} GATE_RESULTS={results} GATE_UNRELEASED={tmp_path / 'unreleased.txt'}
+export GATE_DIR={tmp_path / 'gates'}
 : > "$GATE_RESULTS"
 source {ROOT / 'tests/ros2_gate_lib.sh'}
-{script}
+source "$GATE_DIR/gates.sh"
+{after}
 gate_summary
 """
     result = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=30)
@@ -401,45 +425,212 @@ def test_gate_summary_needs_an_executed_gate(tmp_path):
     assert result.returncode != 0 and 'FAILED a' in result.stdout and '[EXECUTED] b humble' in result.stdout
 
 
-def test_reference_deps_unreleased_is_recorded_but_an_install_failure_fails(tmp_path):
+@pytest.mark.parametrize('distro,edit,problem', [
+    ('humble', ':', None),
+    ('rolling', ':', None),
+    ('humble', r'sort -r -o "$GATE_RESULTS" "$GATE_RESULTS"', None),
+    ('humble', r"sed -i 's/^EXECUTED\(\ttool-a.*\)/SKIPPED\1import m/' $GATE_RESULTS", None),
+    ('humble', "sed -i /node-a/d $GATE_RESULTS", 'node-a: 0 valid rows'),
+    ('humble', "sed -i s/tool-b/tool-a/ $GATE_RESULTS", 'tool-a: 2 valid rows'),
+    ('humble', "sed -i s/tool-b/tool-a/ $GATE_RESULTS", 'tool-b: 0 valid rows'),
+    ('humble', "sed -i /tool-a/p $GATE_RESULTS", 'tool-a: 2 valid rows'),
+    ('humble', "sed 's/tool-a/tool/;1q' $GATE_RESULTS >> $GATE_RESULTS", 'undeclared gate: tool'),
+    ('humble', "sed -i 's/humble/jazzy/' $GATE_RESULTS", 'tool-a: row of another distribution: jazzy'),
+    ('humble', "sed -i '/tool-b/s/EXECUTED/ERROR/' $GATE_RESULTS", 'tool-b: unknown state ERROR'),
+    ('humble', "sed -i '/tool-b/s/EXECUTED/executed/' $GATE_RESULTS", 'tool-b: unknown state executed'),
+    ('humble', "sed -i '/tool-b/s/EXECUTED//' $GATE_RESULTS", 'tool-b: unknown state '),
+    ('humble', r"sed -i '/tool-b/s/\t[0-9]*\t$//' $GATE_RESULTS", 'damaged row: EXECUTED\ttool-b\thumble'),
+    ('humble', r"sed -i '/tool-b/s/$/\tx/' $GATE_RESULTS", 'damaged row: EXECUTED\ttool-b\thumble'),
+    ('humble', r"sed -i '/tool-b/s/[0-9]*\t$/soon\t/' $GATE_RESULTS", 'damaged row: EXECUTED\ttool-b\thumble'),
+    ('humble', "echo >> $GATE_RESULTS", 'damaged row: '),
+    ('humble', "sed -i '/tool-b/s/EXECUTED/SKIPPED/' $GATE_RESULTS", 'tool-b: SKIPPED with the reason ""'),
+    ('humble', "sed -i '/tool-b/s/$/exit 1/' $GATE_RESULTS", 'tool-b: EXECUTED with the reason "exit 1"'),
+    ('humble', r"sed -i 's/^EXECUTED\(\tnode-a.*\)/EXCLUDED\1x/' $GATE_RESULTS", 'a node gate cannot be EXCLUDED'),
+    ('rolling', r"sed -i 's/^EXECUTED\(\ttool-a.*\)/EXCLUDED\1x/' $GATE_RESULTS", 'a tool gate cannot be EXCLUDED'),
+    ('rolling', r"sed -i 's/^EXCLUDED\(\tnode-a\trolling\t0\t\).*/EXECUTED\1/' $GATE_RESULTS",
+     'a node gate cannot be EXECUTED on rolling'),
+    ('humble', 'unlink $GATE_RESULTS', ''),
+])
+def test_gate_summary_needs_one_valid_row_for_each_declared_gate(tmp_path, distro, edit, problem):
+    result, _ = _gate_lib(tmp_path, 'gate_or_skip tool-a tool 2 true\ngate_or_skip node-a node 2 true\n'
+                          'gate_or_skip tool-b tool 2 true', distro, after=edit)
+    assert (result.returncode == 0) == (problem is None), result.stdout + result.stderr
+    assert (problem or '') in result.stderr
+
+
+@pytest.mark.parametrize('gates,passes', [
+    ('# gate_or_skip old tool 2 true\nif true; then\n    gate_or_skip b tool 2 \\\n        true\nfi', True),
+    ('if false; then\n    gate_or_skip b tool 2 true\nfi', False),
+    ('if false; then\ngate_or_skip b tool 2 true\nfi', False),
+    ('if false; then gate_or_skip b tool 2 true; fi', False),
+    ('false && gate_or_skip b tool 2 true || true', False),
+    ('for name in b; do gate_or_skip "$name" tool 2 true; done', False),
+    ('gate_or_skip b tool 2 true\ngate_or_skip b tool 2 true', False),
+    ('gate_or_skip b tools 2 true', False),
+], ids=['harmless', 'if-false-indented', 'if-false', 'one-line', 'and-list', 'name-from-a-loop', 'twice',
+        'unknown-kind'])
+def test_a_gate_that_does_not_run_as_declared_fails_the_suite(tmp_path, gates, passes):
+    result, _ = _gate_lib(tmp_path, 'gate_or_skip a tool 2 true\n' + gates)
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+
+
+def test_a_tab_in_a_skip_reason_does_not_damage_the_row(tmp_path):
+    result, rows = _gate_lib(tmp_path, "gate_or_skip a tool 2 true\n"
+                             "gate_or_skip b tool 2 bash -c \"printf 'SKIP: import m\\tn'; exit 77\"", 'rolling')
+    assert result.returncode == 0, result.stderr
+    assert rows[1][0] == 'SKIPPED' and rows[1][4:] == ['import m n']
+
+
+# What each gate has to start, written down apart from the gate files: {name: (kind, command)}.
+_GATES = {
+    'launch-w05-underscore-launch-file': ('tool', 'python3 tests/check_launch_w05.py'),
+    'sros2-enclave-runtime': (
+        'node', 'env -u ROS_SECURITY_ENCLAVE_OVERRIDE python3 tests/check_generated_sros2.py'),
+    '5a-tools': ('tool', 'python3 tests/check_5a_reference.py tools'),
+    '5a-build': ('tool', 'bash tests/check_5a_build.sh'),
+    '5a-graph': ('node', 'python3 tests/check_5a_reference.py graph /ws/5a'),
+    '5b-static': ('tool', 'python3 tests/check_reference_5b_static.py'),
+    '5b-control-mock': ('node', 'python3 tests/check_reference_5b_control.py'),
+    '5b-safety-runtime': ('node', 'python3 tests/check_reference_5b_safety.py'),
+    '5c-nav2-config': ('node', 'python3 tests/check_reference_5c.py nav2'),
+    '5c-tf-listing': ('node', 'python3 tests/check_reference_5c.py tf'),
+    '5c-reference-compile': ('tool', 'python3 tests/check_reference_5c.py compile'),
+    '5d-reference-runtime': ('node', 'python3 tests/check_reference_runtime_5d.py'),
+    '5d-reference-tools': ('tool', 'python3 tests/check_reference_tools_5d.py'),
+}
+
+
+def _reference_suite(tmp_path, distro, edit=None):
+    """(result, {gate: (kind, command)} it started) of a copy of run_ros2_reference_tests.sh.
+
+    A `timeout` that only prints the command it is given stands in for every gate."""
+    tests, binary = tmp_path / 'tests', tmp_path / 'bin'
+    shutil.copytree(ROOT / 'tests/reference_gates', tests / 'reference_gates')
+    shutil.copy(ROOT / 'tests/ros2_gate_lib.sh', tests)
+    script = (ROOT / 'tests/run_ros2_reference_tests.sh').read_text()
+    (tests / 'run.sh').write_text(re.sub(r'(?<![\w/])/(ws|opt)/', f'{tmp_path}/\\1/', script).replace(
+        'mkdir -p /ws', f'mkdir -p {tmp_path}/ws'))
+    setup = tmp_path / 'opt/ros' / distro / 'setup.bash'
+    setup.parent.mkdir(parents=True)
+    setup.touch()
+    binary.mkdir()
+    for name, body in {'timeout': 'printf "%s " "started:" "${@:4}"; echo', 'dpkg-query': 'true'}.items():
+        (binary / name).write_text('#!/usr/bin/env bash\n' + body + '\n')
+        (binary / name).chmod(0o755)
+    if edit:
+        edit(tests / 'reference_gates')
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GATE_')}
+    result = subprocess.run(['bash', str(tests / 'run.sh')], capture_output=True, text=True, timeout=30, env={
+        **env, 'PATH': f'{binary}{os.pathsep}{os.environ["PATH"]}', 'ROS_DISTRO': distro})
+    started = re.findall(r'^=== gate (\S+) \((\w+), limit \d+s\) ===\nstarted: (.*) $', result.stdout, re.M)
+    assert (tmp_path / 'ws/gate-results.tsv').is_file(), result.stderr
+    return result, {name: (kind, cmd.replace(f'{tmp_path}/', '')) for name, kind, cmd in started}
+
+
+@pytest.mark.parametrize('distro', ['humble', 'jazzy', 'kilted', 'lyrical', 'rolling'])
+def test_reference_suite_starts_the_check_each_gate_is_named_for(tmp_path, distro):
+    result, started = _reference_suite(tmp_path, distro)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert started == {name: gate for name, gate in _GATES.items() if distro != 'rolling' or gate[0] == 'tool'}
+    rows = [line.split('\t') for line in (tmp_path / 'ws/gate-results.tsv').read_text().splitlines()]
+    assert {name: status for status, name, *_ in rows} == {
+        name: 'EXECUTED' if name in started else 'EXCLUDED' for name in _GATES}
+
+
+@pytest.mark.parametrize('before,after,reason', [
+    ('if false; then\n', 'fi\n', '5b-static: 0 valid rows'),
+    ('', 'exit 0\n', 'ended before its summary'),
+], ids=['if-false', 'exit-0'])
+def test_reference_suite_fails_when_a_file_ends_or_skips_gates(tmp_path, before, after, reason):
+    def edit(gates):
+        path = gates / '5b-control-safety.sh'
+        path.write_text(before + path.read_text() + after)
+
+    result, started = _reference_suite(tmp_path, 'jazzy', edit)
+    assert started and set(started) < set(_GATES)
+    assert result.returncode != 0 and reason in result.stderr
+
+
+# Mock package tools that fail as the real ones do: an update that misses an index is an error
+# only with --error-on=any, a name in no index prints nothing and exits 0, and dpkg-query
+# exits 1 for a pattern (third argument) that matches nothing.
+_PACKAGE_TOOLS = {
+    'apt-get': '''echo "$@" >> "$CALLS"
+case "$1" in
+    install) [[ -z "$APT_FAIL" ]] || exit 100 ;;
+    update)
+        : > "$CALLS.indexed"
+        if [[ $(grep -c ^update "$CALLS") -le "${BROKEN_UPDATES:-0}" ]]; then
+            unlink "$CALLS.indexed"
+            [[ "$*" != *--error-on=any* ]] || exit 100
+        fi ;;
+esac''',
+    'apt-cache': '''[[ -z "$CACHE_FAIL" ]] || exit 100
+[[ -e "$CALLS.indexed" ]] || exit 0
+case "$2" in
+    ros-humble-present) printf '%s:\\n  Installed: (none)\\n  %s\\n' "$2" "${CANDIDATE:-Candidate: 1.0}" ;;
+    ros-humble-virtual) printf '%s:\\n  Installed: (none)\\n  Candidate: (none)\\n' "$2" ;;
+esac''',
+    'dpkg-query': '''if [[ "$2" != *Status-Abbrev* ]]; then echo "install ok installed"; exit; fi
+[[ -z "$QUERY_FAIL" ]] || exit 2
+[[ -z "$ROS_INSTALLED" ]] || printf 'ii  %s\\nun  ros-humble-gone\\n' "$ROS_INSTALLED"
+if [[ $# -eq 2 ]]; then echo "ii  ros-jazzy-other"; elif [[ -z "$ROS_INSTALLED" ]]; then exit 1; fi''',
+    'sleep': 'true',
+    'rm': 'true',
+}
+
+
+def _install_deps(tmp_path, **env):
+    """(result, unreleased packages, apt-get calls) of install_reference_deps.sh with the mock tools."""
     binary = tmp_path / 'bin'
     binary.mkdir()
-    for name, body in {
-        'apt-get': 'if [[ "$1" == install && -n "$APT_FAIL" ]]; then exit 100; fi; echo "$@" >> "$CALLS"',
-        'apt-cache': 'case "$2" in ros-humble-present) echo "  Candidate: 1.0";; *) echo "  Candidate: (none)";; esac',
-        'dpkg-query': ('if [[ "$2" == *Status-Abbrev* ]]; then echo "ii  ros-humble-base"; '
-                       'else echo "install ok installed"; fi'),
-        'sleep': 'true',
-        'rm': 'true',
-    }.items():
+    for name, body in _PACKAGE_TOOLS.items():
         tool = binary / name
         tool.write_text('#!/usr/bin/env bash\n' + body + '\n')
         tool.chmod(0o755)
     listing = tmp_path / 'packages.txt'
-    listing.write_text('# comment\nros-{distro}-present\nros-{distro}-absent  # unreleased\n')
+    listing.write_text('# comment\nros-{distro}-present\nros-{distro}-absent  # unreleased\nros-{distro}-virtual\n')
+    unreleased, calls = tmp_path / 'unreleased.txt', tmp_path / 'calls'
     script = (ROOT / 'tests/install_reference_deps.sh').read_text().replace(
-        '/opt/ros2-test-unreleased.txt', str(tmp_path / 'unreleased.txt'))
+        '/opt/ros2-test-unreleased.txt', str(unreleased))
     (tmp_path / 'install.sh').write_text(script)
-    env = {**os.environ, 'PATH': f'{binary}{os.pathsep}{os.environ["PATH"]}', 'ROS_DISTRO': 'humble',
-           'CALLS': str(tmp_path / 'calls')}
-    ok = subprocess.run(['bash', str(tmp_path / 'install.sh'), str(listing)], env=env,
-                        capture_output=True, text=True, timeout=30)
-    assert ok.returncode == 0, ok.stderr
-    assert (tmp_path / 'unreleased.txt').read_text().split() == ['ros-humble-absent']
-    calls = (tmp_path / 'calls').read_text()
-    assert 'install -y --no-install-recommends ros-humble-present' in calls
+    result = subprocess.run(
+        ['bash', str(tmp_path / 'install.sh'), str(listing)], capture_output=True, text=True, timeout=30,
+        env={**os.environ, 'PATH': f'{binary}{os.pathsep}{os.environ["PATH"]}', 'ROS_DISTRO': 'humble',
+             'CALLS': str(calls), 'ROS_INSTALLED': 'ros-humble-base', **env})
+    return result, unreleased.read_text().split(), calls.read_text().splitlines()
+
+
+@pytest.mark.parametrize('env,updates', [({}, 1), ({'BROKEN_UPDATES': '2'}, 3), ({'ROS_INSTALLED': ''}, 1)],
+                         ids=['first-try', 'index-back-on-the-third-try', 'no-ros-package-yet'])
+def test_reference_deps_records_what_the_complete_index_does_not_have(tmp_path, env, updates):
+    result, unreleased, calls = _install_deps(tmp_path, **env)
+    assert result.returncode == 0, result.stderr
+    assert unreleased == ['ros-humble-absent', 'ros-humble-virtual']
+    assert [call.split()[0] for call in calls[:updates + 1]] == ['update'] * updates + ['install']
     # The image's own ROS packages are brought to the same sync first.
-    upgrade = 'install -y --no-install-recommends --only-upgrade ros-humble-base'
-    assert upgrade in calls and calls.index(upgrade) < calls.index('ros-humble-present')
-    bad = subprocess.run(['bash', str(tmp_path / 'install.sh'), str(listing)],
-                         env={**env, 'APT_FAIL': '1'}, capture_output=True, text=True, timeout=30)
-    assert bad.returncode != 0
+    install = 'install -y --no-install-recommends '
+    upgrade = [] if 'ROS_INSTALLED' in env else [install + '--only-upgrade ros-humble-base']
+    assert calls[updates:] == upgrade + [install + 'ros-humble-present']
+
+
+@pytest.mark.parametrize('env,recorded', [
+    ({'BROKEN_UPDATES': '3'}, []), ({'QUERY_FAIL': '1'}, []), ({'CACHE_FAIL': '1'}, []),
+    ({'CANDIDATE': 'Kandidat: 1.0'}, []),
+    ({'APT_FAIL': '1', 'ROS_INSTALLED': ''}, ['ros-humble-absent', 'ros-humble-virtual']),
+], ids=['index-missing', 'dpkg-query', 'apt-cache', 'unreadable-answer', 'install'])
+def test_reference_deps_failure_is_never_an_unreleased_package(tmp_path, env, recorded):
+    result, unreleased, calls = _install_deps(tmp_path, **env)
+    assert result.returncode != 0
+    assert unreleased == recorded
+    assert 'BROKEN_UPDATES' not in env or [call.split()[0] for call in calls] == ['update'] * 3
 
 
 def test_reference_suite_runs_in_its_own_image_and_required_job(docker_runner, monkeypatch):
     monkeypatch.setenv('ROS_TEST_SUITE', 'reference')
-    result, calls, logs = docker_runner('humble')
-    assert result.returncode == 0, result.stderr
+    result, calls, logs = docker_runner('humble', gates=GATES)
+    assert result.returncode == 0 and '[PASS]' in result.stdout, result.stderr
+    assert (logs / 'humble/gate-results.tsv').read_text().count('\n') == 3
     build = next(call for call in calls if call[:2] == ['buildx', 'build'])
     assert 'ROS_TEST_SUITE=reference' in build
     run = next(call for call in calls if call[0] == 'run')
@@ -455,6 +646,70 @@ def test_reference_suite_runs_in_its_own_image_and_required_job(docker_runner, m
     assert "'ros2-reference'" in workflow['jobs']['ci-gate']['steps'][0]['run']
     text = (ROOT / 'tests/run_ros2_reference_tests.sh').read_text()
     assert 'source "$ROOT/tests/ros2_gate_lib.sh"' in text and 'gate_summary' in text
+
+
+def _gate_rows(*rows, distro='humble'):
+    """gate-results.tsv as an argument of printf, one (status, gate) per row."""
+    return ''.join(f'{status}\\t{gate}\\t{distro}\\t3\\t\\n' for status, gate in rows)
+
+
+GATES = _gate_rows(('EXECUTED', 'a'), ('EXCLUDED', 'b'), ('SKIPPED', 'c'))
+
+
+@pytest.mark.parametrize('failure,gates', [
+    ('cp', GATES),
+    ('', ''),
+    ('', GATES.replace('humble', 'jazzy')),
+    ('', GATES + 'EXECUTED\\td\\thumble\\n'),
+    ('', GATES.replace('SKIPPED', 'ERROR')),
+    ('', GATES.replace('SKIPPED', 'FAILED')),
+    ('', GATES + GATES),
+    ('', _gate_rows(('EXCLUDED', 'b'), ('SKIPPED', 'c'))),
+], ids=['copy-fails', 'no-file', 'another-distro', 'cut-off-row', 'unknown-status', 'failed-gate', 'gates-twice',
+        'nothing-executed'])
+def test_a_passing_reference_suite_needs_its_own_gate_results(docker_runner, tmp_path, monkeypatch, failure, gates):
+    old = tmp_path / 'logs/humble/gate-results.tsv'  # where earlier versions of the runner put it
+    old.parent.mkdir(parents=True)
+    old.write_text('of an earlier run\n')
+    monkeypatch.setenv('ROS_TEST_SUITE', 'reference')
+    _, _, earlier = docker_runner('humble', gates=GATES)
+    result, calls, logs = docker_runner('humble', failure=failure, gates=gates)
+    assert result.returncode == 1 and '[PASS]' not in result.stdout
+    assert 'gate-results.tsv is missing or not valid' in result.stderr
+    assert (logs / 'humble/exit-code.txt').read_text() == '1\n'
+    assert (logs / 'humble/gate-results.tsv').exists() is bool(gates and not failure)
+    assert ['rm', '-f'] in [call[:2] for call in calls[-3:]] and calls[-1][:2] == ['image', 'rm']
+    # Nothing of the earlier runs is used, changed or removed.
+    assert old.read_text() == 'of an earlier run\n'
+    assert logs != earlier and (earlier / 'humble/gate-results.tsv').read_text().startswith('EXECUTED\ta\t')
+
+
+@pytest.mark.parametrize('suite', ['core', 'reference'])
+@pytest.mark.parametrize('failure,gates', [('run', ''), ('run', GATES), ('run', GATES.replace('SKIPPED', 'FAILED'))],
+                         ids=['nothing-to-copy', 'copied', 'failed-gate'])
+def test_collecting_evidence_keeps_the_exit_code_of_the_suite(docker_runner, monkeypatch, suite, failure, gates):
+    monkeypatch.setenv('ROS_TEST_SUITE', suite)
+    result, _, logs = docker_runner('humble', failure=failure, code=24, gates=gates)
+    assert result.returncode == 1 and 'failed or timed out (24)' in result.stderr
+    assert (logs / 'humble/exit-code.txt').read_text() == '24\n'
+    assert (logs / 'humble/gate-results.tsv').exists() is (suite == 'reference' and bool(gates))
+
+
+def test_the_core_suite_needs_no_gate_results(docker_runner):
+    result, calls, logs = docker_runner('humble', failure='cp')
+    assert result.returncode == 0 and '[PASS]' in result.stdout
+    assert not (logs / 'humble/gate-results.tsv').exists()
+    assert not any('gate-results.tsv' in argument for call in calls for argument in call)
+
+
+def test_ci_uploads_the_directory_in_which_the_runner_makes_its_own(docker_runner, tmp_path):
+    _, _, logs = docker_runner('humble')
+    assert logs.parent == tmp_path / 'logs'
+    assert not logs.name.startswith('.')  # upload-artifact leaves hidden files out
+    jobs = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())['jobs']
+    for job in ('ros2-integration', 'ros2-reference'):
+        run, upload = jobs[job]['steps'][1:3]
+        assert upload['with']['path'].rstrip('/') == run['env']['ROS_TEST_LOG_DIR'], job
 
 
 def test_no_runner_grants_device_or_privileges():
@@ -541,10 +796,11 @@ def test_5c_checker_selects_one_block_set_per_distro(distro, monkeypatch):
     from tests import check_reference_5c as checker
     monkeypatch.setattr(checker, 'DISTRO', distro)
     names = [unit[0] for unit in checker._cpp_units()]
+    assert names.count('moveit_blocks') == 1  # pick() and the other MoveIt blocks, in the form of this distro
     if distro == 'humble':
-        assert 'cartesian_jazzy_form_on_humble' in names and 'pick' not in names
+        assert 'cartesian_jazzy_form_on_humble' in names and 'cartesian_humble_form' in names
     else:
-        assert 'cartesian' in names and 'pick' in names
+        assert 'cartesian' in names
     if distro != 'rolling':  # Nav2 is not released on Rolling, and the gate is a node gate
         collision, dwb = checker._nav2_params()
         stamped = collision['collision_monitor']['ros__parameters'].get('enable_stamped_cmd_vel')
@@ -680,6 +936,7 @@ def _check_nav2(monkeypatch, last_answer, last_output, lingers=0):
         'lifecycle_msgs.srv': {'ChangeState': SimpleNamespace(Request=lambda: request)}})
     monkeypatch.setattr(checker, 'DISTRO', 'jazzy')
     monkeypatch.setattr(checker, 'require', lambda _packages: None)
+    monkeypatch.setattr(checker, 'refused', lambda: False)
     monkeypatch.setattr(checker.subprocess, 'Popen', Process)
     monkeypatch.setenv('ROS_DOMAIN_ID', '84')
     return checker.check_nav2()
@@ -925,17 +1182,28 @@ def test_5a_build_needs_the_command_to_be_unknown(tmp_path, error, exits, passes
     assert ('PASS' if passes else 'FAIL') + ' atd-configure' in result.stdout
 
 
-RAN = '<testsuites tests="1"><testsuite>\n<testcase name="Loads" status="run" result="completed" time="0"/>\n'
+def _gtest_xml(package, *cases):
+    """Result file of gtest after ament's run_test.py; a case is a name or (name, attributes, content)."""
+    suite = package.title().replace('_', '') + 'Test'
+    rows = ''
+    for case in cases:
+        name, attributes, content = (case, COMPLETED, '') if isinstance(case, str) else case
+        rows += f'<testcase name="{name}" {attributes} time="0." classname="{package}.{suite}">{content}</testcase>\n'
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="{suite}">\n{rows}' \
+           '</testsuite></testsuites>\n'
 
 
-@pytest.mark.parametrize('results,status', [
-    (dict.fromkeys(('test_cpp_pkg', 'test_component_pkg', 'test_hw_pkg'), RAN), 0),
-    ({}, 1),
-    (dict.fromkeys(('test_cpp_pkg', 'test_component_pkg'), RAN), 1),
-    ({'test_cpp_pkg': RAN, 'test_component_pkg': RAN, 'test_hw_pkg': '<testsuites tests="0"></testsuites>\n'}, 1),
-], ids=['all-run', 'no-result', 'hardware-test-gone', 'hardware-test-empty'])
-def test_core_suite_needs_the_result_of_every_generated_gtest(tmp_path, results, status):
-    """`colcon test-result` fails for a failed test, not for one that is not there."""
+# What gtest 1.10 (Humble), 1.14 (Jazzy), 1.15 (Kilted) and 1.17 (Lyrical, Rolling) write.
+COMPLETED = 'status="run" result="completed"'
+SKIPPED = 'status="run" result="skipped"'
+DISABLED = 'status="notrun" result="suppressed"'
+CREATED, ON_INIT = 'InterfaceCreation', 'OnInitWithEmptyInfo'
+ALL_RAN = {package: _gtest_xml(package, *tests[1])
+           for package, tests in check_generated_gtests.REQUIRED.items() if tests}
+
+
+def _core_gtest_block(tmp_path, results, distro='jazzy'):
+    """Run the CTest part of the core suite on these result files; colcon itself reports success."""
     text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
     block = text[text.index('test_pkgs=('):text.index('\nsource "$WS/install/setup.bash"')]
     for package, content in results.items():
@@ -943,7 +1211,69 @@ def test_core_suite_needs_the_result_of_every_generated_gtest(tmp_path, results,
         path.parent.mkdir(parents=True)
         path.write_text(content)
     result = subprocess.run(['bash', '-c', 'set -eo pipefail\ncolcon() { echo "colcon $1"; }\n' + block],
-                            env={**os.environ, 'ROS_DISTRO': 'jazzy', 'WS': str(tmp_path)},
+                            env={**os.environ, 'ROS_DISTRO': distro, 'WS': str(tmp_path), 'ROOT': str(ROOT)},
                             capture_output=True, text=True, timeout=30)
     assert 'colcon test-result' in result.stdout
-    assert result.returncode == status, result.stdout + result.stderr
+    return result
+
+
+@pytest.mark.parametrize('distro,results,missing', [
+    ('jazzy', ALL_RAN, []),
+    ('jazzy', {}, ['test_cpp_pkg', 'test_component_pkg', 'test_hw_pkg']),
+    ('jazzy', {**ALL_RAN, 'test_component_pkg': _gtest_xml('test_component_pkg', 'NodeCreation')},
+     ['test_component_pkg']),
+    ('jazzy', {**ALL_RAN, 'test_cpp_pkg': ALL_RAN['test_component_pkg']}, ['test_cpp_pkg']),
+    ('rolling', {'test_hw_pkg': ALL_RAN['test_hw_pkg']}, []),
+    ('rolling', {}, ['test_hw_pkg']),
+], ids=['all-run', 'no-result', 'component-test-gone', 'result-of-another-package', 'rolling', 'rolling-no-result'])
+def test_core_suite_needs_the_result_of_every_generated_gtest(tmp_path, distro, results, missing):
+    """`colcon test-result` fails for a failed test, not for one that is not there."""
+    result = _core_gtest_block(tmp_path, results, distro)
+    assert result.returncode == bool(missing), result.stdout + result.stderr
+    named = re.findall(r'/test_(test_\w+)\.gtest\.xml:', result.stderr)
+    assert list(dict.fromkeys(named)) == missing, result.stderr
+
+
+@pytest.mark.parametrize('xml,problem', [
+    (_gtest_xml('test_hw_pkg', ON_INIT, 'Another', CREATED, ('Off', DISABLED, '')), ''),
+    (_gtest_xml('test_hw_pkg', CREATED, (ON_INIT, COMPLETED, '<properties/>')), ''),
+    (_gtest_xml('test_hw_pkg', CREATED), 'TestHwPkgTest.OnInitWithEmptyInfo has to be completed once, found: nothing'),
+    (_gtest_xml('test_hw_pkg', ON_INIT), 'TestHwPkgTest.InterfaceCreation has to be completed once, found: nothing'),
+    (_gtest_xml('test_hw_pkg', 'Another'), 'found: nothing'),
+    (_gtest_xml('test_hw_pkg', CREATED, CREATED), 'found: nothing'),
+    (_gtest_xml('test_hw_pkg', CREATED, ON_INIT, ON_INIT), "found: ['run/completed', 'run/completed']"),
+    (_gtest_xml('test_hw_pkg', CREATED, ON_INIT, (ON_INIT, SKIPPED, '')), "found: ['run/completed', 'run/skipped']"),
+    (_gtest_xml('test_hw_pkg', CREATED, (ON_INIT, SKIPPED, '')), "found: ['run/skipped']"),
+    (_gtest_xml('test_hw_pkg', CREATED, (ON_INIT, COMPLETED, '<skipped message="x"/>')), "completed/skipped']"),
+    (_gtest_xml('test_hw_pkg', CREATED, (ON_INIT, DISABLED, '')), "found: ['notrun/suppressed']"),
+    (_gtest_xml('test_hw_pkg', CREATED, ('DISABLED_' + ON_INIT, DISABLED, '')), 'found: nothing'),
+    (_gtest_xml('test_hw_pkg', CREATED, (ON_INIT, COMPLETED, '<failure message="x"/>')), 'a failure or an error'),
+    (_gtest_xml('test_hw_pkg', CREATED, (ON_INIT, COMPLETED, '<error message="x"/>')), 'a failure or an error'),
+    (_gtest_xml('test_hw_pkg', CREATED, ON_INIT, ('', COMPLETED, '<failure/>')), 'a failure or an error'),
+    (_gtest_xml('test_hw_pkg', CREATED, ON_INIT)[:-15], 'no readable result'),
+    (_gtest_xml('test_hw_pkg'), 'found: nothing'),
+    ('<testsuites tests="0"></testsuites>\n', 'found: nothing'),
+    ('', 'no readable result'),
+], ids=['all-and-more', 'with-properties', 'creation-only', 'on-init-only', 'another-only', 'creation-twice',
+        'on-init-twice', 'also-skipped', 'skipped-gtest-1.10', 'skipped-element', 'disabled', 'disabled-by-name',
+        'failure', 'error', 'suite-set-up-failed', 'cut-off', 'no-case', 'no-suite', 'empty-file'])
+def test_every_generated_hardware_gtest_is_completed_once(tmp_path, xml, problem):
+    result = _core_gtest_block(tmp_path, {**ALL_RAN, 'test_hw_pkg': xml})
+    assert result.returncode == bool(problem), result.stdout + result.stderr
+    assert problem in result.stderr and (problem or not result.stderr)
+
+
+def test_the_required_gtests_are_those_the_generator_writes(tmp_path):
+    script = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
+    written = {}
+    for package, options in re.findall(r'create_package\.py (\w+) (--type .*?) --dest', script):
+        subprocess.run([sys.executable, str(ROOT / 'scripts/create_package.py'), package, *options.split(),
+                        '--dest', str(tmp_path)], check=True, capture_output=True, timeout=30)
+        source = tmp_path / package / 'test' / f'test_{package}.cpp'
+        if source.is_file():
+            tests = re.findall(r'^TEST(?:_F)?\((\w+), (\w+)\)', source.read_text(), re.M)
+            written[package] = {suite: tuple(name for _, name in tests) for suite, _ in tests}
+    required = {package: dict([tests]) for package, tests in check_generated_gtests.REQUIRED.items() if tests}
+    assert written and written == required
+    listed = re.search(r'^test_pkgs=\((.*)\)$', script, re.M).group(1).split()
+    assert set(listed) == set(check_generated_gtests.REQUIRED)

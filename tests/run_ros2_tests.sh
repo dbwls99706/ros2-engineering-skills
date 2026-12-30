@@ -25,19 +25,33 @@ for tool in docker timeout; do
 done
 LOG_ROOT="${ROS_TEST_LOG_DIR:-${TMPDIR:-/tmp}/ros2-skills-tests-$$}"
 mkdir -p "$LOG_ROOT"
-LOG_ROOT="$(cd "$LOG_ROOT" && pwd)"
-printf 'ROS test evidence: %s\n' "$LOG_ROOT"
+# Every run writes to a new directory: no file of an earlier run can count as a result of this one.
+RUN_DIR="$(mktemp -d "$(cd "$LOG_ROOT" && pwd)/run-$SUITE-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+printf 'ROS test evidence: %s\n' "$RUN_DIR"
 
 run_distro() (
     # This function is called in an if statement: every tested command therefore
     # checks its exit status explicitly rather than relying on Bash errexit.
     distro="$1"
-    out="$LOG_ROOT/$distro"
-    mkdir -p "$out" || exit 1
+    out="$RUN_DIR/$distro"
+    mkdir "$out" || exit 1
     token="ros2-skills-${SUITE}-${distro}-$$"
     builder="$token-builder"
     container="$token-tests"
     tag="$token:local"
+
+    copy_gate_results() {
+        timeout -k 2s 10s docker cp "$container:/ws/gate-results.tsv" "$out/gate-results.tsv" \
+            >> "$out/diagnostics.log" 2>&1
+    }
+
+    valid_gate_results() {
+        # Rows of gate_record (ros2_gate_lib.sh) for this distro: each gate once, none failed, at least one executed.
+        awk -F'\t' -v distro="$distro" '
+            NF != 5 || $2 == "" || seen[$2]++ || $3 != distro || $1 !~ /^(EXECUTED|SKIPPED|EXCLUDED)$/ {bad = 1}
+            $1 == "EXECUTED" {executed = 1}
+            END {exit bad || !executed}' "$out/gate-results.tsv"
+    }
 
     cleanup() {
         rc=$?
@@ -48,9 +62,9 @@ run_distro() (
             >> "$out/diagnostics.log" 2>&1 || true
         timeout -k 2s 15s docker cp "$container:/ws/test_ws/log" "$out/colcon-log" \
             >> "$out/diagnostics.log" 2>&1 || true
-        timeout -k 2s 10s docker cp "$container:/ws/gate-results.tsv" "$out/gate-results.tsv" \
-            >> "$out/diagnostics.log" 2>&1 || true
         if [[ $rc -ne 0 ]]; then
+            # A passing reference suite has copied its results already.
+            if [[ "$SUITE" == reference ]]; then copy_gate_results || true; fi
             timeout -k 2s 10s docker logs "buildx_buildkit_${builder}0" \
                 >> "$out/diagnostics.log" 2>&1 || true
         fi
@@ -90,6 +104,11 @@ run_distro() (
             -e ROS_DOMAIN_ID=84 -e ROS_LOCALHOST_ONLY=1 "$tag" \
             timeout --signal=TERM --kill-after=10s 1500s bash tests/run_ros2_reference_tests.sh \
             2>&1 | tee "$out/runtime.log"; then
+            # The results of the gates are required here; everything cleanup collects is only diagnostic.
+            if ! copy_gate_results || ! valid_gate_results; then
+                printf 'Reference suite passed, but its gate-results.tsv is missing or not valid\n' >&2
+                exit 1
+            fi
             printf '[PASS] ROS 2 %s: build AND every reference gate executed, skipped or excluded as classified\n' "$distro"
         else
             rc=$?; printf 'Reference suite failed or timed out (%s)\n' "$rc" >&2; exit "$rc"
@@ -111,7 +130,7 @@ for distro in "${DISTROS[@]}"; do
         :
     else
         failed+=("$distro")
-        printf '[FAIL] ROS 2 %s; inspect %s/%s\n' "$distro" "$LOG_ROOT" "$distro" >&2
+        printf '[FAIL] ROS 2 %s; inspect %s/%s\n' "$distro" "$RUN_DIR" "$distro" >&2
     fi
 done
 if [[ ${#failed[@]} -gt 0 ]]; then

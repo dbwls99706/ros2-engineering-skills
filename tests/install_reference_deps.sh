@@ -4,7 +4,9 @@
 #   * no apt candidate for this distro -> recorded as unreleased, gates may SKIP
 #   * a candidate exists               -> installed; any failure fails the build
 # apt itself is retried on transient errors; a package that keeps failing to
-# install is never turned into a skip.
+# install is never turned into a skip. "No candidate" is only meaningful with every
+# index present: one that cannot be fetched fails the build (plain `apt-get update`
+# exits 0 then), and so does a package query that fails.
 set -euo pipefail
 : "${ROS_DISTRO:?}"
 list="${1:?package list}"
@@ -19,13 +21,14 @@ retry() {
     done
     return 1
 }
-retry apt-get update
+retry apt-get update --error-on=any
 # The base image is a snapshot of the distro, while the packages below come from
 # its current sync. Bring the ROS packages the image already has to that sync
 # first: a mixed set fails when a library loads (a new nav2_msgs typesupport
 # needs has_buffer_fields_* symbols an older nav_msgs does not export).
-mapfile -t installed < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "ros-${ROS_DISTRO}-*" 2>/dev/null \
-    | awk '$1 == "ii" {print $2}')
+packages="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n')"
+mapfile -t installed < <(awk -v prefix="ros-${ROS_DISTRO}-" \
+    '$1 == "ii" && index($2, prefix) == 1 {print $2}' <<< "$packages")
 if [[ ${#installed[@]} -gt 0 ]]; then
     retry apt-get install -y --no-install-recommends --only-upgrade "${installed[@]}"
 fi
@@ -35,8 +38,13 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     line="$(echo "$line" | xargs)"
     [[ -z "$line" ]] && continue
     pkg="${line//\{distro\}/$ROS_DISTRO}"
-    candidate="$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2}')"
-    if [[ -z "$candidate" || "$candidate" == '(none)' ]]; then
+    # A name that no index has prints nothing and exits 0.
+    policy="$(apt-cache policy "$pkg")"
+    candidate="$(awk '/Candidate:/ {print $2}' <<< "$policy")"
+    if [[ -n "$policy" && -z "$candidate" ]]; then
+        printf '[reference-deps] %s: unexpected apt-cache output: %s\n' "$pkg" "$policy" >&2
+        exit 1
+    elif [[ -z "$policy" || "$candidate" == '(none)' ]]; then
         echo "[reference-deps] $pkg: no candidate for $ROS_DISTRO (recorded as unreleased)"
         printf '%s\n' "$pkg" >> "$unreleased"
     else
