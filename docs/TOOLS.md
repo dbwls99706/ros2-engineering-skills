@@ -13,8 +13,9 @@ two hook scripts named below, which start their check.
 
 ## Common commands
 
-Replace the example paths with your own. The commands in this section only read your files,
-except for the one that creates a package.
+Replace the example paths with your own. With the default settings, the commands in this
+section only read your files, except for the one that creates a package. The check of changed
+files also writes a log when [`SKILL_RUNS_LOG`](#skill_stop_hookpy) is set.
 
 Check a workspace:
 
@@ -93,8 +94,10 @@ needs and no rule mentions is reported. When a rule installs only `config/other.
 missing `config/params.yaml` is not. After a build, look for the files in the install space.
 
 Before it reports a misspelled endpoint name, the check looks for that name in quotes in the
-other files, C++ sources included. A match, even in a comment, can hide the warning, because
-the tool cannot tell how the name is used there.
+other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.h`), YAML,
+XML, and JSON. A match, even in a comment, can hide the warning, because the tool cannot tell
+how the name is used there. Other files, such as `.xacro` or a source outside every package,
+are not searched.
 
 Some checks use rules common to the supported ROS 2 distributions: a callback signature or
 an `rclpy` keyword is reported only when it fails on all of them. Import and interface
@@ -115,9 +118,9 @@ but this command does not, also with `--full`. No finding is not a pass. The
 Pairs the publishers and subscribers in `rclpy` and `rclcpp` code by topic and message
 type, and compares their QoS under the request/offered rules of DDS.
 
-It compares endpoints across the entire input tree. Run it separately for workspaces that
-are deployed independently; `workspace_checks.py` keeps workspaces with their own `src/`
-apart.
+It compares endpoints across the input tree, except for what is listed under "Directories"
+below. Run it separately for workspaces that are deployed independently; `workspace_checks.py`
+keeps workspaces with their own `src/` apart.
 
 - **Topic names.** A pair is confirmed only when both sides use the same absolute name,
   such as `/scan`. The same relative (`scan`) or private (`~/scan`) name gives a potential
@@ -127,10 +130,14 @@ apart.
   profile that is modified after construction is not judged from its constructor.
 - **`qos_overrides` in YAML files** are listed as candidates and not applied.
 - **Directories.** It skips `build`, `install`, `log`, `.git`, `__pycache__`, and
-  `node_modules`. It has no option to exclude others and ignores `COLCON_IGNORE`.
+  `node_modules`. It has no option to exclude others and ignores `COLCON_IGNORE`. It does not
+  descend into symlinked directories, and does not say so: pass the linked directory itself to
+  check its contents. A symlink to a single file is read. `skipped_files` in the `--json` output
+  lists a directory that it could not open.
 
 It exits with 1 for a confirmed QoS incompatibility or type conflict, with 2 when the path
-cannot be read, and with 0 otherwise. So 0 does not mean that all endpoints are compatible.
+cannot be read, and with 0 otherwise. So 0 does not mean that all endpoints are compatible, or
+that every file below the path was read.
 
 With `--strict`, each of these also gives 1:
 
@@ -139,8 +146,8 @@ With `--strict`, each of these also gives 1:
 - a pair that was not compared, or whose result depends on a system default or an override. This
   is common: a profile given as a plain depth, such as `10`, leaves liveliness to the middleware;
 - a possible type conflict;
-- a file it could not read, and one with publishers, subscribers, or `qos_overrides` that it could
-  not parse;
+- a file or directory it could not read, and a file with publishers, subscribers, or
+  `qos_overrides` that it could not parse;
 - a path without Python, C++, or YAML files.
 
 An endpoint without a counterpart is only listed as unpaired. When its values are resolved, it
@@ -151,7 +158,11 @@ does not change the exit status: `/scan` in one file and `scan` in another give 
 
 Compares an offered QoS profile with a requested one. The verdict and the exit status
 follow the request/offered rules of DDS. `--dds-vendor zenoh` only adds a warning and
-changes neither.
+changes neither:
+
+- `--pub best_effort --sub reliable`: `INCOMPATIBLE`, exit status 1.
+- `--pub best_effort --sub reliable --dds-vendor zenoh`: `INCOMPATIBLE`, exit status 1.
+- `--pub reliable --sub reliable --dds-vendor zenoh`: `COMPATIBLE`, exit status 0.
 
 `rmw_zenoh_cpp` does not refuse a match because of QoS, so two endpoints can match there
 although this tool reports `INCOMPATIBLE`. With any middleware, a match still needs the
@@ -174,6 +185,11 @@ With `--sub`, it exits with 1 when the DDS rules make a recorded publisher incom
 the subscriber. A topic is inconclusive when no mismatch is established and a deciding policy
 is unknown. That gives 1 only with `--strict`, which needs `--sub`.
 
+An input error also exits with 1, with or without `--sub`: a missing file, invalid YAML, a file
+without a list of topics, or an invalid `--sub` profile. The tool then writes the reason to
+stderr and prints no JSON. In a script, look for the JSON before you read 1 as a mismatch. An
+empty list of topics is a valid bag and gives 0. Options that do not fit together exit with 2.
+
 It judges the publishers as they were recorded. What `ros2 bag play` offers can differ.
 
 ### `launch_validator.py`
@@ -184,6 +200,10 @@ the launch file.
 A directory scan checks every `*.launch.py` file, and a `*_launch.py` file when it looks like
 launch code. It skips `build`, `install`, `log`, `node_modules`, `__pycache__`, and hidden
 directories, but not those with `COLCON_IGNORE`.
+
+It does not descend into symlinked directories either: pass the linked directory itself to check
+its contents. A symlink to a single launch file is checked. A directory that it cannot open is
+skipped without a message, so an exit status of 0 covers only the number of files it reports.
 
 Only Python launch files are supported. A scan skips XML and YAML launch files. If you pass one
 directly, it is read as Python and the errors are misleading.
@@ -198,11 +218,21 @@ destructive commands such as `rm -rf /`.
 `actuation.status` says what is known about moving hardware. An exit status of 0 does not mean
 that a command is safe.
 
-- `detected`: the command can move hardware.
-- `none`: nothing was found within the limits of the analysis.
-- `not_evaluated`: at least a part could not be judged.
+- `detected`: at least one finding, with `confidence` `high` or `low`.
+- `not_evaluated`: no finding, but at least a part could not be judged.
+- `none`: no finding, and nothing that the analysis knows it could not judge.
 - `off`: this analysis is turned off. The other checks, such as the one for destructive
   commands, still run.
+
+A command can hold both a finding and a part that could not be judged. Then `status` is
+`detected`, and `reasons` lists what was not judged, so read the three fields together. In `ask`
+mode, the plugin asks for a high-confidence finding and for any part that was not judged, also
+beside a low-confidence finding. A low-confidence finding alone is only reported.
+
+The analysis works from names, so `none` is no permission to run a command. It misses, among
+others, the spawners of `controller_manager` started with `ros2 run`, a GPIO or PID controller
+whose name does not end in `controller`, and topics of your own application. See the
+[known gaps](SKILL_CONTRACT.md#commands-that-can-move-hardware).
 
 The manual check also honors `ROS2_SKILL_ACTUATION=off`. `ask` changes nothing here: only the
 Claude Code plugin asks for confirmation.
@@ -246,6 +276,12 @@ It no longer asks for the tests of a package once it has seen a command that sta
 command is recorded before it runs, so the record does not show whether it was allowed, ran, or
 passed. Read the test output for that.
 
+It asks only for Python tests: files named `test_*.py` or `*_test.py` directly in the `test/` or
+`tests/` directory of a package. The usual ament lint tests, such as `test_flake8.py`, do not
+count. It does not find C++ tests or tests in subdirectories, so a turn that ends without this
+request does not show that a package has no tests, builds, or passes them. The
+[skill contract](SKILL_CONTRACT.md#workspace-check) has the details.
+
 With a usable session record, the same workspace finding is handed to the agent at most
 once. A finding previously shown only to you can be handed over later if its package
 changes during the session.
@@ -274,11 +310,13 @@ Automatic runs skip launch files and package manifests that do not belong to ROS
 `SKILL_WORKSPACE` turns this filter off, so unrelated files such as `deploy.launch.py` or a
 PEAR `package.xml` can then produce findings.
 
-`SKILL_RUNS_LOG` makes it write a log. Leave it unset or empty for read-only work:
+`SKILL_RUNS_LOG` makes it append to a log. Leave it unset or blank for read-only work:
 
-- `1`, `true`, or `yes` writes `.skill-runs.log` in the root of the workspace.
-- Any other value is a file path, relative to that root. `0`, `false`, and `off` do not turn the
-  log off: each creates a file of that name.
+- `1`, `true`, or `yes`, in any letter case, writes `.skill-runs.log` in the root of the workspace.
+- Any other value is a file path. An absolute path is used as it is, and a relative one starts at
+  that root. `0`, `false`, and `off` do not turn the log off: each creates a file of that name.
+
+A log that cannot be written is not reported. It does not change the result of the check.
 
 ## Installation
 

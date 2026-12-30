@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.doc_markdown import prose, read
+from tests.doc_markdown import needs, prose, read
 
 ROOT = Path(__file__).resolve().parents[1]
 WIDE = "docs/assets/workspace-check.svg"
@@ -234,5 +234,19 @@ def test_the_readme_shows_the_figure_for_the_width_of_the_window():
     window = re.fullmatch(r"\(min-width: (\d+)px\)", source.get("media") or "")
     assert window and 1012 <= int(window.group(1)) <= 1280
     assert img.get("src") == NARROW
+    assert "srcset" not in img  # a browser may take a picture from it instead of the src
     assert (img.get("alt") or "").strip()
     assert (ROOT / WIDE).is_file() and (ROOT / NARROW).is_file()
+
+
+@pytest.mark.parametrize("old,new", [
+    (f'<img src="{NARROW}"', f'<img src="{NARROW}" srcset="{WIDE} 760w"'),
+    (f'<img src="{NARROW}"', f'<img src="{WIDE}"'),
+    (' media="(min-width: 1012px)"', ""), (f'<img src="{NARROW}" alt="', f'<img src="{NARROW}" title="'),
+])
+def test_an_edit_that_gives_a_window_the_wrong_figure_is_found(old, new, monkeypatch):
+    text = read("README.md")
+    needs(old in text, old)
+    monkeypatch.setitem(globals(), "read", lambda _name: text.replace(old, new))
+    with pytest.raises(AssertionError):
+        test_the_readme_shows_the_figure_for_the_width_of_the_window()

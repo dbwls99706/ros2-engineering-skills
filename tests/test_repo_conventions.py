@@ -10,6 +10,7 @@ import pytest
 
 from scripts import create_package
 from tests.doc_markdown import fences, linked_files, needs, paragraphs, parts, prose, read
+from tests.test_qos_documents import words
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,8 +66,8 @@ def _example(examples, name):
     for title, body in parts(examples, 2)[1:]:
         before, *answers = parts(body, 3)
         quote = ' '.join(re.findall(r'^ {0,3}> ?(.*)$', prose(before[1]), re.M))
-        words = re.sub(r"['\u2019]", '', quote.lower())
-        if all(re.search(one, words) for one in wanted) and not any(re.search(one, words) for one in unwanted):
+        quote = re.sub(r"['\u2019]", '', quote.lower())
+        if all(re.search(one, quote) for one in wanted) and not any(re.search(one, quote) for one in unwanted):
             found.append((title, answers))
     assert len(found) == 1, f'{name}: {len(found)} examples with this prompt'
     title, answers = found[0]
@@ -94,26 +95,70 @@ def _generated(name):
         return files, (root / 'src' / f'{name}_node.cpp').read_text(encoding='utf-8')
 
 
+def _files(code):
+    """The files with an extension in a tree, one in a line: its first word, whole (test_x.py.bak is not test_x.py)."""
+    names = re.findall(r'^[ \t│├└─|`+-]*(\S+)', code, re.M)
+    return {name for name in names if re.search(r'\w\.\w', name)}
+
+
+def _named(sentence, files):
+    """({file}, {other name}): what the sentence names that is one of the files, also without its directory, and not.
+
+    Links, sites and documents and scripts of this repository are neither.
+    """
+    text = re.sub(r'\[[^]]*\]\([^)]*\)|https?://\S+|\b[\w.-]+\.(?:org|com)\b', '', sentence)
+    names = re.findall(r'(?<![\w./*-])[\w/-][\w./-]*\.[a-z]\w+', text)
+    known = {name for name in names if [file for file in files if f'/{file}'.endswith(f'/{name}')]}
+    ours = {name for name in names if ('/' in name and (ROOT / name).is_file()) or (ROOT / 'docs' / name).is_file()}
+    return known, set(names) - known - ours
+
+
+# What follows one of these, up to the next comma or statement, is said not to be generated. The check knows only
+# these words. In NOT_WRITTEN only such words and other files stand before a file: "not the limits in params.yaml"
+# says nothing about params.yaml itself.
+_BUT = r"(?:\b(?:except(?:ion of)?|excluding|not|cannot|without|other than|apart from|instead of|rather than)\b|n't\b)"
+LEFT_OUT = (_BUT + r'(?:(?!\b(?:it|script|generator|and) (?:\w+ )?(?:writes|creates|generates|adds)\b)[^,;])*'
+            r'|\b(?:never|no)\b(?:(?!\b(?:and|it|to)\b)[^,;])*')
+NOT_WRITTEN = (rf'(?:(?:{_BUT}|(?:never|no|generates?|writes?|creates?|adds?|the|an?|any|files?|and|or|nor)\b)\s*'
+               r'|`?[\w./-]+\.\w+`?\s*)*')
+
+
 def _check_generator(answer):
-    """The files of the example that create_package.py does not write are said to be added, not generated."""
+    """What the text says that create_package.py generates is what it writes; the other files are said to be added."""
     tree = [code for _language, code in fences(answer) if re.search(r'^\w+/$', code, re.M)][0]
     files, node = _generated(re.search(r'^(\w+)/$', tree, re.M).group(1))
-    extra = set(re.findall(r'[\w/]*\w(?:\.\w+)+', tree)) - files
+    extra = _files(tree) - files
     sentences = re.split(r'(?<=[.;:])\s+', ' '.join(paragraphs(answer)))
     about = []
     for sentence in sentences:
-        if not re.search(r'create_package|generat|scaffold|\b[Ii]t (?:also )?(?:writes|creates|adds)\b', sentence):
+        if not re.search(r'create_package|generat|scaffold|\b(?:[Ii]t|script) (?:also )?(?:writes|creates|adds)\b',
+                         sentence):
+            added = re.match(r'(.*?)\b(?:is|are|comes)\b.*\bagent (?:\w+ )?adds?\b', sentence)
+            assert not added or not _named(added.group(1), files)[0], f'generated, not added: {sentence}'
             continue
-        exception = r'\b(?:except|not|without)\b[^,;]*'
-        left_out, said = ' '.join(re.findall(exception, sentence)), re.sub(exception, '', sentence)
+        left_out, said = ' '.join(re.findall(LEFT_OUT, sentence)), re.sub(LEFT_OUT, '', sentence)
         about.append(said)
-        assert not [file for file in extra if file in said], f'not generated: {sentence}'
+        assert not _named(said, files)[1] | {file for file in extra if file in said}, f'not generated: {sentence}'
         if re.search(r'\b(?:all|every|each|whole)(?: \w+)? (?:files?|package)\b|\bfiles above\b', said):
             assert not [file for file in extra if file not in left_out], f'not all generated: {sentence}'
+        denied = ' '.join(re.match(NOT_WRITTEN, phrase).group() for phrase in re.findall(LEFT_OUT, sentence))
+        assert not _named(denied, files)[0], f'generated, not left out: {sentence}'
         assert 'Python' in said or not re.search(r'(?<!Lifecycle)\bNode\b', said), f'another kind of node: {sentence}'
     for file in extra:
         assert [one for one in sentences if file in one], f'{file}: not said to be added'
     assert 'LifecycleNode' in node and [one for one in about if 'LifecycleNode' in one], 'the kind of node'
+
+
+def _no_measurement(text):
+    """The text denies, in one phrase, that the examples are measured output of a model, and nowhere says they are.
+
+    "not" has to belong to "measured". Only small words may stand between them.
+    """
+    denial = re.compile(r"(?:\b(?:not|never|no)|n't)(?: (?:an?|any|the|been|that|were|actual(?:ly)?|real|model|outputs?"
+                        r"|results?|of|from))* measured\b(?: (?!but\b)[\w-]+){0,4}", re.I)
+    denied = [phrase for phrase in denial.findall(text) if re.search(r'\bmodel', phrase)]
+    claim = r'\b(?:are|is|were|was|but|show)(?: (?:all|also|both|the|actual(?:ly)?|real))* measured\b'
+    return bool(denied) and not re.search(claim, denial.sub('', text))
 
 
 def _check_examples(examples, readme):
@@ -129,11 +174,11 @@ def _check_examples(examples, readme):
     answers = _example(examples, 'driver')
     code = {kind: '\n'.join(code for _language, code in fences(text)) for kind, text in answers.items()}
     for part, path in DRIVER.items():
-        here = re.compile(rf'(?<![\w/.-]){path}(?![\w/-])')
-        assert here.search(code['with']) and not here.search(code['without']), part
+        here = {kind: [file for file in _files(text) if re.fullmatch(path, file)] for kind, text in code.items()}
+        assert here['with'] and not here['without'], part
     _check_generator(answers['with'])
-    introduction = ' '.join(paragraphs(parts(examples, 2)[0][1]))
-    assert re.search(r'\bnot\b[^.]*\bmeasured\b[^.]*\bmodel\b', introduction), 'the examples are not measurements'
+    introduction = [words(paragraph) for paragraph in paragraphs(parts(examples, 2)[0][1])]
+    assert _no_measurement('\n'.join(introduction)), 'the examples are not measurements'
     assert 'docs/EXAMPLES.md' in linked_files(readme), 'the link to them'
 
 
@@ -165,6 +210,7 @@ LOOK = 'ros2 topic info /camera/image_raw -v\n'
 PACKAGE = re.search(r'^(\w+)/$', read('docs/EXAMPLES.md'), re.M).group(1)
 LAUNCH_TEST = re.search(r'test/test_\w+\.py', read('docs/EXAMPLES.md')).group()
 GENERATED = f'the files above except `{LAUNCH_TEST}`, and'
+DISCLAIMER = 'They are illustrations, not measured model outputs.'
 ANOTHER = """## A node that stops
 
 > My node stops without a message. What should I check?
@@ -192,6 +238,23 @@ Read its log."""
     pytest.param(_replaced(PACKAGE, 'other_lidar', 99), id='another name for the package'),
     pytest.param(_replaced(GENERATED, f'and the files above, but not `{LAUNCH_TEST}`, and'),
                  id='generator reworded'),
+    pytest.param(_replaced('above except', 'above excluding'), id='excluding'),
+    pytest.param(_replaced('above except', 'above other than'), id='other than'),
+    pytest.param(_replaced('and a `README.md`', 'and the files `README.md` and `params.yaml`'), id='files named'),
+    pytest.param(_replaced('The driver code', 'The agent adds the limits to `config/params.yaml`. The driver code'),
+                 id='a generated file edited later'),
+    pytest.param(_replaced('above except', 'above with the exception of'), id='with the exception of'),
+    pytest.param(_replaced('The driver code', 'See docs/TOOLS.md on the generator. It generates code for '
+                           'the distributions on docs.ros.org. The driver code'), id='other names'),
+    pytest.param(_replaced('The driver code', 'It generates a package, but not the limits in `config/params.yaml`, and '
+                           'it does not overwrite `package.xml`. The driver code'), id='what a generated file lacks'),
+    pytest.param(_replaced('├── config/params.yaml', '├── config/params.yaml  # for x.launch.py, 3.8'),
+                 id='a file in a comment'),
+    pytest.param(_replaced('the starting point.', 'the starting point, see [TOOLS.md](TOOLS.md).'), id='a link'),
+    pytest.param(_replaced(f'├── {LAUNCH_TEST}', f'├── {LAUNCH_TEST}  # added later'), id='a comment in the tree'),
+    pytest.param(_replaced(DISCLAIMER, 'They were not\nmeasured on a model.'), id='shorter disclaimer'),
+    pytest.param(_replaced(DISCLAIMER, 'These are **not** actual measured outputs of a model, but illustrations.'),
+                 id='disclaimer reworded'),
     pytest.param(_replaced('is an example of what the agent then adds', 'comes from the agent'), id='agent reworded'),
     pytest.param(_replaced('`scripts/create_package.py` can create the starting point.',
                            '`scripts/create_package.py` can create the starting point for every supported distribution.'
@@ -233,7 +296,38 @@ def test_the_examples_can_be_edited_and_moved(change):
     (_replaced(f'test/test_{PACKAGE}.cpp', 'test/test_driver.cpp'), 'not all generated'),
     (_replaced('a\n`LifecycleNode`, the files', 'the files'), 'the kind of node'),
     (lambda text: re.sub(r'(?ms)^`scripts/create_package.py` can.*?(?=^## |\Z)', '', text), 'not said to be added'),
+    *[(_replaced(LAUNCH_TEST, LAUNCH_TEST + end, count), 'launch test')
+      for end in ('.bak', '.disabled', '~', '.py') for count in (1, 9)],
+    (_replaced(f'src/{PACKAGE}_node.cpp', f'src/{PACKAGE}_node.cpp.old'), 'node'),
+    (_replaced('config/params.yaml', 'config/params.yaml.orig'), 'parameters'),
+    (_replaced('a `README.md`', 'a `missing.txt`'), 'not generated'),
+    *[(_replaced(LAUNCH_TEST, new), 'launch test')
+      for new in (f'# {LAUNCH_TEST} is not here', f'{LAUNCH_TEST},v', f'{LAUNCH_TEST}#', f'x.md  # no {LAUNCH_TEST}')],
+    (_replaced(GENERATED, f'the files above except `{LAUNCH_TEST}` and `config/params.yaml`, and'),
+     'generated, not left out'),
+    *[(_replaced('The driver code', f'{text}. The driver code'), reason) for text, reason in (
+        ('It does not generate config/params.yaml', 'generated, not left out'),
+        (f'With no more work it also writes {LAUNCH_TEST}', 'not generated'),
+        (f'It needs no option to generate {LAUNCH_TEST}', 'not generated'),
+        (f'Apart from that it generates {LAUNCH_TEST}', 'not generated'),
+        (f"The generator doesn't ask and writes {LAUNCH_TEST}", 'not generated'),
+        ('It generates CHANGELOG.md', 'not generated'))],
+    (_replaced('it generates a\n', 'it cannot generate a\n'), 'the kind of node'),
+    (_replaced(f'test `{LAUNCH_TEST}` is', 'test `config/params.yaml` is'), 'generated, not added'),
+    (_replaced('a `README.md`', 'a `README.md` and missing.txt'), 'not generated'),
+    (_replaced('generates a\n`LifecycleNode`', 'generates no\n`LifecycleNode`'), 'the kind of node'),
+    (_replaced('it generates a\n', "it doesn't generate a\n"), 'the kind of node'),
     (_replaced('not measured model outputs', 'measured model outputs'), 'not measurements'),
+    *[(_replaced(DISCLAIMER, text), 'not measurements') for text in (
+        'They are not illustrations but measured model outputs.',
+        'They are not typical examples but measured model outputs.',
+        'They are measured model outputs, not illustrations.',
+        'They are not only measured but model outputs.',
+        'They are measured model outputs. <!-- They are not measured model outputs. -->',
+        'They are [model outputs](x.md "not measured model outputs").',
+        'They are not shown. They are measured model outputs.',
+        f'{DISCLAIMER} In fact, they are all measured.')],
+    (lambda text: _replaced(DISCLAIMER, '')(text) + f'\n{DISCLAIMER}\n', 'not measurements'),
 ])
 def test_a_lost_part_of_an_example_is_found(change, reason):
     with pytest.raises(AssertionError, match=re.escape(reason)):

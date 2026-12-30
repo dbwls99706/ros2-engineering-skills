@@ -114,7 +114,8 @@ sorts what is still reported and has not been given in this session:
   changes that package later, the finding is handed to the model then.
 
 Without the record from the start, nothing can be told apart, and every
-finding is handed over once, as before. A repeated Stop never continues the
+finding is handed over once, as before. That is also so when
+`ROS2_SKILL_DISABLE_HOOKS` turns off only SessionStart. A repeated Stop never continues the
 turn, and the same finding is not given twice in a session. Only what was
 actually given counts as given: a finding left out by a limit of the handover
 comes back at the next Stop. A finding reported at several lines of one file
@@ -153,8 +154,13 @@ once more rather than hidden.
 The same handover names the tests of packages the session changed. The
 workspace report carries, for each package, a fingerprint of its files (path,
 size and modification time; nothing is read) and the directory of its own
-tests, if it has any besides the lint tests (`package_state`); a package with
+Python tests (`package_state`); a package with
 more files than the limit, or a directory that could not be listed, has none.
+That directory is `test/` or `tests/` at the top of the package, when a file
+directly in it is named `test_*.py` or `*_test.py` and is not a lint test
+(`test_copyright.py`, `test_flake8.py`, `test_pep257.py`, `test_xmllint.py`,
+`test_mypy.py`). Only one is recorded, `test/` when both qualify. C++ tests and
+tests in subdirectories are not found, so no request is made for them.
 A package whose fingerprint differs from the one recorded when the
 conversation started, or that did not exist then (with `packages_complete`),
 counts as changed, and so does a package that holds a finding handed
@@ -465,8 +471,9 @@ callback signature or an `rclpy` keyword is reported only when it fails in all o
 (`import-name` and `interface-field` read what is installed, see the table): a subscription
 callback with two parameters works from Jazzy on, and a timer callback with a parameter
 annotated `TimerInfo` works from Kilted on, so neither is a finding. A near-miss name is not
-reported when the name stands in quotes in any other file of the workspace, because a C++
-node, a parameter file or a remapping may be its counterpart. A match in a comment counts as
+reported when the name stands in quotes in another file of the scanned packages, because a C++
+node, a parameter file or a remapping may be its counterpart. Python, `.cpp`, `.cc`, `.cxx`,
+`.hpp`, `.h`, YAML, XML and JSON files are searched, and a match in a comment counts as
 well. A loop is not judged when a nested function names what its condition reads, when the
 container was passed to a call, given another name or came from outside the function, or
 when the body has a `break`, `return`, `raise` or `try`. An import is not judged inside
@@ -679,8 +686,9 @@ A name that cannot be judged stays not evaluated when the request sets no
 such parameter, and it is reported beside a low-confidence `activate`, so
 `ask` still asks. A request from `--stdin`, one that is not literal, longer
 than 4096 characters, not valid YAML or of another shape than the request (no
-mapping, or a field of the wrong kind), and any request when PyYAML is missing,
-is not evaluated. A mapping that leaves the fields out sets nothing and is no
+mapping, or a field of the wrong kind), and, when PyYAML is missing, any request
+that has to be read, is not evaluated. A name or type that decides alone and the
+turtlesim names need no PyYAML. A mapping that leaves the fields out sets nothing and is no
 finding. Also not evaluated is
 `ros2 param load`, whose file is not read, and a `std_msgs` or
 `example_interfaces` `Bool` published to a name with an action verb, which
@@ -743,6 +751,23 @@ what it found and says so: `too many embedded commands are not inspected`,
 `the analysis stopped at its time budget`. The destructive-command check uses
 none of this, so no bound changes its verdicts.
 
+Known gaps, where `status` is `none` and `ask` does not ask:
+
+- `ros2 run` is judged by a word with `teleop` in it and by the command in its
+  `--prefix`, not by what the program does. `spawner`, `unspawner`,
+  `hardware_spawner` and `ros2_control_node` of `controller_manager` are not
+  recognized, although they can activate or stop controllers and hardware.
+- The command topic of a controller is recognized when the name of the
+  controller ends in `controller` or the message type is a motion type.
+  `/gpio_controller/commands` and `/pid_controller/reference` are found; a GPIO
+  controller named `gpio` (`/gpio/commands`) and a PID controller named `pid`
+  (`/pid/reference`) are not.
+- A topic of one application, such as `/safety/motion_permit`, is not known to
+  the check.
+
+So `none` is no permission to run a command, and `ask` is neither an approval
+step for every command nor a physical safety boundary.
+
 This is advice, not a safety function. It matches names, so a renamed topic, an
 alias, or a script that publishes is not seen, and a command without the literal
 text `ros2` is not analyzed at all. It reads POSIX shell syntax only: separators,
@@ -782,7 +807,9 @@ confirmation for high-confidence findings and whenever part of the command could
 not be read, even beside a low-confidence finding, while a low-confidence finding
 with nothing unread stays advisory; `off` disables the analysis. `ask` never grants a permission, a destructive-command block still
 wins, and if the hook itself fails or times out the client proceeds without
-asking. See [client compatibility](CLIENT_COMPATIBILITY.md#actuation-commands)
+asking, except that it can block the call on Windows without Git Bash
+([when a hook fails](CLIENT_COMPATIBILITY.md#when-a-hook-fails)). See
+[client compatibility](CLIENT_COMPATIBILITY.md#actuation-commands)
 for what has and has not been observed in a real client.
 
 Stop does not use `additionalContext`: on newer clients that field can continue

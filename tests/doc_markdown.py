@@ -7,21 +7,24 @@ This is not a Markdown parser. It covers what the documents use: headings that s
 with #, fences of backticks or tildes, code in backticks, HTML comments and elements,
 and links and images with their address in place. It does not cover indented code, fences
 in lists or quotes, headings that are underlined, links that are defined elsewhere, a
-backslash before a character, and Markdown directly in an HTML block. GitHub shows that last
-one as plain text, so leave an empty line after a tag such as <p> or <details>.
+backslash before a character outside the address of a link, and Markdown directly in an HTML
+block. GitHub shows that last one as plain text, so leave an empty line after a tag such as
+<p> or <details>.
 """
+import html
 from html.parser import HTMLParser
-from itertools import groupby
 from pathlib import Path
 import posixpath
 import re
 import shlex
+from typing import NamedTuple
 from urllib.parse import unquote
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SHELL = ('', 'bash', 'console', 'sh', 'shell')
+SHELL = ('', 'bash', 'console', 'sh', 'shell', 'zsh')
+POWERSHELL = ('powershell', 'ps1', 'pwsh')
 
 # The first of these that starts in a text decides how the text up to its end is read. A fence that
 # is not closed, and a comment at the start of a line, run to the end of the document.
@@ -32,10 +35,19 @@ _LINE_COMMENT = r'^ {0,3}(?P<line_comment><!--.*?(?:-->|\Z))(?P<rest>[^\n]*)'
 _COMMENT = r'(?P<comment><!--(?:(?!\n[ \t]*\n).)*?-->)'
 _PART = re.compile('|'.join((_FENCE, _LINE_COMMENT, _COMMENT, _CODE)), re.M | re.S)
 _HEADING = re.compile(r'^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*$', re.M)
-_ADDRESS = r'\(\s*(?:<(?P<{0}_quoted>[^>\n]*)>|(?P<{0}>(?:[^()\s]|\([^()\s]*\))*))(?:\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)'
-_IMAGE = re.compile(r'!\[(?P<alt>[^\[\]]*)\]' + _ADDRESS.replace('{0}', 'source'))
-_LINK = re.compile(r'(?<!!)\[(?P<label>(?:!\[[^\[\]]*\]\([^)]*\)|\[[^\[\]]*\]|[^\[\]])*)\]'
-                   + _ADDRESS.replace('{0}', 'target'))
+# An address without <> may hold parentheses in pairs, also in each other; a backslash makes one a plain character.
+_PLAIN = r'[^()\s\\]|\\\S'
+_PAIRS = _PLAIN
+for _depth in range(8):
+    _PAIRS = rf'{_PLAIN}|\((?:{_PAIRS})*\)'
+_ADDRESS = rf"""\(\s*(?:<(?P<quoted>[^>\n]*)>|(?P<plain>(?:{_PAIRS})*))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)"""
+_IMAGE = re.compile(rf'(?<!\\)!\[(?P<alt>(?:\\.|[^][\\])*)\]{_ADDRESS}')
+_LINK = re.compile(r'(?<![!\\])\[(?P<label>(?:!\[[^][]*\]' + re.sub(r'\?P<\w+>', '?:', _ADDRESS)
+                   + rf'|\[[^][]*\](?!\()|\\.|[^][\\])*)\]{_ADDRESS}')
+
+# The words of a command as they are written: 'text', "text", a character after a backslash, and all else.
+_PIECE = r''''[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\;|&]+'''
+_POWERSHELL_PIECE = r''''[^']*'|"[^"`]*"|[^\s'"`;|&]+'''
 
 
 def read(name, root=None):
@@ -64,10 +76,19 @@ def visible(text):
     return _parts_of(text, comment=words)
 
 
+def blocks(text):
+    """[(the visible text between the block before it and this one, language, code)] of the visible fenced blocks."""
+    shown, found, end = visible(text), [], 0
+    for match in _PART.finditer(shown):
+        if match.group('mark'):
+            found.append((shown[end:match.start()], match.group('language').lower(), match.group('code')))
+            end = match.end()
+    return found
+
+
 def fences(text):
     """[(language, code)] of the visible fenced blocks."""
-    return [(match.group('language').lower(), match.group('code'))
-            for match in _PART.finditer(visible(text)) if match.group('mark')]
+    return [(language, code) for _before, language, code in blocks(text)]
 
 
 def inline_code(text):
@@ -123,6 +144,13 @@ def sections(text):
     return found
 
 
+def leaves(text):
+    """The visible text cut at every heading."""
+    shown, headings = outline(text)
+    cuts = [0, *(start for _level, _title, start, _end in headings), len(shown)]
+    return [shown[start:end] for start, end in zip(cuts, cuts[1:])]
+
+
 def paragraphs(text):
     """The visible paragraphs, list items and headings without fenced code, each on one line."""
     shown = _parts_of(visible(text), fence=lambda match: '\n\n')
@@ -131,42 +159,113 @@ def paragraphs(text):
     return [' '.join(block.split()) for block in blocks if block.strip()]
 
 
-def commands(text):
-    """The commands of the visible shell blocks, each as a list of arguments.
+def source_versions(text):
+    """The versions that a reader sees after "Source version"; tags and Markdown signs do not count."""
+    shown = re.sub(r'<[^>]*>', '', ' '.join(paragraphs(text)))
+    return [version.rstrip('.') for version in re.findall(r'\bsource version\b[\W_]*v?(\d[\w.+-]*)', shown, re.I)]
 
-    `a && b` is two commands. Nothing here gives them to a shell. A block without a language
-    can also hold output, so a line of it that is no command is left out.
+
+class Step(NamedTuple):
+    """One command of a block: its arguments, the same as they are written, and the operator that follows it."""
+    words: list
+    written: list
+    after: str
+
+
+def steps(language, code):
+    """The commands of a block for Bash or PowerShell, in their order. Nothing here gives them to a shell.
+
+    A block without a language can also hold output, so a line of it that is no command is left out.
     """
-    found = []
-    for language, code in fences(text):
-        for line in code.replace('\\\n', ' ').splitlines() if language in SHELL else ():
-            lexer = shlex.shlex(line, posix=True, punctuation_chars=';|&')
-            lexer.whitespace_split = True
-            try:
-                words = list(lexer)
-            except ValueError:  # a quotation mark without its other half
+    powershell, found = language in POWERSHELL, []
+    piece = _POWERSHELL_PIECE if powershell else _PIECE
+    token = re.compile(rf'(?P<comment>#.*)|(?P<word>(?:{piece})+)|(?P<operator>[;|&]+)|\S')
+    for line in code.replace('`\n' if powershell else '\\\n', ' ').splitlines():
+        cut, written = [], []
+        for match in token.finditer(line):
+            if match.group('word'):
+                written.append(match.group())
+            elif match.group('operator'):
+                cut.append((written, match.group()))
+                written = []
+            elif not match.group('comment'):  # a quotation mark without its other half
                 if language:
-                    raise
-                continue
-            found += [list(some) for joint, some in groupby(words, lambda word: not word.strip(';|&')) if not joint]
+                    raise ValueError(f'this line cannot be read as commands: {line}')
+                cut, written = [], []
+                break
+        for some, after in [*cut, (written, '')]:
+            if some:
+                words = [re.sub(r"""'([^']*)'|"([^"]*)\"""", r'\1\2', word) if powershell else shlex.split(word)[0]
+                         for word in some]
+                found.append(Step(words, some, after))
     return found
+
+
+def commands(text):
+    """The commands of the visible shell blocks, each as a list of arguments. `a && b` is two commands."""
+    return [step.words for language, code in fences(text) if language in SHELL for step in steps(language, code)]
+
+
+def expand(written, home, powershell=False):
+    """What a program gets for a word of a command: a list, as a space in *home* can make several of one.
+
+    Only the home directory is followed: ~/ in Bash where it is not quoted, and $HOME where it
+    is not in single quotes. PowerShell does not follow ~ for a program and divides nothing.
+    """
+    divided = home if powershell or re.match(r'\w+=', written) else home.replace(' ', '\0')
+    value = ''
+    for piece in re.findall(_POWERSHELL_PIECE if powershell else _PIECE, written):
+        if piece[0] == "'":
+            value += piece[1:-1]
+        elif piece[0] == '\\' and not powershell:
+            value += piece[1]
+        else:
+            quoted = piece[0] == '"'
+            if not quoted and not powershell and re.fullmatch(r'(?:\w+=)?', value):
+                piece = re.sub(r'^((?:\w+=)?)~(?=/|$)', lambda match: match.group(1) + home, piece)
+            value += re.sub((r'' if powershell else r'(?<!\\)') + r'\$(?:HOME\b|\{HOME\})',
+                            lambda _match: home if quoted else divided, piece[1:-1] if quoted else piece)
+    return value.split('\0')
+
+
+def _words(text):
+    """The visible text, with the words of code in backticks but nothing in them that could be a link or an element."""
+    return _parts_of(visible(text), fence=lambda match: '\n',
+                     inline=lambda match: re.sub(r'[][()<>!&\\]', '_', ' '.join(match.group('inline').split())))
 
 
 class _Elements(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.found = []
+        self.found, self.labels, self.link = [], [], None
 
     def handle_starttag(self, tag, attrs):
         self.found.append((tag, dict(attrs)))
+        self.labels.append('')
+        if tag == 'a':
+            self.link = len(self.found) - 1
+        elif tag == 'img':
+            self.handle_data(dict(attrs).get('alt') or '')
+
+    def handle_data(self, data):
+        if self.link is not None:
+            self.labels[self.link] += data
+
+    def handle_endtag(self, tag):
+        if tag == 'a':
+            self.link = None
+
+
+def _parsed(text):
+    parser = _Elements()
+    parser.feed(text.replace('<!--', '&lt;!--'))  # a comment that is still here is shown as text
+    parser.close()
+    return parser
 
 
 def elements(text):
     """[(tag, attributes)] of the visible HTML elements."""
-    parser = _Elements()
-    parser.feed(prose(text).replace('<!--', '&lt;!--'))  # a comment that is still here is shown as text
-    parser.close()
-    return parser.found
+    return _parsed(_words(text)).found
 
 
 def anchors(text):
@@ -175,15 +274,34 @@ def anchors(text):
             for key in ('id', 'name') if attributes.get(key)]
 
 
-def _address(match, name):
-    return match.group(name) if match.group(name) is not None else match.group(name + '_quoted')
+def _address(match):
+    quoted, plain = match.group('quoted', 'plain')
+    return re.sub(r'\\([!-/:-@[-`{-~])', r'\1', plain) if quoted is None else quoted
+
+
+def _label(text):
+    """What a reader sees of the label of a link: the text of its pictures, and nothing of its elements."""
+    text = _IMAGE.sub(lambda image: image.group('alt'), text)
+    text = re.sub(r'<img\b[^>]*?\balt="([^"]*)"[^>]*>', r'\1', text)
+    return html.unescape(re.sub(r'</?\w[^>]*>', '', text))
 
 
 def links(text):
     """[(label, target)] of the visible links. The label of a linked picture is the text of the picture."""
-    return ([(_IMAGE.sub(lambda image: image.group('alt'), match.group('label')), _address(match, 'target'))
-             for match in _LINK.finditer(prose(text))]
-            + [('', attributes['href']) for _tag, attributes in elements(text) if attributes.get('href') is not None])
+    shown = _words(text)
+    parsed = _parsed(shown)
+    return ([(_label(match.group('label')), _address(match)) for match in _LINK.finditer(shown)]
+            + [(label, attributes['href']) for (_tag, attributes), label in zip(parsed.found, parsed.labels)
+               if attributes.get('href') is not None])
+
+
+def unread_links(text):
+    """What looks like a link or a picture and is not read as one, such as one with half a pair of parentheses.
+
+    GitHub makes a link of a label with brackets in brackets. links() does not, so it is reported here.
+    """
+    rest = _LINK.sub(' ', _IMAGE.sub(' ', _words(text)))
+    return re.findall(r'(?<!\\)\[(?:\\.|\[(?:\[[^][]*\]|[^][])*\]|[^][\\])*\]\([^\n]*', rest)
 
 
 def needs(found, what):
@@ -195,9 +313,13 @@ def needs(found, what):
         pytest.skip(f'the document does not say this any more: {what}')
 
 
-def linked_files(text):
-    """The files of the repository that the links of a document in its root lead to."""
-    paths = [unquote(re.split('[?#]', target)[0]) for _label, target in links(text)]
+def linked_files(text, whole=False):
+    """The files of the repository that the links of a document in its root lead to. A link without a label is none.
+
+    whole: only the links to a file as such, not those to one of its sections.
+    """
+    paths = [unquote(re.split('[?#]', target)[0]) for label, target in links(text)
+             if any(sign.isprintable() and not sign.isspace() for sign in label) and not (whole and '#' in target)]
     return {posixpath.normpath(path.lstrip('/')) for path in paths if path}
 
 
@@ -206,7 +328,7 @@ def pictures(text):
 
     A <source> has no alternative of its own: it is given with None and is not a picture for a reader.
     """
-    found = [(match.group('alt'), [_address(match, 'source')]) for match in _IMAGE.finditer(prose(text))]
+    found = [(match.group('alt'), [_address(match)]) for match in _IMAGE.finditer(_words(text))]
     for tag, attributes in elements(text):
         if tag in ('img', 'source'):
             several = [part.split()[0] for part in (attributes.get('srcset') or '').split(',') if part.strip()]

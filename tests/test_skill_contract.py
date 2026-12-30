@@ -561,11 +561,63 @@ def test_validate_report_keys_are_the_contract(tmp_path):
 
 # ------------------------------------------------------------ release notes
 
+# The release whose notes explain the installers as they are now. A later one does not have to repeat it.
+INSTALLER_RELEASE = '1.13.0'
+
+
+def _releases():
+    """[(version, date, section)] of the dated releases in CHANGELOG.md, the newest first."""
+    text = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+    return re.findall(r'^## (\d+\.\d+\.\d+) - (\d{4}-\d{2}-\d{2})\n(.*?)(?=^## |\Z)', text, re.M | re.S)
+
+
 def _latest_release():
     """(summary, section) of the newest CHANGELOG release; the summary with whitespace normalized."""
-    text = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
-    section = re.search(r'^## \d+\.\d+\.\d+ - \d{4}-\d{2}-\d{2}\n(.*?)(?=^## )', text, re.M | re.S).group(1)
+    section = _releases()[0][2]
     return ' '.join(section.strip().split('\n\n', 1)[0].split()), section
+
+
+def _check_heading(version, day, section):
+    """The day exists, and the sentence that gives the source bundle version, if there is one, gives this version.
+
+    A sentence that starts in another way can compare with an older version.
+    """
+    date.fromisoformat(day)
+    given = re.search(r'(?:\A|[.:;]\s|\n\n)\s*(?:[-*]\s+)?(?:(?:This\s+is\s+)?Source\s+bundle\s+version(?:\s+is\b)?'
+                      r'|The\s+source\s+bundle\s+version\s+is\b)[\W_]*v?(\d+\.\d+\.\d+)', section, re.I)
+    assert given is None or given.group(1) == version, f'{given.group(1)} in the notes of {version}'
+
+
+def test_release_headings_have_a_real_date_and_the_version_of_their_notes():
+    for release in _releases():
+        _check_heading(*release)
+
+
+@pytest.mark.parametrize('version,day,text', [
+    ('1.13.1', '2026-12-30', 'Source bundle version 1.13.1. It corrects documents.'),
+    ('1.14.0', '2028-02-29', 'Source bundle\nversion **1.14.0**, a minor release.'),
+    ('1.13.1', '2026-12-30', 'Compared with source bundle version 1.13.0, two texts change.\n'
+                             'Source bundle version 1.13.1.'),
+    ('1.13.1', '2026-12-30', 'This release corrects defects of 1.13.0.'),
+    ('1.13.1', '2026-12-30', 'It replaces source bundle version 1.13.0. The source bundle version 1.13.0 had a bug.'),
+])
+def test_right_release_headings_pass(version, day, text):
+    _check_heading(version, day, text)
+
+
+@pytest.mark.parametrize('version,day,text', [
+    ('1.13.1', '2026-02-31', 'Source bundle version 1.13.1.'), ('1.13.1', '2026-02-29', ''),
+    ('1.13.1', '2026-13-01', ''),
+    ('1.13.1', '2026-12-30', '\nSource bundle version 1.13.0. An audit of 1.13.1.'),
+    ('1.14.0', '2026-12-30', 'A minor release. Source\nbundle version 1.13.1.'),
+    *[('1.13.1', '2026-12-30', text) for text in (
+        'Source bundle version is 1.13.0.', 'The source bundle version is **1.13.0**.',
+        'Source bundle version v1.13.0.', 'This is source bundle version 1.13.0.',
+        '### Changed\n\n- Source bundle version 1.13.0.')],
+])
+def test_wrong_release_headings_are_found(version, day, text):
+    with pytest.raises((AssertionError, ValueError)):
+        _check_heading(version, day, text)
 
 
 def _excluded_by_runner():
@@ -589,30 +641,57 @@ def _excluded_by_runner():
     return {'core': core, 'reference': reference}
 
 
-def test_release_summary_names_the_container_gate_result_of_every_distribution():
-    # docs/RELEASING.md step 1: the summary names, for the ROS container gates,
-    # the distributions executed, skipped and excluded. Each suite's sentence
-    # names every distribution of its CI job once, in a clause that says what
-    # the suite's runner does there: the steps that create a node excluded and
-    # the others executed, or every step executed.
+def _suites():
+    """({suite: distributions of its CI job}, distributions of all jobs in ROS containers)."""
     import yaml
     workflow = yaml.safe_load((ROOT / '.github' / 'workflows' / 'test.yml').read_text(encoding='utf-8'))
-    distros = set()
-    suites = {}
+    suites, distros = {}, set()
     for job in workflow['jobs'].values():
         matrix = ((job.get('strategy') or {}).get('matrix') or {}).get('ros_distro') or ()
         distros.update(matrix)
         for step in job.get('steps', ()):
             if matrix and 'tests/run_ros2_tests.sh' in step.get('run', ''):
                 suites[(step.get('env') or {}).get('ROS_TEST_SUITE', 'core')] = set(matrix)
-    summary, _section = _latest_release()
+    return suites, distros
+
+
+SUITES = (('core', 'core suite'), ('reference', 'reference gate'))
+REACH = r'(?:(?!\band\b)[^,;])*'
+NEGATION = (r"(?:\b(?:not(?! only\b)|never|no|none|neither|nothing|nowhere|without(?= being\b)|hardly)\b|n't\b)"
+            + REACH)
+NOT_EXECUTED = rf'(?:{NEGATION}|\b(?:cannot|rarely|fail(?:s|ed)? to)\b{REACH})\b(?:executed|run on any)\b'
+SKIPPED = (r'(?<!that )(?<!which )\b(?:is|are|was|were|has been|have been)(?: \w+)? skipped\b'
+           r'|\bskipped (?:every|each|all)\b|\b(?:gate|step|suite|distribution)s? failed\b')
+# The words before the result of a suite. Any other word between them, such as "never", changes what it says.
+RESULT = (r'\b(?:(?:is|are|was|were|has been|have been)(?: (?:all|also|both|each|now|then|fully|successfully))?'
+          r'|CI|gates?|steps?|nodes?|others?|rest) %s')
+
+
+def _check_gate_summary(summary):
+    # docs/RELEASING.md step 1: the summary names, for the ROS container gates,
+    # the distributions executed, skipped and excluded. Each suite's sentence
+    # names every distribution of its CI job once, in a clause that says what
+    # the suite's runner does there: the steps that create a node excluded and
+    # the others executed, or every step executed. That is read word for word.
+    # In any other sentence only the few opposites above are known, not the
+    # language: a contradiction in other words there is not found.
+    (suites, distros), excluded = _suites(), _excluded_by_runner()
     assert distros
     assert sorted(name for name in distros if name.capitalize() not in summary) == []
     assert all(status in summary for status in ('executed', 'skipped', 'excluded'))
-    excluded = _excluded_by_runner()
     assert set(suites) == set(excluded) == {'core', 'reference'}
     sentences = re.split(r'(?<=\.)\s+(?=[A-Z])', summary)
-    for suite, phrase in (('core', 'core suite'), ('reference', 'reference gate')):
+    named = '|'.join(['gate', 'suite', 'distribution', *(name.capitalize() for name in distros)])
+    for sentence in sentences:
+        if not re.search(named, sentence):
+            continue
+        for clause in re.sub(r'\([^)]*\)', '', sentence).split(';'):
+            assert not re.search(NOT_EXECUTED, clause, re.I), f'not executed: {clause}'
+            clause = re.sub(NEGATION, '', clause, flags=re.I)
+            assert not re.search(SKIPPED, clause, re.I), f'skipped: {clause}'
+            assert not re.search(r'\b(?:every|each|all|others?|rest)\b(?:(?!node)[^,;])*\b(?:is|are|was|were) '
+                                 r'excluded\b', clause, re.I), f'excluded: {clause}'
+    for suite, phrase in SUITES:
         assert excluded[suite] and excluded[suite] <= suites[suite], (suite, excluded[suite])
         found = [sentence for sentence in sentences if phrase in sentence]
         assert len(found) == 1, (phrase, found)
@@ -620,17 +699,81 @@ def test_release_summary_names_the_container_gate_result_of_every_distribution()
         for distro in sorted(suites[suite]):
             claims = [clause for clause in clauses if re.search(r'\b%s\b' % distro.capitalize(), clause)]
             assert len(claims) == 1, (suite, distro, claims)
-            claim = claims[0]
+            claim = re.sub(r' ?\([^)]*\)', '', claims[0])
+            assert re.search(RESULT % r'executed\b', claim), f'{distro} without executed: {claim}'
             if distro in excluded[suite]:
-                assert 'exclud' in claim and 'node' in claim and 'executed' in claim, (suite, distro, claim)
+                assert re.search(RESULT % r'exclude[ds]\b', claim) and 'node' in claim, (
+                    f'{distro} without excluded: {claim}')
+                assert not re.search(r"(?:\b(?:not|never|no|without)|n't)(?: \w+){0,2} nodes?\b", claim), claim
             else:
-                assert 'executed' in claim and 'exclud' not in claim, (suite, distro, claim)
+                assert 'exclud' not in claims[0], (suite, distro, claim)
+
+
+def test_release_summary_names_the_container_gate_result_of_every_distribution():
+    _check_gate_summary(_latest_release()[0])
+
+
+def _gate_summary():
+    """A summary with the results of the CI jobs and runners of today."""
+    suites, excluded = _suites()[0], _excluded_by_runner()
+    text = 'CI reports each gate as executed, skipped or excluded; a skipped or excluded distribution is not a pass.'
+    for suite, phrase in SUITES:
+        whole, part = (', '.join(sorted(name.capitalize() for name in names))
+                       for names in (suites[suite] - excluded[suite], excluded[suite]))
+        text += (f' Every step of the {phrase} is executed on {whole}; on {part} the steps that create a node are '
+                 'excluded and the others are executed; none is skipped.')
+    return text
+
+
+@pytest.mark.parametrize('old,new,wrong', [
+    ('', '', None), ('; none is skipped', '; no step is skipped and all others are executed', None),
+    ('Every step of the core suite is', 'All steps of the core suite were', None),
+    ('the steps that create a node are excluded', 'each step that creates a node is excluded', None),
+    (' CI', ' The Gazebo test is not executed. CI', None), ('; none is skipped', '', None),
+    *[(' CI', f' {text} CI', None) for text in (
+        'A gate that is skipped is not a pass.', 'The gates are not only built but executed.',
+        'Without hardware every gate is executed in a container.')],
+    ('excluded and the others are executed', 'excluded and the others executed', None),
+    ('Every step of the core suite is executed', 'CI executed every step of the core suite', None),
+    ('steps that create a node are excluded', 'steps that cannot run and create a node were all excluded', None),
+    *[('is executed', wrong, 'not executed|without executed') for wrong in (
+        'cannot be executed', 'is rarely executed', 'failed to be executed', 'is seldom executed')],
+    ('a node are excluded', 'a node are never excluded', 'without excluded'),
+    ('create a node', 'create no node', 'no node'),
+    ('create a node', "don't create a node", 'create a node'),
+    *[(' CI', f' {text} CI', reason) for text, reason in (
+        ('Every distribution has been skipped.', 'skipped'), ('CI skipped every distribution.', 'skipped'),
+        ('The gates did not run on any distribution.', 'not executed'),
+        ('Every reference step failed on Humble.', 'skipped'))],
+    ('step of the reference gate is executed', 'step of the reference gate is never executed', 'not executed'),
+    ('Every step of the core suite is executed', 'No step of the core suite is executed', 'not executed'),
+    ('the others are executed', "the others aren't executed", 'not executed'),
+    ('none is skipped', 'every distribution is skipped', 'skipped'),
+    (' CI', ' Every distribution was skipped. CI', 'skipped'),
+    ('a node are excluded and the others are executed', 'a node are executed and the others are excluded', 'excluded'),
+    ('Every step of the core suite is executed', 'Every step of the core suite is excluded', 'excluded'),
+    ('Jazzy', 'Iron', 'jazzy'), ('is executed on Humble', 'is executed on Humble, Rolling', 'rolling'),
+])
+def test_the_opposite_of_a_gate_result_is_found(old, new, wrong):
+    text = ' ' + _gate_summary()
+    assert old in text
+    if wrong:
+        with pytest.raises(AssertionError, match=wrong):
+            _check_gate_summary(text.replace(old, new))
+    else:
+        _check_gate_summary(text.replace(old, new))
 
 
 def _installer_passages():
-    """(file, text) of each bullet of the newest release and each paragraph a reader of the installer docs sees."""
-    _summary, section = _latest_release()
-    passages = [('CHANGELOG.md', ' '.join(item.split())) for item in re.split(r'^- ', section, flags=re.M)[1:]]
+    """(file, text) of each paragraph a reader of the installer docs sees, and of the items in the release notes.
+
+    'CHANGELOG.md' is the release with the explanation; a newer one has its version added to that name.
+    """
+    releases = _releases()
+    since = [version for version, _day, _section in releases].index(INSTALLER_RELEASE)
+    passages = [(f'CHANGELOG.md {version}' if version != INSTALLER_RELEASE else 'CHANGELOG.md', ' '.join(item.split()))
+                for version, _day, section in releases[:since + 1]
+                for item in re.split(r'^- ', section, flags=re.M)]
     for name in ('README.md', CLIENT_DOC):
         passages += [(name, text) for text in paragraphs(read(name))]
     return passages
@@ -761,16 +904,51 @@ def test_a_right_or_unrelated_statement_about_python_passes(monkeypatch, name, o
     assert _runtime_check_problems() == []
 
 
-def test_installer_docs_say_what_verify_does_with_the_keys_convertfrom_json_refuses():
+@pytest.mark.parametrize('item,found', [
+    ('The documents are clearer.', []), (RUNTIME_CHECK, []),
+    (RUNTIME_CHECK.replace('3.10', '3.9'), ['3.9']), ('The installers also support Python 3.9.', ['3.9']),
+])
+def test_a_later_release_need_not_explain_the_installers_but_may_not_be_wrong(monkeypatch, item, found):
+    version, day, _section = _releases()[0]
+    _change(monkeypatch, 'CHANGELOG.md', f'## {version} - {day}',
+            f'## 99.0.0 - 2099-01-01\n\nSource bundle version 99.0.0.\n\n- {item}\n\n## {version} - {day}\n')
+    problems = _runtime_check_problems()
+    assert [name for name, _sentence in problems] == ['CHANGELOG.md 99.0.0'] * len(found)
+    assert all(words in sentence for words, (_name, sentence) in zip(found, problems))
+    # The explanation is still read where it is.
+    _change(monkeypatch, 'CHANGELOG.md', 'older than Python 3.10', 'older than Python 3.9')
+    assert 'CHANGELOG.md' in [name for name, _sentence in _runtime_check_problems()]
+
+
+def _wrong_about_verify():
+    """[(file, text)] of the passages about these keys that leave out a fact or contradict one, later releases too."""
     # tests/test_portable_installer.py: --verify accepts them in a field it does
     # not check, and refuses an empty path or an object where a string or a
     # digest belongs (`"installer": {"": 1}`, a file-table value `{"": 1}`).
     found = [(name, text) for name, text in _installer_passages()
              if 'ConvertFrom-Json' in text and '`--verify`' in text]
-    assert {name for name, _text in found} == {'CHANGELOG.md', 'docs/CLIENT_COMPATIBILITY.md'}
-    for name, text in found:
-        assert 'a field it does not check' in text and 'where it expects a string or a digest' in text, (name, text)
-        assert 'unless the file table has an empty path' not in text, (name, text)
+    assert {'CHANGELOG.md', CLIENT_DOC} <= {name for name, _text in found}
+    return [(name, text) for name, text in found
+            if 'a field it does not check' not in text or 'where it expects a string or a digest' not in text
+            or 'unless the file table has an empty path' in text
+            or re.search(r'`--verify` (?:refuses|rejects)[^.,]* a field it does not check', text)]
+
+
+def test_installer_docs_say_what_verify_does_with_the_keys_convertfrom_json_refuses():
+    assert _wrong_about_verify() == []
+
+
+@pytest.mark.parametrize('item,right', [
+    ('The `--verify` option is described more clearly.', True),
+    ('`--verify` accepts a key that `ConvertFrom-Json` refuses in a field it does not check, and refuses it where it '
+     'expects a string or a digest.', True),
+    ('`--verify` accepts every key that `ConvertFrom-Json` refuses.', False),
+])
+def test_a_later_release_may_not_be_wrong_about_verify(monkeypatch, item, right):
+    version, day, _section = _releases()[0]
+    _change(monkeypatch, 'CHANGELOG.md', f'## {version} - {day}',
+            f'## 99.0.0 - 2099-01-01\n\nSource bundle version 99.0.0.\n\n- {item}\n\n## {version} - {day}\n')
+    assert [name for name, _text in _wrong_about_verify()] == ([] if right else ['CHANGELOG.md 99.0.0'])
 
 
 def test_release_notes_and_the_reference_agree_on_the_runtime_image_build_tools():

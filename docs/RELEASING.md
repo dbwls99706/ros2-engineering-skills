@@ -27,8 +27,8 @@ patch otherwise. Generated user packages start at 0.1.0. Third-party versions mu
    check that `Changed` lists every intended policy change and that the summary
    names, for the ROS container gates, the distributions executed, skipped and
    excluded; then verify the exact release-branch head. Require successful Test and Client
-   discovery workflows on that SHA; earlier runs are not substitutes. If a release
-   claim depends on model behavior, capture each named scenario in the actual
+   discovery workflows [on that SHA](#which-commit-a-run-tested); earlier runs are not
+   substitutes. If a release claim depends on model behavior, capture each named scenario in the actual
    client/model, run judge mode with `--require-complete`, and manually review each
    critical criterion. Keep traces and first failures. Lexical PASS, hash integrity,
    and client discovery are not semantic quality or physical safety evidence.
@@ -54,4 +54,20 @@ Keep historical verification records tied to their original commit IDs. Squash
 merging creates a new mainline commit; do not relabel prior runs as having tested
 that new SHA. Nothing in the validators automatically tags, merges, or publishes.
 
-Source: [GitHub squash and merge](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/about-pull-request-merges).
+## Which commit a run tested
+
+A push starts both Test and Client discovery only on `main`, `master`, `fix/**`, `feat/**`, and
+`ci/**`. On `chore/**`, `docs/**`, `test/**`, and `refactor/**` it starts only Test, and on
+`release/**` neither. Use a branch that starts both, or start the missing workflow by hand
+(`workflow_dispatch`) on the release branch.
+
+A run for a pull request is no substitute. It checks out a temporary merge commit, although the
+Actions API lists the branch head as its `head_sha`. Compare the release SHA with the
+`git rev-parse HEAD` that the run recorded in its artifacts:
+
+- Test: `test-environment.txt` in `unit-evidence-*`
+- Client discovery: `revision.txt` in `client-discovery`
+- Release gate: `release-gate-revision.txt` in `release-gate`
+
+Sources: [GitHub squash and merge](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/about-pull-request-merges)
+and [the commit of a `pull_request` run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request).

@@ -48,7 +48,8 @@ python3 scripts/install_skill.py --verify --client codex
 
 Use `py -3` instead of `python3`, or `python` in an active virtual environment.
 [Python environments](#python-environments) has the commands for PowerShell and what the hooks
-of the Claude Code plugin need.
+of the Claude Code plugin need. Without Git Bash, a hook that fails can also
+[block tool calls](#when-a-hook-fails).
 
 ### Project installs
 
@@ -85,22 +86,38 @@ script, and start each command-line tool with `--help`. Nested symlinks and repl
 arbitrary non-skill directories are deliberately refused.
 
 Each installation carries `INSTALL_PROVENANCE.json` (schema 1): the source
-version, the source Git commit when the bundle was installed from a checkout,
-whether the bytes under the installed paths differed from that commit (modified,
-untracked, and ignored files that the installer copies all count, so a
-regenerated `evals/history/*.jsonl` marks the source dirty and is installed), the installer
-version, and a SHA-256 digest per installed file. One rule decides what is
-generated rather than part of the skill: editor backups and the output of
+version, what Git reported about the source, the installer version, and a SHA-256
+digest per installed file.
+
+The Git fields are hints, not proof of origin:
+
+- `source_commit` is the `HEAD` of the Git repository that the source directory lies in. For an
+  unpacked archive or a vendored copy inside another repository, that is a commit of the other
+  repository. Outside Git, both fields are `null`.
+- `source_dirty` is `true` when Git reports a change in the files that the installer copies.
+  Modified, untracked, and ignored files count, so a regenerated `evals/history/*.jsonl` marks
+  the source dirty and is installed. `false` does not prove that the installed files equal that
+  commit: a tracked file that was renamed with `git mv` to an excluded name, such as `notes.md~`,
+  is missed.
+- `--verify` compares the installation with its own manifest and with nothing else. `clean`
+  confirms neither field, nor that the files are an official release.
+
+One rule decides what is generated rather than part of the skill: editor backups and the output of
 running tools or tests (`__pycache__`, `*.pyc`, `.pytest_cache`, `.coverage`,
 `.mypy_cache`, `.hypothesis`, `htmlcov`, `coverage.xml`, `.DS_Store`, `*.swp`,
 `*.swo`, `*~`) are never copied, recorded, counted as a dirty source, or
 reported as drift, whether they sit in the source or appear in the installation.
+Symbolic links are the exception. The installer refuses a source that has one anywhere in the
+files and directories it installs, also under an excluded name or inside `__pycache__`. In an
+installation, a link is drift under any name, `notes~` and `test.swp` included, unless it lies
+inside an excluded directory such as `__pycache__`, which is not searched.
 
 What `install_skill.py --force` does with an installation depends on what `--verify` finds
 there:
 
-- **Skill files that were changed, added, or deleted** are drift. `--force` stops;
-  `--force --discard-local-changes` replaces the directory, and the changes are lost.
+- **Skill files that were changed, added, or deleted, and symbolic links,** are drift.
+  `--force` stops; `--force --discard-local-changes` replaces the directory, and the changes are
+  lost.
 - **Editor backups and generated files** from the list above are not drift. The
   installation is `clean`, and a completed replacement removes them.
 
@@ -248,10 +265,11 @@ The service requests are the ones whose content decides whether a call can move 
 `SetParameters`, `SetParametersAtomically`, `ChangeState`, and
 `ReloadControllerLibraries`.
 
-Without PyYAML, a request that is written in the command is
-reported as not evaluated, whether it is harmless or not. `advise` then adds a note, `ask`
-asks you, and `off` stays silent. A call without a request is judged the same way with and
-without PyYAML.
+When the check has to read such a request and PyYAML is missing, it reports the request as not
+evaluated, whether it is harmless or not. `advise` then adds a note, `ask` asks you, and `off`
+stays silent. The manual check lists it in `checks_skipped` and never asks. What is decided
+without the request stays the same: a service name or type that is enough for a finding, such as
+`/robot/enable`, the exempt turtlesim names such as `/turtle1/...`, and a call without a request.
 
 Test the interpreter in question with `python3 -c "import yaml"`. No output means
 that PyYAML is available. For the validators that your agent runs, ask the agent to
@@ -338,22 +356,24 @@ Install one copy for each scope where possible. Clients treat duplicates differe
 - **Cursor** does not document which copy it uses.
 
 `/skills list` in Gemini CLI shows the name and the description, not the path. To see which
-copy is used, run this in a terminal, in your workspace:
+copy is used, run this in a terminal, in your ROS 2 workspace:
 
 ```bash
 gemini skills list
 ```
 
-`Location` is the selected `SKILL.md`. To see the version of that copy, pass its directory
-to the installer:
+`Location` is the path of the selected `SKILL.md`. Note the directory that holds this file. To
+see its version, go back to [your clone](../README.md#set-up-a-clone) of this repository and pass
+that directory, not the file, to the installer. The quotes are needed when the path has spaces:
 
 ```bash
-python3 scripts/install_skill.py --verify --target /path/to/ros2-engineering-skills
+python3 scripts/install_skill.py --verify --target "/path/to/ros2-engineering-skills"
 ```
 
-`source_version` and `source_commit` name the version. `clean` only means that the files in
-this directory match their own manifest. It does not mean that the copy is the latest
-version, or that a client uses it.
+`source_version` names the version, and `source_commit` can name a
+[Git commit](#replacing-an-installation). A copy without a manifest, such as one that was copied
+by hand, is `unverified`. `clean` only means that the files in this directory match their own
+manifest. It does not mean that the copy is the latest version, or that a client uses it.
 
 ## Claude Code plugin
 
@@ -376,22 +396,42 @@ claude plugin marketplace update ros2-engineering-skills
 claude plugin update ros2-engineering@ros2-engineering-skills
 ```
 
+Without `--scope`, `claude plugin update` picks one installation: the first that it finds for the
+current directory in the order local, project, user, managed.
+
 The update compares version numbers, not files. Claude Code keeps a copy of the plugin for each
 version, so a change on the default branch that kept the version number does not reach an
 installed plugin: Claude Code 2.1.358 called it up to date after both commands, and installing
-again changed nothing. To get such a change, update the marketplace and then reinstall:
+again changed nothing. To get such a change, reinstall the plugin.
+
+First find out which installations you have. `claude plugin list --json` shows a `scope` for each
+one, and a `projectPath` where the scope is `project` or `local`:
+
+- `user`: for you, in every project. `install` and `uninstall` use this scope when you name none.
+- `project`: for everyone who works in that repository, through its `.claude/settings.json`.
+- `local`: for you, in that repository only.
+- `managed`: installed by your organization. You cannot reinstall it yourself.
+
+Removing the last installation also deletes the options, secrets, and data directory that Claude
+Code saved for the plugin, if there are any. `uninstall --keep-data` keeps the data directory and
+nothing else. This plugin declares no options and writes nothing to that directory; the records
+of its hooks are in `$XDG_CACHE_HOME/ros2-engineering-skills/` (`~/.cache` by default).
+
+Then update the marketplace and reinstall. For an installation in the `user` scope:
 
 ```bash
 claude plugin marketplace update ros2-engineering-skills
-claude plugin uninstall ros2-engineering@ros2-engineering-skills
-claude plugin install ros2-engineering@ros2-engineering-skills
+claude plugin uninstall ros2-engineering@ros2-engineering-skills --scope user
+claude plugin install ros2-engineering@ros2-engineering-skills --scope user
 ```
 
-Start a new session afterwards. If you installed the plugin with `--scope project` or
-`--scope local`, add the same option to these commands, except the first.
+For `project` or `local`, run the commands in the directory of that project and replace `user` with
+that scope in both. The first command has no scope. The scopes share one copy of each version, so
+with several installations, reinstalling one of them was enough in Claude Code 2.1.358. Start a new
+session afterwards.
 
-For maintainers: check the plugin files of a trusted checkout. This does not show that a
-marketplace cache is current.
+For maintainers: check the plugin files in the root of a trusted checkout. This does not show that
+a marketplace cache is current.
 
 ```bash
 claude plugin validate . --strict
@@ -463,8 +503,16 @@ running session does not see a later change.
 
 - `ROS2_SKILL_ACTUATION`: `advise` (default), `ask`, or `off`. Any other value means
   `advise`. See [Actuation commands](#actuation-commands).
+- `ROS2_SKILL_WORKSPACE`: `advise` shows workspace findings to you only and never continues a
+  turn. `off` turns the workspace check off.
 - `ROS2_SKILL_DISABLE_HOOKS`: `SessionStart`, `PreToolUse`, `Stop`, or `all`. Separate several
   names with commas. An unknown name is ignored without a message.
+
+Turning off only `SessionStart` leaves the check at Stop on. Without the record from the start, it
+cannot tell old findings from new ones and hands each of them to the agent once. The same happens
+in a resumed, compacted, or forked session that has no record; one that has a record keeps it. To
+see the findings without handing them to the agent, use `ROS2_SKILL_WORKSPACE=advise`. To end the
+checks at Stop, turn off `Stop`; `all` turns off every hook of this plugin.
 
 In Bash, `export` is needed, because a plain `NAME=value` line does not reach a program that
 is started later. `export` lasts for that terminal; `unset ROS2_SKILL_ACTUATION` restores
@@ -549,10 +597,12 @@ Set `ROS2_SKILL_ACTUATION` in the client environment to choose how a `ros2`
 command that can move hardware is surfaced by the plugin hook: `advise`
 (default), `ask`, or `off`. The [manual check](TOOLS.md#skill_validate_hookpy) honors `off` too,
 but only the plugin asks. The detection rules and their limits are in the
-[skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware).
+[skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware). `ask` does not cover every
+command that can move hardware: a controller spawner started with `ros2 run`, for example, passes
+without a question.
 
 `ask` is an experimental option. What the Claude Code hooks reference states
-(reviewed 2026-11-10) and what has been observed are different things:
+(reviewed 2026-12-30) and what has been observed are different things:
 
 | Situation | Documented behavior | Observed in a real client |
 |---|---|---|
@@ -562,14 +612,14 @@ but only the plugin asks. The detection rules and their limits are in the
 | Another hook returns `deny` | `deny` > `defer` > `ask` > `allow` | Not yet recorded |
 | Destructive command in the same call | This hook exits 2, which blocks | Adapter test only |
 | Command, or part of one, the analysis cannot read | This hook asks instead of passing, also beside a low-confidence finding | Adapter test only |
-| Hook fails or times out | The tool call proceeds; `onFailure: "block"` (Claude Code 2.1.295+) is not set by this plugin | Not yet recorded |
+| Hook fails or times out | The tool call proceeds, but on Windows without Git Bash [it can be blocked](#when-a-hook-fails) | Not yet recorded |
 
 Since 1.13.0, `ask` also asks where these commands used to pass, because they
 are reported as not evaluated: a `ros2` command in the arguments of a program
 outside the hook's tables, a service request that cannot be read
 (`SetParameters`, `SetParametersAtomically` or `ChangeState`, whatever the
-service is called, except turtlesim names), a service call whose name has an
-action verb that cannot be judged from its name and type (such as
+service is called, except turtlesim names such as `/turtle1/...`),
+a service call whose name has an action verb that cannot be judged from its name and type (such as
 `/dashboard_client/power_on`), `ros2 param load`, a `Bool` published to a name
 with an action verb, an unrecognized ros2 option, a `trap` action or a `coproc`
 whose command name is known only at run time (`trap "$CLEANUP" EXIT`), a
@@ -597,6 +647,23 @@ verified. Until the first row is observed, treat `ask` as untested in a client:
 the adapter's output is covered by tests, the prompt itself is not. Neither mode
 replaces an operator, a hardware stop, or the client's own permission settings.
 
+### When a hook fails
+
+For a tool call, these cases differ:
+
+- The adapter runs but cannot check something. It exits with 0 and says `Skipped:`. The call
+  goes on, except that `ask` mode asks you when a command that may move hardware could not be read.
+- The adapter finds a destructive command. It exits with 2, and the call is blocked.
+- The hook itself fails: `python3` is missing, the process ends with another status, or it times
+  out. By default the call goes on. `onFailure: "block"` (Claude Code 2.1.295 or later) would
+  change that; this plugin does not set `onFailure`.
+
+On Windows without Git Bash, the last case can block the call although `onFailure` is not set. This
+applies to a hook whose `command` is one string without `args`, as in this plugin; it then runs in
+PowerShell. With Git for Windows installed, the default applies. This is what the
+[hooks reference](https://code.claude.com/docs/en/hooks#failed-hooks-on-windows-without-git-bash)
+says; it was not tried on Windows.
+
 ## Automated discovery probes
 
 `client-discovery.yml` installs pinned Codex 0.153.4 and Gemini CLI 0.58.0 in
@@ -623,6 +690,7 @@ and [Gemini CLI skill listing implementation](https://github.com/google-gemini/g
 - [Agent Skills specification](https://agentskills.io/specification)
 - [Claude Code skills](https://code.claude.com/docs/en/skills)
 - [Claude plugin reference](https://code.claude.com/docs/en/plugins-reference)
+- [Claude plugin commands](https://code.claude.com/docs/en/plugins/cli-reference)
 - [Claude hooks reference](https://code.claude.com/docs/en/hooks)
 - [Claude Code tools reference](https://code.claude.com/docs/en/tools-reference)
 - [OpenAI skill authoring and Codex installation](https://learn.chatgpt.com/docs/build-skills)

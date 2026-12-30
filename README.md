@@ -197,9 +197,10 @@ For your agent:
   blocked. A `ros2` command that may move hardware is not: the agent reads a warning next
   to the result. Claude Code's own permission prompts still apply.
 - **Before the agent finishes a turn,** the plugin checks the workspace. The agent
-  continues once if there are new findings, findings in packages it changed, or tests of
-  those packages that it did not start. You also see older findings. A recorded test command
-  does not show that the tests ran or passed.
+  continues once if there are new findings, findings in packages it changed, or
+  [recognized Python tests](docs/TOOLS.md#claude_hookpy) of those packages that it did not
+  start. You also see older findings. A recorded test command does not show that the tests ran
+  or passed.
 
 To change this, set a variable in the terminal before you start Claude Code there. To turn
 off the checks at the end of a turn:
@@ -214,8 +215,8 @@ To be asked before most recognized hardware commands (experimental):
 export ROS2_SKILL_ACTUATION=ask
 ```
 
-The hook does not recognize `ros2 launch` or `ros2 bag play`, and it does not inspect
-commands inside external script files.
+The hook does not recognize `ros2 launch`, `ros2 bag play`, or the controller spawners, and
+it does not inspect commands inside external script files.
 
 [PowerShell and other values](docs/CLIENT_COMPATIBILITY.md#hook-settings) ·
 [Hook behavior and configuration](docs/SKILL_CONTRACT.md#claude-protocol-adapter)
