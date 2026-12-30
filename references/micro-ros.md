@@ -233,17 +233,21 @@ void app_main(void)
 This example shows the data flow only. It grants no permission to move: the
 firmware still needs its own watchdog and a stop path that does not depend on this
 code, and resuming after a stop follows `references/safety-estop.md` §5. Motion
-starts disabled; a command timeout or a lost agent link stops the motors and
-latches, also when the command that ends the gap runs before the timeout check;
-reconnecting does not clear the latch; only an explicit re-approval followed by a
-new command resumes motion. The stored command is dropped at the stop and never
-replayed. A plain `Twist` carries no time or generation, so a command that was
-still queued during the stop is accepted as new after the re-approval unless a
-typed command envelope excludes it (§5 there). Call these functions only from the
+starts disabled; a command timeout, a lost agent link or a command with a NaN or
+infinite speed sets the motor output to zero and latches, also when the command that
+ends the gap runs before the timeout check; reconnecting does not clear the latch;
+only an explicit re-approval followed by a new command resumes motion. The stored
+command is dropped at the stop and never replayed. A plain `Twist` carries no time or
+generation, so a command that was still queued during the stop is accepted as new
+after the re-approval unless a typed command envelope excludes it (§5 there). Call these functions only from the
 task that spins the executor; an ISR or another task passes a reset button or a
 link loss to it through a flag or queue.
 
+The finite check is not a speed limit: enforce the speed and acceleration limits of
+your robot separately. Zero output does not prove that the robot has stopped.
+
 ```c
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <geometry_msgs/msg/twist.h>
@@ -263,7 +267,8 @@ static int64_t cmd_stamp_ms = 0;
 // millisecond tick wraps after 49.7 days, which cmd_expired() turns into a stop.
 int64_t uptime_ms(void);
 
-// Command timeout or agent link lost: stop, forget the command, stay latched.
+// Command timeout, non-finite command or agent link lost: zero output, forget the
+// command, stay latched.
 void latch_stop(void)
 {
     motion_enabled = false;
@@ -290,9 +295,12 @@ void twist_callback(const void * msgin)
 {
     const geometry_msgs__msg__Twist * msg = (const geometry_msgs__msg__Twist *)msgin;
     const int64_t now = uptime_ms();
+    // One NaN or infinite axis rejects the whole command. Do not build this file with
+    // -ffast-math or -ffinite-math-only: the compiler may then remove isfinite().
+    const bool finite = isfinite(msg->linear.x) && isfinite(msg->angular.z);
     // The executor runs this before enforce_cmd_timeout(). Check the previous command
     // first: the new stamp would hide the gap, and the timeout would never latch.
-    if (cmd_valid && cmd_expired(now)) {
+    if (!finite || (cmd_valid && cmd_expired(now))) {
         latch_stop();
     }
     if (!motion_enabled) {
@@ -333,7 +341,7 @@ RCCHECK(rclc_executor_prepare(&executor));
 
 while (1) {
     RCSOFTCHECK(rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10)));
-    enforce_cmd_timeout();  // every iteration, so silence stops the motors
+    enforce_cmd_timeout();  // every iteration, so silence zeroes the motor output
     vTaskDelay(pdMS_TO_TICKS(10));
 }
 ```

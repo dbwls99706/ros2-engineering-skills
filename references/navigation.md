@@ -69,7 +69,7 @@
 | Route server | Not available | Not available | **New**: graph-based route planning |
 | Loopback simulator | Not available | Not available | **New**: `nav2_loopback_sim` (no Gazebo needed) |
 | MPPI controller | Available | Available | **Rewritten** with Eigen (40–50% faster, ARM support), new trajectory validator plugin |
-| Collision monitor | Available | Enhanced (velocity polygon, dynamic reconfig) | Available + toggle service |
+| Collision monitor | Available | Enhanced (velocity polygon, dynamic reconfig, toggle service) | Available; no toggle service in 1.4.2 |
 | Error code propagation | `error_code_names` param | `error_code_names` param | **Replaced**: `error_code_name_prefixes` (old param causes runtime exception) |
 | Nav2 node interface | `nav2_util::LifecycleNode` | `nav2_util::LifecycleNode` | **New**: `nav2::LifecycleNode` from `nav2_ros_common` (all plugins must migrate) |
 | BT new nodes | — | — | `GetPoseFromPath`, `RemoveInCollisionGoals`, `IsStopped`, `NonblockingSequence`, `PersistentSequence` |
@@ -682,7 +682,7 @@ on the topic the base driver listens to. It does more than warn, but it is not a
 independent safety system:
 
 - It only filters what flows through it. Another publisher on the final command
-  topic (teleop, a test script) bypasses it.
+  topic (teleop, a test script, Nav2's own docking server) bypasses it.
 - It publishes only while input commands arrive, and after a stop it keeps
   publishing zero for at most `stop_pub_timeout`. The base must stop on its own
   command timeout.
@@ -702,7 +702,7 @@ collision_monitor:
   ros__parameters:
     base_frame_id: "base_link"
     odom_frame_id: "odom"
-    cmd_vel_in_topic: "cmd_vel_raw"     # controller output (the Humble node default)
+    cmd_vel_in_topic: "cmd_vel_raw"     # the Humble node default; see "What Nav2's launch connects"
     cmd_vel_out_topic: "cmd_vel"        # what the base driver subscribes to
     transform_tolerance: 0.5
     source_timeout: 2.0                 # node-level only; no per-source timeout on Humble
@@ -759,6 +759,29 @@ collision_monitor:
       topic: "/scan"
       source_timeout: 1.0               # per source; 0.0 disables the stale-data stop
 ```
+
+#### What Nav2's launch connects
+
+The two blocks are stand-alone examples with the topic defaults of the node. What
+`navigation_launch.py` connects by default, composed or not:
+
+| Node | Humble 1.1.20 | Jazzy 1.3.14 and later |
+|---|---|---|
+| `controller_server` | publishes `cmd_vel_nav` | publishes `cmd_vel_nav` |
+| `behavior_server` | publishes `cmd_vel` | publishes `cmd_vel_nav` |
+| `velocity_smoother` | `cmd_vel_nav` to `cmd_vel` | `cmd_vel_nav` to `cmd_vel_smoothed` |
+| `collision_monitor` | not started | `cmd_vel_smoothed` to `cmd_vel` |
+| `docking_server`, `following_server` (Lyrical) | not present | publish `cmd_vel` |
+
+- `cmd_vel_nav` is the raw command, before the smoother and the monitor.
+- On Humble nothing publishes `cmd_vel_raw`. A monitor added with the block above gets no
+  input, while the smoother and the behavior server still drive `cmd_vel`. Remap the
+  smoother's output to `cmd_vel_raw` and the behavior server's to `cmd_vel_nav`.
+- From Jazzy on, docking and following commands reach `cmd_vel` without passing the monitor.
+- With the `assisted_teleop` plugin, the behavior server also reads `cmd_vel_teleop`.
+
+To put teleop, a mux and a stop gate in the same chain, use the integrated configuration in
+`references/safety-estop.md` section 3; do not combine the stand-alone examples.
 
 ## 8. Waypoint following
 

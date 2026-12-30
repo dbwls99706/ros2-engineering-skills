@@ -1,8 +1,8 @@
 // Minimal stand-ins for the rclcpp / rclcpp_lifecycle types that the
 // ros2_control reference examples use. Only signatures are modelled; there is
 // no middleware. Select the ros2_control API generation with
-// -DHWI_STUB_ROS2_CONTROL=4 (ros2_control 4.50.0, Jazzy) or =6 (6.14.0,
-// Lyrical/Rolling). Sources: docs/sources.json entries ros2-control-hci-*.
+// -DHWI_STUB_ROS2_CONTROL=2 (2.54.4, Humble; hardware components only), =4
+// (4.50.0, Jazzy) or =6 (6.14.0, Lyrical/Rolling). Sources: docs/sources.json entries ros2-control-hci-*.
 #pragma once
 
 #include <cstdarg>
@@ -13,7 +13,7 @@
 #include <vector>
 
 #ifndef HWI_STUB_ROS2_CONTROL
-#error "define HWI_STUB_ROS2_CONTROL=4 (ros2_control 4.50.0) or 6 (6.14.0)"
+#error "define HWI_STUB_ROS2_CONTROL=2 (ros2_control 2.54.4), 4 (4.50.0) or 6 (6.14.0)"
 #endif
 
 namespace hwi_stub
@@ -56,6 +56,7 @@ namespace rclcpp
 struct Logger
 {
 };
+inline Logger get_logger(const std::string &) { return Logger(); }
 
 class Clock
 {

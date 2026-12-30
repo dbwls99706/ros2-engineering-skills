@@ -9,17 +9,19 @@ JointState and MoveIt blocks are compiled with stub headers; tests needing g++ a
 skipped without it (a skip is not a pass).
 """
 
+import math
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import types
+import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
 
-from tests import stubs_5c
+from tests import check_reference_5c, stubs_5c
 from tests.doc_fences import REFERENCES, fences, join_continuations, strip_cpp
 
 FACTS = stubs_5c.FIXTURE
@@ -333,18 +335,16 @@ _CARTESIAN_HARNESS = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <moveit/move_group_interface/move_group_interface.%(ext)s>
-double g_stub_fraction = 0.0;
-int g_stub_executed = 0;
 void plan(moveit::planning_interface::MoveGroupInterface & move_group) {
   geometry_msgs::msg::Pose current_pose;
   std::vector<geometry_msgs::msg::Pose> waypoints;
 %(body)s
 }
 int main(int argc, char ** argv) {
-  g_stub_fraction = std::atof(argv[1]);
-  moveit::planning_interface::MoveGroupInterface move_group;
+  stub::fail_at = 1;
+  stub::failed_fraction = std::atof(argv[1]);
+  moveit::planning_interface::MoveGroupInterface move_group(nullptr, "arm");
   plan(move_group);
-  std::printf("%%d\n", g_stub_executed);
   return 0;
 }
 '''
@@ -369,7 +369,8 @@ def test_cartesian_path_compiles_without_deprecations_and_executes_only_complete
     executed = {}
     for fraction in (FACTS['moveit']['cartesian_error_value'], 0.5, 0.96, 1.0):
         run = subprocess.run([str(exe), repr(fraction)], capture_output=True, text=True, timeout=30)
-        executed[fraction] = run.stdout.strip() == '1'
+        assert run.returncode == 0 and 'arm: path' in run.stdout, (block.where, run.stderr[-500:])
+        executed[fraction] = 'arm: execute' in run.stdout
     assert executed == {-1.0: False, 0.5: False, 0.96: False, 1.0: True}, block.where
 
 
@@ -382,7 +383,6 @@ def test_time_parameterization_block_compiles(version, tmp_path):
     includes = '\n'.join(line for line in code.splitlines() if line.startswith('#include'))
     body = '\n'.join(line for line in code.splitlines() if not line.startswith('#include'))
     unit = ('%s\n#include <moveit/move_group_interface/move_group_interface.h>\n'
-            'double g_stub_fraction; int g_stub_executed;\n'
             'void f(moveit::planning_interface::MoveGroupInterface & move_group, moveit_msgs::msg::RobotTrajectory & '
             'trajectory, double path_tolerance, double max_velocity_scaling,\n'
             'double max_acceleration_scaling) {\n%s\n}\n'
@@ -445,25 +445,147 @@ def test_cartesian_block_has_no_jump_threshold_argument():
     assert [a.strip() for a in args.split(',')] == ['waypoints', '0.01', 'trajectory']
 
 
-@needs_gxx
-def test_every_cartesian_call_compiles_on_jazzy_and_gates_execution(tmp_path):
-    """Pick-and-place: no deprecated jump_threshold overload, and execute() only after a complete path."""
-    block = _fence('manipulation.md', 'cpp', 'void pick(')
-    code = block.code.replace('psi.applyAttachedCollisionObject(attached_object);', '')
-    tree = stubs_5c.build_moveit_tree('2.12.4', tmp_path / 'inc')
-    harness = (
-        '#include <cstdio>\n#include <cstdlib>\n#include <moveit/move_group_interface/move_group_interface.hpp>\n'
-        'double g_stub_fraction = 0.0; int g_stub_executed = 0;\n'
-        'geometry_msgs::msg::Pose object_pose;\n'
-        '%s\nint main(int, char ** argv) { g_stub_fraction = std::atof(argv[1]);\n'
-        '  moveit::planning_interface::MoveGroupInterface arm, gripper; pick(arm, gripper);\n'
-        '  std::printf("%%d\\n", g_stub_executed); return 0; }\n' % code)
-    src = tmp_path / 'pick.cpp'
-    src.write_text(harness, encoding='utf-8')
-    exe = tmp_path / 'pick'
-    build = subprocess.run([GXX, '-std=c++17', '-Werror=deprecated-declarations', '-I', str(tree), str(src),
-                            '-o', str(exe)], capture_output=True, text=True, timeout=120)
-    assert build.returncode == 0, '%s:\n%s' % (block.where, build.stderr[-2000:])
-    runs = {f: subprocess.run([str(exe), repr(f)], capture_output=True, text=True, timeout=30).stdout.strip()
-            for f in (-1.0, 0.5, 1.0)}
-    assert runs == {-1.0: '0', 0.5: '0', 1.0: '2'}, (block.where, runs)
+# --- MoveIt examples: one failing call at a time ---
+
+_PICK_STEPS = (  # each step that pick() reports, with its calls that can fail, in order
+    ('gripper: setNamedTarget open', 'gripper: move'), ('arm: setPoseTarget above', 'arm: move'),
+    ('arm: path above->object',), ('arm: execute above->object',),
+    ('gripper: setNamedTarget closed', 'gripper: move'), ('grasp_confirmed',),
+    ('scene: attach part', 'scene: is attached part'),
+    ('arm: path object->above',), ('arm: execute object->above',),
+)
+# What a failed plan(), move() or execute() returns, with what a failed computeCartesianPath() returns.
+_FAILURES = ((99999, -1.0), (-1, 0.5), (-4, 0.99), (0, 0.0))
+
+_BLOCKS_MAIN = r"""
+#include <cstdlib>
+geometry_msgs::msg::Pose object_pose;
+moveit::planning_interface::PlanningSceneInterface psi;
+moveit_msgs::msg::AttachedCollisionObject attached_object;
+void next_step() { std::puts("next step"); }
+int main(int, char ** argv) {
+  const std::string name = argv[1];
+  stub::fail_at = std::atoi(argv[2]);
+  stub::error_code = std::atoi(argv[3]);
+  stub::failed_fraction = std::atof(argv[4]);
+  object_pose.position.z = 0.5;
+  attached_object.object.id = "part";
+  moveit::planning_interface::MoveGroupInterface arm(nullptr, "arm"), gripper(nullptr, "gripper");
+  std::function<bool()> grasp_confirmed = [] { return stub::call("grasp_confirmed"); };
+  moveit_msgs::msg::RobotTrajectory trajectory;
+  if (name == "result" || name == "no_check") {
+    if (name == "no_check") { grasp_confirmed = nullptr; }
+    const PickResult result = pick(arm, gripper, grasp_confirmed);
+%s
+  }
+%s
+  return 0;
+}
+"""
+
+
+def _pick_results():
+    code = strip_cpp(stubs_5c.moveit_blocks()['pick'].code)
+    return re.findall(r'\w+', re.search(r'enum class PickResult\s*\{([^}]*)\}', code).group(1))
+
+
+@pytest.fixture(scope='module', params=['2.5.10', '2.12.4'])
+def run_block(request, tmp_path_factory):
+    """Runs one compiled MoveIt block with call number fail_at failing; returns the lines it printed."""
+    if GXX is None:
+        pytest.skip('g++ not available (skipped, not passed)')
+    root = tmp_path_factory.mktemp('moveit')
+    tree = stubs_5c.build_moveit_tree(request.param, root / 'inc')
+    main = _BLOCKS_MAIN % (
+        '\n'.join('    if (result == PickResult::%s) { std::puts("%s"); }' % (r, r) for r in _pick_results()),
+        '\n'.join('  if (name == "%s") { run_%s(nullptr, arm, gripper, grasp_confirmed, arm, object_pose, object_pose,'
+                  ' trajectory, 0.1, 0.1, 0.1); }' % (n, n) for n in stubs_5c.moveit_blocks()))
+    (root / 'blocks.cpp').write_text(
+        stubs_5c.moveit_unit(stubs_5c.moveit_blocks(), humble=request.param == '2.5.10') + main, encoding='utf-8')
+    build = subprocess.run([GXX, '-std=c++17', '-Werror=deprecated-declarations', '-I', str(tree),
+                            str(root / 'blocks.cpp'), '-o', str(root / 'blocks')],
+                           capture_output=True, text=True, timeout=120)
+    assert build.returncode == 0, build.stderr[-3000:]
+
+    def run(name, fail_at=0, failure=_FAILURES[0]):
+        result = subprocess.run([str(root / 'blocks'), name, str(fail_at), *map(str, failure)],
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (name, fail_at, result.stderr[-500:])
+        # The object is at 0.50; how far above it the arm waits is up to the example.
+        return re.sub(r'\d+\.\d\d', lambda z: 'object' if z.group() == '0.50' else
+                      'above' if float(z.group()) > 0.5 else 'below', result.stdout).splitlines()
+    return run
+
+
+def test_pick_stops_at_the_failed_step_and_returns_it(run_block):
+    calls = [call for step in _PICK_STEPS for call in step]
+    assert run_block('result') == calls + ['kSuccess']
+    number, results = 0, []
+    for step in _PICK_STEPS:
+        returned = set()
+        for _ in step:
+            number += 1
+            for failure in _FAILURES:
+                *made, result = run_block('result', number, failure)
+                assert made == calls[:number], (number, failure)
+                returned.add(result)
+        assert len(returned) == 1, (step, returned)
+        results += returned
+    assert len({'kSuccess', *results}) == len(_PICK_STEPS) + 1 == len(_pick_results()), results
+    held = calls.index('grasp_confirmed')
+    assert run_block('no_check') == calls[:held] + [results[_PICK_STEPS.index(('grasp_confirmed',))]]
+
+
+def test_no_moveit_block_goes_on_after_a_failed_call(run_block):
+    for name, block in stubs_5c.moveit_blocks().items():
+        complete = run_block(name)
+        assert len(complete) > 1 and complete[-1] == 'next step', (block.where, complete)
+        for call, following in zip(complete, complete[1:]):  # success alone does not show an attachment
+            assert not call.startswith('scene: attach') or following == call.replace('attach', 'is attached', 1), \
+                (block.where, following)
+        for number in range(1, len(complete)):
+            for failure in _FAILURES:
+                assert run_block(name, number, failure) == complete[:number], (block.where, failure)
+
+
+@pytest.mark.parametrize('distro', stubs_5c.DISTROS)
+def test_ci_compiles_the_moveit_blocks_on_every_distro(distro, monkeypatch):
+    """The unit is built from the fences; a pick() that is not found is an error, whatever type it returns."""
+    monkeypatch.setattr(check_reference_5c, 'DISTRO', distro)
+    unit = {u[0]: u for u in check_reference_5c._cpp_units()}['moveit_blocks']
+    assert re.search(r'\bpick\(\s*moveit::', unit[3]) and unit[4] is True
+    jump = re.findall(r'computeCartesianPath\(\s*\w+,\s*[\w.]+,\s*0\.0,\s*\w+\)', strip_cpp(unit[3]))
+    calls = re.findall(r'computeCartesianPath\(', strip_cpp(unit[3]))
+    assert calls and len(jump) == (len(calls) if distro == 'humble' else 0)
+    kept = [f for f in fences('cpp', ['manipulation.md']) if 'pick(' not in f.code]
+    monkeypatch.setattr(stubs_5c, 'fences', lambda *_: kept)
+    with pytest.raises(LookupError, match='pick'):
+        check_reference_5c._cpp_units()
+
+
+def _numeric(text):
+    try:
+        return math.isfinite(float(text))
+    except ValueError:
+        return False
+
+
+def test_named_targets_are_in_the_srdf_and_unmeasured_values_are_not_active():
+    """srdfdom model.cpp 2.0.7 and 2.0.9 reads the values with `ss >> val`: text that is not a number becomes 0."""
+    block = _fence('manipulation.md', 'xml', '<group_state')
+    robot = ET.fromstring(block.code)
+    template = ET.fromstring('<robot>%s</robot>' % ''.join(
+        state for comment in re.findall(r'<!--.*?-->', block.code, re.S)
+        for state in re.findall(r'<group_state.*?</group_state>', comment, re.S)))
+    for state in robot.iter('group_state'):
+        assert all(_numeric(j.get('value')) for j in state), (block.where, state.get('name'))
+        assert state.get('group') != 'gripper', 'the positions of a gripper come from the real device'
+    joints = {g.get('name'): {j.get('name') for j in g.iter('joint')} for g in robot.iter('group')}
+    for state in template.iter('group_state'):  # to be measured on the real device: no number to copy
+        assert {j.get('name') for j in state} == joints[state.get('group')], (block.where, state.get('name'))
+        assert not any(_numeric(j.get('value')) for j in state), (block.where, state.get('name'))
+    code = ''.join(f.code for f in fences('cpp', ['manipulation.md']))
+    states = {(s.get('group'), s.get('name')) for tree in (robot, template) for s in tree.iter('group_state')}
+    used = {('gripper' if var in ('gripper', 'open') else 'arm', name) for var, name in
+            re.findall(r'(\w+)(?:\.setNamedTarget|->setGoal)\("(\w+)"\)', code)}
+    assert ('gripper', 'closed') in used and used <= states, (block.where, sorted(used - states))

@@ -3,8 +3,12 @@
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 import pytest
+
+from tests.doc_fences import fences, join_continuations
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -337,7 +341,6 @@ def _diagnostic_stub_modules():
 
 
 def _health_poll_fence():
-    from tests.doc_fences import fences
     for fence in fences('python', files=['system-bringup.md']):
         if 'def verdict(' in fence.code and 'diagnostic_msgs' in fence.code:
             return fence
@@ -363,22 +366,34 @@ def _load_health_poll(monkeypatch, transform=None):
 def _array(namespace, *levels):
     import sys
     status_type = sys.modules['diagnostic_msgs.msg'].DiagnosticStatus
-    statuses = [status_type('robot/item%d' % index, DIAGNOSTIC_LEVELS[level])
+    statuses = [status_type('robot/item%d' % index, DIAGNOSTIC_LEVELS.get(level, level))
                 for index, level in enumerate(levels)]
     return sys.modules['diagnostic_msgs.msg'].DiagnosticArray(statuses)
 
 
-@pytest.mark.parametrize('levels, failing', [
-    (('OK', 'WARN', 'OK'), False),
-    (('OK', 'STALE'), True),          # one stale leaf, not only the top level
-    (('WARN', 'ERROR', 'OK'), True),
+UNKNOWN = b'\x04'  # not a level of DiagnosticStatus
+
+
+@pytest.mark.parametrize('levels, expected, named', [
+    (('OK', 'OK'), 0, ()),
+    (('OK', 'WARN', 'OK'), 0, ()),
+    (('WARN',), 0, ()),
+    (('OK', 'STALE'), 1, (1,)),          # one stale leaf, not only the top level
+    (('WARN', 'ERROR', 'OK'), 1, (1,)),
+    (('ERROR', 'OK', 'STALE'), 1, (0, 2)),
+    (('ERROR', UNKNOWN), 1, (0,)),       # a known failure is not hidden by an unknown level
+    ((UNKNOWN, 'STALE'), 1, (1,)),
+    ((), 2, ()),
+    ((UNKNOWN,), 2, (0,)),
+    (('OK', UNKNOWN, 'WARN'), 2, (1,)),
+    (('OK', b''), 2, (1,)),
 ])
-def test_agg_verdict_handles_bytes_levels(monkeypatch, levels, failing):
+def test_agg_verdict_handles_bytes_levels(monkeypatch, levels, expected, named):
     namespace, _ = _load_health_poll(monkeypatch)
-    code, _reason = namespace['verdict'](_array(namespace, *levels))
-    assert (code != 0) is failing
-    no_message, _ = namespace['verdict'](None)
-    assert no_message != 0
+    code, reason = namespace['verdict'](_array(namespace, *levels))
+    assert code == expected
+    assert re.findall(r'robot/item(\d+)', reason) == [str(index) for index in named]
+    assert namespace['verdict'](None)[0] == 2
 
 
 def test_agg_verdict_int_literal_control_misses_stale(monkeypatch):
@@ -396,8 +411,9 @@ def test_agg_verdict_int_literal_control_misses_stale(monkeypatch):
     assert namespace['verdict'](_array(namespace, 'OK', 'STALE')) == 0
 
 
-@pytest.mark.parametrize('deliver_level, expected', [(None, 2), ('STALE', 1), ('OK', 0)])
-def test_agg_poll_main_times_out_on_the_monotonic_clock(monkeypatch, deliver_level, expected):
+@pytest.mark.parametrize('levels, expected', [
+    (None, 2), (('OK', 'STALE'), 1), (('OK', 'OK'), 0), ((), 2), (('OK', UNKNOWN), 2)])
+def test_agg_poll_main_times_out_on_the_monotonic_clock(monkeypatch, levels, expected):
     namespace, modules = _load_health_poll(monkeypatch)
     clock = {'now': 1000.0, 'spins': 0}
 
@@ -427,11 +443,143 @@ def test_agg_poll_main_times_out_on_the_monotonic_clock(monkeypatch, deliver_lev
     def spin_once(spun, timeout_sec):
         clock['now'] += timeout_sec
         clock['spins'] += 1
-        if deliver_level is not None and clock['spins'] == 3:
-            spun.callback(_array(namespace, 'OK', deliver_level))
+        if levels is not None and clock['spins'] == 3:
+            spun.callback(_array(namespace, *levels))
 
     rclpy.spin_once = spin_once
     namespace['time'] = FakeTime
     namespace['rclpy'] = rclpy
     assert namespace['main'](timeout_s=2.0) == expected
     assert clock['spins'] <= 25
+
+
+# --- systemd unit files in references/ ---
+UNIT_LISTS = ('After', 'Before', 'BindsTo', 'OnFailure', 'PartOf', 'RequiredBy', 'Requires', 'Wants', 'WantedBy')
+# Where systemd reads the keys of these pages. In another section it ignores them, or their time limit.
+SECTIONS = {
+    '[Unit]': 'Description Documentation After Before BindsTo OnFailure PartOf Requires Wants '
+              'StartLimitIntervalSec StartLimitBurst',
+    '[Service]': 'Type NotifyAccess User Group Environment EnvironmentFile ExecStart ExecStop Restart RestartSec '
+                 'RemainAfterExit WatchdogSec TimeoutStartSec TimeoutStopSec KillSignal SendSIGKILL LimitRTPRIO '
+                 'LimitMEMLOCK StandardOutput StandardError SyslogIdentifier',
+    '[Install]': 'WantedBy RequiredBy Also',
+    '[Manager]': 'RuntimeWatchdogSec RebootWatchdogSec',
+}
+SECTION_OF = {key: section for section, keys in SECTIONS.items() for key in keys.split()}
+UNIT_NAME = re.compile(r'[\w@:.-]+\.(?:device|mount|path|service|socket|target|timer)')
+
+
+def _settings(code):
+    """[(key, value)] as systemd reads them: a comment is a whole line, and # in a value belongs to it."""
+    lines = [line.strip() for line in code.splitlines() if not re.match(r'\s*[#;]', line)]
+    return [tuple(part.strip() for part in line.split('=', 1)) for line in lines if '=' in line]
+
+
+def _units(code, *keys):
+    return [word for key, value in _settings(code) if key in keys for word in value.split()]
+
+
+def _unit_problems(codes):
+    problems = [f'{key}: {value}' for code in codes for key, value in _settings(code)
+                if re.search(r'\s#', value) or key in UNIT_LISTS and not all(map(UNIT_NAME.fullmatch, value.split()))]
+    problems += [f'{key} belongs in {SECTION_OF[key]}' for code in codes for part in re.split(r'(?m)^(?=\[)', code)
+                 for key, _ in _settings(part) if not part.startswith(SECTION_OF.get(key, ''))]
+    # The unit after the boot check: After= alone also starts it when the check has failed.
+    checks = [re.search(r'[\w@-]+\.service', code).group() for code in codes if ('Type', 'oneshot') in _settings(code)]
+    for check in checks:
+        found = [(check in _units(code, 'Requires', 'BindsTo'), check in _units(code, 'After')) for code in codes]
+        if set(found) != {(False, False), (True, True)}:
+            problems.append(f'no unit depends on {check} with Requires= and After=')
+    return problems if checks else problems + ['no oneshot unit']
+
+
+CHECK_UNIT = '# /etc/systemd/system/check.service\n[Unit]\nAfter=base.service\n[Service]\nType=oneshot\n'
+AFTER_CHECK = '[Unit]\nRequires=check.service\nAfter=check.service\n'
+
+
+def test_units_have_no_inline_comments_and_the_check_gates():
+    assert _unit_problems([fence.code for fence in fences('ini')]) == []
+
+
+@pytest.mark.parametrize('after_check, right', [
+    (AFTER_CHECK, True),
+    ('# note\n; note\n' + AFTER_CHECK + '  # a # comment\n', True),
+    ('[Unit]\nAfter = base.service check.service\nRequires=base.service\nRequires=check.service\n', True),
+    (AFTER_CHECK.replace('Requires', 'BindsTo') + 'OnFailure=safe-mode.service\n[Service]\nWatchdogSec=30\n', True),
+    ('# note\n[Unit]\nStartLimitBurst=3\n' + AFTER_CHECK[7:] + '[Service]\n# StartLimitBurst=3\n', True),
+    (AFTER_CHECK + '[Service]\nRestart=on-failure\nStartLimitIntervalSec=60\n', False),
+    ('TimeoutStopSec=15\n' + AFTER_CHECK, False),
+    (AFTER_CHECK + 'WatchdogSec=30\n', False),
+    ('[Unit]\nAfter=check.service\n', False),
+    ('[Unit]\nRequires=check.service\n', False),
+    (AFTER_CHECK.replace('Requires', 'Wants'), False),
+    (AFTER_CHECK.replace('Requires', '# Requires'), False),
+    (AFTER_CHECK + 'OnFailure=safe-mode.service   # oneshot: park hardware\n', False),
+    (AFTER_CHECK + 'OnFailure=safe-mode.service park the hardware\n', False),
+    (AFTER_CHECK + '[Service]\nWatchdogSec=30  # seconds\n', False),
+])
+def test_unit_check_tells_right_from_wrong(after_check, right):
+    assert (_unit_problems([CHECK_UNIT, after_check]) == []) is right
+
+
+def _notify_problems(code):
+    """systemd takes READY=1 and WATCHDOG=1 from the main process only, unless NotifyAccess= says otherwise."""
+    settings = dict(_settings(join_continuations(code)))
+    if not settings.get('Type', '').startswith('notify') and 'WatchdogSec' not in settings:
+        return []
+    command = re.split(r'&&|;', settings.get('ExecStart', ''))[-1].strip(' \'"')
+    problems = [] if settings.get('NotifyAccess', 'main') == 'main' else ['any process can report for the others']
+    shell = re.match(r'(/\S*/)?(ba)?sh\s', settings.get('ExecStart', ''))
+    # ros2 run, ros2 launch and scripts start the nodes as children
+    if shell and not command.startswith('exec ') or not re.match(
+            r'(exec )?/(?!\S*(/ros2|/(ba)?sh|\.sh)(\s|$))\S', command):
+        problems.append(f'this main process does not notify: {command!r}')
+    return problems
+
+
+def test_only_a_unit_whose_main_process_is_the_node_waits_for_notifications():
+    units = [fence.code for fence in fences('ini')]
+    assert [problem for code in units for problem in _notify_problems(code)] == []
+    assert any(('Type', 'notify') in _settings(code) for code in units)
+
+
+NODE = '/opt/ws/install/pkg/lib/pkg/node'
+
+
+@pytest.mark.parametrize('service, right', [
+    (f'Type=notify\nExecStart={NODE}', True),
+    (f'WatchdogSec=9\nNotifyAccess=main\nExecStart={NODE} --ros-args -r __ns:=/a', True),
+    (f"Type=notify\nExecStart=/bin/bash -c '\\\n  source /opt/ws/install/setup.bash && \\\n  exec {NODE}'", True),
+    ('Type=exec\nExecStart=/opt/start.sh', True),
+    (f"Type=notify\nExecStart=/bin/bash -c 'source /opt/ws/install/setup.bash && {NODE}'", False),
+    ("Type=notify\nExecStart=/bin/bash -c 'source /opt/s.bash && exec ros2 launch pkg robot.launch.py'", False),
+    ('Type=notify\nExecStart=/opt/start.sh base', False),
+    ('WatchdogSec=60', False),
+    (f'Type=notify\nNotifyAccess=all\nExecStart={NODE}', False),
+    ('Type=notify\nWatchdogSec=30\nExecStart=/opt/robot/bin/supervisor --config a.yaml', True),
+    ("Type=notify\nExecStart=/bin/bash -c '. /opt/s.bash && exec /opt/ros/jazzy/bin/ros2 launch p r.launch.py'", False),
+    ('Type=notify-reload\nExecStart=/opt/start.sh', False),
+])
+def test_notify_check_tells_right_from_wrong(service, right):
+    assert (_notify_problems('[Service]\n' + service + '\n') == []) is right
+
+
+def _verify(directory, code):
+    """What systemd-analyze reports about the settings of a unit. It exits 0 for a setting that it ignores."""
+    unit = directory / 'example.service'
+    # The programs and units of a robot are not on this machine, only the settings are judged
+    code = re.sub(r'(?m)^ExecStart=/(?!bin/)\S+', 'ExecStart=/bin/true', code)
+    code = re.sub(r'(?m)^(%s)=.*\n' % '|'.join(UNIT_LISTS), '', code)
+    unit.write_text(code if 'ExecStart=' in code else code + '\n[Service]\nExecStart=/bin/true\n', encoding='utf-8')
+    result = subprocess.run(['systemd-analyze', 'verify', str(unit)], capture_output=True, text=True, timeout=30)
+    return [line for line in result.stderr.splitlines() if line.startswith(str(unit))]
+
+
+@pytest.mark.skipif(shutil.which('systemd-analyze') is None, reason='no systemd-analyze')
+def test_systemd_reads_every_setting_of_the_units(tmp_path):
+    units = [fence for fence in fences('ini', files=['deployment.md', 'system-bringup.md'])
+             if '[Manager]' not in fence.code]
+    assert len(units) > 5
+    assert [(fence.where, line) for fence in units for line in _verify(tmp_path, fence.code)] == []
+    for wrong in ('WatchdogSec=30  # seconds', 'StartLimitIntervalSec=60', 'Typo=1'):
+        assert _verify(tmp_path, '[Service]\nExecStart=/bin/true\n' + wrong + '\n'), wrong

@@ -170,3 +170,114 @@ def test_realtime_tools_fences_compile_for_named_majors(tmp_path, major):
         assert result.returncode == 0, (
             f'{fence.where} does not compile against realtime_tools {major}.x:\n{result.stderr[-2000:]}')
     assert checked, f'no RealtimePublisher example covers realtime_tools {major}.x'
+
+
+# --- Section 8: the I/O thread hands only good samples to read() ---
+
+IO_STUB = r'''
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <utility>
+namespace rclcpp { struct Time {}; struct Duration {}; }
+namespace hardware_interface { enum class return_type {OK, ERROR}; }
+namespace realtime_tools
+{
+template<class T> struct RealtimeThreadSafeBox
+{
+  std::optional<T> value;
+  void set(const T & sample) {value = sample;}
+  std::optional<T> try_get() const {return value;}
+};
+}
+constexpr std::size_t kJoints = 2;
+constexpr std::chrono::seconds kMaxSampleAge{60};
+struct Base
+{
+  virtual ~Base() = default;
+  virtual hardware_interface::return_type read(const rclcpp::Time &, const rclcpp::Duration &) = 0;
+};
+struct Example : Base
+{
+  using Frame = std::array<double, 4>;
+  struct Serial
+  {
+    Example & owner;
+    std::optional<Frame> read_frame(std::chrono::milliseconds)
+    {
+      owner.running_ = owner.then.has_value();  // the last frame ends the thread
+      return std::exchange(owner.next, std::exchange(owner.then, std::nullopt));
+    }
+  };
+  std::optional<Frame> next, then;
+  bool running_ = true;
+  Serial serial_{*this};
+  std::array<int, kJoints> position_states_{0, 1}, velocity_states_{2, 3};
+  Frame states{};
+  bool set_state(int handle, double value, bool) {states[handle] = value; return true;}
+  hardware_interface::return_type finish_read(bool ok)
+  {
+    return ok ? hardware_interface::return_type::OK : hardware_interface::return_type::ERROR;
+  }
+'''
+IO_MAIN = r'''
+};
+void round(
+  Example & example, std::optional<Example::Frame> frame, std::optional<Example::Frame> then = std::nullopt)
+{
+  example.next = frame;
+  example.then = then;
+  example.running_ = true;
+  example.io_thread_func();
+  std::cout << (example.read({}, {}) == hardware_interface::return_type::OK ? "OK" : "ERROR");
+  for (double value : example.states) {std::cout << ' ' << value;}
+  std::cout << std::endl;
+}
+int main()
+{
+  const double nan = std::nan(""), inf = std::numeric_limits<double>::infinity();
+  for (int place = 0; place < 4; ++place) {
+    for (double bad : {nan, inf, -inf}) {
+      Example::Frame frame{1, 2, 3, 4};
+      frame[place] = bad;
+      Example fresh;
+      round(fresh, frame);
+    }
+  }
+  Example example;
+  round(example, std::nullopt);
+  round(example, Example::Frame{1, 0, -3, 4});
+  round(example, Example::Frame{nan, 9, 9, 9});
+  round(example, Example::Frame{5, 6, 7, 8});
+  round(example, Example::Frame{9, 9, nan, 9}, Example::Frame{8, 7, 6, 5});  // the thread goes on
+}
+'''
+PARSE = '''
+  static Sample parse_frame(const Frame & f) {return {{f[0], f[1]}, {f[2], f[3]}, {}};}
+'''
+
+
+def _io_rows(tmp_path, code):
+    result, binary = _compile(tmp_path, IO_STUB + code + PARSE + IO_MAIN, run=True)
+    assert result.returncode == 0, result.stderr[-2000:]
+    return subprocess.run([str(binary)], capture_output=True, text=True, timeout=30, check=True).stdout.splitlines()
+
+
+IO_ROWS = 13 * ['ERROR 0 0 0 0'] + ['OK 1 0 -3 4', 'OK 1 0 -3 4', 'OK 5 6 7 8', 'OK 8 7 6 5']
+
+
+@needs_compiler
+def test_the_io_thread_drops_samples_that_are_not_finite(tmp_path):
+    found = [f.code for f in fences('cpp', files=[DOC]) if 'io_thread_func' in f.code]
+    assert len(found) == 1
+    assert _io_rows(tmp_path, found[0]) == IO_ROWS
+    for old, new in ((r'continue;', 'break;'),
+                     (r'if \(!std::all_of\((?:.*\n){4}.*\}\n', '(void)finite;\n'), (r'velocities\.', 'positions.'),
+                     (r'positions\.(?=begin|end)', 'velocities.'), (r'std::isfinite\(value\)', '!std::isnan(value)')):
+        wrong, count = re.subn(old, new, found[0])
+        assert count and _io_rows(tmp_path, wrong) != IO_ROWS, old

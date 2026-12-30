@@ -14,6 +14,52 @@
    "rosdistro-rolling-distribution-8bb5ae4"
   ]
  },
+ "cmd_vel_chain": {
+  "humble": {
+   "controller_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "behavior_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": []},
+   "velocity_smoother": {"reads": ["cmd_vel"], "publishes": ["cmd_vel_smoothed"], "remaps": [["cmd_vel", "cmd_vel_nav"], ["cmd_vel_smoothed", "cmd_vel"]]}
+  },
+  "jazzy": {
+   "controller_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "behavior_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "velocity_smoother": {"reads": ["cmd_vel"], "publishes": ["cmd_vel_smoothed"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "collision_monitor": {"reads": ["cmd_vel_smoothed"], "publishes": ["cmd_vel"], "remaps": []},
+   "docking_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": []}
+  },
+  "kilted": {
+   "controller_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "behavior_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "velocity_smoother": {"reads": ["cmd_vel"], "publishes": ["cmd_vel_smoothed"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "collision_monitor": {"reads": ["cmd_vel_smoothed"], "publishes": ["cmd_vel"], "remaps": []},
+   "docking_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": []}
+  },
+  "lyrical": {
+   "controller_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "behavior_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "velocity_smoother": {"reads": ["cmd_vel"], "publishes": ["cmd_vel_smoothed"], "remaps": [["cmd_vel", "cmd_vel_nav"]]},
+   "collision_monitor": {"reads": ["cmd_vel_smoothed"], "publishes": ["cmd_vel"], "remaps": []},
+   "docking_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": []},
+   "following_server": {"reads": [], "publishes": ["cmd_vel"], "remaps": []}
+  },
+  "assisted_teleop_reads": ["cmd_vel_teleop"],
+  "twist_mux_use_stamped_default": {"humble": null, "jazzy": true, "kilted": true, "lyrical": true},
+  "sources": [
+   "nav2-navigation-launch-1.1.20",
+   "nav2-navigation-launch-1.3.14",
+   "nav2-navigation-launch-1.4.2",
+   "nav2-navigation-launch-1.5.4",
+   "nav2-behavior-velocity-1.1.20",
+   "nav2-assisted-teleop-1.1.20",
+   "nav2-assisted-teleop-1.5.4",
+   "nav2-docking-velocity-1.3.14",
+   "nav2-following-velocity-1.5.4",
+   "nav2-velocity-smoother-1.1.20",
+   "nav2-velocity-smoother-1.5.4",
+   "twist-mux-node-4.3.0",
+   "twist-mux-node-4.5.0"
+  ]
+ },
  "collision_monitor": {
   "humble": {
    "points": "double_array",

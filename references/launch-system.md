@@ -570,66 +570,31 @@ This creates:
 
 ### Standard ros2_control launch pattern
 
+Starting `ros2_control_node` is not neutral: by default it configures and activates
+every hardware component, which can open devices and enable motion. Start from the
+complete launch file in `references/hardware-interface.md` section 8. It runs
+`robot_state_publisher`, `ros2_control_node`, and one spawner, uses mock hardware by
+default, and activates neither real hardware nor controllers. Section 9 there activates
+them step by step.
+
+Its spawner, here also with a limit on the wait for the manager:
+
 ```python
-from launch import LaunchDescription
-from launch.actions import RegisterEventHandler, DeclareLaunchArgument
-from launch.event_handlers import OnProcessExit
-from launch.substitutions import Command, PathJoinSubstitution, LaunchConfiguration
-from launch_ros.actions import Node
-from launch_ros.substitutions import FindPackageShare
-
-def generate_launch_description():
-    robot_description = Command([
-        'xacro ',
-        PathJoinSubstitution([
-            FindPackageShare('my_robot_description'), 'urdf', 'robot.urdf.xacro',
-        ]),
-    ])
-
-    controller_config = PathJoinSubstitution([
-        FindPackageShare('my_robot_control'), 'config', 'controllers.yaml',
-    ])
-
-    # Robot State Publisher (publishes URDF to /robot_description)
-    rsp = Node(
-        package='robot_state_publisher',
-        executable='robot_state_publisher',
-        parameters=[{'robot_description': robot_description}],
-    )
-
-    # Controller Manager
-    # Humble: pass robot_description as parameter
-    # Jazzy+: CM subscribes to /robot_description topic (published by RSP above)
-    #         — do NOT pass robot_description as parameter
-    cm_params = [{'robot_description': robot_description}, controller_config]  # Humble
-    # cm_params = [controller_config]  # Jazzy / Kilted / Rolling
-    control_node = Node(
-        package='controller_manager',
-        executable='ros2_control_node',
-        parameters=cm_params,
-        output='screen',
-    )
-
-    # One spawner, controllers listed in start order. The spawner waits for the
-    # manager with a bounded timeout and exits non-zero when any step fails.
-    spawn_controllers = Node(
-        package='controller_manager',
-        executable='spawner',
-        arguments=['joint_state_broadcaster', 'arm_controller',
-                   '--controller-manager', '/controller_manager',
-                   '--controller-manager-timeout', '30',
-                   '--param-file', controller_config],
-    )
-
-    return LaunchDescription([
-        rsp,
-        control_node,
-        spawn_controllers,
-    ])
+# One spawner, controllers listed in start order. It exits non-zero when any step
+# fails. --inactive: load and configure only.
+spawn_controllers = Node(
+    package='controller_manager',
+    executable='spawner',
+    arguments=['joint_state_broadcaster', 'arm_controller',
+               '--inactive',
+               '--controller-manager', 'controller_manager',
+               '--controller-manager-timeout', '30',
+               '--param-file', controller_params],
+)
 ```
 
 One spawner avoids launch-level process-exit sequencing, but does not make the
-entire multi-controller operation atomic. In the default mode each listed
+entire multi-controller operation atomic. Without `--inactive` each listed
 controller is loaded, configured, and activated in turn, so a failure on a
 later controller leaves the earlier ones active. `--activate-as-group` groups
 only the activation step of the listed controllers, which chained controllers

@@ -8,8 +8,16 @@
 //   both (4.50.0 L156-157, 6.14.0 L132-133). In 4.50.0 the params overload
 //   forwards to the deprecated one (hardware_component_interface.cpp L179-186).
 // - Handle accessors: 4.50.0 L365-561, 6.14.0 L309-508.
-// Interfaces are created at on_init in URDF order; set
-// hwi_stub::reverse_insertion() to insert them in reverse order instead.
+// - export_unlisted_*_interface_descriptions() and on_export_*_interfaces():
+//   4.50.0 L189-225 (hardware_component_interface.cpp L208-320), 6.14.0 L148-179;
+//   the 4.50.0 export_*_interfaces() overrides are deprecated and left out here.
+// - read() (4.50.0 L292) and write() (system_interface.hpp L69) are pure virtual.
+// - =2 is Humble 2.54.4 (system_interface.hpp L84-222): on_init(const HardwareInfo &),
+//   pure virtual export_*_interfaces(), no handle accessors, no get_logger().
+// on_init() fills only the description maps, in URDF order; set
+// hwi_stub::reverse_insertion() to insert them in reverse order instead. The handles exist
+// after on_export_*_interfaces(), as in upstream: a lookup in on_init() throws.
+// A name that occurs twice keeps the first interface, as in upstream.
 #pragma once
 
 #include <algorithm>
@@ -40,6 +48,31 @@ using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface
 
 enum class return_type : std::uint8_t { OK = 0, ERROR = 1, DEACTIVATE = 2 };
 
+#if HWI_STUB_ROS2_CONTROL < 4
+class SystemInterface
+{
+public:
+  virtual ~SystemInterface() = default;
+  virtual CallbackReturn on_init(const HardwareInfo & hardware_info)
+  {
+    info_ = hardware_info;
+    return CallbackReturn::SUCCESS;
+  }
+  virtual std::vector<StateInterface> export_state_interfaces() = 0;
+  virtual std::vector<CommandInterface> export_command_interfaces() = 0;
+  virtual CallbackReturn on_configure(const rclcpp_lifecycle::State &) { return CallbackReturn::SUCCESS; }
+  virtual CallbackReturn on_cleanup(const rclcpp_lifecycle::State &) { return CallbackReturn::SUCCESS; }
+  virtual CallbackReturn on_shutdown(const rclcpp_lifecycle::State &) { return CallbackReturn::SUCCESS; }
+  virtual CallbackReturn on_activate(const rclcpp_lifecycle::State &) { return CallbackReturn::SUCCESS; }
+  virtual CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) { return CallbackReturn::SUCCESS; }
+  virtual CallbackReturn on_error(const rclcpp_lifecycle::State &) { return CallbackReturn::SUCCESS; }
+  virtual return_type read(const rclcpp::Time & time, const rclcpp::Duration & period) = 0;
+  virtual return_type write(const rclcpp::Time & time, const rclcpp::Duration & period) = 0;
+
+protected:
+  HardwareInfo info_;
+};
+#else
 class SystemInterface
 {
 public:
@@ -77,6 +110,41 @@ public:
 
   virtual return_type read(const rclcpp::Time & time, const rclcpp::Duration & period) = 0;
   virtual return_type write(const rclcpp::Time & time, const rclcpp::Duration & period) = 0;
+
+  virtual std::vector<InterfaceDescription> export_unlisted_state_interface_descriptions() { return {}; }
+  virtual std::vector<InterfaceDescription> export_unlisted_command_interface_descriptions() { return {}; }
+  virtual std::vector<StateInterface::ConstSharedPtr> on_export_state_interfaces()
+  {
+    for (const auto & description : export_unlisted_state_interface_descriptions()) {
+      states_.insert({description.get_name(), std::make_shared<StateInterface>(description)});
+    }
+    for (const auto * listed : {&joint_state_interfaces_, &sensor_state_interfaces_, &gpio_state_interfaces_}) {
+      for (const auto & item : *listed) {
+        states_.insert({item.first, std::make_shared<StateInterface>(item.second)});
+      }
+    }
+    std::vector<StateInterface::ConstSharedPtr> exported;
+    for (const auto & item : states_) {
+      exported.push_back(item.second);
+    }
+    return exported;
+  }
+  virtual std::vector<CommandInterface::SharedPtr> on_export_command_interfaces()
+  {
+    for (const auto & description : export_unlisted_command_interface_descriptions()) {
+      commands_.insert({description.get_name(), std::make_shared<CommandInterface>(description)});
+    }
+    for (const auto * listed : {&joint_command_interfaces_, &gpio_command_interfaces_}) {
+      for (const auto & item : *listed) {
+        commands_.insert({item.first, std::make_shared<CommandInterface>(item.second)});
+      }
+    }
+    std::vector<CommandInterface::SharedPtr> exported;
+    for (const auto & item : commands_) {
+      exported.push_back(item.second);
+    }
+    return exported;
+  }
 
   virtual bool has_state(const std::string & interface_name) const
   {
@@ -180,35 +248,40 @@ protected:
   std::unordered_map<std::string, InterfaceDescription> joint_state_interfaces_;
   std::unordered_map<std::string, InterfaceDescription> joint_command_interfaces_;
   std::unordered_map<std::string, InterfaceDescription> sensor_state_interfaces_;
+  std::unordered_map<std::string, InterfaceDescription> gpio_state_interfaces_;
   std::unordered_map<std::string, InterfaceDescription> gpio_command_interfaces_;
 
 private:
   void stub_parse(const HardwareInfo & hardware_info)
   {
     info_ = hardware_info;
-    std::vector<const ComponentInfo *> joints;
-    for (const auto & joint : info_.joints) {
-      joints.push_back(&joint);
-    }
+    stub_create(info_.joints, joint_state_interfaces_, joint_command_interfaces_);
+    stub_create(info_.sensors, sensor_state_interfaces_, unused_);
+    stub_create(info_.gpios, gpio_state_interfaces_, gpio_command_interfaces_);
+  }
+
+  using Descriptions = std::unordered_map<std::string, InterfaceDescription>;
+  void stub_create(std::vector<ComponentInfo> components, Descriptions & states, Descriptions & commands)
+  {
     if (hwi_stub::reverse_insertion()) {
-      std::reverse(joints.begin(), joints.end());
+      std::reverse(components.begin(), components.end());
     }
-    for (const auto * joint : joints) {
-      for (const auto & info : joint->state_interfaces) {
-        InterfaceDescription description(joint->name, info);
-        joint_state_interfaces_.insert({description.get_name(), description});
-        states_[description.get_name()] = std::make_shared<StateInterface>(description);
+    for (const auto & component : components) {
+      for (const auto & info : component.state_interfaces) {
+        InterfaceDescription description(component.name, info);
+        states.insert({description.get_name(), description});
       }
-      for (const auto & info : joint->command_interfaces) {
-        InterfaceDescription description(joint->name, info);
-        joint_command_interfaces_.insert({description.get_name(), description});
-        commands_[description.get_name()] = std::make_shared<CommandInterface>(description);
+      for (const auto & info : component.command_interfaces) {
+        InterfaceDescription description(component.name, info);
+        commands.insert({description.get_name(), description});
       }
     }
   }
 
+  Descriptions unused_;
   std::unordered_map<std::string, StateInterface::SharedPtr> states_;
   std::unordered_map<std::string, CommandInterface::SharedPtr> commands_;
   rclcpp::Clock::SharedPtr clock_ = std::make_shared<rclcpp::Clock>();
 };
+#endif
 }  // namespace hardware_interface

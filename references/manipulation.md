@@ -92,6 +92,19 @@ states, disabled collision pairs, and end effectors.
     <joint name="joint_6" value="0"/>
   </group_state>
 
+  <!-- pick() in section 5 needs the states "open" and "closed". Measure both on your gripper,
+       fill in the values, then uncomment. Never leave placeholder text in an active state:
+       the SRDF parser reads a value that is not a number as 0.
+  <group_state name="open" group="gripper">
+    <joint name="finger_left_joint" value="[measured]"/>
+    <joint name="finger_right_joint" value="[measured]"/>
+  </group_state>
+  <group_state name="closed" group="gripper">
+    <joint name="finger_left_joint" value="[measured]"/>
+    <joint name="finger_right_joint" value="[measured]"/>
+  </group_state>
+  -->
+
   <!-- End effector definition -->
   <end_effector name="gripper" parent_link="tool0"
                 group="gripper" parent_group="arm"/>
@@ -143,7 +156,7 @@ joint_limits:
 #include <moveit/planning_scene_interface/planning_scene_interface.hpp>
 // Note: .h headers are deprecated; use .hpp equivalents
 
-void add_table(moveit::planning_interface::PlanningSceneInterface & psi)
+bool add_table(moveit::planning_interface::PlanningSceneInterface & psi)
 {
   moveit_msgs::msg::CollisionObject table;
   table.id = "table";
@@ -163,7 +176,7 @@ void add_table(moveit::planning_interface::PlanningSceneInterface & psi)
   table.primitive_poses.push_back(pose);
   table.operation = table.ADD;
 
-  psi.applyCollisionObject(table);
+  return psi.applyCollisionObject(table);  // false: the planner does not know the table
 }
 ```
 
@@ -189,10 +202,21 @@ attached.object.primitives.push_back(box);
 attached.object.primitive_poses.push_back(pose);
 attached.object.operation = attached.object.ADD;
 
-psi.applyAttachedCollisionObject(attached);
+// The service also reports success when MoveIt rejected the attachment, for example for an
+// unknown link: ask whether the object is attached.
+if (!psi.applyAttachedCollisionObject(attached) ||
+  psi.getAttachedObjects({attached.object.id}).empty())
+{
+  return;  // the planner does not know the object: do not move with it
+}
 ```
 
 ### Using MoveGroupInterface (C++)
+
+Check every result before the next step. The target setters return `false` when they reject
+the target, for example a named state that the SRDF does not have; a `move()` after that can
+go to an earlier target. `plan()`, `move()` and `execute()` return a `MoveItErrorCode`, which
+converts to `true` only for `SUCCESS`.
 
 ```cpp
 #include <moveit/move_group_interface/move_group_interface.hpp>
@@ -206,13 +230,15 @@ move_group.setMaxAccelerationScalingFactor(0.5); // Default is now 0.1 (was 1.0)
 move_group.setNumPlanningAttempts(10);
 
 // Move to named state
-move_group.setNamedTarget("home");
-auto result = move_group.move();
+if (!move_group.setNamedTarget("home") || !move_group.move()) {
+  return;
+}
 
 // Move to joint target
 std::vector<double> joints = {0, -1.57, 1.57, 0, -1.57, 0};
-move_group.setJointValueTarget(joints);
-move_group.move();
+if (!move_group.setJointValueTarget(joints) || !move_group.move()) {
+  return;
+}
 
 // Move to pose target
 geometry_msgs::msg::Pose target;
@@ -220,12 +246,14 @@ target.position.x = 0.4;
 target.position.y = 0.0;
 target.position.z = 0.5;
 target.orientation.w = 1.0;
-move_group.setPoseTarget(target);
+if (!move_group.setPoseTarget(target)) {
+  return;
+}
 
-// Plan then execute (preferred for safety)
+// Plan then execute, so that the plan can be checked before the robot moves
 moveit::planning_interface::MoveGroupInterface::Plan plan;
-if (move_group.plan(plan) == moveit::core::MoveItErrorCode::SUCCESS) {
-  move_group.execute(plan);
+if (!move_group.plan(plan) || !move_group.execute(plan)) {
+  return;
 }
 ```
 
@@ -255,8 +283,9 @@ const double fraction = move_group.computeCartesianPath(
 // -1.0 means the call failed; a value below 1.0 is a path that stops short of the
 // last waypoint. Execute only the complete path, unless your application has an
 // explicit policy for partial paths (verify it in simulation first).
-if (fraction >= 1.0) {
-  move_group.execute(trajectory);
+// A complete path says nothing about the motion: execute() reports that separately.
+if (fraction < 1.0 || !move_group.execute(trajectory)) {
+  return;
 }
 ```
 
@@ -272,9 +301,13 @@ return `std::optional` (Jazzy and later). Check the return value before executin
 #include <moveit/robot_trajectory/robot_trajectory.h>
 #include <moveit/trajectory_processing/time_optimal_trajectory_generation.h>
 
+const auto current_state = move_group.getCurrentState();
+if (!current_state) {
+  return;  // no joint states received in time
+}
 robot_trajectory::RobotTrajectory robot_trajectory(
   move_group.getRobotModel(), move_group.getName());
-robot_trajectory.setRobotTrajectoryMsg(*move_group.getCurrentState(), trajectory);
+robot_trajectory.setRobotTrajectoryMsg(*current_state, trajectory);
 
 trajectory_processing::TimeOptimalTrajectoryGeneration totg(path_tolerance);
 if (!totg.computeTimeStamps(robot_trajectory, max_velocity_scaling, max_acceleration_scaling)) {
@@ -326,8 +359,9 @@ arm:
 // Linear motion (LIN)
 move_group.setPlanningPipelineId("pilz_industrial_motion_planner");
 move_group.setPlannerId("LIN");
-move_group.setPoseTarget(target_pose);
-move_group.move();
+if (!move_group.setPoseTarget(target_pose) || !move_group.move()) {
+  return;
+}
 
 // Circular motion (CIRC) — requires interim and goal pose
 // Set via path constraints or specialized API
@@ -337,44 +371,79 @@ move_group.move();
 
 ### Pick and place pattern
 
+`pick()` stops at the first step that fails and returns that step. `arm` and `gripper` are
+the planning groups of the SRDF in section 2, with the gripper states filled in; the gripper
+also needs its own controller (section 7).
+
 ```cpp
-void pick(moveit::planning_interface::MoveGroupInterface & arm,
-          moveit::planning_interface::MoveGroupInterface & gripper)
+#include <functional>
+
+enum class PickResult {
+  kSuccess, kOpenGripper, kPreGrasp, kApproachPath, kApproachMotion, kCloseGripper,
+  kGraspNotConfirmed, kAttachObject, kRetreatPath, kRetreatMotion
+};
+
+// grasp_confirmed reads your gripper: force, finger width, vacuum or a part sensor.
+[[nodiscard]] PickResult pick(
+  moveit::planning_interface::MoveGroupInterface & arm,
+  moveit::planning_interface::MoveGroupInterface & gripper,
+  const std::function<bool()> & grasp_confirmed)
 {
   // 1. Open gripper
-  gripper.setNamedTarget("open");
-  gripper.move();
+  if (!gripper.setNamedTarget("open") || !gripper.move()) {
+    return PickResult::kOpenGripper;
+  }
 
   // 2. Move to pre-grasp pose (above object)
   geometry_msgs::msg::Pose pre_grasp = object_pose;
   pre_grasp.position.z += 0.15;  // 15cm above
-  arm.setPoseTarget(pre_grasp);
-  arm.move();
+  if (!arm.setPoseTarget(pre_grasp) || !arm.move()) {
+    return PickResult::kPreGrasp;
+  }
 
   // 3. Approach (Cartesian down). Jazzy+ signature; Humble takes jump_threshold
   // before traj (see the Cartesian path example above). Execute only a complete path.
   std::vector<geometry_msgs::msg::Pose> approach = {pre_grasp, object_pose};
   moveit_msgs::msg::RobotTrajectory traj;
   if (arm.computeCartesianPath(approach, 0.01, traj) < 1.0) {
-    return;  // partial path or error (-1.0): do not move toward the object
+    return PickResult::kApproachPath;  // partial path or error (-1.0)
   }
-  arm.execute(traj);
+  if (!arm.execute(traj)) {
+    return PickResult::kApproachMotion;  // the arm may have stopped anywhere on the path
+  }
 
   // 4. Close gripper
-  gripper.setNamedTarget("closed");
-  gripper.move();
+  if (!gripper.setNamedTarget("closed") || !gripper.move()) {
+    return PickResult::kCloseGripper;
+  }
 
-  // 5. Attach object to end effector in planning scene
-  psi.applyAttachedCollisionObject(attached_object);
+  // 5. A successful close command does not show that the object is held
+  if (!grasp_confirmed || !grasp_confirmed()) {
+    return PickResult::kGraspNotConfirmed;
+  }
 
-  // 6. Retreat (Cartesian up)
+  // 6. Attach object to end effector in planning scene, and check that it is attached
+  if (!psi.applyAttachedCollisionObject(attached_object) ||
+    psi.getAttachedObjects({attached_object.object.id}).empty())
+  {
+    return PickResult::kAttachObject;  // a retreat would be planned without the object
+  }
+
+  // 7. Retreat (Cartesian up)
   std::vector<geometry_msgs::msg::Pose> retreat = {object_pose, pre_grasp};
   if (arm.computeCartesianPath(retreat, 0.01, traj) < 1.0) {
-    return;  // object attached but no complete retreat path: recover explicitly
+    return PickResult::kRetreatPath;
   }
-  arm.execute(traj);
+  if (!arm.execute(traj)) {
+    return PickResult::kRetreatMotion;
+  }
+  return PickResult::kSuccess;
 }
 ```
+
+After a failure `pick()` does not open the gripper or retreat. From `kCloseGripper` on, the
+gripper may hold the object: opening can drop it, and an automatic retreat can collide.
+Choose the recovery from the returned step and the real state of the arm, gripper and object.
 
 ### MoveIt Task Constructor (MTC)
 
@@ -547,6 +616,13 @@ moveit_simple_controller_manager:
       - joint_5
       - joint_6
 ```
+
+This example moves only the arm. The gripper states in the SRDF are only targets: to move the
+gripper, run a ros2_control controller that fits it and list that controller here too, with its
+joints. Without one, `gripper.move()` fails. The `type` depends on the action the controller
+offers: `FollowJointTrajectory`, `GripperCommand`, or on Jazzy and later `ParallelGripperCommand`.
+With `allow_failure: true`, MoveIt reports even an aborted `GripperCommand` as success, so the
+result of `move()` cannot replace the grasp check.
 
 ## 8. Collision-aware planning
 

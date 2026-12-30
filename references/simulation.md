@@ -155,6 +155,7 @@ swapping the `<plugin>` via xacro conditionals.
     <xacro:unless value="$(arg use_sim)">
       <plugin>my_robot_driver/MyRobotHardware</plugin>
       <param name="serial_port">/dev/ttyUSB0</param>
+      <param name="baud_rate">115200</param>
     </xacro:unless>
   </hardware>
   <joint name="joint_1">

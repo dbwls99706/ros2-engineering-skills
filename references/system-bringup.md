@@ -309,7 +309,7 @@ systemd separates "start B after A" from "B needs A":
 |---|---|---|
 | `After=A` | Ordering only — wait for A to start before starting this. Does NOT pull A in. | Everything that must be sequenced |
 | `Wants=A` | Pull A in; continue even if A fails | Soft deps (monitoring, upload agents) |
-| `Requires=A` | Pull A in; if A fails to start, this unit is not started | Hard deps at start time |
+| `Requires=A` | Pull A in; with `After=A`, this unit is not started if A fails to start | Hard deps at start time |
 | `BindsTo=A` | Like `Requires`, plus: stop this unit when A stops or vanishes | Units bound to a device or a base layer |
 | `PartOf=A` | Stop/restart propagates from A to this unit (not the reverse) | Grouping layers under one restart |
 
@@ -333,12 +333,12 @@ BindsTo=dev-lidar.device
 After=dev-lidar.device
 
 [Service]
-Type=notify
+# Started as soon as the script runs, not when the drivers work
+Type=exec
 User=robot_user
 ExecStart=/opt/robot/scripts/start_layer.sh base
 Restart=on-failure
 RestartSec=2
-WatchdogSec=30
 
 [Install]
 WantedBy=multi-user.target
@@ -363,6 +363,12 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 ```
+
+The main process of both units is a script that starts several nodes. A node below it cannot
+send `READY=1` or `WATCHDOG=1` for the unit, because systemd takes them from the main process
+only, and one node cannot speak for the others. So the units use neither `Type=notify` nor
+`WatchdogSec=` (`references/deployment.md` §5 has the unit for a single node). `After=` only
+orders the starts; a unit that needs working drivers waits for the boot check (Section 5).
 
 For `BindsTo=dev-lidar.device` to work, tag the device in the udev rule:
 
@@ -403,9 +409,9 @@ sudo systemctl edit ros2-base.service
 ```
 
 ```ini
-# override.conf — this robot has no autonomy compute, lower the watchdog
+# override.conf — the LiDAR of this robot needs longer to come back after a failure
 [Service]
-WatchdogSec=60
+RestartSec=10
 Environment=ROS_DOMAIN_ID=17
 ```
 
@@ -433,7 +439,7 @@ cannot:
 
 | Layer | Detects | Mechanism | Recovery |
 |---|---|---|---|
-| systemd `WatchdogSec` | Hung/dead *process* | `sd_notify(0, "WATCHDOG=1")` (see `deployment.md` §5) | Process restart |
+| systemd `WatchdogSec` | Hung *main process* of the unit, not its children | `sd_notify(0, "WATCHDOG=1")` from its work loop (see `deployment.md` §5) | Unit restart |
 | Topic-level heartbeat | Node alive but *not publishing* (deadlocked executor, stalled driver thread) | Steady-clock timeout on the last heartbeat; QoS DEADLINE / LIVELINESS events only as a DDS auxiliary signal | Latched stop through the command gate, then targeted restart |
 | Hardware watchdog | Kernel panic, total freeze | `/dev/watchdog` via systemd `RuntimeWatchdogSec` | Machine reboot |
 
@@ -640,12 +646,18 @@ slams hardware with open/close cycles. Escalate instead of retrying forever:
 [Unit]
 StartLimitIntervalSec=60
 StartLimitBurst=3
-OnFailure=robot-safe-mode.service   # oneshot: park hardware, alert operator
+# A oneshot unit that parks the hardware and alerts the operator
+OnFailure=robot-safe-mode.service
 
 [Service]
 Restart=on-failure
 RestartSec=2
 ```
+
+A unit file has no inline comments: only a line that starts with `#` or `;` is one. Text
+after a value becomes part of the value. After a unit name, each word is read as another
+unit, and `systemd-analyze verify` only warns about it and can still exit 0, so read its
+output too.
 
 ### Hardware watchdog
 
@@ -672,9 +684,11 @@ declaring the robot in service.
 ```bash
 #!/bin/bash
 # /opt/robot/scripts/bringup_check.sh — run by a oneshot unit after the stack starts
-set -euo pipefail
-source /opt/ros/${ROS_DISTRO}/setup.bash
+set -eo pipefail
+# setup.bash reads variables that may be unset, so -u starts after it
+source "/opt/ros/${ROS_DISTRO:?}/setup.bash"
 source /opt/robot/ws/install/setup.bash
+set -u
 
 REQUIRED_NODES=(/lidar_driver /base_driver /robot_state_publisher)
 REQUIRED_TOPICS=(/scan /odom /tf)
@@ -685,7 +699,8 @@ ros2 daemon stop >/dev/null 2>&1 || true
 ros2 daemon start >/dev/null
 
 for node in "${REQUIRED_NODES[@]}"; do
-  until ros2 node list 2>/dev/null | grep -qx "${node}"; do
+  # grep without -q reads all input, so pipefail never sees SIGPIPE from ros2
+  until ros2 node list 2>/dev/null | grep -Fx "${node}" > /dev/null; do
     (( SECONDS < DEADLINE )) || { echo "FAIL: node ${node} never appeared"; exit 1; }
     sleep 2
   done
@@ -713,12 +728,28 @@ Type=oneshot
 User=robot_user
 Environment=ROS_DISTRO=jazzy
 ExecStart=/opt/robot/scripts/bringup_check.sh
-# Downstream units can order After=ros2-bringup-check.service to gate on health
+# Stay active after a passed check
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+A unit that must not start after a failed check needs both lines. `After=` alone only
+waits for the check to finish, whatever its result:
+
+```ini
+# /etc/systemd/system/ros2-autonomy.service.d/bringup-check.conf
+[Unit]
+Requires=ros2-bringup-check.service
+After=ros2-bringup-check.service
+```
+
+With `RemainAfterExit=yes` a passed check stays active, so it is the result of the time it
+ran, usually at boot, and not continuous monitoring: a node that dies later does not
+change it, and starting the dependent unit again does not repeat the check. It replaces
+neither a hardware safety circuit nor a safety stop during operation
+(`references/safety-estop.md`).
 
 > **Humble note:** on Humble hosts also export `ROS_LOCALHOST_ONLY` consistently with
 > the stack under test; on Jazzy+ use `ROS_AUTOMATIC_DISCOVERY_RANGE`. A mismatch
@@ -750,7 +781,7 @@ analyzers:
 sudo apt install ros-${ROS_DISTRO}-diagnostic-aggregator
 ros2 run diagnostic_aggregator aggregator_node --ros-args --params-file config/diagnostics.yaml
 ros2 topic echo /diagnostics_agg --once   # inspection only: exits 0 whatever the levels are
-python3 fleet_health_poll.py              # the check: exit 0 healthy, 1 ERROR/STALE, 2 no data
+python3 fleet_health_poll.py              # the check: exit 0 only OK/WARN, 1 ERROR/STALE, 2 cannot tell
 ```
 
 `ros2 topic echo --once` prints the first message and exits 0 whatever it contains,
@@ -758,15 +789,17 @@ so it cannot be the health check. When the publisher exists but sends nothing it
 waits indefinitely (`--timeout` exists from Jazzy on; Humble has no such option), and
 when no type is given and the topic is not discovered yet it fails with "Could not
 determine the type for the passed topic". The poll below judges every status in the
-array, not only the top level: any ERROR or STALE entry fails, and so does no message
-within a timeout measured on the monotonic clock. It does not judge by `header.stamp`
-age, which depends on the robot clock. In rclpy, `DiagnosticStatus.level` and the
+array, not only the top level. Any ERROR or STALE entry gives exit code 1. Without one,
+it exits 2, "cannot tell", if no message arrives within a timeout measured on the
+monotonic clock, if the array is empty, or if a level is not one of the four defined
+ones. It does not judge by `header.stamp` age, which depends on the robot clock. In rclpy, `DiagnosticStatus.level` and the
 level constants are `bytes` (`b'\x03'` for STALE), so compare with the message
 constants, never with integer literals.
 
 ```python
 #!/usr/bin/env python3
-# fleet_health_poll.py — exit 0 healthy, 1 ERROR/STALE present, 2 no message in time
+# fleet_health_poll.py — exit 0: only OK or WARN, 1: ERROR or STALE present,
+# 2: cannot tell (no message in time, no status, or an unknown level)
 import sys
 import time
 
@@ -774,6 +807,7 @@ from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 import rclpy
 
 FAILED_LEVELS = (DiagnosticStatus.ERROR, DiagnosticStatus.STALE)  # bytes in rclpy
+PASSED_LEVELS = (DiagnosticStatus.OK, DiagnosticStatus.WARN)
 
 
 def verdict(message):
@@ -783,6 +817,11 @@ def verdict(message):
     failed = [s.name for s in message.status if s.level in FAILED_LEVELS]
     if failed:
         return 1, 'ERROR/STALE: ' + ', '.join(failed)
+    if not message.status:
+        return 2, 'the /diagnostics_agg message has no status'
+    unknown = [s.name for s in message.status if s.level not in PASSED_LEVELS]
+    if unknown:
+        return 2, 'unknown level: ' + ', '.join(unknown)
     return 0, 'every status is OK or WARN'
 
 
@@ -804,6 +843,10 @@ def main(timeout_s=5.0):
 if __name__ == '__main__':
     sys.exit(main())
 ```
+
+Exit code 0 is not a clean bill of health. WARN passes, so read the warnings before you
+rely on the robot. A device that never reported is not in the array: compare the reported
+names with the list of devices that the robot needs in a separate check.
 
 The fleet health endpoint pattern (HTTP liveness for load balancers/monitoring) is in
 `references/deployment.md` §8 — feed it from `/diagnostics_agg` rather than a bare

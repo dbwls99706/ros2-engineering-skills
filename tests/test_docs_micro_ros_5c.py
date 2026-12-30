@@ -5,6 +5,7 @@ clock, executor and motor output (no device, no RTOS). Without a C compiler thos
 tests are skipped, never passed.
 """
 
+import math
 import re
 import shlex
 import shutil
@@ -209,13 +210,14 @@ _TWIST_ORDER_HARNESS = r'''
 static int64_t now_ms;
 static double out = -99.0;
 int64_t uptime_ms(void) { return now_ms; }
-void set_motor_speeds(double l, double a) { (void)a; out = l; }
+/* stderr is the log of every motor call, not only the output that a loop check sees */
+void set_motor_speeds(double l, double a) { out = l; fprintf(stderr, "%.17g %.17g\n", l, a); }
 void twist_callback(const void * msgin);
 void approve_motion(void);
 void latch_stop(void);
 void enforce_cmd_timeout(void);
-/* In argument order: a<ms> approve, l<ms> link lost, c<ms>=<speed> command callback,
-   t<ms> loop check, which prints the motor output. */
+/* In argument order: a<ms> approve, l<ms> link lost, c<ms>=<linear>[,<angular>] command
+   callback, t<ms> loop check, which prints the motor output. */
 int main(int argc, char ** argv)
 {
   for (int i = 1; i < argc; i++) {
@@ -227,7 +229,8 @@ int main(int argc, char ** argv)
       case 't': enforce_cmd_timeout(); printf("%g ", out); break;
       case 'c': {
         geometry_msgs__msg__Twist m = {{0, 0, 0}, {0, 0, 0}};
-        m.linear.x = strtod(end + 1, NULL);
+        m.linear.x = strtod(end + 1, &end);
+        if (*end == ',') { m.angular.z = strtod(end + 1, NULL); }
         twist_callback(&m);
         break;
       }
@@ -240,16 +243,24 @@ int main(int argc, char ** argv)
 
 
 @pytest.fixture(scope='module')
-def twist_events(tmp_path_factory):
-    """run(events): the motor output at each loop check."""
+def twist_run(tmp_path_factory):
+    """run(events): the linear output at each loop check, and every (linear, angular) motor call."""
     block = _fence('c', 'void twist_callback(')
     exe = _build(tmp_path_factory.mktemp('twist_order'), 'twist_order', [block.code, _TWIST_ORDER_HARNESS])
 
     def run(*events):
         done = subprocess.run([str(exe), *events], capture_output=True, text=True, timeout=30)
         assert done.returncode == 0, (block.where, done.stdout, done.stderr)
-        return [float(value) for value in done.stdout.split()]
+        calls = [tuple(map(float, line.split())) for line in done.stderr.splitlines()]
+        assert all(math.isfinite(value) for call in calls for value in call), (block.where, events, calls)
+        return [float(value) for value in done.stdout.split()], calls
     return run
+
+
+@pytest.fixture(scope='module')
+def twist_events(twist_run):
+    """run(events): only the motor output at each loop check."""
+    return lambda *events: twist_run(*events)[0]
 
 
 @needs_cc
@@ -307,6 +318,35 @@ def test_link_loss_and_missing_approval_drop_commands(twist_events):
     assert twist_events('c0=0.5', 't0', 'a10', 't10') == [0.0, 0.0]
     # An approval while moving also waits for a new command.
     assert twist_events('a0', 'c0=0.5', 't0', 'a100', 't100', 'c110=0.3', 't110') == [0.5, 0.0, 0.3]
+
+
+_NON_FINITE = [pair for bad in ('nan', 'inf', '-inf') for pair in (bad + ',0.1', '0.5,' + bad, bad + ',' + bad)]
+
+
+@needs_cc
+@pytest.mark.parametrize('bad', _NON_FINITE)
+def test_a_non_finite_command_stops_and_needs_reapproval(twist_run, bad):
+    start = ('a0', 'c0=0.5,0.1', 't0')
+    for when in (190, 200, 201):  # before, at and after the 200 ms timeout
+        reject = (*start, 'c%d=%s' % (when, bad))
+        # The callback itself sets the output to zero, before the next loop check.
+        first, *rest = twist_run(*reject)[1]
+        assert first == (0.5, 0.1) and set(rest) == {(0.0, 0.0)}
+        # A repeat, silence and a good command change nothing; the approval alone does not either.
+        resume = ('t202', 'c205=' + bad, 't205', 't300', 'c310=0.3,0.2', 't310', 'a320', 't320')
+        outputs, calls = twist_run(*reject, *resume, 'c330=-0.2,-0.3', 't330')
+        assert outputs == [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, -0.2]
+        assert calls[0] == (0.5, 0.1) and set(calls[1:-1]) == {(0.0, 0.0)} and calls[-1] == (-0.2, -0.3)
+    # As the first command after an approval it uses that approval up; before one it leaves nothing behind.
+    assert twist_run('a0', 'c0=' + bad, 't0', 'c10=0.3', 't10')[0] == [0.0, 0.0]
+    assert twist_run('c0=' + bad, 't0', 'a10', 't10', 'c20=0.3', 't20')[0] == [0.0, 0.0, 0.3]
+
+
+@needs_cc
+@pytest.mark.parametrize('linear, angular', [(0.5, 0.1), (-0.5, -0.1), (0.0, 0.0), (0.0, -0.7), (-1e300, 1e300)])
+def test_finite_commands_reach_the_motors_unchanged(twist_run, linear, angular):
+    """No built-in speed limit: the page leaves limits to the robot's own configuration."""
+    assert twist_run('a0', 'c0=%r,%r' % (linear, angular), 't0')[1] == [(linear, angular)]
 
 
 def test_reconnection_state_machine_makes_no_motor_calls():

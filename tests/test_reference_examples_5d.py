@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1681,7 +1682,8 @@ def _first_operand(args):
 # `docker compose exec` takes a service name (cmd/compose/exec.go L53-57, L84-98)
 # [compose-exec-service-v2]; a `VAR=value` prefix reaches only that one command, while .env
 # in the project directory is loaded by every command (cmd/compose/compose.go L373-381)
-# [compose-exec-loads-project]; ${VAR:?msg} fails when VAR is unset
+# [compose-exec-loads-project] unless COMPOSE_ENV_FILES names other files
+# [compose-env-files-variable]; ${VAR:?msg} fails when VAR is unset
 # (compose-spec 12-interpolation.md L15-18) [compose-spec-interpolation]. moby
 # daemon/exec.go L132 runs exec with Cmd[0] as the entrypoint, so the image
 # ENTRYPOINT is not run [moby-exec-no-entrypoint]. Cyclone DDS reads CYCLONEDDS_URI
@@ -1700,14 +1702,17 @@ def _compose_problems(name):
     required = set(re.findall(r'\$\{(\w+):\?', compose_text))
     blocks = _bash_blocks(name)
     delivered = set()
+    # The env files that the commands load: .env, or those that COMPOSE_ENV_FILES names.
+    loaded = {'.env', './.env'} | {name for f, _ in blocks for value in re.findall(
+        r'\bCOMPOSE_ENV_FILES=([^\s"\']+)', f.code) for name in value.split(',')}
     for _, lines in blocks:
         for line in lines:
             for cmd in _simple_commands(line) or []:
                 if cmd['words'][:1] == ['export']:
                     delivered |= {w.split('=', 1)[0] for w in cmd['words'][1:]}
-                for op, target in cmd['redirects']:
-                    if op in ('>', '>>') and target in ('.env', './.env'):
-                        delivered |= {w.split('=', 1)[0] for w in cmd['words'][1:] if '=' in w}
+                written = {target for op, target in cmd['redirects'] if op in ('>', '>>')}
+                if loaded & (written | set(cmd['words'][1:])):
+                    delivered |= {w.split('=', 1)[0] for w in cmd['words'][1:] if '=' in w}
     copied = _copy_destinations(dockerfiles)
     uses_compose = False
     for f, lines in blocks:
@@ -1740,7 +1745,7 @@ def _compose_problems(name):
                             or any(d.endswith('/') and path.startswith(d) for d in copied)):
                         problems.append(f'{f.where}: {path} is neither copied into the image nor mounted')
     if uses_compose:
-        problems += [f'{v} is required (:?) but never exported or written to .env'
+        problems += [f'{v} is required (:?) but never exported or written to a loaded env file'
                      for v in sorted(required - delivered)]
     default_rmw = _dockerfile_env(dockerfiles, 'RMW_IMPLEMENTATION')
     for f, doc in composes:
@@ -1773,6 +1778,10 @@ class TestComposeConsistency:
             'ok': compose + docker + '```bash\necho "IMAGE_TAG=$1" > .env\ndocker compose up -d driver\n'
                                      'docker compose exec -T driver /opt/robot/check.sh\n```\n',
             'prefix_only': compose + docker + '```bash\nIMAGE_TAG=v2 docker compose up -d driver\n```\n',
+            'own_file': (compose + docker + '```bash\nexport COMPOSE_ENV_FILES=.env,tag.env\n'
+                         'save tag.env "IMAGE_TAG=$1"\ndocker compose up -d driver\n```\n'),
+            'file_not_loaded': (compose + docker
+                                + '```bash\necho "IMAGE_TAG=$1" > tag.env\ndocker compose up -d driver\n```\n'),
             'not_copied': (compose + docker
                            + '```bash\nexport IMAGE_TAG=v2\ndocker compose exec -T driver /opt/x.sh\n```\n'),
             'bad_name': compose + docker + '```bash\nexport IMAGE_TAG=v2\ndocker exec my_robot_driver ls\n```\n',
@@ -1787,8 +1796,9 @@ class TestComposeConsistency:
                             lambda lang=None, files=None, references=None: original(lang, files, refs))
         for case in cases:
             found[case] = _compose_problems(f'{case}.md')
-        assert found['ok'] == []
-        assert found['prefix_only'] == ['IMAGE_TAG is required (:?) but never exported or written to .env']
+        assert found['ok'] == found['own_file'] == []
+        assert found['prefix_only'] == found['file_not_loaded'] == [
+            'IMAGE_TAG is required (:?) but never exported or written to a loaded env file']
         assert any('/opt/x.sh' in p for p in found['not_copied'])
         assert any('my_robot_driver' in p for p in found['bad_name'])
         assert any('runs default' in p for p in found['no_rmw'])
@@ -1849,6 +1859,296 @@ class TestOtaRollbackRechecks:
         good = ['deploy() {', '  docker compose up -d', '}', 'healthy() {', '  check', '}',
                 'if deploy a && healthy; then exit 0; fi', 'if deploy b && healthy; then exit 1; fi', 'exit 2']
         assert _rollback_problems(good) == []
+
+
+# ---------------------------------------------------------------------------
+# OTA update and boot checks, run against stand-ins in a temporary directory
+# ---------------------------------------------------------------------------
+
+# Models what the script relies on: a variable of the environment wins over the env files
+# and a later file over an earlier one [compose-interpolation-precedence,
+# compose-env-files-variable]; an unset ${IMAGE_TAG:?} stops the command. FAULTS is a list
+# of <step>:<tag>; the state of the "robot" is stack.json and every call goes to log.jsonl.
+_DOCKER_SHIM = r'''#!%s -IS
+import json, os, sys
+STATE, FAULTS, args = os.environ['SHIM_STATE'], os.environ['FAULTS'].split(), sys.argv[1:]
+with open(STATE + '/stack.json') as fh:
+    stack = json.load(fh)
+
+
+def log(**entry):
+    with open(STATE + '/log.jsonl', 'a') as fh:
+        fh.write(json.dumps(entry) + '\n')
+
+
+def fail(step, tag):
+    if step + ':' + tag in FAULTS:
+        sys.exit(1)
+
+
+def show(fields):
+    text = args[args.index('-f') + 1]
+    for key, value in fields.items():
+        text = text.replace('{{' + key + '}}', value)
+    sys.exit('unknown field in ' + text if '{{' in text else print(text))
+
+
+if args[0] == 'pull':
+    fail('pull', args[1].split(':')[1])
+elif args[0] == 'run':
+    fail('run', next(a for a in args if a.startswith('registry.')).split(':')[1])
+elif args[:2] == ['image', 'inspect']:
+    tag = args[-1].split(':')[1]
+    fail('missing', tag)
+    show({'.Id': 'sha256:' + tag}) if '-f' in args else None
+elif args[:2] == ['container', 'inspect'] or args[0] == 'inspect':
+    service = args[-1].removeprefix('id-')
+    tag = stack[service]
+    # Running stays true between the restarts: docs/sources.json `moby-restarting-state`
+    state = next((s for s in ('dead', 'loop') if s + ':' + tag in FAULTS and service == 'navigation'), '')
+    show({'.State.Running': 'false' if state == 'dead' else 'true', '.RestartCount': '5' if state == 'loop' else '0',
+          '.State.Status': {'dead': 'exited', 'loop': 'restarting'}.get(state, 'running'), '.Image': 'sha256:' + tag,
+          '.Config.Image': 'registry.example.com/my_robot:' + tag})
+elif args[0] == 'compose':
+    args.pop(0)
+    files = []
+    while args[0] == '--env-file':
+        files.append(args[1])
+        del args[:2]
+    files = files or [f for f in os.environ.get('COMPOSE_ENV_FILES', '').split(',') if f]
+    env = {}
+    for name in files or ['.env'] * os.path.isfile('.env'):
+        with open(name) as fh:
+            env.update(line.strip().split('=', 1) for line in fh if '=' in line)
+    env.update(os.environ)
+    tag = env.get('IMAGE_TAG') or sys.exit('required variable IMAGE_TAG is missing a value')
+    if args[0] == 'up':
+        log(step='up', tag=tag, other=env.get('OTHER'))
+        fail('up', tag)
+        if 'stay:' + tag not in FAULTS:
+            stack.update({service: tag for service in args[1:] if service in stack})
+            with open(STATE + '/stack.json', 'w') as fh:
+                json.dump(stack, fh)
+    elif args[0] == 'ps':
+        print('id-' + args[-1])
+    elif args[0] == 'exec':
+        if args[1:] != ['-T', 'driver', '/entrypoint.sh', '/opt/robot/health_check.sh']:
+            sys.exit('not the health check in the environment of the driver: ' + ' '.join(args))
+        with open('current_tag') as fh:
+            log(step='health', tag=stack['driver'], recorded=fh.read().strip())
+        if 'lock:' + stack['driver'] in FAULTS:  # from now on current_tag cannot be written
+            os.remove('current_tag')
+            os.mkdir('current_tag')
+        fail('health', stack['driver'])
+    else:
+        sys.exit('unexpected compose command ' + args[0])
+else:
+    sys.exit('unexpected docker command ' + args[0])
+''' % sys.executable
+
+# Prints the node list and then 20,000 other names, as a large graph does.
+_ROS2_SHIM = r'''#!%s -IS
+import os, sys
+if sys.argv[1:3] == ['node', 'list']:
+    print(os.environ['NODES'], *('/other_%%d' %% i for i in range(20000)), sep='\n')
+''' % sys.executable
+
+
+def _run_with_shims(tmp_path, code, shims, args=(), **env):
+    """Run a script of the documents. Its PATH holds the stand-ins and a few file tools only."""
+    bindir, script = tmp_path / 'bin', tmp_path / 'script.sh'
+    bindir.mkdir()
+    for name, body in {'sleep': '#!/bin/sh\n', **shims}.items():
+        (bindir / name).write_text(body)
+        (bindir / name).chmod(0o755)
+    for tool in ('cat', 'grep', 'mv', 'timeout'):
+        (bindir / tool).symlink_to(shutil.which(tool))
+    script.write_text(code)
+    return subprocess.run([shutil.which('bash'), str(script), *args], cwd=tmp_path, timeout=30,
+                          env={'PATH': str(bindir), 'HOME': str(tmp_path), **env},
+                          capture_output=True, text=True)
+
+
+_KEEP = 'OTHER=keep\n'
+# case: (faults, exit status, tag that runs afterwards, what differs from the plain start)
+_OTA_CASES = {
+    'success': ('', 0, 'v2', {}),
+    'inherited tag': ('', 0, 'v2', {'env': {'IMAGE_TAG': 'pinned'}}),
+    'old tag in .env': ('', 0, 'v2', {'.env': _KEEP + 'IMAGE_TAG=v0\n'}),
+    'no .env': ('', 0, 'v2', {'.env': None}),
+    'pull fails': ('pull:v2', 2, 'v1', {}),
+    'pre-flight fails': ('run:v2', 2, 'v1', {}),
+    'no rollback image': ('missing:v1', 2, 'v1', {}),
+    'no known-good tag': ('', 2, 'v1', {'current_tag': None}),
+    'empty known-good tag': ('', 2, 'v1', {'current_tag': '\n'}),
+    'up fails': ('up:v2', 1, 'v1', {}),
+    'unhealthy': ('health:v2', 1, 'v1', {}),
+    'unhealthy, inherited tag': ('health:v2', 1, 'v1', {'env': {'IMAGE_TAG': 'pinned'}}),
+    'old containers stay': ('stay:v2', 1, 'v1', {}),
+    'a service is down': ('dead:v2', 1, 'v1', {}),
+    'crash loop': ('loop:v2', 1, 'v1', {}),
+    'recorded tag again': ('', 0, 'v1', {'start': 'v2', 'to': 'v1'}),
+    'both unhealthy': ('health:v2 health:v1', 2, 'v1', {}),
+    'rollback not applied': ('dead:v2 stay:v1', 2, 'v2', {}),
+    'rollback up fails': ('health:v2 up:v1', 2, 'v2', {}),
+    'tag file not writable': ('', 2, 'v1', {'tag file': None}),
+    'state not writable': ('lock:v2', 2, 'v1', {}),
+}
+
+
+def _ota_script():
+    return _fence('deployment.md', 'bash', 'ota_update.sh NEW_TAG', 'compose up').code
+
+
+def _ota_problems(tmp_path, code, case):
+    """What one case of the table shows when the update script runs, from v1 to v2 if the case names no other tags."""
+    faults, status, runs, changed = _OTA_CASES[case]
+    start, target = changed.get('start', 'v1'), changed.get('to', 'v2')
+    robot, state = tmp_path / 'robot', tmp_path / 'state'
+    robot.mkdir(parents=True)
+    state.mkdir()
+    (state / 'stack.json').write_text(json.dumps(dict.fromkeys(('driver', 'perception', 'navigation'), start)))
+    files = {'.env': _KEEP, 'current_tag': 'v1\n'}
+    files.update((k, v) for k, v in changed.items() if k in files)
+    for name, text in files.items():
+        if text is not None:
+            (robot / name).write_text(text)
+    if 'tag file' in changed:  # root ignores file modes; nobody can write over a directory
+        (robot / re.search(r'COMPOSE_ENV_FILES=([\w.]+)$', code, re.M).group(1)).mkdir()
+    code, moved = re.subn(r'^cd /opt/robot\b', f'cd {shlex.quote(str(robot))}', code, flags=re.M)
+    assert moved == 1, 'the script does not enter the project directory once'
+    run = _run_with_shims(tmp_path, code, {'docker': _DOCKER_SHIM}, [target], SHIM_STATE=str(state),
+                          FAULTS=faults, **changed.get('env', {}))
+    log_file = state / 'log.jsonl'
+    log = [json.loads(line) for line in log_file.read_text().splitlines()] if log_file.exists() else []
+    stack = set(json.loads((state / 'stack.json').read_text()).values())
+    recorded = (robot / 'current_tag').read_text() if (robot / 'current_tag').is_file() else None
+    problems = []
+    if run.returncode != status:
+        problems.append(f'exit status {run.returncode}, expected {status}: {run.stderr}')
+    if stack != {runs}:
+        problems.append(f'{stack} runs, expected {runs}')
+    if recorded != (target + '\n' if status == 0 else None if 'lock' in faults else files['current_tag']):
+        problems.append(f'current_tag is {recorded!r}')
+    if ((robot / '.env').read_text() if (robot / '.env').exists() else None) != files['.env']:
+        problems.append('.env was changed')
+    if any(e['step'] == 'up' and e['other'] != ('keep' if files['.env'] else None) for e in log):
+        problems.append('compose does not get the other settings of .env')
+    if any(e['step'] == 'health' and e['recorded'] != 'v1' for e in log):
+        problems.append('current_tag was changed before the check')
+    return problems
+
+
+class TestOtaUpdateMockRun:
+    @pytest.mark.parametrize('case', _OTA_CASES)
+    def test_exit_status_matches_what_runs_and_what_is_recorded(self, tmp_path, case):
+        assert _ota_problems(tmp_path, _ota_script(), case) == []
+
+    @pytest.mark.parametrize('old, new, case', [
+        ('unset IMAGE_TAG\n', '', 'inherited tag'),
+        ('    runs_tag "$1" &&\n', '', 'old containers stay'),
+        ('{{.State.Status}}', 'running', 'a service is down'),
+        ("{{.State.Status}} {{.RestartCount}} {{.Image}}' \"$container\")\" \\\n      = \"running 0",
+         "{{.State.Running}} {{.Image}}' \"$container\")\" \\\n      = \"true", 'crash loop'),
+        ('driver /entrypoint.sh ', 'driver ', 'success'),
+        ('exec -T driver', 'exec -T perception', 'success'),
+        ('health_check.sh &&\n', 'health_check.sh\n', 'unhealthy'),
+        ('write_file image.env', 'write_file .env', 'success'),
+        ('COMPOSE_ENV_FILES=.env,image.env', 'COMPOSE_ENV_FILES=image.env', 'success'),
+        ('COMPOSE_ENV_FILES=.env,image.env', 'COMPOSE_ENV_FILES=image.env,.env', 'old tag in .env'),
+        ('  write_file image.env', '  write_file current_tag "$1" &&\n  write_file image.env', 'success'),
+        ('write_file current_tag "$1"\n', 'write_file current_tag "$1" || true\n', 'state not writable'),
+        ('  exit 1\n', '  exit 0\n', 'unhealthy'),
+        ('|| refuse "cannot pull ${NEW_TAG}"', '', 'pull fails'),
+    ])
+    def test_wrong_edit_is_found(self, tmp_path, old, new, case):
+        code = _ota_script()
+        assert old in code
+        assert _ota_problems(tmp_path, code.replace(old, new), case)
+
+    @pytest.mark.parametrize('case', ['success', 'unhealthy', 'state not writable'])
+    def test_harmless_edit_passes(self, tmp_path, case):
+        code = _ota_script().replace('switch_to', 'activate').replace('successful.', 'done')
+        code = code.replace('&& mv -fT "$1.new" "$1"', '|| return 1\n  mv -fT "$1.new" "$1"')
+        assert _ota_problems(tmp_path, code.replace('image.env', 'tag.env'), case) == []
+
+
+# colcon-bash 8bd92d3 prefix_chain.bash.em L11 [colcon-prefix-chain-trace] reads
+# COLCON_TRACE without a default.
+_SETUP_BASH = 'if [ -n "$COLCON_TRACE" ]; then echo trace; fi\nexport SOURCED="$SOURCED+"\n'
+
+
+def _graph_check(tmp_path, code, listed=lambda node: node, setup=_SETUP_BASH):
+    """Run a boot or health check whose stand-in ros2 lists the required nodes as `listed` says."""
+    for path in ('opt/ros/jazzy/setup.bash', 'opt/robot/ws/install/setup.bash'):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text(setup)
+    code = code.replace('/opt/', f'{tmp_path}/opt/')
+    code, waits = re.subn(r'SECONDS \+ \d+', 'SECONDS + 0', code)  # one poll, no waiting
+    assert waits == 1
+    nodes = re.search(r'^REQUIRED_NODES=\((.*)\)$', code, re.M).group(1).split()
+    return _run_with_shims(tmp_path, code, {'ros2': _ROS2_SHIM}, ROS_DISTRO='jazzy',
+                           NODES='\n'.join(map(listed, nodes)))
+
+
+class TestGraphCheckMockRun:
+    SCRIPTS = (('system-bringup.md', 'bringup_check.sh'), ('deployment.md', 'docker/health_check.sh ->'))
+
+    @pytest.mark.parametrize('name, needle', SCRIPTS)
+    def test_large_graph_passes_and_similar_names_do_not(self, tmp_path, name, needle):
+        code = _fence(name, 'bash', needle, 'REQUIRED_NODES').code
+        run = _graph_check(tmp_path / 'ok', code)
+        assert run.returncode == 0 and 'OK' in run.stdout, run.stderr
+        for i, listed in enumerate((lambda n: n + '_old', lambda n: '/robot_1' + n)):
+            run = _graph_check(tmp_path / str(i), code, listed)
+            assert run.returncode == 1 and 'never appeared' in run.stdout + run.stderr
+        quiet = re.sub(r'grep -Fx (\S+) > /dev/null', r'grep -Fqx \1', code)
+        assert quiet != code and _graph_check(tmp_path / 'quiet', quiet).returncode == 1
+
+    def test_environment_that_cannot_be_sourced_stops_the_boot_check(self, tmp_path):
+        code = _fence('system-bringup.md', 'bash', 'bringup_check.sh').code
+        assert _graph_check(tmp_path / 'broken', code, setup='return 3\n').returncode == 3
+        no_distro = _graph_check(tmp_path / 'missing', code.replace('ROS_DISTRO', 'ROS_DISTRO_X'))
+        assert no_distro.returncode != 0 and 'OK' not in no_distro.stdout
+        early = code.replace('set -eo pipefail', 'set -euo pipefail')
+        assert early != code and 'COLCON_TRACE' in _graph_check(tmp_path / 'early', early).stderr
+
+
+_STOPS_READING = re.compile(r'\|\s*(?:head\b|grep\s+(?:-\S+\s+)*(?:-[A-Za-z]*[qm]|--(?:quiet|silent|max-count)\b))')
+
+
+def _strict_mode_problems(code):
+    """Lines that source an environment under `set -u`, or end a pipe early under pipefail."""
+    on, bad = set(), []
+    for line in join_continuations(code).splitlines():
+        for sign, flags, name in re.findall(r'([-+])(\w+)(?:\s+(pipefail|nounset))?',
+                                            line.split('#')[0] if re.match(r'\s*set\s+[-+]', line) else ''):
+            options = {name} | ({'nounset'} if 'u' in flags else set())
+            on = on | options if sign == '-' else on - options
+        if line.lstrip().startswith('#'):
+            continue
+        if 'nounset' in on and re.match(r'\s*(?:source|\.)\s+\S*setup\.(?:ba)?sh', line):
+            bad.append(line.strip())
+        if 'pipefail' in on and _STOPS_READING.search(line):
+            bad.append(line.strip())
+    return bad
+
+
+class TestStrictModeShellBlocks:
+    def test_all_documents(self):
+        blocks = [f for base in (REFS, ROOT / 'docs', ROOT) for f in fences(('bash', 'sh'), references=base)]
+        assert sum('pipefail' in f.code for f in blocks) >= 4
+        assert [f'{f.where}: {p}' for f in blocks for p in _strict_mode_problems(f.code)] == []
+
+    def test_controls(self):
+        source, quiet = 'source /opt/ros/jazzy/setup.bash\n', 'ros2 node list | grep -qx /n\n'
+        for wrong in ('set -euo pipefail\n' + source, 'set -o nounset\n' + source, 'set -euo pipefail\n' + quiet,
+                      'set -o pipefail\nros2 topic list | head -1\n'):
+            assert len(_strict_mode_problems(wrong)) == 1, wrong
+        for fine in (source + 'set -euo pipefail\n', 'set -eu\nset +u\n' + source + 'set -u\n', 'set -e\n' + quiet,
+                     'set -euo pipefail\nros2 node list | grep -Fx /n > /dev/null\ngrep -q x <<< "$y"\n',
+                     'set -euo pipefail\n# not ' + quiet):
+            assert _strict_mode_problems(fine) == [], fine
 
 
 # rosdep [rosdep-dependency-types]: f073f7f src/rosdep2/main.py L399-403 adds

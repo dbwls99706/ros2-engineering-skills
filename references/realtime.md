@@ -482,41 +482,65 @@ the nodes (the `rtprio` limits of section 2) before this file is used.
 The `controller_manager` in ros2_control runs `read()` → `update()` → `write()`
 in a tight loop at the configured `update_rate`. This loop must be deterministic.
 
-### RT-safe read/write
-
-```cpp
-// In your hardware interface — RT-critical path
-hardware_interface::return_type MyHardware::read(
-  const rclcpp::Time &, const rclcpp::Duration &)
-{
-  // NO allocations, NO logging (except throttled), NO blocking calls
-  // Read directly from pre-allocated buffers
-  auto data = serial_buffer_.load(std::memory_order_acquire);
-  for (size_t i = 0; i < num_joints_; ++i) {
-    set_state(joint_names_[i] + "/position", data.positions[i]);
-    set_state(joint_names_[i] + "/velocity", data.velocities[i]);
-  }
-  return hardware_interface::return_type::OK;
-}
-```
-
 ### Offloading serial I/O from the RT thread
 
+A non-RT thread reads the serial port and hands the newest sample to `read()`. This
+fragment is for the class in `references/hardware-interface.md` section 2, which caches
+the state handles in `on_configure()` and counts stale cycles in `finish_read()`. The thread
+replaces the frame check of that class, so it drops a sample with a value that is not finite:
+
 ```cpp
-// Non-RT thread reads serial, stores in atomic buffer
+// Jazzy and later. On Humble hand over with RealtimeBuffer (section 4).
+struct Sample
+{
+  std::array<double, kJoints> positions{}, velocities{};
+  std::chrono::steady_clock::time_point arrival{};
+};
+realtime_tools::RealtimeThreadSafeBox<Sample> sample_box_;
+Sample latest_;  // used by read() only
+
+// Non-RT thread
 void io_thread_func()
 {
   while (running_) {
-    auto frame = serial_.read_frame(std::chrono::milliseconds(5));
-    if (frame) {
-      SensorData data = parse_frame(*frame);
-      serial_buffer_.store(data, std::memory_order_release);
+    if (const auto frame = serial_.read_frame(std::chrono::milliseconds(5))) {
+      Sample sample = parse_frame(*frame);
+      const auto finite = [](double value) { return std::isfinite(value); };
+      if (!std::all_of(sample.positions.begin(), sample.positions.end(), finite) ||
+        !std::all_of(sample.velocities.begin(), sample.velocities.end(), finite))
+      {
+        continue;  // read() returns ERROR when the last good sample is too old
+      }
+      sample.arrival = std::chrono::steady_clock::now();
+      sample_box_.set(sample);  // may wait for the lock
     }
   }
 }
 
-// RT thread (read()) just loads from the atomic buffer — never blocks
+// RT path: no allocation, no lookup by name, no waiting
+hardware_interface::return_type read(
+  const rclcpp::Time &, const rclcpp::Duration &) override
+{
+  if (const auto sample = sample_box_.try_get()) {  // empty while the box is locked
+    latest_ = *sample;
+  }
+  // Also catches an I/O thread that has stopped
+  if (std::chrono::steady_clock::now() - latest_.arrival > kMaxSampleAge) {
+    return hardware_interface::return_type::ERROR;
+  }
+  bool published = true;
+  for (size_t i = 0; i < kJoints; ++i) {
+    published = set_state(position_states_[i], latest_.positions[i], false) && published;
+    published = set_state(velocity_states_[i], latest_.velocities[i], false) && published;
+  }
+  return finish_read(published);
+}
 ```
+
+`on_configure()` starts the thread and waits, with a timeout, for a first new sample:
+otherwise the first `read()` already returns ERROR. `on_activate()` takes its measurement
+from the box as well. Stop and join the thread before the port is closed, also in
+`on_error()`.
 
 ### Controller manager RT settings
 
