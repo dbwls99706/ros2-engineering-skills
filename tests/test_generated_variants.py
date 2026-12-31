@@ -40,6 +40,88 @@ def test_lifecycle_parameter_declaration_is_not_repeated_on_configure(tmp_path):
                    and item.func.attr == '_release_timer' for item in ast.walk(methods[name]))
 
 
+class _ManagedNode:
+    """rclpy.lifecycle.LifecycleNode as far as the generated node uses it. *results* maps the name of
+    a callback to what its managed entities return; every other callback succeeds."""
+    results = {}
+
+    def __init__(self, _name):
+        self.log, self.timers = [], []
+
+    def declare_parameter(self, _name, _default):
+        pass
+
+    def get_parameter(self, _name):
+        return SimpleNamespace(value=50.0)
+
+    def create_timer(self, period, _callback):
+        self.timers.append(period)
+        return period
+
+    def destroy_timer(self, timer):
+        self.timers.remove(timer)
+
+    def get_logger(self):
+        return SimpleNamespace(info=self.log.append, error=self.log.append)
+
+    def _result(self, name):
+        return self.results.get(name, 'SUCCESS')
+
+    def on_configure(self, _state):
+        return self._result('on_configure')
+
+    def on_activate(self, _state):
+        return self._result('on_activate')
+
+    def on_deactivate(self, _state):
+        return self._result('on_deactivate')
+
+    def on_error(self, _state):
+        return self._result('on_error')
+
+
+@pytest.fixture
+def lifecycle_node(monkeypatch, tmp_path):
+    """Makes the generated lifecycle node; its argument is the results of the managed entities."""
+    codes = SimpleNamespace(SUCCESS='SUCCESS', FAILURE='FAILURE', ERROR='ERROR')
+    install(monkeypatch, {
+        'rclpy': {}, 'rclpy.signals': {'SignalHandlerOptions': None},
+        'rclpy.executors': {'ExternalShutdownException': None, 'SingleThreadedExecutor': None},
+        'rclpy.lifecycle': {'LifecycleNode': _ManagedNode, 'LifecycleState': None, 'TransitionCallbackReturn': codes}})
+    create_python_package('state_probe', tmp_path, lifecycle=True)
+    source = (tmp_path / 'state_probe/state_probe/state_probe_node.py').read_text()
+    names = {'__name__': 'state_probe_node'}
+    exec(compile(source, 'state_probe_node.py', 'exec'), names)  # noqa: S102 - code of the generator
+
+    def make(**results):
+        monkeypatch.setattr(_ManagedNode, 'results', results)
+        return names['StateProbeNode']()
+    return make
+
+
+def test_generated_lifecycle_node_logs_the_states_it_reaches(lifecycle_node):
+    node = lifecycle_node()
+    assert node.log == ['Node created (unconfigured)']
+    assert [node.on_configure(None), node.on_activate(None)] == ['SUCCESS', 'SUCCESS']
+    assert node.log[-1] == 'Activated' and len(node.timers) == 1
+    assert node.on_deactivate(None) == 'SUCCESS'
+    assert node.log[-1] == 'Deactivated' and node.timers == []
+
+
+@pytest.mark.parametrize('result', ['FAILURE', 'ERROR'])
+def test_generated_lifecycle_node_that_is_not_deactivated_does_not_say_so(lifecycle_node, result):
+    node = lifecycle_node(on_deactivate=result)
+    node.on_configure(None)
+    node.on_activate(None)
+    assert node.on_deactivate(None) == result
+    assert 'Deactivated' not in node.log
+    if result == 'FAILURE':
+        assert len(node.timers) == 1  # it is active again and has to go on working
+    else:
+        node.on_error(None)
+        assert node.timers == []
+
+
 def test_ros_ci_covers_optional_generated_variants():
     from pathlib import Path
     script = (Path(__file__).parent / 'run_ros2_container_tests.sh').read_text()

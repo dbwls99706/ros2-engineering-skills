@@ -13,6 +13,11 @@ tests/fixtures/upstream_5c.json (cpp_headers) and the tag-pinned files it cites:
   * cv_bridge: cv_bridge.h only at 3.2.1, cv_bridge.hpp only at 4.1.0/5.0.0.
   * diagnostic_updater publisher.hpp 4.2.7 L81-200 (same at 4.0.7..4.5.7).
   * MoveIt TOTG/MoveGroupInterface 2.5.10 and 2.12.4 signatures.
+  * image_transport create_publisher/create_subscription: a node pointer with
+    rmw_qos_profile_t up to 6.1.4, both forms (the pointer one [[deprecated]]) at
+    6.4.11, NodeInterfaces with rclcpp::QoS only at 7.1.0.
+  * CvImage::toImageMsg (packed rows), getCvType and the size check of toCvCopy as
+    in cv_bridge.cpp 4.1.0, on a cv::Mat that holds only 8-bit pixels.
 Everything else is permissive: it only has to accept what the blocks use.
 """
 
@@ -55,6 +60,8 @@ struct Time {
   Time() = default;
   Time(const builtin_interfaces::msg::Time & t) : ns_(t.sec * 1000000000LL + t.nanosec) {}
   double seconds() const { return ns_ / 1e9; }
+  operator builtin_interfaces::msg::Time() const
+  { return {static_cast<int32_t>(ns_ / 1000000000), static_cast<uint32_t>(ns_ % 1000000000)}; }
   int64_t ns_{0};
 };
 struct Clock { using SharedPtr = std::shared_ptr<Clock>; Time now() { return Time(); } };
@@ -74,7 +81,10 @@ struct NodeInterfaces {
 #endif
 }  // namespace node_interfaces
 template<class M> struct Publisher { using SharedPtr = std::shared_ptr<Publisher>; void publish(const M &) {} };
-template<class M> struct Subscription { using SharedPtr = std::shared_ptr<Subscription>; };
+template<class M> struct Subscription {
+  using SharedPtr = std::shared_ptr<Subscription>;
+  template<class CB> explicit Subscription(CB &&) {}
+};
 struct TimerBase { using SharedPtr = std::shared_ptr<TimerBase>; };
 class Node {
 public:
@@ -88,8 +98,11 @@ public:
   node_interfaces::NodeClockInterface::SharedPtr get_node_clock_interface() { return nullptr; }
   template<class M> typename Publisher<M>::SharedPtr create_publisher(const std::string &, const QoS &)
   { return std::make_shared<Publisher<M>>(); }
+  template<class D, class CB> TimerBase::SharedPtr create_wall_timer(D, CB &&)
+  { return std::make_shared<TimerBase>(); }
   template<class M, class CB> typename Subscription<M>::SharedPtr create_subscription(
-    const std::string &, const QoS &, CB &&) { return std::make_shared<Subscription<M>>(); }
+    const std::string &, const QoS &, CB && callback)
+  { return std::make_shared<Subscription<M>>(std::forward<CB>(callback)); }
 };
 inline void init(int, char **) {}
 template<class T> void spin(T) {}
@@ -117,7 +130,9 @@ struct {name} {{
 
 _MESSAGES = {
     'sensor_msgs/msg/point_cloud2.hpp': ('sensor_msgs', 'PointCloud2', ''),
-    'sensor_msgs/msg/image.hpp': ('sensor_msgs', 'Image', ''),
+    'sensor_msgs/msg/image.hpp': ('sensor_msgs', 'Image',
+                                  '  uint32_t height{0}, width{0};\n  std::string encoding;\n'
+                                  '  uint8_t is_bigendian{0};\n  uint32_t step{0};\n  std::vector<uint8_t> data;'),
     'sensor_msgs/msg/camera_info.hpp': ('sensor_msgs', 'CameraInfo', ''),
     'sensor_msgs/msg/laser_scan.hpp': ('sensor_msgs', 'LaserScan', ''),
     'sensor_msgs/msg/joint_state.hpp': ('sensor_msgs', 'JointState',
@@ -273,17 +288,133 @@ inline void doTransform(const sensor_msgs::msg::PointCloud2 &, sensor_msgs::msg:
 }
 '''
 
-_CV_BRIDGE = r'''#pragma once
+_OPENCV = r'''#pragma once
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <vector>
+enum { CV_8UC1 = 0, CV_8UC3 = 16 };
+namespace cv {
+struct Mat {
+  Mat() = default;
+  Mat(int r, int c, int t)
+  : rows(r), cols(c), type_(t), step(c * elemSize()), store_(std::make_shared<std::vector<uint8_t>>(r * step)),
+    data(store_->data()) {}
+  Mat(int r, int c, int t, uint8_t * pixels, size_t row_step)
+  : rows(r), cols(c), type_(t), step(row_step), data(pixels) {}
+  int type() const { return type_; }
+  size_t elemSize() const { return type_ == CV_8UC3 ? 3 : 1; }
+  uint8_t * ptr(int row) const { return data + row * step; }
+  int rows{0}, cols{0}, type_{0};
+  size_t step{0};
+  std::shared_ptr<std::vector<uint8_t>> store_;
+  uint8_t * data{nullptr};
+};
+struct Size { Size(int, int) {} };
+inline void GaussianBlur(const Mat & in, Mat & out, Size, double) { out = in; }
+}  // namespace cv
+'''
+
+_CV_BRIDGE = r'''#pragma once
+#include <algorithm>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <opencv2/opencv.hpp>
 #include <sensor_msgs/msg/image.hpp>
-namespace cv { struct Mat {}; }
 namespace cv_bridge {
-struct CvImage { cv::Mat image; };
+struct Exception : std::runtime_error { using std::runtime_error::runtime_error; };
+inline int getCvType(const std::string & encoding)
+{
+  if (encoding == "bgr8" || encoding == "rgb8") { return CV_8UC3; }
+  if (encoding == "mono8") { return CV_8UC1; }
+  throw Exception("Unrecognized image encoding [" + encoding + "]");
+}
+struct CvImage {
+  CvImage() = default;
+  CvImage(const std_msgs::msg::Header & h, const std::string & e, const cv::Mat & m = cv::Mat())
+  : header(h), encoding(e), image(m) {}
+  void toImageMsg(sensor_msgs::msg::Image & msg) const
+  {
+    msg.header = header; msg.encoding = encoding; msg.height = image.rows; msg.width = image.cols;
+    msg.step = image.cols * image.elemSize();
+    msg.data.resize(static_cast<size_t>(msg.step) * msg.height);
+    for (int y = 0; y < image.rows; ++y) {
+      std::copy(image.ptr(y), image.ptr(y) + msg.step, msg.data.data() + static_cast<size_t>(y) * msg.step);
+    }
+  }
+  sensor_msgs::msg::Image::SharedPtr toImageMsg() const
+  { auto msg = std::make_shared<sensor_msgs::msg::Image>(); toImageMsg(*msg); return msg; }
+  std_msgs::msg::Header header;
+  std::string encoding;
+  cv::Mat image;
+};
+using CvImagePtr = std::shared_ptr<CvImage>;
 using CvImageConstPtr = std::shared_ptr<const CvImage>;
+inline CvImagePtr toCvCopy(const sensor_msgs::msg::Image & msg, const std::string & encoding = std::string())
+{
+  const std::string wanted = encoding.empty() ? msg.encoding : encoding;
+  if (static_cast<size_t>(msg.step) * msg.height != msg.data.size()) { throw Exception("Image is wrongly formed"); }
+  if (getCvType(msg.encoding) != getCvType(wanted)) { throw Exception("conversion not in this stub"); }
+  auto out = std::make_shared<CvImage>(
+    msg.header, wanted, cv::Mat(msg.height, msg.width, getCvType(wanted)));
+  for (uint32_t y = 0; y < msg.height; ++y) {
+    const uint8_t * row = msg.data.data() + static_cast<size_t>(y) * msg.step;
+    std::copy(row, row + out->image.step, out->image.ptr(y));
+    for (uint32_t x = 0; wanted != msg.encoding && x < msg.width; ++x) {
+      std::swap(out->image.ptr(y)[3 * x], out->image.ptr(y)[3 * x + 2]);
+    }
+  }
+  return out;
+}
 inline CvImageConstPtr toCvShare(const sensor_msgs::msg::Image::ConstSharedPtr &, const std::string & = std::string())
 { return std::make_shared<CvImage>(); }
 }
+'''
+
+_TYPE_ADAPTER = r'''#pragma once
+#include <functional>
+#include <rclcpp/rclcpp.hpp>
+namespace rclcpp {
+template<class CustomT, class RosT = void, class Enable = void> struct TypeAdapter {};
+template<class CustomT, class RosT> struct Publisher<TypeAdapter<CustomT, RosT>> {
+  using SharedPtr = std::shared_ptr<Publisher>;
+  void publish(const CustomT & custom) { TypeAdapter<CustomT, RosT>::convert_to_ros_message(custom, last()); }
+  static RosT & last() { static RosT message; return message; }
+};
+// Keeps the last callback, so that a test can hand it a message.
+template<class CustomT, class RosT> struct Subscription<TypeAdapter<CustomT, RosT>> {
+  using SharedPtr = std::shared_ptr<Subscription>;
+  template<class CB> explicit Subscription(CB && callback) { last() = callback; }
+  static std::function<void (const CustomT &)> & last()
+  { static std::function<void (const CustomT &)> callback; return callback; }
+};
+}
+'''
+
+_IMAGE_TRANSPORT = r'''#pragma once
+#include <functional>
+#include <string>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
+namespace image_transport {
+struct Publisher { void publish(const sensor_msgs::msg::Image &) const {} };
+struct Subscriber { using Callback = std::function<void (const sensor_msgs::msg::Image::ConstSharedPtr &)>; };
+#if IT_POINTER
+IT_POINTER_ATTR inline Publisher create_publisher(
+  rclcpp::Node *, const std::string &, rmw_qos_profile_t = rmw_qos_profile_default) { return {}; }
+IT_POINTER_ATTR inline Subscriber create_subscription(
+  rclcpp::Node *, const std::string &, const Subscriber::Callback &, const std::string &,
+  rmw_qos_profile_t = rmw_qos_profile_default) { return {}; }
+#endif
+#if IT_NODE_INTERFACES
+using RequiredInterfaces = rclcpp::node_interfaces::NodeInterfaces<rclcpp::node_interfaces::NodeBaseInterface>;
+inline Publisher create_publisher(RequiredInterfaces, const std::string &, rclcpp::QoS) { return {}; }
+inline Subscriber create_subscription(
+  RequiredInterfaces, const std::string &, const Subscriber::Callback &, const std::string &, rclcpp::QoS)
+{ return {}; }
+#endif
+}  // namespace image_transport
 '''
 
 _DIAG_UPDATER = r'''#pragma once
@@ -381,6 +512,15 @@ def build_ros_tree(distro, root):
         if present['tf2_ros/buffer.h']:
             _write(root, base + '.h', '#pragma once\n#include <%s.hpp>\n' % base)
     _write(root, 'tf2_sensor_msgs/tf2_sensor_msgs.hpp', _TF2_SENSOR)
+    _write(root, 'opencv2/opencv.hpp', _OPENCV)
+    _write(root, 'rclcpp/type_adapter.hpp', _TYPE_ADAPTER)
+    form = facts['image_transport_create'][distro]
+    transport = _IMAGE_TRANSPORT.replace('IT_POINTER_ATTR', '[[deprecated]]' if form == 'both' else '')
+    transport = transport.replace('IT_POINTER', '1' if form in ('pointer', 'both') else '0')
+    transport = transport.replace('IT_NODE_INTERFACES', '1' if form in ('both', 'node_interfaces') else '0')
+    _write(root, 'image_transport/image_transport.hpp', transport)
+    if form != 'pointer':
+        _write(root, 'image_transport/node_interfaces.hpp', '#pragma once\n')
     if present['cv_bridge/cv_bridge.hpp']:
         _write(root, 'cv_bridge/cv_bridge.hpp', _CV_BRIDGE)
     if present['cv_bridge/cv_bridge.h']:

@@ -688,7 +688,7 @@ class {class_name}Node(LifecycleNode):
         self.declare_parameter('publish_rate', 50.0)
         self.timer = None
         self._timer_period = None
-        self.get_logger().info('Node created (inactive)')
+        self.get_logger().info('Node created (unconfigured)')
 
     def on_configure(self, state: LifecycleState) -> TransitionCallbackReturn:
         rate = self.get_parameter('publish_rate').value
@@ -718,9 +718,12 @@ class {class_name}Node(LifecycleNode):
         return TransitionCallbackReturn.SUCCESS
 
     def on_deactivate(self, state: LifecycleState) -> TransitionCallbackReturn:
-        self._release_timer()
-        self.get_logger().info('Deactivated')
-        return super().on_deactivate(state)
+        # A node that fails to deactivate stays active and keeps its timer.
+        result = super().on_deactivate(state)
+        if result == TransitionCallbackReturn.SUCCESS:
+            self._release_timer()
+            self.get_logger().info('Deactivated')
+        return result
 
     def on_cleanup(self, state: LifecycleState) -> TransitionCallbackReturn:
         self._release_timer()

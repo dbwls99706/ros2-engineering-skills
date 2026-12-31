@@ -303,6 +303,13 @@
    "lyrical": "both",
    "rolling": "node_interfaces"
   },
+  "image_transport_create": {
+   "humble": "pointer",
+   "jazzy": "pointer",
+   "kilted": "pointer",
+   "lyrical": "both",
+   "rolling": "node_interfaces"
+  },
   "message_filters_time_synchronizer": {
    "humble": "legacy",
    "jazzy": "legacy",
@@ -329,7 +336,12 @@
    "message-filters-time-synchronizer-4.11.18",
    "message-filters-time-synchronizer-7.1.12",
    "message-filters-time-synchronizer-7.4.4",
-   "message-filters-time-synchronizer-8.1.0"
+   "message-filters-time-synchronizer-8.1.0",
+   "image-transport-api-3.1.13",
+   "image-transport-api-5.1.8",
+   "image-transport-api-6.1.4",
+   "image-transport-api-6.4.11",
+   "image-transport-api-7.1.0"
   ]
  },
  "diagnostic_updater": {

@@ -33,18 +33,24 @@ latency/copy constraints require a different path.
 #include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
 #endif
 #include <opencv2/opencv.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
 
 class CameraDriver : public rclcpp::Node
 {
 public:
   CameraDriver() : Node("camera_driver")
   {
-    // image_transport publisher — automatically advertises:
-    //   camera/image (raw)
-    //   camera/image/compressed (JPEG)
-    //   camera/image/compressedDepth (for depth images)
-    //   camera/image/theora (video stream)
-    it_pub_ = image_transport::create_publisher(this, "camera/image");
+    // image_transport publisher. It always advertises camera/image (raw), and one more
+    // topic for each transport plugin that is installed on this side, for example:
+    //   camera/image/compressed (JPEG), from compressed_image_transport
+    //   camera/image/compressedDepth (depth images), from compressed_depth_image_transport
+    //   camera/image/theora (video stream), from theora_image_transport
+#if __has_include(<image_transport/node_interfaces.hpp>)  // Lyrical and later
+    it_pub_ = image_transport::create_publisher(*this, "camera/image", rclcpp::QoS(10));
+#else  // Humble, Jazzy, Kilted
+    it_pub_ = image_transport::create_publisher(this, "camera/image", rmw_qos_profile_default);
+#endif
 
     // Also publish CameraInfo (required for 3D perception)
     info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(
@@ -58,11 +64,17 @@ public:
 private:
   void capture()
   {
-    cv::Mat frame = grab_frame_from_camera();
+    wait_for_frame();  // returns when a frame has arrived (OpenCV: VideoCapture::grab())
 
+    // The stamp is the time the image was taken. Prefer the time the device or its
+    // driver gives, once its offset to the ROS clock is known. Without one, stamp here:
+    // after the frame arrived, before it is decoded or converted, minus a known delay.
+    // (A driver that queues frames can still hand over an older one.)
     auto header = std_msgs::msg::Header();
     header.stamp = get_clock()->now();
     header.frame_id = "camera_optical_frame";
+
+    cv::Mat frame = decode_frame();  // OpenCV: VideoCapture::retrieve()
 
     auto msg = cv_bridge::CvImage(header, "bgr8", frame).toImageMsg();
     it_pub_.publish(*msg);
@@ -86,18 +98,24 @@ private:
 #else
 #include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
 #endif
+#include <rclcpp/rclcpp.hpp>
 
 class ImageProcessor : public rclcpp::Node
 {
 public:
   ImageProcessor() : Node("image_processor")
   {
-    // Subscribes to best available transport (compressed if available)
+    // Subscribes only to camera/image/compressed: there is no fallback to another
+    // transport. Without compressed_image_transport installed here, this call throws
+    // image_transport::TransportLoadException.
+    auto callback = std::bind(&ImageProcessor::image_callback, this, std::placeholders::_1);
+#if __has_include(<image_transport/node_interfaces.hpp>)  // Lyrical and later
     it_sub_ = image_transport::create_subscription(
-      this, "camera/image",
-      std::bind(&ImageProcessor::image_callback, this, std::placeholders::_1),
-      "compressed",  // Transport hint: prefer compressed
-      rmw_qos_profile_sensor_data);
+      *this, "camera/image", callback, "compressed", rclcpp::SensorDataQoS());
+#else  // Humble, Jazzy, Kilted
+    it_sub_ = image_transport::create_subscription(
+      this, "camera/image", callback, "compressed", rmw_qos_profile_sensor_data);
+#endif
   }
 
 private:
@@ -110,6 +128,12 @@ private:
   image_transport::Subscriber it_sub_;
 };
 ```
+
+`compressed` needs `ros-${ROS_DISTRO}-compressed-image-transport` on both sides. A
+plain desktop installation has only `raw`: the subscriber above then stops with the
+exception, and if only the publisher's side lacks the plugin, no image arrives. Use
+`"raw"` when the plugin may be missing; `image_transport::getLoadableTransports()`
+lists what is installed.
 
 ### Compression parameters
 
@@ -201,6 +225,9 @@ conversion functions may still allocate or copy, and inter-process DDS paths
 normally serialize data.
 
 ```cpp
+#include <stdexcept>
+
+#include <rclcpp/rclcpp.hpp>
 #include <rclcpp/type_adapter.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #if __has_include(<cv_bridge/cv_bridge.hpp>)
@@ -209,33 +236,51 @@ normally serialize data.
 #include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
 #endif
 
+// CvImage keeps the stamp, the frame and the encoding beside the pixels; a bare
+// cv::Mat has none of them, so its adapter could only make them up.
 template<>
-struct rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>
+struct rclcpp::TypeAdapter<cv_bridge::CvImage, sensor_msgs::msg::Image>
 {
   using is_specialized = std::true_type;
-  using custom_type = cv::Mat;
+  using custom_type = cv_bridge::CvImage;
   using ros_message_type = sensor_msgs::msg::Image;
 
-  static void convert_to_ros_message(const cv::Mat & source, sensor_msgs::msg::Image & destination) {
-    cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", source).toImageMsg(destination);
+  static void convert_to_ros_message(const custom_type & source, ros_message_type & destination)
+  {
+    if (source.image.type() != cv_bridge::getCvType(source.encoding)) {
+      throw std::invalid_argument("cv::Mat type does not match encoding " + source.encoding);
+    }
+    source.toImageMsg(destination);  // also packs the rows of a crop or a padded cv::Mat
   }
-  static void convert_to_custom(const sensor_msgs::msg::Image & source, cv::Mat & destination) {
-    destination = cv_bridge::toCvCopy(source, "bgr8")->image;
+  static void convert_to_custom(const ros_message_type & source, custom_type & destination)
+  {
+    // Checks step and data size, and converts rgb8 and other color encodings
+    destination = *cv_bridge::toCvCopy(source, "bgr8");
   }
 };
 
 // Define a convenient alias for the adapted type
-using CvMatImage = rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>;
+using AdaptedImage = rclcpp::TypeAdapter<cv_bridge::CvImage, sensor_msgs::msg::Image>;
 
-// Publish cv::Mat directly; measure the selected path before making copy claims.
-auto pub = node->create_publisher<CvMatImage>("image", 10);
-pub->publish(my_cv_mat);
+// Publish with the header of the image that my_cv_mat was made from.
+void publish_result(
+  rclcpp::Publisher<AdaptedImage> & publisher,  // node->create_publisher<AdaptedImage>("image", 10)
+  const std_msgs::msg::Header & header, const cv::Mat & my_cv_mat)
+{
+  publisher.publish(cv_bridge::CvImage(header, "bgr8", my_cv_mat));
+}
 ```
 
 The example's `convert_to_custom()` deliberately calls `toCvCopy()`, so that
 conversion path still deep-copies the image. Treat copy avoidance as a property
 of the actual publisher/subscriber/RMW path and measure it instead of assuming
-that all copies are removed.
+that all copies are removed. A copy of a `CvImage` or `cv::Mat` shares its pixels:
+with intra-process communication, do not write into them after `publish()`.
+
+`convert_to_custom()` runs before your callback. An image that cannot become `bgr8`
+(a `16UC1` depth image, a wrong `step`) throws `cv_bridge::Exception` there, which no
+`try` in the callback catches, so it leaves `spin()`. Where such images can arrive,
+subscribe to `sensor_msgs::msg::Image` and call `toCvCopy()` inside `try`/`catch`.
 
 ## 3. Point cloud processing with PCL
 
@@ -326,29 +371,71 @@ extract.filter(*objects);
 
 ```bash
 # Install RealSense ROS 2 wrapper
-sudo apt install ros-jazzy-realsense2-camera
+sudo apt install ros-${ROS_DISTRO}-realsense2-camera
+
+# The arguments of the installed version
+ros2 launch realsense2_camera rs_launch.py --show-args
 
 # Launch with aligned depth
 ros2 launch realsense2_camera rs_launch.py \
   align_depth.enable:=true \
-  pointcloud.enable:=true \
-  depth_module.profile:=640x480x30 \
-  rgb_camera.profile:=640x480x30
+  depth_module.depth_profile:=640x480x30 \
+  rgb_camera.color_profile:=640x480x30
 ```
+
+These names are for realsense2_camera 4.55.1 and later (4.59.2 is released for every
+distribution here). `camera_namespace` and `camera_name` both default to `camera`, so
+the topics start with `/camera/camera/`. Versions up to 4.54.1 have
+`depth_module.profile` and `rgb_camera.profile`, no `camera_namespace`, and topics that
+start with `/camera/`. An argument the launch file does not know stops nothing,
+at most with a warning, and a size the camera does not support falls back to its default: check `width` and
+`height` in the published CameraInfo.
 
 ### Depth to point cloud pipeline
 
-```text
-RealSense D435 → /camera/depth/image_rect_raw (depth)
-                → /camera/color/image_raw (RGB)
-                → /camera/depth/camera_info (intrinsics)
-                       │
-                       ▼
-              depth_image_proc/point_cloud_xyzrgb
-                       │
-                       ▼
-              /camera/depth/color/points (PointCloud2)
+Depth and color come from two cameras in the housing, each with its own position and
+intrinsics. Equal stamps say that two images belong to the same moment, not that pixel
+(u, v) shows the same point in both. Color a cloud in one of two ways:
+
+1. **The driver does it.** Start it with `pointcloud.enable:=true` and read
+   `/camera/camera/depth/color/points`. The driver uses its own calibration; neither
+   `align_depth.enable` nor `depth_image_proc` is needed.
+2. **`depth_image_proc` does it**, from depth that is registered to the color camera.
+   With `align_depth.enable:=true` the driver adds
+   `/camera/camera/aligned_depth_to_color/image_raw`; `depth/image_rect_raw` stays
+   unaligned.
+
+```python
+# Launch file, inside the composable_node_descriptions of a ComposableNodeContainer
+ComposableNode(
+    package='depth_image_proc',
+    plugin='depth_image_proc::PointCloudXyzrgbNode',
+    name='point_cloud_xyzrgb',
+    remappings=[
+        ('depth_registered/image_rect', '/camera/camera/aligned_depth_to_color/image_raw'),
+        ('rgb/image_rect_color', '/camera/camera/color/image_raw'),
+        # Humble reads this name; Jazzy and later take the camera_info beside the color image
+        ('rgb/camera_info', '/camera/camera/color/camera_info'),
+        ('points', '/camera/camera/depth_registered/points'),
+    ])
 ```
+
+Raw depth in place of the aligned topic gives a cloud that looks right, with colors on
+the wrong points and with wrong coordinates. When both images have the same size, the
+only sign is a warning about different frame ids. Also check:
+
+- Both images have the same size and the frame `camera_color_optical_frame`.
+- The node uses `P` of the color CameraInfo and ignores the distortion `D`. If `D` is
+  not zero, rectify the color image and the aligned depth with `image_proc` first, the
+  depth with `interpolation: 0` (nearest), so that depths are not mixed at edges.
+- On Humble, Jazzy and Kilted it subscribes to the images as reliable. A driver set to
+  `depth_qos:=SENSOR_DATA` or `color_qos:=SENSOR_DATA` (best effort) does not connect to
+  it over DDS. Lyrical and Rolling use the system default of the RMW, which is best
+  effort with Fast DDS and reliable with Cyclone DDS: check with
+  `ros2 topic info -v <topic>`.
+- From Jazzy on it subscribes to its inputs only while something subscribes to `points`.
+- For a camera without an aligned topic, `depth_image_proc::RegisterNode` registers the
+  depth. It needs TF between the two optical frames.
 
 ### Depth image processing
 
@@ -542,8 +629,10 @@ public:
 #else
     const rmw_qos_profile_t qos = rmw_qos_profile_sensor_data;
 #endif
-    rgb_sub_.subscribe(this, "camera/color/image_raw", qos);
-    depth_sub_.subscribe(this, "camera/depth/image_rect_raw", qos);
+    // Default RealSense topics (Section 4). The synchronizer pairs by time only: for
+    // pixels that match, take the depth image that is aligned to the color camera.
+    rgb_sub_.subscribe(this, "camera/camera/color/image_raw", qos);
+    depth_sub_.subscribe(this, "camera/camera/aligned_depth_to_color/image_raw", qos);
 
     sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(
       SyncPolicy(10), rgb_sub_, depth_sub_);
@@ -557,7 +646,7 @@ private:
     const sensor_msgs::msg::Image::ConstSharedPtr & rgb,
     const sensor_msgs::msg::Image::ConstSharedPtr & depth)
   {
-    // Both images are time-synchronized
+    // Both images are close in time; they share pixels only because the depth is aligned
     auto cv_rgb = cv_bridge::toCvShare(rgb, "bgr8")->image;
     auto cv_depth = cv_bridge::toCvShare(depth, "16UC1")->image;
     // Process synchronized RGB-D pair...
@@ -607,6 +696,7 @@ ekf_filter_node:
 ```python
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from vision_msgs.msg import Detection2DArray, Detection2D, ObjectHypothesisWithPose
 from cv_bridge import CvBridge
@@ -624,8 +714,11 @@ class YOLODetector(Node):
         self.model = YOLO(model_path)
         self.bridge = CvBridge()
 
+        # Best effort connects to best-effort and to reliable cameras. Over DDS a reliable
+        # subscription (a plain depth such as 10) gets nothing from a best-effort camera;
+        # rmw_zenoh_cpp connects both.
         self.sub = self.create_subscription(
-            Image, 'camera/image_raw', self.detect, 10)
+            Image, 'camera/image_raw', self.detect, qos_profile_sensor_data)
         self.pub = self.create_publisher(
             Detection2DArray, 'detections', 10)
         self.debug_pub = self.create_publisher(
@@ -661,11 +754,15 @@ class YOLODetector(Node):
         self.pub.publish(det_array)
 ```
 
+Best effort is not always the better choice: over a network, one lost fragment is enough
+to lose a whole raw image. There, use a compressed transport, or make both the camera
+and the subscription reliable.
+
 ### Performance tips for ML inference
 
 - Run inference on a separate thread or process (don't block executor)
 - Use GPU inference (CUDA, TensorRT) for real-time requirements
-- Use `image_transport` with compression to reduce bandwidth to inference node
+- Use `image_transport` with a compressed transport (plugin on both sides, Section 1) to reduce bandwidth to inference node
 - Consider running the model as a service (request/response) for non-real-time use cases
 - Pre-warm the model in `on_configure` to avoid first-inference latency
 

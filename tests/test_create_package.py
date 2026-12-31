@@ -554,8 +554,13 @@ UNBUILDABLE = [
     ("preinstall", "interfaces")]
 
 
+# The Python lifecycle node said "inactive" before it was configured and "Deactivated" when it was not.
+_LIFECYCLE_NODE = {"demo/demo_node.py": "fcbaa44762944f6deca9a5f4dcf8feb4737c9bad4ed50c7a8cb205c7f12c2436"}
+CHANGED_SINCE_1_12_1 = {"python_lifecycle": _LIFECYCLE_NODE, "python_lifecycle_robots3": _LIFECYCLE_NODE}
+
+
 class TestGoldenOutput:
-    """Accepted names and options render byte for byte what release 1.12.1 wrote."""
+    """Accepted names and options render byte for byte what release 1.12.1 wrote, but for the files above."""
 
     @pytest.mark.parametrize("variant", sorted(FIXTURE["golden"]))
     def test_output_matches_release_1_12_1(self, tmp_path, variant):
@@ -565,7 +570,7 @@ class TestGoldenOutput:
         assert result.stderr == ""
         assert result.stdout.replace(str(tmp_path), "<tmp>") == entry["stdout"]
         files, dirs = _tree(tmp_path / variant / FIXTURE["package_name"])
-        assert files == entry["files"]
+        assert files == {**entry["files"], **CHANGED_SINCE_1_12_1.get(variant, {})}
         assert dirs == entry["dirs"]
 
     # --sros2 is accepted for the package types that have launch files.

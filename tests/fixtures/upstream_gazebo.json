@@ -1,0 +1,18 @@
+{
+ "_comment": "Read from the released Gazebo sources. {topic} is the <topic> of the sensor, {folder} is {topic} without its last part. sources are ids of docs/sources.json.",
+ "sensors": {
+  "camera": {"system": "Sensors", "topics": {"{topic}": "gz.msgs.Image", "{folder}/camera_info": "gz.msgs.CameraInfo"}},
+  "gpu_lidar": {"system": "Sensors", "topics": {"{topic}": "gz.msgs.LaserScan", "{topic}/points": "gz.msgs.PointCloudPacked"}},
+  "depth_camera": {"system": "Sensors", "topics": {"{topic}": "gz.msgs.Image", "{topic}/points": "gz.msgs.PointCloudPacked", "{folder}/camera_info": "gz.msgs.CameraInfo"}},
+  "rgbd_camera": {"system": "Sensors", "topics": {"{topic}/image": "gz.msgs.Image", "{topic}/depth_image": "gz.msgs.Image", "{topic}/points": "gz.msgs.PointCloudPacked", "{topic}/camera_info": "gz.msgs.CameraInfo"}},
+  "imu": {"system": "Imu", "topics": {"{topic}": "gz.msgs.IMU"}},
+  "navsat": {"system": "NavSat", "topics": {"{topic}": "gz.msgs.NavSat"}}
+ },
+ "systems": {"Physics": "gz-sim-physics-system", "UserCommands": "gz-sim-user-commands-system", "SceneBroadcaster": "gz-sim-scene-broadcaster-system", "Sensors": "gz-sim-sensors-system", "Imu": "gz-sim-imu-system", "NavSat": "gz-sim-navsat-system"},
+ "default_systems": ["Physics", "UserCommands", "SceneBroadcaster"],
+ "options": {
+  "gz sim": ["-s", "-r", "-v", "-g", "--iterations", "--seed", "--headless-rendering"],
+  "ign gazebo": ["-s", "-r", "-v", "-g", "--iterations", "--headless-rendering"]
+ },
+ "sources": ["gz-sensors-depth-camera-8.4.0", "gz-sensors-rgbd-camera-8.4.0", "gz-sim-cli-6.18.0", "gz-sim-cli-8.16.0", "gz-sim-cli-10.7.0", "gz-sim-server-config-8.16.0"]
+}

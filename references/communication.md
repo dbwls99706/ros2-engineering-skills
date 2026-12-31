@@ -491,73 +491,75 @@ conversion boilerplate and enables zero-copy intra-process transfer of custom ty
 ### TypeAdapter specialization
 
 ```cpp
-#include <rclcpp/type_adapter.hpp>
+#include <stdexcept>
 
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp/type_adapter.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
+#include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
+
+// CvImage keeps the stamp, the frame and the encoding beside the pixels; a bare
+// cv::Mat has none of them, so its adapter could only make them up.
 template<>
-struct rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>
+struct rclcpp::TypeAdapter<cv_bridge::CvImage, sensor_msgs::msg::Image>
 {
   using is_specialized = std::true_type;
-  using custom_type = cv::Mat;
+  using custom_type = cv_bridge::CvImage;
   using ros_message_type = sensor_msgs::msg::Image;
 
-  static void convert_to_ros_message(
-    const custom_type & source,
-    ros_message_type & destination)
+  static void convert_to_ros_message(const custom_type & source, ros_message_type & destination)
   {
-    // Convert cv::Mat to sensor_msgs::msg::Image
-    destination.header.stamp = rclcpp::Clock().now();
-    destination.height = source.rows;
-    destination.width = source.cols;
-    destination.encoding = "bgr8";
-    destination.is_bigendian = false;
-    destination.step = static_cast<uint32_t>(source.step);
-    destination.data.assign(source.data,
-                            source.data + source.total() * source.elemSize());
+    if (source.image.type() != cv_bridge::getCvType(source.encoding)) {
+      throw std::invalid_argument("cv::Mat type does not match encoding " + source.encoding);
+    }
+    source.toImageMsg(destination);  // also packs the rows of a crop or a padded cv::Mat
   }
-
-  static void convert_to_custom(
-    const ros_message_type & source,
-    custom_type & destination)
+  static void convert_to_custom(const ros_message_type & source, custom_type & destination)
   {
-    // Convert sensor_msgs::msg::Image to cv::Mat
-    int cv_type = CV_8UC3;  // Assumes bgr8 encoding
-    destination = cv::Mat(source.height, source.width, cv_type,
-                          const_cast<uint8_t *>(source.data.data()),
-                          source.step).clone();
+    // Checks step and data size, and converts rgb8 and other color encodings
+    destination = *cv_bridge::toCvCopy(source, "bgr8");
   }
 };
 
-RCLCPP_USING_CUSTOM_TYPE_AS_ROS_MESSAGE_TYPE(cv::Mat, sensor_msgs::msg::Image);
+// Define a convenient alias for the adapted type
+using AdaptedImage = rclcpp::TypeAdapter<cv_bridge::CvImage, sensor_msgs::msg::Image>;
 ```
+
+Two things to keep in mind:
+
+- `convert_to_custom()` runs before your callback. What it throws (here for a `16UC1`
+  depth image or a wrong `step`) leaves `spin()`, and no `try` in the callback catches it.
+- `RCLCPP_USING_CUSTOM_TYPE_AS_ROS_MESSAGE_TYPE(cv_bridge::CvImage, sensor_msgs::msg::Image);`
+  after the adapter only adds a shorter spelling: `create_publisher<cv_bridge::CvImage>`.
 
 ### Using the adapted type in a node
 
 ```cpp
-// The macro defines AdaptedType that can be used directly with create_publisher
-// and create_subscription. On the wire, sensor_msgs::msg::Image is sent.
-// In callbacks, you receive cv::Mat directly.
-
-using AdaptedImageType = rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>;
-
+// On the wire this node receives and sends sensor_msgs::msg::Image.
 class ImageProcessingNode : public rclcpp::Node
 {
 public:
   ImageProcessingNode() : Node("image_processor")
   {
-    pub_ = create_publisher<AdaptedImageType>("output_image", 10);
-    sub_ = create_subscription<AdaptedImageType>(
-      "input_image", 10,
-      [this](const cv::Mat & mat) {
-        // Receive cv::Mat directly -- no cv_bridge needed
-        cv::Mat processed;
-        cv::GaussianBlur(mat, processed, cv::Size(5, 5), 0);
-        pub_->publish(processed);
+    pub_ = create_publisher<AdaptedImage>("output_image", 10);
+    // Best effort connects to best-effort and to reliable cameras
+    sub_ = create_subscription<AdaptedImage>(
+      "input_image", rclcpp::SensorDataQoS(),
+      [this](const cv_bridge::CvImage & input) {
+        // The result belongs to the time and the frame of its input image
+        cv_bridge::CvImage output(input.header, input.encoding);
+        cv::GaussianBlur(input.image, output.image, cv::Size(5, 5), 0);
+        pub_->publish(output);
       });
   }
 
 private:
-  rclcpp::Publisher<AdaptedImageType>::SharedPtr pub_;
-  rclcpp::Subscription<AdaptedImageType>::SharedPtr sub_;
+  rclcpp::Publisher<AdaptedImage>::SharedPtr pub_;
+  rclcpp::Subscription<AdaptedImage>::SharedPtr sub_;
 };
 ```
 

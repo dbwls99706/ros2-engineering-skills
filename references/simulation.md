@@ -271,6 +271,24 @@ ros2 topic echo /clock --once
 
 ## 5. Gazebo sensor plugins
 
+A `<sensor>` publishes nothing until its system runs in the world. The default systems
+contain no sensor system. Fortress and Harmonic also drop the defaults as soon as the
+world has a `<plugin>`; Ionic and Jetty add the missing ones. Listing all of them works
+everywhere:
+
+```xml
+<plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+<plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+<plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+<!-- Cameras, depth cameras and gpu_lidar -->
+<plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+  <render_engine>ogre2</render_engine>
+</plugin>
+<plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+<!-- Also needs <spherical_coordinates> in the world -->
+<plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+```
+
 ### Camera
 
 ```xml
@@ -351,7 +369,7 @@ Bridge: `/navsat@sensor_msgs/msg/NavSatFix[gz.msgs.NavSat`
     <image><width>640</width><height>480</height></image>
     <clip><near>0.1</near><far>10.0</far></clip>
   </camera>
-  <topic>depth_camera</topic>
+  <topic>depth_camera/depth_image</topic>
 </sensor>
 ```
 
@@ -359,8 +377,19 @@ Bridge entries:
 
 ```text
 /depth_camera/depth_image@sensor_msgs/msg/Image[gz.msgs.Image
-/depth_camera/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked
+/depth_camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo
+/depth_camera/depth_image/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked
 ```
+
+The two depth sensors name their topics differently:
+
+| Sensor type | Depth image | Color image | Points | CameraInfo |
+|---|---|---|---|---|
+| `depth_camera` | `<topic>` itself | none | `<topic>/points` | `camera_info` beside `<topic>` |
+| `rgbd_camera` | `<topic>/depth_image` | `<topic>/image` | `<topic>/points` | `<topic>/camera_info` |
+
+A bridge entry for a topic that no sensor publishes gives no error. Check with
+`gz topic -l`, then `gz topic -e -n 1 -t /depth_camera/depth_image`.
 
 ---
 
@@ -442,14 +471,17 @@ ROS 2 ecosystem compatibility.
 ```python
 import random
 
-def randomize_physics():
+def randomize_physics(rng=random):
     return {
-        'mass': random.uniform(0.7, 1.3),         # +/- 30%
-        'friction': random.uniform(0.5, 1.5),
-        'damping': random.uniform(0.001, 0.01),
-        'gravity_z': random.uniform(-9.91, -9.71),
+        'mass_scale': rng.uniform(0.7, 1.3),       # factor on mass and inertia
+        'friction': rng.uniform(0.5, 1.5),         # value of mu and mu2
+        'damping': rng.uniform(0.001, 0.01),       # value, N m s/rad for a revolute joint
+        'gravity_z': rng.uniform(-9.91, -9.71),    # m/s^2
     }
 ```
+
+`launch_with_randomized_physics()` below writes these values into the SDF. Pass
+`random.Random(seed)` and log the seed to get the same values again.
 
 ### System identification
 
@@ -470,49 +502,48 @@ result = minimize(cost_function, x0=[0.8, 0.005, 1.0, 0.01],
 ### Control gap: actuator model
 
 ```python
+import math
 from collections import deque
-import numpy as np
 
 class ActuatorModel:
-    """Models delay, backlash, stiction, and velocity limits of real actuators.
+    """Coarse model of a position actuator: delay, deadband, speed limit, gear play.
 
-    Real actuators exhibit:
-    - Transport delay (communication + processing latency)
-    - Backlash (mechanical play in gears)
-    - Stiction (static friction threshold before motion begins)
-    - Velocity limits (motor saturation)
-    - Temperature-dependent behavior (not modeled here — use sysid for this)
+    All thresholds are positions in rad. Friction is not modeled: stiction is a
+    torque and needs a model with mass and force, such as the joint friction of the
+    physics engine. Fit the numbers to logs of the real joint.
     """
-    def __init__(self, delay_steps=3, backlash_rad=0.005,
-                 stiction_torque=0.1, vel_limit=2.0):
-        self.delay_buffer = deque([0.0] * delay_steps, maxlen=delay_steps)
-        self.backlash = backlash_rad
-        self.stiction = stiction_torque
+    def __init__(self, delay_steps=3, deadband_rad=0.001, backlash_rad=0.005,
+                 vel_limit=2.0, initial_pos=0.0):
+        if delay_steps < 0 or deadband_rad < 0 or backlash_rad < 0 or vel_limit <= 0:
+            raise ValueError('delay, deadband and backlash must be >= 0, vel_limit > 0')
+        self.pending = deque([initial_pos] * delay_steps)
+        self.deadband = deadband_rad
+        self.half_play = backlash_rad / 2.0
         self.vel_limit = vel_limit
-        self.last_pos = 0.0
-        self.last_dir = 0  # Track direction for backlash hysteresis
+        self.motor_pos = initial_pos
+        self.load_pos = initial_pos
 
     def apply(self, cmd: float, dt: float = 0.01) -> float:
-        self.delay_buffer.append(cmd)
-        delayed = self.delay_buffer[0]
+        """Return the load position; call once per fixed step of dt seconds."""
+        if not (math.isfinite(dt) and dt > 0.0):
+            raise ValueError('dt must be positive and finite')
+        self.pending.append(cmd)
+        delayed = self.pending.popleft()  # the command of delay_steps calls ago
 
-        # Stiction: no movement if command delta is below stiction threshold
-        error = delayed - self.last_pos
-        if abs(error) < self.stiction:
-            return self.last_pos
+        # Deadband: the servo ignores smaller position errors
+        error = delayed - self.motor_pos
+        if abs(error) > self.deadband:
+            max_step = self.vel_limit * dt
+            self.motor_pos += max(-max_step, min(max_step, error))
 
-        # Backlash: dead zone on direction reversal
-        new_dir = 1 if error > 0 else -1
-        if new_dir != self.last_dir:
-            error = max(0.0, abs(error) - self.backlash) * new_dir
-            self.last_dir = new_dir
-
-        # Velocity limit
-        max_step = self.vel_limit * dt
-        delta = np.clip(error, -max_step, max_step)
-        self.last_pos += delta
-        return self.last_pos
+        # Backlash: the load moves only after the motor has taken up the play
+        self.load_pos = max(self.motor_pos - self.half_play,
+                            min(self.motor_pos + self.half_play, self.load_pos))
+        return self.load_pos
 ```
+
+The output settles up to `deadband_rad + backlash_rad / 2` beside the command: that is the
+error of the modeled joint.
 
 ### Domain randomization with Gazebo SDF parameters
 
@@ -520,34 +551,65 @@ Python-side randomization alone is insufficient — the most impactful parameter
 (inertia, friction, damping) must be set in the physics engine via SDF.
 
 ```python
-import subprocess, tempfile, os
+import os
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 
-def launch_with_randomized_physics(base_sdf: str, randomize_fn):
-    """Generate a randomized SDF and launch Gazebo with it."""
-    import xml.etree.ElementTree as ET
-    tree = ET.parse(base_sdf)
-    root = tree.getroot()
-    params = randomize_fn()
+def _set(parent, path, value):
+    """Set the text of parent/path; create the elements that are missing."""
+    for tag in path.split('/'):
+        child = parent.find(tag)
+        parent = ET.SubElement(parent, tag) if child is None else child
+    parent.text = str(value)
 
-    # Randomize surface friction on all collision elements
-    for surface in root.iter('surface'):
-        friction = surface.find('.//mu')
-        if friction is not None:
-            friction.text = str(params['friction'])
+def apply_physics(root, params):
+    """Write params into a parsed SDF world.
 
-    # Randomize inertial properties
+    Mass and inertia get the same factor: this assumes that only the density of
+    the link changes, not its shape or its center of mass.
+    """
+    params = dict(params)
+    mass_scale = params.pop('mass_scale')
+    friction, damping = params.pop('friction'), params.pop('damping')
+    gravity_z = params.pop('gravity_z')
+    if params:
+        raise ValueError(f'values that nothing applies: {sorted(params)}')
     for inertial in root.iter('inertial'):
-        mass = inertial.find('mass')
-        if mass is not None:
-            mass.text = str(float(mass.text) * params['mass_scale'])
+        for element in inertial.findall('mass') + inertial.findall('inertia/*'):
+            element.text = str(float(element.text) * mass_scale)
+    for collision in root.iter('collision'):
+        _set(collision, 'surface/friction/ode/mu', friction)
+        _set(collision, 'surface/friction/ode/mu2', friction)
+    for joint in root.iter('joint'):
+        for axis in joint.findall('axis') + joint.findall('axis2'):
+            _set(axis, 'dynamics/damping', damping)
+    for world in root.iter('world'):
+        _set(world, 'gravity', f'0 0 {gravity_z}')
 
-    with tempfile.NamedTemporaryFile(suffix='.sdf', delete=False, mode='wb') as f:
-        tree.write(f, xml_declaration=True)
-        randomized_sdf = f.name
-
-    subprocess.run(['gz', 'sim', '-s', '-r', randomized_sdf])
-    os.unlink(randomized_sdf)
+def launch_with_randomized_physics(base_sdf, params, iterations, seed):
+    """Run base_sdf with params for a fixed number of steps, without a GUI."""
+    tree = ET.parse(base_sdf)
+    apply_physics(tree.getroot(), params)
+    # In the folder of the original, so that relative mesh paths still work
+    fd, path = tempfile.mkstemp(suffix='.sdf', dir=os.path.dirname(os.path.abspath(base_sdf)))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            tree.write(f, xml_declaration=True, encoding='utf-8')
+        # gz sim exits with 0 for a world that it cannot load, but prints the SDF errors
+        run = subprocess.run(['gz', 'sim', '-s', '-r', '--iterations', str(iterations),
+                              '--seed', str(seed), path],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if run.returncode or 'Error Code' in run.stdout:
+            raise RuntimeError(f'gz sim failed ({run.returncode}):\n{run.stdout}')
+    finally:
+        os.unlink(path)
 ```
+
+Only values written in this file change: a model from an `<include>` and a link without
+an explicit `<mass>` keep theirs, and a link with `<mass>` but without `<inertia>` keeps the
+default inertia. Gravity becomes vertical. On Humble (Fortress) the command is `ign gazebo`,
+without `--seed`.
 
 ---
 
@@ -556,7 +618,12 @@ def launch_with_randomized_physics(base_sdf: str, randomize_fn):
 ```bash
 gz sim -s -r world.sdf       # -s = server only, -r = run immediately
 gz sim -s -r -v 4 world.sdf  # -v 4 = debug verbosity
+gz sim -s -r --headless-rendering world.sdf  # cameras or gpu_lidar without a display
 ```
+
+`gz sim` exits with 0 even when the world does not load: a CI job must also search its
+output for `Error Code`. `gz sdf --check` cannot replace this. It refuses `model://` and
+Fuel includes that `gz sim` loads, and accepts a world with a mesh that cannot be found.
 
 ### GitHub Actions workflow
 
@@ -735,26 +802,30 @@ Gazebo simulations are **not perfectly deterministic** across runs due to:
 For debugging and regression testing, maximize reproducibility:
 
 ```xml
-<!-- Force deterministic mode: single-threaded physics, fixed seed -->
-<physics name="deterministic" type="dart">
+<!-- Fixed time step. This sets no random seed and no number of threads. -->
+<physics name="fixed_step" type="dart">
   <real_time_factor>0</real_time_factor>   <!-- Run as fast as possible, no wall clock sync -->
   <max_step_size>0.001</max_step_size>     <!-- Fixed step size -->
 </physics>
 ```
 
 ```bash
-# Run in server mode (no GUI) with deterministic stepping
-gz sim -s -r world.sdf
-
-# For iteration-limited runs (e.g., exactly 10000 steps), use the C++ API:
-#   gz::sim::Server server(serverConfig);
-#   server.Run(/*blocking=*/true, /*iterations=*/10000, /*paused=*/false);
-# The gz sim CLI does not have an --iterations flag.
+# Exactly 10000 steps without a GUI, then exit; --iterations needs -r to start by itself
+gz sim -s -r --iterations 10000 --seed 42 world.sdf
+# Humble (Fortress) has no --seed; only the C++ call ServerConfig::SetSeed() sets one there
+ign gazebo -s -r --iterations 10000 world.sdf
 ```
 
-> **Note:** Gazebo Sim does not provide a single global `GZ_SIM_SEED` environment
-> variable. Sensor noise seeds must be configured per-sensor in SDF via the
-> `<noise><seed>` element (where supported by the plugin).
+What each setting fixes:
+
+| Setting | Fixes | Does not fix |
+|---|---|---|
+| `<max_step_size>` | Simulated time of one step | Which command or message arrives before which step |
+| `--iterations N` | Number of steps, so the simulated end time | Results of the steps |
+| `--seed N` (N > 0) | Random numbers from the generator of gz-math, such as the sensor noise of `<noise>` | Plugins with a generator of their own, thread and message order |
+
+> **Note:** SDF has no `<noise><seed>` element: it is only a warning and the noise
+> stays random. Without `--seed` the noise is different in every run.
 
 **For regression tests:** Record a rosbag of the "golden" run, then compare future
 runs against it. Use `ros2 bag play` with `--clock` to reproduce timing exactly.
@@ -765,7 +836,7 @@ The relationship between `max_step_size` and sensor `update_rate` is critical:
 
 | Setting | Effect |
 |---|---|
-| `max_step_size > 1/update_rate` | Sensor may fire 0 or 1 times per physics step — data loss |
+| `max_step_size > 1/update_rate` | At most one reading per step, so the sensor is slower than its `update_rate` |
 | `max_step_size = 1/update_rate` | Exactly one sensor reading per step — ideal for determinism |
 | `max_step_size << 1/update_rate` | Multiple physics steps between sensor updates — realistic but slower |
 
@@ -774,13 +845,17 @@ The relationship between `max_step_size` and sensor `update_rate` is critical:
 <physics name="good" type="dart">
   <max_step_size>0.001</max_step_size>
 </physics>
-<sensor type="imu" update_rate="100">...</sensor>
+<sensor name="imu" type="imu">
+  <update_rate>100</update_rate>
+</sensor>
 
 <!-- BAD: step_size (20ms) > sensor period (10ms) — sensor updates are missed -->
 <physics name="bad" type="dart">
   <max_step_size>0.02</max_step_size>
 </physics>
-<sensor type="imu" update_rate="100">...</sensor>
+<sensor name="imu" type="imu">
+  <update_rate>100</update_rate>
+</sensor>
 ```
 
 **Anti-pattern: `real_time_factor > 10` with large `max_step_size`:**
@@ -798,7 +873,7 @@ become unstable, objects tunnel through walls, and joints explode. Keep
 | Robot falls through ground | Missing `<collision>` or bad inertia | Add collision geometry; check inertia tensors |
 | TF extrapolation into the future | Mixed sim/wall time | `use_sim_time: true` on ALL nodes |
 | Controllers do not move robot | `gz_ros2_control` plugin missing | Add `<plugin filename="gz_ros2_control-system">` to SDF |
-| No sensor data in ROS 2 | Bridge not configured for sensor topics | Add bridge entries per Section 5 |
+| No sensor data in ROS 2 | Sensor system missing in the world, or no bridge entry | `gz topic -l`: topic missing → add the system; topic present → add the bridge entry (Section 5) |
 | Simulation extremely slow | GPU not used | Install drivers; use `gpu_lidar` not `lidar` |
 | Isaac Sim not publishing | OmniGraph not connected | Check Action Graph; verify ROS 2 bridge extension |
 | `waiting for /clock` | Gazebo not running or paused | Start Gazebo before bridge; use `-r` flag |

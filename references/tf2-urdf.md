@@ -94,8 +94,20 @@ private:
 };
 ```
 
-**Static transforms use `TRANSIENT_LOCAL` QoS** — late joiners receive the
-transform immediately. They are published once and latched.
+**Static transforms use `TRANSIENT_LOCAL` QoS** — while the broadcaster runs, a late
+joiner that requests the same durability (`TransformListener` does) receives its last
+message, which is the current set of transforms and not the history. This C++ class
+keeps the frames of earlier `sendTransform()` calls in that message and replaces a
+repeated `child_frame_id`.
+
+The Python `StaticTransformBroadcaster` differs between releases. Send all static frames
+of a node in one `sendTransform([...])` call, with a separate `TransformStamped` object
+for each frame. With one call per frame, only the last frame reaches a late joiner on
+Humble (tf2_ros_py 0.25.24). One object that is changed and sent again loses the earlier
+frames on Humble, Jazzy and Kilted, on Lyrical before 0.45.13 and on Rolling before
+0.48.0. On Jazzy (0.36.23) and Kilted (0.41.10) new values in a new object for a
+`child_frame_id` that was already sent are not published: restart the node to change
+them.
 
 ### Dynamic broadcaster (C++)
 
@@ -202,8 +214,8 @@ private:
 
 // Transform a point from camera frame to base frame
 geometry_msgs::msg::PointStamped point_in_camera;
-point_in_camera.header.frame_id = "camera_optical_frame";
-point_in_camera.header.stamp = get_clock()->now();
+// Frame and stamp of the image the point was found in: the camera may have moved since
+point_in_camera.header = image_msg->header;
 point_in_camera.point.x = 1.0;
 point_in_camera.point.y = 0.5;
 point_in_camera.point.z = 2.0;

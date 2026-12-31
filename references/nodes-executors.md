@@ -228,6 +228,7 @@ or rewrite the hot path as a C++ component.
 ```python
 import concurrent.futures
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 class HeavyProcessingNode(Node):
@@ -236,7 +237,7 @@ class HeavyProcessingNode(Node):
         # Process pool for CPU-bound work — bypasses the GIL
         self._pool = concurrent.futures.ProcessPoolExecutor(max_workers=4)
         self.sub = self.create_subscription(
-            Image, '/camera/image_raw', self.image_cb, 10)
+            Image, '/camera/image_raw', self.image_cb, qos_profile_sensor_data)
 
     def image_cb(self, msg):
         # Submit CPU-bound work to a separate process
@@ -839,8 +840,8 @@ auto client_group = create_callback_group(rclcpp::CallbackGroupType::MutuallyExc
 // Assign explicitly
 rclcpp::SubscriptionOptions sensor_opts;
 sensor_opts.callback_group = sensor_group;
-lidar_sub_ = create_subscription<LaserScan>("/scan", 10, lidar_cb, sensor_opts);
-imu_sub_ = create_subscription<Imu>("/imu", 10, imu_cb, sensor_opts);
+lidar_sub_ = create_subscription<LaserScan>("/scan", rclcpp::SensorDataQoS(), lidar_cb, sensor_opts);
+imu_sub_ = create_subscription<Imu>("/imu", rclcpp::SensorDataQoS(), imu_cb, sensor_opts);
 
 rclcpp::SubscriptionOptions state_opts;
 state_opts.callback_group = state_group;
@@ -865,6 +866,7 @@ from rclpy.callback_groups import (
 )
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, Imu
 from geometry_msgs.msg import Twist
 from example_interfaces.srv import SetBool
@@ -886,10 +888,10 @@ class MultiGroupNode(Node):
 
         # Subscriptions assigned to groups
         self.lidar_sub = self.create_subscription(
-            LaserScan, '/scan', self.lidar_cb, 10,
+            LaserScan, '/scan', self.lidar_cb, qos_profile_sensor_data,
             callback_group=self.sensor_group)
         self.imu_sub = self.create_subscription(
-            Imu, '/imu', self.imu_cb, 10,
+            Imu, '/imu', self.imu_cb, qos_profile_sensor_data,
             callback_group=self.sensor_group)
 
         self.cmd_sub = self.create_subscription(

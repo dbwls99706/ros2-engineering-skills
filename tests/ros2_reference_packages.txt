@@ -23,6 +23,7 @@ ros-{distro}-dwb-plugins
 ros-{distro}-tf2-sensor-msgs
 ros-{distro}-message-filters
 ros-{distro}-cv-bridge
+ros-{distro}-image-transport
 ros-{distro}-diagnostic-updater
 ros-{distro}-apriltag-msgs
 ros-{distro}-rclc

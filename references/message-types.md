@@ -46,19 +46,29 @@ simulation time (`use_sim_time: true`).
 
 ### Populating headers
 
+`header.stamp` is the time of the measurement, not of publishing: for an Image, the time
+it was acquired. Use the time that the device or its driver gives, once its offset to the
+ROS clock is known. Without one, read the node's clock when the data arrives, before it is
+decoded or converted, and subtract a known delay. A node that processes a message copies
+the header of its input.
+
 **C++ (`rclcpp`):**
 
 ```cpp
+const rclcpp::Time acquired = this->get_clock()->now();  // when the frame arrives
+// ... decode or convert the frame ...
 auto msg = std::make_shared<sensor_msgs::msg::Image>();
-msg->header.stamp = this->get_clock()->now();
+msg->header.stamp = acquired;
 msg->header.frame_id = "camera_optical_frame";
 ```
 
 **Python (`rclpy`):**
 
 ```python
+acquired = self.get_clock().now()  # when the frame arrives
+# ... decode or convert the frame ...
 msg = Image()
-msg.header.stamp = self.get_clock().now().to_msg()
+msg.header.stamp = acquired.to_msg()
 msg.header.frame_id = 'camera_optical_frame'
 ```
 
@@ -96,7 +106,7 @@ msg.header.stamp.sec = int(time.time())
 # BAD — rclpy Time object, not a msg type
 msg.header.stamp = self.get_clock().now()  # Python: missing .to_msg()
 
-# GOOD
+# GOOD — for data that is measured or computed at this moment
 msg.header.stamp = self.get_clock().now().to_msg()
 ```
 
@@ -104,7 +114,7 @@ msg.header.stamp = self.get_clock().now().to_msg()
 // BAD — system time, not ROS time
 msg->header.stamp = rclcpp::Clock(RCL_SYSTEM_TIME).now();
 
-// GOOD — uses node's clock (respects use_sim_time)
+// GOOD — node's clock (respects use_sim_time), for data of this moment
 msg->header.stamp = this->get_clock()->now();
 ```
 
@@ -179,6 +189,8 @@ uint32 step               # row length in bytes
 uint8[] data              # actual pixel data
 ```
 
+- **Stamp:** The time the image was acquired. A processed image keeps the header of its
+  source image (Section 2).
 - **Frame:** CRITICAL — use `camera_optical_frame`, **NOT** `camera_link`.
   - Standard robotics frame (`camera_link`): X-forward, Y-left, Z-up
   - Optical frame (`camera_optical_frame`): X-right, Y-down, Z-forward (into scene)
@@ -395,7 +407,7 @@ The `fields` array describes what data each point contains:
 | `x` | 0 | FLOAT32 (7) | 4 | X coordinate (meters) |
 | `y` | 4 | FLOAT32 (7) | 4 | Y coordinate (meters) |
 | `z` | 8 | FLOAT32 (7) | 4 | Z coordinate (meters) |
-| `rgb` | 12 | FLOAT32 (7) | 4 | Packed RGB color (cast to uint32) |
+| `rgb` or `rgba` | 16 | FLOAT32 (7) or UINT32 (6) | 4 | Packed color: the bits of a uint32 `0xAARRGGBB` |
 | `intensity` | 12 | FLOAT32 (7) | 4 | Reflectance intensity |
 | `ring` | 16 | UINT16 (4) | 2 | LiDAR ring/layer number |
 
@@ -408,15 +420,45 @@ The `fields` array describes what data each point contains:
   - `height == 1`: Unorganized (flat list of points). `width` = total points.
   - `height > 1`: Organized (2D grid, like a depth image). Preserves spatial
     structure from the sensor.
-- **Packed RGB:** Color is stored as a single float32 that must be
-  reinterpreted as uint32, then split into bytes:
+- **Packed RGB:** Color is one 4-byte field that holds the bits of a uint32. Its
+  `datatype` may be FLOAT32 or UINT32 and its name `rgb` or `rgba`: look at `fields`.
+  The iterators named `r`, `g` and `b` read all of these, in both byte orders:
 
   ```cpp
-  uint32_t rgb_packed = *reinterpret_cast<const uint32_t*>(&point.rgb);
-  uint8_t r = (rgb_packed >> 16) & 0xFF;
-  uint8_t g = (rgb_packed >> 8) & 0xFF;
-  uint8_t b = rgb_packed & 0xFF;
+  #include <cstdint>
+  #include <sensor_msgs/point_cloud2_iterator.hpp>
+
+  template<class Function>
+  void for_each_color(const sensor_msgs::msg::PointCloud2 & cloud, Function use)
+  {
+    sensor_msgs::PointCloud2ConstIterator<uint8_t> r(cloud, "r"), g(cloud, "g"), b(cloud, "b");
+    for (; r != r.end(); ++r, ++g, ++b) {
+      use(*r, *g, *b);
+    }
+  }
   ```
+
+  A `float rgb` member that is already in host byte order (a point type of your own, or
+  `pcl::PointXYZRGB` after `pcl::fromROSMsg()`) needs its bits copied:
+
+  ```cpp
+  #include <cstdint>
+  #include <cstring>
+
+  struct Color { uint8_t r, g, b; };
+
+  inline Color unpack_rgb(const float & rgb)
+  {
+    static_assert(sizeof(float) == sizeof(uint32_t), "rgb must be a 32-bit float");
+    uint32_t bits;
+    std::memcpy(&bits, &rgb, sizeof(bits));  // C++20: std::bit_cast<uint32_t>(rgb)
+    return {uint8_t(bits >> 16), uint8_t(bits >> 8), uint8_t(bits)};
+  }
+  ```
+
+  Do not use `static_cast<uint32_t>(rgb)`, which converts the number, or
+  `*reinterpret_cast<const uint32_t *>(&rgb)`, which breaks the aliasing rule: with
+  optimization the compiler may read a wrong value.
 
 - **Do NOT manually iterate `data[]` byte by byte.** Use PCL's
   `pcl::fromROSMsg()` or `sensor_msgs::PointCloud2Iterator` for safe access.
@@ -455,6 +497,9 @@ float64[] d                # distortion coefficients
 float64[9] k               # 3x3 intrinsic camera matrix (row-major)
 float64[9] r               # 3x3 rectification matrix
 float64[12] p              # 3x4 projection matrix
+uint32 binning_x           # 0 means 1 (no binning)
+uint32 binning_y
+RegionOfInterest roi       # in full-resolution pixels; all 0 means the full image
 ```
 
 ### Matrix meanings
@@ -486,7 +531,8 @@ P = [fx'  0  cx' Tx]
 - For monocular cameras: `Tx = 0` and `Ty = 0`. Normally `R` is identity and
   the left 3×3 portion of `P` equals `K`, but processed-image scaling or
   rectification may make `fx'`, `fy'`, `cx'`, and `cy'` differ from `K`.
-- For stereo cameras: `Tx = -fx' * baseline` (left-right baseline in meters).
+- For a horizontal stereo pair: the first (left) camera has `Tx = 0` and `Ty = 0`. The
+  second (right) camera has `Ty = 0` and `Tx = -fx' * B`, with the baseline `B` in meters.
 
 Source: [Humble CameraInfo definition](https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/CameraInfo.msg).
 
@@ -501,7 +547,22 @@ Source: [Humble CameraInfo definition](https://github.com/ros2/common_interfaces
   (depth processing, AprilTag detection, visual SLAM) need intrinsics.
 - **Timestamps must match** between Image and CameraInfo.
 - **Generate from calibration**, not by hand — use `camera_calibration` package.
-- The CameraInfo `width` and `height` must match the Image dimensions.
+- **`width` and `height` are the resolution of the calibration**, which is not always the
+  size of the Image. The size of the raw Image is:
+
+  ```text
+  image_width = (roi_width or width) / (binning_x or 1)
+  image_height = (roi_height or height) / (binning_y or 1)
+  ```
+
+- **For a smaller image, use one of two forms, never both:**
+  - Scale the calibration: `width`, `height`, `K` and `P`, also `Tx` and `Ty` in `P`, and
+    keep `binning` and `roi` at 0 (as `image_proc::ResizeNode` does for a full image).
+  - Keep the full-resolution calibration and set `binning` and `roi`
+    (as `image_proc::CropDecimateNode` does).
+
+  Consumers such as `image_geometry` apply `binning` and `roi` to `K` and `P` themselves:
+  with a scaled `K` as well, they scale twice.
 
 ## 8. TF messages and QoS conventions
 
@@ -520,8 +581,10 @@ geometry_msgs/TransformStamped[] transforms
 | `/tf` | VOLATILE | RELIABLE | Dynamic transforms (change over time) |
 | `/tf_static` | TRANSIENT_LOCAL | RELIABLE | Static transforms (fixed forever) |
 
-- **Static transforms are latched:** Late-subscribing nodes immediately receive
-  all previously published static transforms thanks to TRANSIENT_LOCAL durability.
+- **Static transforms are latched:** while a static broadcaster runs, a late subscriber
+  that also requests TRANSIENT_LOCAL receives the last message of this broadcaster: its
+  current set of transforms, not the history. In Python, send all frames in one
+  `sendTransform([...])` call; `references/tf2-urdf.md` has the release differences.
 - **Dynamic transforms need continuous publishing.** If a broadcaster stops,
   its last samples stay in the buffer: a latest (time 0) lookup of that edge
   alone keeps succeeding with an old `header.stamp`, while a lookup through a
@@ -690,13 +753,15 @@ and [Humble PoseWithCovariance definition](https://github.com/ros2/common_interf
 
 ## 12. Standard units (REP-103)
 
-ROS strictly adheres to SI units. **Never invent units or use non-SI units
-in message payloads.**
+SI units and radians are the default. **The comment in the message definition wins:** some
+standard messages document another unit, and the table names common ones. Do not choose
+such a unit for a message that does not document it.
 
 | Quantity | Unit | Notes |
 |---|---|---|
-| Position / Distance | meters (m) | No centimeters, millimeters, or inches |
-| Angle | radians (rad) | Never use degrees in message payloads |
+| Position / Distance | meters (m) | Exception: raw depth images in millimeters (below) |
+| Angle | radians (rad) | Joints, scans, IMU, orientation |
+| Latitude / Longitude | degrees (°) | `sensor_msgs/NavSatFix`, `geographic_msgs/GeoPoint` |
 | Linear velocity | m/s | |
 | Angular velocity | rad/s | |
 | Linear acceleration | m/s² | IMU includes gravity |
@@ -707,6 +772,7 @@ in message payloads.**
 | Temperature | Celsius (°C) | Exception to SI Kelvin (widely accepted in ROS) |
 | Current | Amperes (A) | Battery monitoring |
 | Voltage | Volts (V) | Battery monitoring |
+| Charge / Capacity | ampere-hours (Ah) | `sensor_msgs/BatteryState`, not coulombs |
 
 ### Depth image unit exception
 
@@ -768,7 +834,8 @@ and [tf_transformations implementation](https://github.com/DLu/tf_transformation
 | Passing a zero or nonfinite Quaternion | Invalid orientation; the consumer may reject the transform | Reject invalid values; use `(0,0,0,1)` for an intended identity |
 | Image published in `camera_link` | Point clouds and detections rotated 90° | Publish in `camera_optical_frame` |
 | Using all-zero IMU covariance for a missing measurement | Signals unknown uncertainty for an existing measurement, not missing data | Set `covariance[0] = -1.0` for the unavailable measurement |
-| Using `time.time()` for `header.stamp` | Fails during rosbag playback or Gazebo simulation | Use `node.get_clock().now()` (C++) or `.to_msg()` (Python) |
+| Using `time.time()` for `header.stamp` | Fails during rosbag playback or Gazebo simulation | Use the clock of the node: `get_clock()->now()` (C++), `get_clock().now().to_msg()` (Python) |
+| Stamping an image when it is published | Decoding and queues make the stamp late; TF and fusion use the wrong pose | Stamp when the frame arrives, or copy the header of the source |
 | Assuming JointState index order | Different publishers may order joints differently | Look up joint by `name`, never assume position by index |
 | Replacing unknown covariance with an arbitrary `1e-6` | Implies unjustified confidence and can overweight the measurement | Use measured uncertainty or the message and consumer's explicit unknown-data handling |
 | Manually iterating PointCloud2 `data[]` | Byte offset errors, endianness bugs | Use `pcl::fromROSMsg()` or `PointCloud2Iterator` |
