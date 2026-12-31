@@ -1256,7 +1256,7 @@ def _core_gtest_block(tmp_path, results, distro='jazzy'):
 
 @pytest.mark.parametrize('distro,results,missing', [
     ('jazzy', ALL_RAN, []),
-    ('jazzy', {}, ['test_cpp_pkg', 'test_component_pkg', 'test_hw_pkg']),
+    ('jazzy', {}, ['test_cpp_pkg', 'test_component_pkg', 'lifecycle_', 'test_hw_pkg']),
     ('jazzy', {**ALL_RAN, 'test_component_pkg': _gtest_xml('test_component_pkg', 'NodeCreation')},
      ['test_component_pkg']),
     ('jazzy', {**ALL_RAN, 'test_cpp_pkg': ALL_RAN['test_component_pkg']}, ['test_cpp_pkg']),
@@ -1267,7 +1267,7 @@ def test_core_suite_needs_the_result_of_every_generated_gtest(tmp_path, distro, 
     """`colcon test-result` fails for a failed test, not for one that is not there."""
     result = _core_gtest_block(tmp_path, results, distro)
     assert result.returncode == bool(missing), result.stdout + result.stderr
-    named = re.findall(r'/test_(test_\w+)\.gtest\.xml:', result.stderr)
+    named = re.findall(r'/test_(\w+)\.gtest\.xml:', result.stderr)
     assert list(dict.fromkeys(named)) == missing, result.stderr
 
 
@@ -1298,6 +1298,120 @@ def test_every_generated_hardware_gtest_is_completed_once(tmp_path, xml, problem
     result = _core_gtest_block(tmp_path, {**ALL_RAN, 'test_hw_pkg': xml})
     assert result.returncode == bool(problem), result.stdout + result.stderr
     assert problem in result.stderr and (problem or not result.stderr)
+
+
+PYTHON_TESTS = ['test_copyright', 'test_flake8', 'test_node_creation', 'test_pep257']
+
+
+@pytest.mark.parametrize('distro,results,passes', [
+    ('humble', dict.fromkeys(PYTHON_TESTS, ''), True),
+    ('rolling', dict.fromkeys(PYTHON_TESTS[:2] + PYTHON_TESTS[3:], ''), True),
+    ('humble', dict.fromkeys(PYTHON_TESTS[:2] + PYTHON_TESTS[3:], ''), False),
+    ('humble', {}, False), ('humble', None, False),
+    ('humble', {**dict.fromkeys(PYTHON_TESTS, ''), 'test_flake8': '<failure message="x"/>'}, False),
+    ('humble', {**dict.fromkeys(PYTHON_TESTS, ''), 'test_flake8': '<skipped message="x"/>'}, False),
+], ids=['all-run', 'rolling-without-the-node', 'node-test-gone', 'no-test', 'no-result', 'failed', 'skipped'])
+def test_core_suite_needs_every_python_test_under_colcon_test(tmp_path, distro, results, passes):
+    """The colcon of Humble also reports success when it finds no test."""
+    text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
+    settings = text[text.index('test_pkgs=('):text.index("echo '=== CTest /")]
+    start = text.index("echo '=== colcon test runs every test of a generated Python package")
+    block = settings + text[start:text.index("echo '=== Generated Python package tests ===", start)]
+    if results is not None:
+        path = tmp_path / 'build/copyright/pytest.xml'
+        path.parent.mkdir(parents=True)
+        cases = ''.join(f'<testcase name="{name}">{content}</testcase>' for name, content in results.items())
+        path.write_text(f'<testsuites><testsuite>{cases}</testsuite></testsuites>')
+    result = subprocess.run(['bash', '-c', 'set -eo pipefail\ncolcon() { echo "colcon $*"; }\n' + block],
+                            env={**os.environ, 'ROS_DISTRO': distro, 'WS': str(tmp_path)},
+                            capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+    assert '--return-code-on-test-failure --packages-select copyright' in result.stdout
+    assert ('--deselect test/test_copyright_node.py::test_node_creation' in result.stdout) is (distro == 'rolling')
+
+
+@pytest.mark.parametrize('code', [0, 1])
+def test_core_suite_starts_nothing_without_isolation(tmp_path, code):
+    """The suite is the default command of the test image, so it can be started without its runner."""
+    calls = tmp_path / 'calls'
+    fake = tmp_path / 'python3'
+    fake.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit {code}\n')
+    fake.chmod(0o755)
+    distro = 'no-such-distribution'  # the first command after the check fails
+    result = subprocess.run(['bash', str(ROOT / 'tests/run_ros2_container_tests.sh')],
+                            env={**os.environ, 'ROS_DISTRO': distro, 'PATH': f'{tmp_path}:{os.environ["PATH"]}'},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert calls.read_text() == 'tests/gate_isolation.py core\n'
+    assert (distro in result.stderr) is (code == 0), result.stderr
+
+
+def _core_hardware_block(tmp_path, code):
+    """Run the part of the core suite that builds and starts the consumer of the hardware package."""
+    text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
+    start = text.index("echo '=== Installed hardware package used by another package")
+    block = text[start:text.index("echo '=== Generated C++ node named like its base class", start)]
+    (tmp_path / 'install').mkdir()
+    (tmp_path / 'install/setup.bash').write_text('echo sourced the hardware package\n')
+    # Builds what it finds in the current directory: a package with both files.
+    colcon = f'''colcon() {{
+        ls src/package.xml src/CMakeLists.txt src/src/consumer.cpp
+        mkdir -p install/hw_consumer/lib/hw_consumer
+        echo 'echo sourced the consumer' > install/setup.bash
+        printf '#!/bin/sh\\necho ran\\nexit {code}\\n' > install/hw_consumer/lib/hw_consumer/consumer
+        chmod +x install/hw_consumer/lib/hw_consumer/consumer
+    }}
+    '''
+    return subprocess.run(
+        ['bash', '-c', 'set -eo pipefail\n' + colcon + block.replace('/ws/consumer', str(tmp_path / 'consumer'))
+         + 'echo next'],
+        env={**os.environ, 'WS': str(tmp_path), 'ROOT': str(ROOT)}, capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize('code', [0, 1])
+def test_core_suite_runs_the_consumer_of_the_hardware_package(tmp_path, code):
+    result = _core_hardware_block(tmp_path, code)
+    assert result.stdout.splitlines()[1:] == [
+        'sourced the hardware package', 'src/CMakeLists.txt', 'src/package.xml', 'src/src/consumer.cpp',
+        'sourced the consumer', 'ran', *['next'] * (code == 0)], result.stderr
+    assert result.returncode == code
+
+
+@pytest.mark.parametrize('commands,code,ran', [
+    ('ros2 interface show p/msg/Status\nros2 interface show p/srv/SetMode\n', 0, 2),
+    ('ros2 interface show p/msg/Missing\nros2 interface show p/srv/SetMode\n', 1, 1),
+    ('ros2 launch p bringup.launch.py\n', 1, 0),
+], ids=['all-exist', 'missing-type', 'no-command'])
+def test_core_suite_runs_the_commands_of_the_interface_readme(tmp_path, commands, code, ran):
+    text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
+    start = text.index("echo '=== Commands of the README of a generated interface package")
+    block = text[start:text.index("echo '=== Generated QoS event example: imports", start)]
+    readme = tmp_path / 'src/test_iface_pkg/README.md'
+    readme.parent.mkdir(parents=True)
+    readme.write_text(f'# p\n\n```bash\n{commands}```\n')
+    # Reads its input like the real command does for the type "-", which must not take the next command.
+    ros2 = 'ros2() { cat > /dev/null; echo "ros2 $*"; [[ "$*" != *Missing ]]; }\n'
+    result = subprocess.run(['bash', '-c', 'set -eo pipefail\n' + ros2 + block],
+                            env={**os.environ, 'WS': str(tmp_path)}, capture_output=True, text=True, timeout=30)
+    assert result.returncode == code
+    assert result.stdout.splitlines()[1:] == [f'ros2 {line[5:]}' for line in commands.splitlines()[:ran]]
+
+
+@pytest.mark.parametrize('missing', [None, 'on_configure', 'on_cleanup'])
+def test_core_suite_needs_every_call_of_the_base_class(tmp_path, missing):
+    text = (ROOT / 'tests/run_ros2_container_tests.sh').read_text()
+    start = text.index("echo '=== Generated C++ node named like its base class")
+    block = text[start:text.index('# Preserve the existing Rolling exclusion', start)]
+    interface = 'node_interfaces::LifecycleNodeInterface'  # as nm printed them on the five distributions
+    owners = {'on_configure': interface, 'on_activate': 'LifecycleNode', 'on_deactivate': 'LifecycleNode',
+              'on_cleanup': interface, 'on_shutdown': interface, 'on_error': interface}
+    symbols = '\n'.join(f'                 U rclcpp_lifecycle::{owner}::{name}(rclcpp_lifecycle::State const&)'
+                        for name, owner in owners.items() if name != missing)
+    result = subprocess.run(['bash', '-c', 'set -eo pipefail\nnm() { echo "$SYMBOLS"; }\n' + block],
+                            env={**os.environ, 'WS': str(tmp_path), 'SYMBOLS': symbols},
+                            capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) is (missing is None), result.stderr
+    assert missing is None or f'{missing} of the generated node' in result.stderr
 
 
 def test_the_required_gtests_are_those_the_generator_writes(tmp_path):

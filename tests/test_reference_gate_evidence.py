@@ -235,6 +235,13 @@ def test_isolation_is_judged_by_what_the_process_can_see(monkeypatch, tmp_path, 
     assert (reason in printed and 'would still be reachable' in printed) if reason else not printed
 
 
+@pytest.mark.parametrize('suite', ['reference', 'core'])
+def test_the_refusal_names_the_command_of_the_suite(monkeypatch, tmp_path, capsys, suite):
+    container(monkeypatch, tmp_path, up=['eth0'])
+    assert isolation.refused(suite=suite)
+    assert f'Run it with: ROS_TEST_SUITE={suite} bash tests/run_ros2_tests.sh DISTRO ' in capsys.readouterr().out
+
+
 def test_only_interfaces_that_are_up_count_and_loopback_does_not(monkeypatch):
     flags = {'lo': 0x49, 'eth0': 0x1043, 'can0': 0xc1, 'tunl0': 0x80, 'renamed-loopback': 0x9}
     monkeypatch.setattr(isolation.socket, 'if_nameindex', lambda: list(enumerate(flags, 1)))

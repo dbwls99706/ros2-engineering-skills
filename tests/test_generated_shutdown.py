@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -30,7 +31,16 @@ def entrypoint(request, monkeypatch, tmp_path):
     state = {'active': False, 'spin_failure': None, 'signal_during_spin': None,
              'external_stop': False, 'construct_failure': None,
              'destroy_failure': None, 'init_failure': None, 'init_kwargs': None,
-             'spins': 0}
+             'spins': 0, 'rate': 50.0, 'failures': {}, 'interrupt': None}
+
+    def step(name):
+        """Record a call and fail it when the test asks for that."""
+        events.append(name)
+        fail_quietly(name)
+
+    def fail_quietly(name):
+        if name in state['failures']:
+            raise state['failures'][name]
 
     class ExternalShutdownException(Exception):
         pass
@@ -42,15 +52,18 @@ def entrypoint(request, monkeypatch, tmp_path):
                 raise state['construct_failure']
 
         def declare_parameter(self, name, value):
-            pass
+            fail_quietly('declare_parameter')
 
         def get_parameter(self, name):
-            return SimpleNamespace(value=50.0)
+            fail_quietly('get_parameter')
+            return SimpleNamespace(value=state['rate'])
 
         def create_timer(self, period, callback):
+            fail_quietly('create_timer')
             return object()
 
         def get_logger(self):
+            fail_quietly('get_logger')
             return SimpleNamespace(info=lambda message: None)
 
         def destroy_node(self):
@@ -60,13 +73,13 @@ def entrypoint(request, monkeypatch, tmp_path):
 
     class SingleThreadedExecutor:
         def add_node(self, node):
-            events.append('add')
+            step('add')
 
         def remove_node(self, node):
-            events.append('remove')
+            step('remove')
 
         def shutdown(self):
-            events.append('executor-shutdown')
+            step('executor-shutdown')
 
         def spin_once(self, timeout_sec=None):
             assert timeout_sec is not None and timeout_sec > 0
@@ -87,6 +100,8 @@ def entrypoint(request, monkeypatch, tmp_path):
         state['init_kwargs'] = kwargs
         if state['init_failure']:
             raise state['init_failure']
+        if state['interrupt'] is not None:
+            os.kill(os.getpid(), state['interrupt'])  # as Ctrl+C while the middleware starts
         state['active'] = True
 
     def ok():
@@ -94,7 +109,7 @@ def entrypoint(request, monkeypatch, tmp_path):
 
     def try_shutdown():
         state['active'] = False
-        events.append('try-shutdown')
+        step('try-shutdown')
 
     names = ('rclpy', 'rclpy.node', 'rclpy.lifecycle', 'rclpy.executors', 'rclpy.signals')
     modules = {name: ModuleType(name) for name in names}
@@ -219,3 +234,170 @@ def test_failed_init_is_not_reported_as_success_or_shutdown_again(entrypoint):
     assert caught.value is error
     assert events == ['init']
     assert _handlers() == before  # nothing installed before init succeeded
+
+
+def _ends_quietly(main):
+    try:
+        assert main([]) is None
+    except KeyboardInterrupt:  # would also stop pytest
+        pytest.fail('main() raised KeyboardInterrupt')
+
+
+CLEANUP = ['remove', 'executor-shutdown', 'destroy', 'try-shutdown']
+
+
+def _chain(error):
+    """The error and what it was raised after."""
+    while error is not None:
+        yield error
+        error = error.__context__
+
+
+@pytest.mark.parametrize('failing', [[name] for name in CLEANUP] + [CLEANUP[:2], CLEANUP])
+def test_an_error_in_one_cleanup_step_skips_no_other(entrypoint, failing):
+    load, events, state, _ = entrypoint
+    state['external_stop'] = True
+    errors = [RuntimeError(name) for name in failing]
+    state['failures'] = dict(zip(failing, errors))
+    state['destroy_failure'] = state['failures'].get('destroy')
+    before = _handlers()
+    with pytest.raises(RuntimeError) as caught:
+        load()([])
+    assert events == ORDERLY
+    assert _handlers() == before
+    assert list(_chain(caught.value)) == errors[::-1]  # the first error is not lost
+
+
+def test_an_error_in_the_spin_and_in_a_cleanup_step_are_both_reported(entrypoint):
+    load, events, state, _ = entrypoint
+    first, second = RuntimeError('callback defect'), RuntimeError('cleanup defect')
+    state.update(spin_failure=first, failures={'remove': second})
+    with pytest.raises(RuntimeError) as caught:
+        load()([])
+    assert list(_chain(caught.value)) == [second, first]
+    assert events == ORDERLY
+
+
+@pytest.mark.parametrize('position', [1, 2])
+@pytest.mark.parametrize('error', [ValueError('signal only works in main thread'), KeyboardInterrupt()],
+                         ids=['error', 'interrupt'])
+def test_a_failed_signal_registration_still_closes_the_context(entrypoint, monkeypatch, position, error):
+    """The first call fails when main() runs outside the main thread; an interrupt can come before it."""
+    load, events, state, _ = entrypoint
+    main = load()
+    before = _handlers()
+    real, calls = signal.signal, []
+
+    def register(signum, handler):
+        calls.append(signum)
+        if len(calls) == position:
+            raise error
+        return real(signum, handler)
+
+    monkeypatch.setattr(signal, 'signal', register)
+    if isinstance(error, KeyboardInterrupt):
+        _ends_quietly(main)
+    else:
+        with pytest.raises(ValueError) as caught:
+            main([])
+        assert caught.value is error
+    assert events == ['init', 'try-shutdown']
+    assert _handlers() == before
+
+
+def test_ctrl_c_during_init_ends_the_start_without_a_traceback(entrypoint):
+    load, events, state, _ = entrypoint
+    main = load()
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    before = _handlers()
+    state['interrupt'] = signal.SIGINT
+    _ends_quietly(main)
+    assert events == ['init', 'try-shutdown']
+    assert _handlers() == before
+
+
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_a_context_that_the_caller_started_is_not_shut_down(entrypoint, interrupt):
+    """rclpy.init() raises for a context that runs already."""
+    load, events, state, _ = entrypoint
+    state.update(active=True, init_failure=RuntimeError('Context.init() must only be called once'))
+    if interrupt:
+        state['init_failure'] = KeyboardInterrupt()
+        _ends_quietly(load())
+    else:
+        with pytest.raises(RuntimeError):
+            load()([])
+    assert events == ['init']
+    assert state['active']
+
+
+def test_sigterm_ends_a_start_that_hangs_in_init(tmp_path):
+    """The default handler has to stay until init() returns: ours would only record the signal."""
+    create_python_package('hang_probe', tmp_path)
+    source = tmp_path / 'hang_probe/hang_probe/hang_probe_node.py'
+    program = """
+import runpy, sys, threading, types
+names = ('rclpy', 'rclpy.node', 'rclpy.executors', 'rclpy.signals')
+modules = {name: types.ModuleType(name) for name in names}
+sys.modules.update(modules)
+modules['rclpy.node'].Node = object
+modules['rclpy.executors'].ExternalShutdownException = type('ExternalShutdownException', (Exception,), {})
+modules['rclpy.executors'].SingleThreadedExecutor = object
+modules['rclpy.signals'].SignalHandlerOptions = types.SimpleNamespace(NO=0)
+modules['rclpy'].ok = lambda: False
+
+def init(**kwargs):
+    print('init', flush=True)
+    threading.Event().wait()
+
+modules['rclpy'].init = init
+runpy.run_path(sys.argv[1])['main']([])
+"""
+    process = subprocess.Popen([sys.executable, '-B', '-c', program, str(source)], stdout=subprocess.PIPE)
+    try:
+        assert process.stdout.readline() == b'init\n'
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=20) == -signal.SIGTERM
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@pytest.mark.parametrize('error', [RuntimeError('defect'), KeyboardInterrupt()], ids=['error', 'interrupt'])
+@pytest.mark.parametrize('entrypoint,call', [
+    (False, 'declare_parameter'), (False, 'get_parameter'), (False, 'create_timer'), (False, 'get_logger'),
+    (True, 'declare_parameter'), (True, 'get_logger'),
+], indirect=['entrypoint'], ids=lambda value: {False: 'plain', True: 'lifecycle'}.get(value, value))
+def test_a_node_whose_constructor_fails_is_destroyed_once(entrypoint, call, error):
+    load, events, state, _ = entrypoint
+    state['failures'] = {call: error}
+    before = _handlers()
+    if isinstance(error, KeyboardInterrupt):
+        _ends_quietly(load())
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            load()([])
+        assert caught.value is error
+    assert events == ['init', 'construct', 'destroy', 'try-shutdown']
+    assert _handlers() == before
+
+
+def test_a_failed_destruction_does_not_hide_why_the_constructor_failed(entrypoint, capsys):
+    load, events, state, _ = entrypoint
+    error = RuntimeError('first defect')
+    state.update(failures={'get_logger': error}, destroy_failure=RuntimeError('second defect'))
+    with pytest.raises(RuntimeError) as caught:
+        load()([])
+    assert caught.value is error
+    assert events == ['init', 'construct', 'destroy', 'try-shutdown']
+    assert 'second defect' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('entrypoint', [False], indirect=True, ids=['plain'])
+@pytest.mark.parametrize('rate', [0.0, float('nan'), 1e-300, 'fast', True])
+def test_an_unusable_rate_of_the_plain_node_destroys_it(entrypoint, rate):
+    load, events, state, _ = entrypoint
+    state['rate'] = rate
+    with pytest.raises(ValueError):
+        load()([])
+    assert events == ['init', 'construct', 'destroy', 'try-shutdown']

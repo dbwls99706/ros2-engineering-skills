@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.8)
+project(hw_consumer)
+
+find_package(ament_cmake REQUIRED)
+find_package(test_hw_pkg REQUIRED)
+
+# Include directories, libraries and the API macros come from the exported target only.
+add_library(hw_consumer SHARED src/faulty_hardware.cpp)
+target_link_libraries(hw_consumer test_hw_pkg::test_hw_pkg)
+add_executable(consumer src/consumer.cpp)
+target_link_libraries(consumer hw_consumer)
+
+pluginlib_export_plugin_description_file(hardware_interface plugins.xml)
+install(TARGETS hw_consumer DESTINATION lib)
+install(TARGETS consumer DESTINATION lib/${PROJECT_NAME})
+ament_package()

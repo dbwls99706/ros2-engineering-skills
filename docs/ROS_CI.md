@@ -18,8 +18,8 @@ uniquely named `docker-container` builder, loads the completed image, inspects i
 and executes the suite in a fresh `--init --network none` container. All names are
 owned by that invocation; cleanup does not prune unrelated Docker resources.
 
-The gates of the reference suite that create nodes use ordinary topic and node names, so they
-refuse to start outside such a container (`tests/gate_isolation.py`): an interface other than
+The core suite and the gates of the reference suite that create nodes use ordinary topic and
+node names, so they refuse to start outside such a container (`tests/gate_isolation.py`): an interface other than
 loopback is up, no container mark is present, or one of the serial, I2C, SPI, GPIO, and USB
 device files that it looks for is. The limiter gate also refuses when something already uses
 its ROS domain. This is no proof of isolation. A robot process in the same network namespace
@@ -50,8 +50,12 @@ The runtime suite executes the repository Python tests (`tests/run_unit_tests.py
 runs them in four processes at once, each test file in one of them), generates all four
 package types, compiles them with testing enabled, runs CTest and checks its
 results. Each gtest the generator writes must be completed exactly once, without a
-skip or a failure. The hardware test creates its object directly; it does not load
-the plugin through pluginlib. The suite then runs the generated Python tests,
+skip or a failure. The generated hardware test only creates its object. For the rest there is
+`tests/hardware_consumer`, a second package that uses the installed hardware package: it
+creates and extends the class, loads it through pluginlib, and compares the size of the class
+with the one in the library. It then checks what happens to commands before, during and after
+activation, and after a fault, through the `ResourceManager` of the installed `ros2_control`.
+It starts no node and no controller manager. The suite then runs the generated Python tests,
 validates both launch directories, and checks all seven QoS presets.
 Stable distributions additionally run live node discovery and the
 positive-control QoS mismatch/repair experiment.

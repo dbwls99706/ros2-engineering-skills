@@ -1,0 +1,6 @@
+<library path="hw_consumer">
+  <class name="hw_consumer/FaultyHardware" type="hw_consumer::FaultyHardware"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>The generated hardware with faults that a test asks for</description>
+  </class>
+</library>

@@ -429,7 +429,7 @@ class TestVersion:
     def test_version_flag(self):
         result = run_script("--version")
         assert result.returncode == 0
-        assert "0.2.0" in result.stdout
+        assert "0.3.0" in result.stdout
 
 
 class TestValidation:
@@ -507,11 +507,16 @@ class TestLaunchExecDepends:
 
 # --- Release 1.12.1 output, name checks and params.yaml keys -----------------
 
+import ast  # noqa: E402
 import hashlib  # noqa: E402
 import importlib.util  # noqa: E402
+import itertools  # noqa: E402
 import json  # noqa: E402
 import keyword  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
+import tempfile  # noqa: E402
+import tokenize  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
@@ -520,6 +525,8 @@ import create_package as generator  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = json.loads((ROOT / "tests" / "fixtures" / "create_package_v1.12.1.json").read_text(encoding="utf-8"))
+CURRENT_FILE = ROOT / "tests" / "fixtures" / "create_package_current.json"
+CURRENT = json.loads(CURRENT_FILE.read_text(encoding="utf-8"))
 
 
 def _tree(pkg):
@@ -554,13 +561,37 @@ UNBUILDABLE = [
     ("preinstall", "interfaces")]
 
 
-# The Python lifecycle node said "inactive" before it was configured and "Deactivated" when it was not.
-_LIFECYCLE_NODE = {"demo/demo_node.py": "fcbaa44762944f6deca9a5f4dcf8feb4737c9bad4ed50c7a8cb205c7f12c2436"}
-CHANGED_SINCE_1_12_1 = {"python_lifecycle": _LIFECYCLE_NODE, "python_lifecycle_robots3": _LIFECYCLE_NODE}
+# What the generator writes differently since release 1.12.1: the header and the tests of
+# every Python file, the calls of the base class in the C++ node, the README of an interface
+# package, the test dependency on ament_cmake_gtest, and in a hardware package what happens
+# to commands and how the target is exported.
+CHANGED_SINCE_1_12_1 = {
+    "cpp": {"src/demo_node.cpp", "package.xml"},
+    "python": set(),
+    "interfaces": {"README.md"},
+    "hardware_interface": {"README.md", "CMakeLists.txt", "package.xml", "include/demo/demo_hardware.hpp",
+                           "src/demo_hardware.cpp"},
+}
+
+
+def _changed_since_1_12_1(rel, kind):
+    return rel.endswith(".py") or rel in CHANGED_SINCE_1_12_1[kind]
 
 
 class TestGoldenOutput:
-    """Accepted names and options render byte for byte what release 1.12.1 wrote, but for the files above."""
+    """Accepted names and options render byte for byte the recorded output of this version."""
+
+    @pytest.mark.parametrize("variant", sorted(CURRENT["golden"]))
+    def test_output_matches_the_recorded_output(self, tmp_path, variant):
+        entry = CURRENT["golden"][variant]
+        result = run_env(CURRENT["package_name"], "--dest", str(tmp_path), *entry["argv"])
+        assert result.returncode == 0, result.stderr
+        assert _tree(tmp_path / CURRENT["package_name"])[0] == entry["files"], (
+            "after an intended change, record it with: python tests/test_create_package.py")
+
+    def test_every_variant_of_release_1_12_1_is_recorded(self):
+        assert {key: entry["argv"] for key, entry in CURRENT["golden"].items()} == {
+            key: entry["argv"] for key, entry in FIXTURE["golden"].items()}
 
     @pytest.mark.parametrize("variant", sorted(FIXTURE["golden"]))
     def test_output_matches_release_1_12_1(self, tmp_path, variant):
@@ -570,8 +601,10 @@ class TestGoldenOutput:
         assert result.stderr == ""
         assert result.stdout.replace(str(tmp_path), "<tmp>") == entry["stdout"]
         files, dirs = _tree(tmp_path / variant / FIXTURE["package_name"])
-        assert files == {**entry["files"], **CHANGED_SINCE_1_12_1.get(variant, {})}
+        assert sorted(files) == sorted(entry["files"])
         assert dirs == entry["dirs"]
+        assert ({rel for rel in files if files[rel] != entry["files"][rel]}
+                == {rel for rel in files if _changed_since_1_12_1(rel, entry["argv"][1])})
 
     # --sros2 is accepted for the package types that have launch files.
     @pytest.mark.parametrize("variant", sorted(
@@ -642,6 +675,87 @@ def _compiles(code, standard):
     compiler = _compiler()
     return subprocess.run([compiler, f"-std={standard}", "-fsyntax-only", "-x", "c++", "-"],
                           input=code, capture_output=True, text=True, timeout=60).returncode == 0
+
+
+# As much of rclcpp as the generated header, main.cpp and node source use.
+RCLCPP_STUB = {
+    "rclcpp/rclcpp.hpp": """#pragma once
+#include <memory>
+#include <string>
+#define RCLCPP_INFO(logger, text) (void)logger
+#define RCLCPP_WARN(logger, text, kind, count) (void)logger; (void)kind; (void)count
+namespace rclcpp {
+struct NodeOptions {};
+struct QOSOfferedIncompatibleQoSInfo { int last_policy_kind, total_count; };
+struct QOSRequestedIncompatibleQoSInfo { int last_policy_kind, total_count; };
+void init(int, char **);
+void shutdown();
+namespace node_interfaces { struct NodeBaseInterface {}; }
+namespace executors {
+struct SingleThreadedExecutor {
+  void add_node(std::shared_ptr<node_interfaces::NodeBaseInterface>);
+  void spin();
+};
+}
+}
+""",
+    "rclcpp_lifecycle/lifecycle_node.hpp": """#pragma once
+#include <rclcpp/rclcpp.hpp>
+namespace rclcpp_lifecycle {
+struct State {};
+struct LifecycleNode {
+  enum class CallbackReturn { SUCCESS };
+  LifecycleNode(const std::string &, const rclcpp::NodeOptions &);
+  virtual ~LifecycleNode();
+  virtual CallbackReturn on_configure(const State &);
+  virtual CallbackReturn on_activate(const State &);
+  virtual CallbackReturn on_deactivate(const State &);
+  virtual CallbackReturn on_cleanup(const State &);
+  std::shared_ptr<rclcpp::node_interfaces::NodeBaseInterface> get_node_base_interface();
+  void declare_parameter(const std::string &, double);
+  int get_logger();
+};
+}
+""",
+    "rclcpp_components/register_node_macro.hpp": """#pragma once
+#define RCLCPP_COMPONENTS_REGISTER_NODE(NodeClass) static_assert(sizeof(NodeClass) > 0, "complete type");
+"""}
+
+# The base class of the stub, and a program that calls each callback of the generated node once.
+CALLBACK_COUNT = """#include "{name}/{name}_node.hpp"
+#include <cstdio>
+#include <cstdlib>
+namespace rclcpp_lifecycle {{
+using Result = LifecycleNode::CallbackReturn;
+int depth = 0, configured = 0, activated = 0, deactivated = 0, cleaned = 0;
+LifecycleNode::LifecycleNode(const std::string &, const rclcpp::NodeOptions &) {{}}
+LifecycleNode::~LifecycleNode() {{}}
+Result LifecycleNode::on_configure(const State &) {{ ++configured; return Result::SUCCESS; }}
+Result LifecycleNode::on_activate(const State &) {{ ++activated; return Result::SUCCESS; }}
+Result LifecycleNode::on_deactivate(const State &) {{ ++deactivated; return Result::SUCCESS; }}
+Result LifecycleNode::on_cleanup(const State &) {{ ++cleaned; return Result::SUCCESS; }}
+void LifecycleNode::declare_parameter(const std::string &, double) {{}}
+// Each callback logs once, so a callback that calls itself ends here and not with a full stack.
+int LifecycleNode::get_logger() {{ if (++depth > 5) {{ std::puts("endless recursion"); std::exit(3); }} return 0; }}
+}}
+int main()
+{{
+  {name}::{class_name}Node node;
+  rclcpp_lifecycle::State state;
+  node.on_configure(state);
+  node.on_activate(state);
+  node.on_deactivate(state);
+  node.on_cleanup(state);
+  using namespace rclcpp_lifecycle;
+  std::printf("%d %d %d %d\\n", configured, activated, deactivated, cleaned);
+}}
+"""
+
+
+def _write_all(root, files):
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
 
 
 class TestNameValidation:
@@ -821,6 +935,13 @@ class TestNameValidation:
         result = run_env("json", "--type", "python", "--dest", str(tmp_path))
         assert result.returncode == 0, result.stderr
         assert "Note: 'json' is also a standard library module" in result.stderr
+        assert "its flake8 test fails on Lyrical and Rolling (A005)" in result.stderr
+
+    def test_note_of_an_interface_package_names_no_flake8_test(self, tmp_path):
+        result = run_env("json", "--type", "interfaces", "--dest", str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "Note: 'json' is also a standard library module" in result.stderr
+        assert "flake8" not in result.stderr
 
     def test_host_evidence_rejects_only_against_a_passing_control(self):
         runner, calls = _stub_runner({"candidate": (1, ""), "control": (0, "zz_control_pkg\n")})
@@ -879,6 +1000,163 @@ class TestNameValidation:
             pytest.skip(f"{compiler} does not predefine linux")
         assert _compiles("namespace linux {}\n", "c++17")
         assert not _compiles("namespace linux {}\n", "gnu++17")
+
+    @pytest.mark.parametrize("extra", [(), ("--component",), ("--lifecycle",),
+                                       ("--robots", "2", "--sros2")])
+    def test_name_that_collides_with_the_generated_code_is_rejected(self, tmp_path, extra):
+        """No compiler is needed for this decision."""
+        result = run_env("main", "--type", "cpp", *extra, "--dest", str(tmp_path / "ws"),
+                         env={"CXX": "no-such-compiler"})
+        assert result.returncode == 1 and "defines main()" in result.stderr
+        assert _empty(tmp_path / "ws")
+        with pytest.raises(ValueError):
+            create_cpp_package("main", tmp_path / "lib")
+        assert _empty(tmp_path / "lib")
+
+    @pytest.mark.parametrize("name, args", [
+        ("main_app", ("--type", "cpp")), ("main", ("--type", "python")),
+        ("main", ("--type", "hardware_interface")), ("lifecycle_demo", ("--type", "cpp")),
+        ("lifecycle", ("--type", "cpp")), ("lifecycle", ("--type", "cpp", "--component")),
+        ("lifecycle_", ("--type", "cpp")), ("lifecycle", ("--type", "interfaces")),
+        ("lifecycle", ("--type", "python")), ("lifecycle", ("--type", "python", "--lifecycle")),
+        ("lifecycle", ("--type", "hardware_interface"))])
+    def test_name_that_collides_only_in_other_code_is_accepted(self, tmp_path, name, args):
+        result = run_env(name, *args, "--dest", str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, "")
+
+    @pytest.mark.parametrize("name", sorted(generator._IMPORTED_BY_RCLPY | generator._IMPORTED_BY_TESTS))
+    def test_name_of_a_module_that_rclpy_or_the_lint_tests_need_is_rejected(self, tmp_path, monkeypatch, name):
+        """The decision does not depend on what this computer has installed."""
+        monkeypatch.setattr(generator, "_module_location", lambda module: None)
+        for lifecycle in (False, True):
+            errors, notes = generator._name_findings(name, "python", lifecycle=lifecycle)
+            assert len(errors) == 1 and f"the module '{name}', which would resolve to this" in errors[0]
+            assert notes == []
+
+    @pytest.mark.parametrize("name, args", [
+        ("flake8", ("--type", "cpp")), ("pluggy", ("--type", "hardware_interface")), ("lark", ("--type", "interfaces")),
+        ("flake8_demo", ("--type", "python")), ("lint", ("--type", "python"))])
+    def test_only_the_python_module_of_that_name_hides_the_other(self, tmp_path, name, args):
+        result = run_env(name, *args, "--dest", str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, "")
+
+    def test_the_cli_refuses_a_python_package_named_flake8(self, tmp_path):
+        result = run_env("flake8", "--type", "python", "--dest", str(tmp_path / "ws"))
+        assert result.returncode == 1 and "the generated lint tests need the module 'flake8'" in result.stderr
+        assert _empty(tmp_path / "ws")
+
+    def test_message_package_named_main_gets_a_note(self, tmp_path):
+        result = run_env("main", "--type", "interfaces", "--dest", str(tmp_path))
+        assert result.returncode == 0
+        assert "Note: 'main' becomes the C++ namespace of the messages" in result.stderr
+
+    @pytest.mark.parametrize("name", ["main", "main_app"])
+    def test_generated_main_shows_why_the_name_main_is_rejected(self, tmp_path, name):
+        """The generated files with a minimal stand-in for the ROS headers."""
+        if _compiler() is None:
+            pytest.skip("no C++ compiler")
+        _write_all(tmp_path, generator._render(name, "cpp"))
+        headers = tmp_path / "ros"
+        _write_all(headers, RCLCPP_STUB)
+        built = subprocess.run([_compiler(), "-std=gnu++17", "-fsyntax-only", "-I", str(tmp_path / "include"),
+                                "-I", str(headers), str(tmp_path / "src" / "main.cpp")],
+                               capture_output=True, text=True, timeout=60)
+        assert (built.returncode == 0) is (name != "main"), built.stderr
+
+    def _run_callbacks(self, root, name, component=False, edit=lambda text: text):
+        """(compiler result, program result) of the generated node with stand-ins for the ROS headers."""
+        if _compiler() is None:
+            pytest.skip("no C++ compiler")
+        _write_all(root, generator._render(name, "cpp", component=component))
+        _write_all(root / "ros", RCLCPP_STUB)
+        node = root / "src" / f"{name}_node.cpp"
+        node.write_text(edit(node.read_text(encoding="utf-8")), encoding="utf-8")
+        program = CALLBACK_COUNT.format(name=name, class_name=_class_name(name))
+        (root / "count.cpp").write_text(program, encoding="utf-8")
+        built = subprocess.run([_compiler(), "-std=gnu++17", "-I", str(root / "include"), "-I", str(root / "ros"),
+                                str(node), str(root / "count.cpp"), "-o", str(root / "count.exe")],
+                               capture_output=True, text=True, timeout=120)
+        if built.returncode:
+            return built, None
+        return built, subprocess.run([str(root / "count.exe")], capture_output=True, text=True, timeout=30)
+
+    @pytest.mark.parametrize("component", [False, True])
+    @pytest.mark.parametrize("name", ["lifecycle", "lifecycle_", "demo"])
+    def test_every_callback_calls_the_base_class_once(self, tmp_path, name, component):
+        """The class of a package named lifecycle is LifecycleNode, like its base class."""
+        built, ran = self._run_callbacks(tmp_path, name, component)
+        assert built.returncode == 0, built.stderr
+        assert (ran.returncode, ran.stdout.split()) == (0, ["1", "1", "1", "1"]), ran.stdout
+
+    def test_a_callback_that_names_only_the_class_would_call_itself(self, tmp_path):
+        """The constructor alone is not enough: such a package builds, and the test above has to see it."""
+        built, ran = self._run_callbacks(tmp_path, "lifecycle", edit=lambda text: text.replace(
+            "return rclcpp_lifecycle::LifecycleNode::", "return LifecycleNode::"))
+        assert built.returncode == 0, built.stderr
+        assert (ran.returncode, ran.stdout.strip()) == (3, "endless recursion")
+
+    @pytest.mark.parametrize("kind", ["cpp", "hardware_interface"])
+    @pytest.mark.parametrize("name", ["signal", "clock", "system", "index", "ffs", "log", "stat"])
+    def test_name_that_a_system_header_declares_is_rejected(self, tmp_path, name, kind):
+        # index and ffs come from <cstring>, log from <cmath>, and struct stat only from gtest.
+        header = {"signal": "csignal", "clock": "ctime", "system": "cstdlib", "log": "cmath",
+                  "stat": "sys/stat.h"}.get(name, "cstring")
+        if _compiler() is None or _compiles(f"#include <{header}>\nnamespace {name} {{}}\n", "gnu++17"):
+            pytest.skip(f"<{header}> of this host does not declare {name}")
+        result = run_env(name, "--type", kind, "--dest", str(tmp_path / "ws"))
+        assert result.returncode == 1, result.stderr
+        assert f"rejects a namespace '{name}'" in result.stderr and _compiler() in result.stderr
+        assert _empty(tmp_path / "ws")
+
+    @pytest.mark.parametrize("name, header, refused", [
+        ("index", "cstring", True), ("system", "cstdlib", True), ("clock", "ctime", True),
+        ("log", "cmath", False), ("link", "unistd.h", False), ("waitpid", "sys/wait.h", False)])
+    def test_message_package_with_a_system_name(self, tmp_path, name, header, refused):
+        """rosidl sources read no <cmath>, <csignal> or <unistd.h>; a node with rclcpp.hpp does."""
+        if _compiler() is None or _compiles(f"#include <{header}>\nnamespace {name} {{}}\n", "gnu++17"):
+            pytest.skip(f"<{header}> of this host does not declare {name}")
+        result = run_env(name, "--type", "interfaces", "--dest", str(tmp_path / "ws"))
+        assert result.returncode == (1 if refused else 0), result.stderr
+        assert f"rejects a namespace '{name}'" in result.stderr
+        assert _empty(tmp_path / "ws") is refused
+        assert ("Note: " in result.stderr and "depends on the distribution" in result.stderr) is not refused
+
+    @pytest.mark.parametrize("name, args", [
+        ("control_demo", ("--type", "cpp")), ("connect", ("--type", "cpp")),
+        ("signal_monitor", ("--type", "cpp")), ("statistics", ("--type", "hardware_interface")),
+        ("index", ("--type", "python")), ("log", ("--type", "python"))])
+    def test_name_that_no_system_header_declares_is_accepted(self, tmp_path, name, args):
+        result = run_env(name, *args, "--dest", str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, "")
+
+    @pytest.mark.parametrize("compiler", ["no-such-compiler", ""])
+    def test_system_names_need_a_compiler_as_evidence(self, tmp_path, monkeypatch, compiler):
+        if not compiler:
+            monkeypatch.setattr(generator.shutil, "which", lambda command: None)
+        assert generator._name_findings("signal", "cpp", environ={"CXX": compiler}) == ([], [])
+
+    @pytest.mark.parametrize("candidate, control, refused", [
+        ((1, ""), (0, ""), True), ((0, ""), (0, ""), False), ((1, ""), (1, ""), False),
+        (None, (0, ""), False), ((1, ""), None, False)])
+    def test_system_name_evidence_needs_a_passing_control(self, monkeypatch, candidate, control, refused):
+        monkeypatch.setattr(generator.shutil, "which", lambda command: "/opt/bin/g++")
+
+        def runner(argv, cwd, timeout):
+            if "-dM" in argv:
+                return 0, ""
+            assert (cwd / argv[-1]).is_file()
+            return control if f"-DPROBE_NAMESPACE={generator._CONTROL_NAME}" in argv else candidate
+        errors, notes = generator._name_findings("clock", "cpp", runner=runner, environ={})
+        assert bool(errors) is refused and notes == []
+        assert not refused or "/opt/bin/g++" in errors[0]
+
+    def test_system_names_are_not_decided_without_a_temporary_directory(self, monkeypatch):
+        def full(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(generator.tempfile, "TemporaryDirectory", full)
+        assert generator._name_findings("signal", "cpp") == ([], [])
+        errors, notes = generator._name_findings("json", "python")
+        assert errors == [] and any("No space left on device" in note for note in notes)
 
     def test_interface_cxx_std_20_is_a_floor_for_cxx17_targets(self, tmp_path):
         cmake = shutil.which("cmake")
@@ -963,3 +1241,340 @@ class TestParamsYamlKeys:
         assert all(isinstance(next(iter(self.yaml.safe_load(f"{a}{b}: 1"))), str)
                    for a in "abcdefghijklmnopqrstuvwxyz" for b in "abcdefghijklmnopqrstuvwxyz0123456789_"
                    if a + b not in matched)
+
+
+# --- The Python files of a package ---------------------------------------------
+
+PYTHON_VARIANTS = [("python", {}), ("python", {"lifecycle": True, "robots": 2, "sros2": True}),
+                   ("cpp", {"robots": 2, "sros2": True})]
+
+
+def _python_sources(name, kind, options, **more):
+    """{path: bytes on disk} of the Python files of one package."""
+    return {rel: generator._file_bytes(text)
+            for rel, text in generator._render(name, kind, **options, **more).items() if rel.endswith(".py")}
+
+
+class TestPythonHeader:
+    """The name of the maintainer is a comment, whatever it looks like."""
+
+    NAMES = ["Hong (coding: ROS2)", "Hong (encoding: robotics)", "Team coding: robotics", "Team coding: ascii 로봇",
+             "Hong (coding: latin-1)", "Hong coding=cp949", "vim: set fileencoding=euc-kr :", "Hong (coding: utf-16)",
+             "Hong (coding=rot13)", "Hong coding:utf-7", "Hong coding: ../x", "Park (coding: utf-8)",
+             "-*- coding: ascii -*-",
+             # ordinary names
+             "홍유진", "Hong (Coding: ROS2)", 'José Ñ & <x> "q"', "TODO"]
+
+    @pytest.mark.parametrize("kind, options", PYTHON_VARIANTS)
+    @pytest.mark.parametrize("who", NAMES)
+    def test_every_file_is_read_as_utf_8(self, tmp_path, kind, options, who):
+        sources = _python_sources("demo", kind, options, maintainer_name=who)
+        assert len(sources) >= (8 if kind == "python" else 2)
+        for rel, source in sources.items():
+            compile(source, rel, "exec")
+            (tmp_path / "file.py").write_bytes(source)
+            with (tmp_path / "file.py").open("rb") as stream:
+                assert tokenize.detect_encoding(stream.readline)[0] == "utf-8", rel
+            assert f"\n# Copyright 2024 {who}\n" in source.decode("utf-8").replace("\r\n", "\n"), rel
+
+    @pytest.mark.parametrize("who", NAMES)
+    def test_first_line_of_a_cpp_file_does_not_look_like_an_encoding(self, who):
+        files = generator._render_tree("demo", "cpp", component=True, maintainer_name=who).files
+        sources = {rel: text for rel, text in files.items() if rel.endswith((".cpp", ".hpp"))}
+        assert len(sources) >= 4
+        for rel, text in sources.items():
+            lines = text.splitlines()
+            assert "coding:" not in lines[0] and "coding=" not in lines[0], rel
+            special = "coding:" in who or "coding=" in who
+            assert lines[:2 if special else 1] == ["//"] * special + [f"// Copyright 2024 {who}"], rel
+
+    @pytest.mark.parametrize("kind, options", PYTHON_VARIANTS)
+    def test_no_input_reaches_the_two_lines_that_can_name_an_encoding(self, kind, options):
+        """ament_copyright skips a comment line with "coding:" below the first one, so line 2 is empty."""
+        for name, who in (("demo", "Hong"), ("other_bot", "x coding: y")):
+            for rel, source in _python_sources(name, kind, options, maintainer_name=who).items():
+                assert source.splitlines()[:3] == [
+                    b"# -*- coding: utf-8 -*-", b"", f"# Copyright 2024 {who}".encode()], rel
+
+    @pytest.mark.parametrize("who", ["Hong (coding: ROS2)", "홍유진"])
+    def test_setup_py_of_the_cli_output_runs(self, tmp_path, who):
+        pytest.importorskip("setuptools")
+        result = run_env("demo", "--type", "python", "--maintainer-name", who, "--dest", str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        ran = subprocess.run([sys.executable, "-B", "setup.py", "--name"], cwd=tmp_path / "demo",
+                             capture_output=True, text=True, timeout=60)
+        assert ran.returncode == 0 and ran.stdout.split()[-1] == "demo", ran.stderr
+
+
+def _rendered(name, combo):
+    options = combo._asdict()
+    return generator._render_tree(name, options.pop("kind"), **options)
+
+
+def _test_functions(files):
+    """{test file: its test functions}"""
+    return {rel: [node.name for node in ast.parse(text).body
+                  if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")]
+            for rel, text in files.items() if rel.startswith("test/") and rel.endswith(".py")}
+
+
+class TestPythonTests:
+    """The tests of a generated Python package exist, are found by colcon and pass ament_flake8."""
+
+    LINT = {"test/test_copyright.py": ["test_copyright"], "test/test_flake8.py": ["test_flake8"],
+            "test/test_pep257.py": ["test_pep257"]}
+
+    @pytest.mark.parametrize("extra, functions", [
+        ((), ["test_node_creation"]),
+        (("--lifecycle",), ["test_node_creation", "test_lifecycle_configure", "test_lifecycle_activate"])])
+    @pytest.mark.parametrize("name, own", [
+        ("copyright", "test_copyright_node.py"), ("pep257", "test_pep257_node.py"), ("mypy", "test_mypy_node.py"),
+        ("xmllint", "test_xmllint_node.py"), ("demo", "test_demo.py"), ("copyright_node", "test_copyright_node.py")])
+    def test_a_package_named_like_a_lint_test_keeps_its_own_tests(self, tmp_path, name, own, extra, functions):
+        result = run_env(name, "--type", "python", *extra, "--dest", str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, "")
+        files = {p.relative_to(tmp_path / name).as_posix(): p.read_text(encoding="utf-8")
+                 for p in (tmp_path / name).rglob("*.py")}
+        assert _test_functions(files) == {**self.LINT, f"test/{own}": functions}
+
+    def test_force_over_a_package_of_an_earlier_release(self, tmp_path):
+        """Its lost test appears, and a test under the old name stays: --force deletes nothing."""
+        for name, old in (("copyright", None), ("mypy", "test_mypy.py")):
+            pkg = tmp_path / name
+            generator._create(name, tmp_path, "python")
+            own = pkg / "test" / f"test_{name}_node.py"
+            text = own.read_text(encoding="utf-8")
+            own.unlink()
+            if old:
+                (pkg / "test" / old).write_text("# mine\n", encoding="utf-8")
+            assert run_env(name, "--type", "python", "--dest", str(tmp_path), "--force").returncode == 0
+            assert own.read_text(encoding="utf-8") == text
+            assert old is None or (pkg / "test" / old).read_text(encoding="utf-8") == "# mine\n"
+
+    def test_no_name_makes_the_generator_write_a_file_twice(self):
+        """Names from every part of the paths that the templates write, with every accepted option."""
+        parts = set()
+        for combo in generator._EVIDENCE:
+            for rel in generator._combo_paths(_rendered("demo", combo)):
+                parts |= {re.sub(r"^test_|_node$", "", word) for word in re.split(r"[/.]", rel.lower())}
+                parts |= set(re.split(r"[/.]", rel.lower()))
+        names = sorted(name for name in parts | {"copyright_node", "node", "demo_node"}
+                       if re.fullmatch(r"[a-z][a-z0-9_]*", name))
+        assert {"copyright", "flake8", "pep257", "bringup", "launch", "test", "main"} <= set(names)
+        for name in names:
+            for combo in generator._EVIDENCE:
+                if generator._option_problem(*combo) is None:
+                    files = _rendered(name, combo).files
+                    if combo.kind == "python":
+                        assert set(_test_functions(files)) > set(self.LINT), name
+
+    def test_a_second_write_of_a_path_is_an_error_of_the_generator(self):
+        sink = generator._Sink(Path("x"))
+        sink.add_file(Path("x/a.txt"), "one")
+        with pytest.raises(RuntimeError, match="'a.txt' is written twice"):
+            sink.add_file(Path("x/a.txt"), "two")
+        assert sink.files == {"a.txt": "one"}
+        sink.add_file(Path("x/a.txt"), "two", replace=True)
+        assert sink.files == {"a.txt": "two"}
+        with pytest.raises(RuntimeError, match="'b.txt' is written before it exists"):
+            sink.add_file(Path("x/b.txt"), "", replace=True)
+
+    @pytest.mark.parametrize("lifecycle", [False, True])
+    def test_the_package_declares_pytest_for_colcon_test(self, lifecycle):
+        """colcon runs pytest only for a package with this declaration, else unittest, which finds no test."""
+        tree = ast.parse(generator._render("demo", "python", lifecycle=lifecycle)["setup.py"])
+        call, = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", "") == "setup"]
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert ast.literal_eval(keywords["extras_require"]) == {"test": ["pytest"]}
+        package = ET.fromstring(generator._render("demo", "python", lifecycle=lifecycle)["package.xml"])
+        assert "python3-pytest" in [element.text for element in package.iter("test_depend")]
+
+    @pytest.mark.parametrize("lifecycle", [False, True])
+    def test_no_import_at_the_top_of_a_test_depends_on_the_name(self, lifecycle):
+        """ament_flake8 checks the order of these, and a name can sort before, between or behind them."""
+        for name in ("abc_x", "q_robot", "zed", "sched", "statistics"):
+            files = generator._render(name, "python", lifecycle=lifecycle)
+            tree = ast.parse(files[f"test/test_{name}.py"])
+            assert [ast.unparse(node) for node in tree.body
+                    if isinstance(node, (ast.Import, ast.ImportFrom))] == ["import pytest", "import rclpy"]
+            for function in tree.body:
+                if getattr(function, "name", "").startswith("test_"):
+                    assert f"from {name}.{name}_node import {_class_name(name)}Node" in ast.unparse(function)
+
+
+class TestMaintainerEmail:
+    """ROS tools cannot read a package.xml whose address is not an EmailType of its schema."""
+
+    ACCEPTED = ["todo@todo.com", "a+b@robot.dev", "a%b@x.dev", "bot@users.noreply.github.com",
+                "1234+user@users.noreply.github.com", "A_B@X.IO", "a@-b.com", "dev@example.org",
+                "dev+team@example.org", "first.last@mail.example.org"]
+    REFUSED = ["", "nope", "a b@c.de", "a@@b.com", "dev@robot", "dev@localhost", "dev@robot_team.com", "a@b.c",
+               "a@b..com", "a..b@x.dev", ".a@x.dev", "a.@x.dev", "a@b.com.", "a@x.xn--p1ai", "a@10.0.0.1",
+               "a@b.com,c@d.com", "a@b.com\n", "o'b@x.dev", "개발@x.dev", "dev@로봇.com", "dev@x.dеv", "a@b.com<"]
+    KINDS = ("cpp", "python", "interfaces", "hardware_interface")
+
+    @pytest.mark.parametrize("email", ACCEPTED)
+    def test_accepted_address_is_in_the_package_xml(self, tmp_path, email):
+        result = run_env("demo", "--type", "interfaces", "--dest", str(tmp_path), "--maintainer-email", email)
+        assert result.returncode == 0, result.stderr
+        assert ET.parse(tmp_path / "demo" / "package.xml").find("maintainer").get("email") == email
+
+    @pytest.mark.parametrize("email", REFUSED)
+    def test_refused_address_writes_nothing(self, tmp_path, email):
+        result = run_env("demo", "--dest", str(tmp_path / "ws"), "--maintainer-email", email)
+        assert result.returncode == 1
+        assert result.stderr.startswith("Error: Maintainer email ") and result.stderr.count("\n") == 1
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("kind", KINDS)
+    @pytest.mark.parametrize("email", ["dev@localhost", "a@@b.com"])
+    def test_every_generator_refuses_it(self, tmp_path, kind, email):
+        create = getattr(generator, f"create_{kind}_package")
+        result = run_env("demo", "--type", kind, "--dest", str(tmp_path / "ws"), "--maintainer-email", email)
+        assert result.returncode == 1
+        with pytest.raises(ValueError, match="Maintainer email"):
+            create("demo", tmp_path / "ws", maintainer_email=email)
+        assert not (tmp_path / "ws").exists()
+        create("demo", tmp_path / "ws", maintainer_email="dev@example.org")
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_force_repairs_a_package_that_has_such_an_address(self, tmp_path, kind):
+        args = ("demo", "--type", kind, "--dest", str(tmp_path), "--maintainer-email")
+        assert run_env(*args, "dev@example.org").returncode == 0
+        manifest = tmp_path / "demo" / "package.xml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace("dev@example.org", "dev@localhost"),
+                            encoding="utf-8")
+        before = _tree(tmp_path / "demo")
+        assert run_env(*args, "dev@localhost", "--force").returncode == 1
+        assert _tree(tmp_path / "demo") == before
+        assert run_env(*args, "dev@example.org", "--force").returncode == 0
+        assert ET.parse(manifest).find("maintainer").get("email") == "dev@example.org"
+
+
+def _accepted_options():
+    """Every combination of package type and options that the CLI accepts."""
+    for kind in ("cpp", "python", "interfaces", "hardware_interface"):
+        for component, lifecycle, robots, sros2 in itertools.product((False, True), (False, True), (0, 2),
+                                                                     (False, True)):
+            options = dict(component=component, lifecycle=lifecycle, robots=robots, sros2=sros2)
+            if generator._option_problem(kind, **options) is None:
+                yield kind, options
+
+
+class TestTrailingUnderscore:
+    """setuptools rejects such a Python package, and rcl a node name with two underscores in a row."""
+
+    @pytest.mark.parametrize("name", ["demo_", "d_", "x_"])
+    @pytest.mark.parametrize("args", [
+        *(("--type", "cpp", "--robots", count, *extra) for count in ("1", "2")
+          for extra in ((), ("--lifecycle",), ("--sros2",), ("--component", "--sros2"))),
+        *(("--type", "python", *extra) for extra in (
+            (), ("--lifecycle",), ("--sros2",), ("--robots", "1"), ("--robots", "2", "--sros2"))),
+    ], ids=" ".join)
+    def test_refused_before_anything_is_written(self, tmp_path, name, args):
+        result = run_env(name, *args, "--dest", str(tmp_path))
+        assert result.returncode == 1
+        assert ("setuptools" if "python" in args else f"'{name}_robot_1'") in result.stderr
+        assert len(result.stderr.splitlines()) == 1
+        assert _empty(tmp_path)
+
+    @pytest.mark.parametrize("name,args", [
+        ("demo_", ("--type", "cpp")), ("demo_", ("--type", "cpp", "--component", "--sros2")),
+        ("demo_", ("--type", "hardware_interface")),
+        *(("demo_a", ("--type", kind, "--robots", "2", "--sros2")) for kind in ("cpp", "python"))])
+    def test_other_names_and_types_stay_accepted(self, tmp_path, name, args):
+        result = run_env(name, *args, "--dest", str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, "")
+
+    @pytest.mark.parametrize("kind,options", [
+        pytest.param(kind, options, id="-".join([kind, *(key for key, value in options.items() if value)]))
+        for kind, options in _accepted_options() if options["robots"]])
+    def test_the_launch_file_and_the_policy_use_the_same_node_names(self, kind, options):
+        files = generator._render("demo_a", kind, **options)
+        nodes = [f"demo_a_robot_{i}" for i in (1, 2)]
+        assert re.findall(r"^ +name='(\w+)'", files["launch/fleet.launch.py"], re.M) == nodes
+        if options["sros2"]:
+            assert re.findall(r'<profile ns="/robot_\d" node="(\w+)"', files["security/policies.xml"]) == nodes
+
+
+class TestCMakeDependencies:
+    """package.xml declares what CMakeLists.txt looks for, so rosdep installs it and colcon orders the build."""
+
+    @pytest.mark.parametrize("kind,options", [
+        pytest.param(kind, options, id="-".join([kind, *(key for key, value in options.items() if value)]))
+        for kind, options in _accepted_options() if kind != "python"])
+    def test_every_package_that_cmake_looks_for_is_declared(self, kind, options):
+        files = generator._render("demo_pkg", kind, **options)
+        declared = {}
+        for element in ET.fromstring(files["package.xml"]):
+            if element.tag.endswith("depend"):
+                declared.setdefault(element.text, set()).add(element.tag)
+        cmake = files["CMakeLists.txt"]
+        testing = re.search(r"^if\(BUILD_TESTING\)\n(.*?)^endif\(\)", cmake, re.M | re.S)
+        in_tests = re.findall(r"find_package\((\w+)", testing[1]) if testing else []
+        always = re.findall(r"find_package\((\w+)", cmake.replace(testing[0], "") if testing else cmake)
+        assert "ament_cmake" in always
+        for name in always:
+            assert declared.get(name, set()) & {"depend", "build_depend", "buildtool_depend"}, name
+        for name in in_tests:
+            assert declared.get(name), name
+        has_gtest = kind in ("cpp", "hardware_interface")
+        assert ("ament_cmake_gtest" in in_tests) is has_gtest
+        assert declared.get("ament_cmake_gtest") == ({"test_depend"} if has_gtest else None)
+        assert ("std_msgs" in declared) is (kind in ("cpp", "interfaces"))
+
+    @pytest.mark.parametrize("kind", ["cpp", "hardware_interface"])
+    def test_a_package_named_like_the_test_dependency_is_refused(self, tmp_path, kind):
+        result = run_env("ament_cmake_gtest", "--type", kind, "--dest", str(tmp_path))
+        assert result.returncode == 1
+        assert "<test_depend>ament_cmake_gtest</test_depend>" in result.stderr
+        assert _empty(tmp_path)
+
+    def test_that_name_is_free_where_the_package_does_not_need_it(self, tmp_path):
+        assert run_env("ament_cmake_gtest", "--type", "python", "--dest", str(tmp_path)).returncode == 0
+
+
+class TestReadme:
+    """The README of a package names only what is in that package."""
+
+    @pytest.mark.parametrize("kind,options", [
+        pytest.param(kind, options, id="-".join([kind, *(key for key, value in options.items() if value)]))
+        for kind, options in _accepted_options()])
+    def test_every_file_and_command_of_the_readme_exists(self, kind, options):
+        files = generator._render("demo_pkg", kind, **options)
+        readme = files["README.md"]
+        launch_files = re.findall(r"ros2 launch demo_pkg (\S+)", readme)
+        types = re.findall(r"ros2 interface show demo_pkg/(\S+)", readme)
+        # `dir/name.ext` in backquotes is a file of the package.
+        named = re.findall(r"`((?:[\w.]+/)*[\w]+\.(?:msg|srv|action|py|yaml|xacro|txt|hpp|cpp|xml))`", readme)
+        for name in launch_files:
+            assert f"launch/{name}" in files
+        for name in types:
+            assert f"{name}.{name.split('/')[0]}" in files
+        for name in named:
+            assert name in files or name == "create_package.py"
+        assert "ros2 launch" not in readme or launch_files
+        assert bool(launch_files) is (kind in ("cpp", "python"))
+        # An interface package shows how to look at all of its types.
+        assert sorted(f"{name}.{name.split('/')[0]}" for name in types) == sorted(
+            rel for rel in files if rel.startswith(("msg/", "srv/")))
+
+
+def record_current_output():
+    """Write tests/fixtures/create_package_current.json. Look at the difference of the output first."""
+    golden = {}
+    for key, entry in FIXTURE["golden"].items():
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_env(FIXTURE["package_name"], "--dest", directory, *entry["argv"])
+            assert result.returncode == 0, result.stderr
+            golden[key] = {"argv": entry["argv"], "files": _tree(Path(directory) / FIXTURE["package_name"])[0]}
+    CURRENT_FILE.write_text(json.dumps({
+        "description": "sha256 of each file that scripts/create_package.py writes now. "
+                       "Recorded with: python tests/test_create_package.py",
+        "package_name": FIXTURE["package_name"], "golden": golden}, indent=1, sort_keys=True) + "\n",
+        encoding="utf-8")
+
+
+if __name__ == "__main__":
+    record_current_output()

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.create_package import create_cpp_package, create_python_package
+from scripts.create_package import _render, create_cpp_package, create_python_package
 from tests import check_generated_lifecycle as checker
 from tests.check_generated_lifecycle import check_plain_rates
 from tests.test_reference_gates_5d import install
@@ -122,12 +122,38 @@ def test_generated_lifecycle_node_that_is_not_deactivated_does_not_say_so(lifecy
         assert node.timers == []
 
 
+LONG_NAMES = [
+    'my_robot_driver', 'warehouse_arm_hardware', 'my_robot_battery_monitor', 'warehouse_inventory_monitor']
+
+
+@pytest.mark.parametrize('name', LONG_NAMES)
+def test_a_longer_name_makes_no_line_of_a_hardware_package_too_long_for_its_linter(name):
+    # ament_cpplint and ament_uncrustify allow 100 columns.
+    for path, text in _render(name, 'hardware_interface').items():
+        if path.endswith(('.cpp', '.hpp')):
+            assert [line for line in text.splitlines() if len(line) > 100] == [], path
+
+
+@pytest.mark.parametrize('options', [
+    {}, {'lifecycle': True}, {'robots': 2}, {'sros2': True}, {'lifecycle': True, 'robots': 2, 'sros2': True}])
+@pytest.mark.parametrize('name', LONG_NAMES + ['warehouse_inventory_monitor_for_the_second_robot_arm_of_hall_3'])
+def test_a_line_of_a_python_package_that_the_name_makes_too_long_is_excused(name, options):
+    # ament_flake8 allows 99 columns; test/test_flake8.py of the package runs it.
+    for path, text in _render(name, 'python', **options).items():
+        if path.endswith('.py'):
+            ast.parse(text)
+            code = [line for line in text.splitlines() if not line.startswith('#')]
+            assert [line for line in code if len(line) > 99 and not line.endswith('  # noqa: E501')] == [], path
+            excused = [line.removesuffix('  # noqa: E501') for line in code if line.endswith('# noqa: E501')]
+            assert all(len(line) > 99 for line in excused)
+
+
 def test_ros_ci_covers_optional_generated_variants():
     from pathlib import Path
     script = (Path(__file__).parent / 'run_ros2_container_tests.sh').read_text()
     assert 'test_component_pkg --type cpp --component' in script
     assert 'test_lifecycle_pkg --type python --lifecycle' in script
-    assert 'test_pkgs=(test_cpp_pkg test_component_pkg test_iface_pkg test_hw_pkg)' in script
+    assert 'test_pkgs=(test_cpp_pkg test_component_pkg lifecycle_ test_iface_pkg test_hw_pkg)' in script
     assert 'check_generated_lifecycle.py" test_lifecycle_pkg --plain-package test_py_pkg' in script
 
 

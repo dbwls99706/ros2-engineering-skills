@@ -874,6 +874,31 @@ def test_tests_of_a_changed_package_end_to_end(tmp_path):
     assert 'decision' not in run('Stop')  # named once
 
 
+@pytest.mark.parametrize('name', ['copyright', 'demo'])
+def test_tests_of_a_changed_generated_package_end_to_end(tmp_path, name):
+    """A package can have the name of a lint test, and its own test is asked for all the same."""
+    from scripts.create_package import create_python_package
+    create_python_package(name, tmp_path / 'src')
+    script = os.path.join(os.path.dirname(hook.__file__), 'claude_hook.py')
+    env = {key: value for key, value in os.environ.items()
+           if key not in (hook.DISABLE_ENV, hook.WORKSPACE_ENV, 'SKILL_WORKSPACE', 'CLAUDE_PROJECT_DIR')}
+    env['XDG_CACHE_HOME'] = str(tmp_path / 'cache')
+
+    def run(event, **extra):
+        payload = {'hook_event_name': event, 'cwd': str(tmp_path), 'session_id': 'generated', **extra}
+        done = subprocess.run([hook.sys.executable, '-B', script, event], capture_output=True, text=True,
+                              env=env, input=json.dumps(payload), timeout=60)
+        assert done.returncode == 0 and done.stderr == ''
+        return json.loads(done.stdout)
+
+    assert run('SessionStart', source='startup') == {}
+    node = tmp_path / 'src' / name / name / f'{name}_node.py'
+    node.write_text(node.read_text(encoding='utf-8') + '# edited in the session\n', encoding='utf-8')
+    output = run('Stop')
+    assert output['decision'] == 'block'
+    assert f'{name}: `cd src/{name} && python3 -m pytest test -q`' in output['reason']
+
+
 @pytest.mark.parametrize('command,asked', [
     # these run no test, or none of demo's
     ('pytest --collectonly', True), ('command -v pytest', True), ('python3 tool.py -m pytest', True),

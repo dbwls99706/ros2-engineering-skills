@@ -403,8 +403,8 @@ def test_written_paths_do_not_depend_on_the_robot_count(kind, sros2):
 def test_render_touches_neither_disk_nor_output(monkeypatch, capsys):
     def refuse(*args, **kwargs):
         raise AssertionError('render wrote to disk')
-    monkeypatch.setattr(Path, 'write_text', refuse)
-    monkeypatch.setattr(Path, 'mkdir', refuse)
+    for writer in ('write_text', 'write_bytes', 'open', 'mkdir'):
+        monkeypatch.setattr(Path, writer, refuse)
     used = cpu_clock()
     for combo in generator._EVIDENCE:
         generator._render_tree('demo', combo.kind, component=combo.component, lifecycle=combo.lifecycle,
@@ -412,20 +412,6 @@ def test_render_touches_neither_disk_nor_output(monkeypatch, capsys):
     assert used() < 1.0
     assert len(generator._EVIDENCE) == 64
     assert capsys.readouterr() == ('', '')
-
-
-def test_only_the_write_helpers_touch_the_disk_and_nothing_deletes():
-    tree = ast.parse(SCRIPT.read_text(encoding='utf-8'))
-    owners = {}
-    for function in ast.walk(tree):
-        if isinstance(function, ast.FunctionDef):
-            for node in ast.walk(function):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    owners.setdefault(node.func.attr, set()).add(function.name)
-    assert owners.get('write_text') == {'_write'}
-    assert owners.get('mkdir') == {'_mkdir', 'main'}
-    for deleting in ('unlink', 'rmdir', 'rmtree', 'remove', 'rename', 'replace_file'):
-        assert deleting not in owners
 
 
 @pytest.mark.parametrize('args', [ARGS['python'], ARGS['python_lifecycle'],

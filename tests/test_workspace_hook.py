@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import claude_hook
+from scripts import create_package
 from scripts import skill_workspace_hook as hook
 from tests.test_workspace_checks import LAUNCH, make_package
 from tests.timing import cpu_clock
@@ -308,6 +309,18 @@ class TestGeneratedPackages:
              '--dest', str(tmp_path / 'src')], capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
         assert hook.collect(str(tmp_path)) == ([], [], 1)
+
+    def test_the_generator_and_the_hook_know_the_same_lint_tests(self):
+        """Both scripts have to run alone, so each has its own list."""
+        assert create_package._LINT_TEST_FILES == hook.LINT_TESTS
+
+    @pytest.mark.parametrize('lifecycle', [False, True])
+    @pytest.mark.parametrize('name', ['copyright', 'pep257', 'mypy', 'xmllint', 'demo'])
+    def test_the_node_test_of_a_generated_package_is_found(self, tmp_path, name, lifecycle):
+        """Also when the package has the name of a lint test."""
+        create_package.create_python_package(name, tmp_path / 'src', lifecycle=lifecycle)
+        state, = hook.package_states(str(tmp_path))
+        assert (state['package'], state['tests']) == (name, f'src/{name}/test')
 
 
 class TestParameterYaml:

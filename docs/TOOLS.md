@@ -297,11 +297,34 @@ the target distribution.
 
 - A C++ package gets a `LifecycleNode`. A Python package gets a plain `Node` unless you add
   `--lifecycle`. Both get a launch file, parameters, and node tests, but no launch test.
-- It rejects names that it can show will not build or import. It prints a note when a
-  name check depends on the host and cannot decide.
+  `colcon test` runs them all.
+- A hardware interface package is a simulation template for `ros2_control`. It ignores commands
+  that are not finite or that come while the hardware is not active, starts at the
+  `initial_value` of the URDF, and has no launch file. It adapts to the installed `ros2_control`,
+  so a package that includes its header has to link its CMake target.
+- It rejects names that it can show will not build or import, such as a C++ package named
+  `main`, or a Python package named `flake8`, which its own lint tests import. When a C++
+  compiler is installed, it also rejects names that the system headers declare, such as
+  `signal` or `index`. It does not check names of the ROS C libraries, such as `rcl_init`,
+  or of Python modules that only some distributions import, such as `typeguard`. A name that ends
+  with an underscore is refused for Python packages, and for C++ packages with `--robots`. It prints a
+  note when a name check depends on the host and cannot decide.
+- `--maintainer-email` takes only an address that the ROS build tools accept in `package.xml`:
+  `name@domain.tld` in ASCII. They cannot read a package with `dev@localhost`.
 - `--force` overwrites every file that the selected options generate, including your edits,
   and does not warn about them. Commit or back up your changes first. Other files are kept.
-- `--force` never deletes files. When it finds the files of an earlier generation that the
+- When `--force` fails, or you press Ctrl+C, it puts the old files back and exits with 1 or
+  130. A read-only file, or a directory that is too full for a copy of the files that change,
+  stops it before the first change. If a file cannot be put back, or the run was killed, the
+  old files are in `.create_package-backup/before` in the package. The error names that
+  directory, and the next `--force` stops there until you delete it.
+- `--force` keeps the mode and owner of a file. If the file has another hard link, that link
+  keeps the old content. `--force` refuses a package that contains a symbolic link or a
+  Windows junction.
+- A new package appears only when it is complete.
+- A new version of the generator changes no existing package. The README of a new hardware
+  interface package lists what to take over by hand into one from version 0.2.0 or older.
+- `--force` never deletes your files. When it finds the files of an earlier generation that the
   selected options no longer create, such as after dropping `--robots`, it writes nothing
   and lists them. Adding an option does not stop it.
 - `--sros2` adds one SROS2 enclave per launched process, for C++ and Python packages.
