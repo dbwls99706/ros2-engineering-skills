@@ -43,7 +43,7 @@ python -m pytest tests/ -v --tb=short \
 python scripts/eval_runner.py
 ```
 
-CI divides the tests of each Python version into two jobs. A new `tests/test_*.py` file is in one of
+CI divides the tests of each Python version into three jobs. A new `tests/test_*.py` file is in one of
 them without an entry anywhere. To run the tests faster, use several processes:
 `python tests/run_unit_tests.py 4 -q`. A test of the installer, a lock or a file replacement that
 also has to pass on Windows needs an entry in `tests/run_windows_tests.py`. See
