@@ -644,8 +644,7 @@ command that can move hardware is surfaced by the plugin hook: `advise`
 (default), `ask`, or `off`. The [manual check](TOOLS.md#skill_validate_hookpy) honors `off` too,
 but only the plugin asks. The detection rules and their limits are in the
 [skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware). `ask` does not cover every
-command that can move hardware: a controller spawner started with `ros2 run`, for example, passes
-without a question.
+command that can move hardware: `ros2 launch`, for example, passes without a question.
 
 `ask` is an experimental option. What the Claude Code hooks reference states
 (reviewed 2026-12-30) and what has been observed are different things:

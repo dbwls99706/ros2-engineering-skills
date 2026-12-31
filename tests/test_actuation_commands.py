@@ -2651,3 +2651,108 @@ def test_a_candidate_that_cannot_be_scanned_is_reported(monkeypatch):
     out = hook._Analysis(actuation=True, budget=hook._Budget())
     hook._inspect_other('xterm', [('-e', False), (PUB, False)], [], hook._ACTUATION_MAX_DEPTH, out)
     assert out.notes == ['could not read the arguments of `xterm`']
+
+
+# --- controllers: the programs of controller_manager and the topics of ros2_controllers ----------------------------
+
+SPAWN = 'ros2 run controller_manager '
+
+
+@pytest.mark.parametrize('command', [
+    SPAWN + 'spawner joint_trajectory_controller',
+    SPAWN + 'spawner joint_state_broadcaster',
+    SPAWN + "'spawner' jtc -c /arm/controller_manager",
+    SPAWN + 'spawner jtc --inactive',
+    SPAWN + 'spawner jtc --load-only',
+    SPAWN + 'spawner --help',
+    SPAWN + 'unspawner jtc',
+    SPAWN + 'hardware_spawner arm --activate',
+    SPAWN + 'ros2_control_node --ros-args --params-file c.yaml',
+    'ros2 run --prefix "gdb --args" controller_manager ros2_control_node',
+    'ros2 run --prefix "taskset -c 1" controller_manager ros2_control_node',
+    'sudo -E ' + SPAWN + 'spawner jtc',
+    'docker exec nav ' + SPAWN + 'spawner jtc',
+    'kubectl exec pod -- ' + SPAWN + 'unspawner jtc',
+    'bash -c "' + SPAWN + 'spawner jtc"',
+    'for c in a b; do ' + SPAWN + 'spawner $c; done',
+    'echo a | xargs -I{} ' + SPAWN + 'spawner {}',
+])
+def test_the_programs_of_controller_manager_are_high(command):
+    assert judged(command) == HIGH
+
+
+def test_a_controller_program_behind_a_program_that_is_not_read_is_asked_about():
+    # unbuffer is judged as for every other ros2 command.
+    assert judged('unbuffer ' + SPAWN + 'spawner jtc') == judged('unbuffer ' + PUB) == UNREAD
+
+
+@pytest.mark.parametrize('command, verdict', [
+    (SPAWN + '"$PROGRAM"', UNREAD),
+    (SPAWN + 'spawner$SUFFIX jtc', UNREAD),
+    ('ros2 run "$PACKAGE" spawner jtc', UNREAD),
+    (SPAWN, NONE),
+    (SPAWN + 'other_program', NONE),
+    ('ros2 run --help controller_manager spawner', NONE),
+    ('ros2 run my_robot spawner jtc', NONE),
+    ('ros2 run demo_nodes_cpp "$PROGRAM"', NONE),
+    ('ros2 run --prefix gdb demo_nodes_cpp "$PROGRAM"', NONE),
+    ('ros2 pkg executables controller_manager', NONE),
+    ('ros2 control list_controllers', NONE),
+    ('echo ' + SPAWN + 'spawner jtc', NONE),
+    ('grep -rn "' + SPAWN + 'spawner" docs', NONE),
+])
+def test_other_programs_and_text_are_no_controller_command(command, verdict):
+    assert judged(command) == verdict
+
+
+def _publish(topic, type_name):
+    return 'ros2 topic pub ' + topic + ' ' + type_name + " '{}'"
+
+
+@pytest.mark.parametrize('topic, type_name', [
+    ('/gpio/commands', 'control_msgs/msg/DynamicInterfaceGroupValues'),
+    ('/gripper/commands', 'std_msgs/msg/Float64MultiArray'),
+    ('/$ROBOT/arm/commands', 'std_msgs/msg/Float64MultiArray'),
+    ('/pid/reference', 'control_msgs/msg/MultiDOFCommand'),
+    ('/pid/reference', 'control_msgs/MultiDOFCommand'),
+    ('/admittance_controller/joint_references', 'trajectory_msgs/msg/JointTrajectoryPoint'),
+    ('/admittance_controller/wrench_reference', 'geometry_msgs/msg/WrenchStamped'),
+    ('/gpio_controller/commands', 'std_msgs/msg/Float64MultiArray'),
+])
+def test_the_command_topics_of_a_controller_are_high(topic, type_name):
+    assert judged(_publish(topic, type_name)) == HIGH
+
+
+@pytest.mark.parametrize('topic, type_name', [
+    ('/plot/reference', 'std_msgs/msg/Float64MultiArray'),  # each type belongs to one of the two topics
+    ('/plot/commands', 'control_msgs/msg/MultiDOFCommand'),
+    ('/arm/command', 'std_msgs/msg/Float64MultiArray'),
+    ('/arm/commands', 'example_interfaces/msg/Float64MultiArray'),
+    ('/my_app/commands', 'std_msgs/msg/String'),
+    ('/commands', 'std_msgs/msg/Float64MultiArray'),  # a controller's topic is in the controller's namespace
+    ('/plot/wrench_reference', 'geometry_msgs/msg/WrenchStamped'),
+    ('/chatter', 'std_msgs/msg/String'),
+])
+def test_other_topics_of_these_names_or_types_are_none(topic, type_name):
+    assert judged(_publish(topic, type_name)) == NONE
+
+
+def test_a_controller_program_is_asked_about_in_ask_mode_only():
+    for mode, asked in (('ask', True), ('advise', False)):
+        output = json.loads(_adapter(SPAWN + 'spawner jtc', mode).stdout)['hookSpecificOutput']
+        assert (output.get('permissionDecision') == 'ask') is asked
+        assert '`ros2 run controller_manager spawner`' in output['additionalContext']
+
+
+def test_the_contract_names_the_gaps_that_are_left():
+    text = ' '.join((ROOT / 'docs/SKILL_CONTRACT.md').read_text(encoding='utf-8').split())
+    gaps = text[text.index('Known gaps, where `status` is `none`'):text.index('So `none` is no permission')]
+    for command in ('/opt/ros/jazzy/lib/controller_manager/spawner jtc',
+                    _publish('/safety/motion_permit', 'std_msgs/msg/Bool'),
+                    'bash -c "$CMD"', 'ros2 run my_package "$EXE"'):
+        assert judged(command) == NONE, command
+    assert '`.../lib/controller_manager/spawner`' in gaps and '`/safety/motion_permit`' in gaps
+    # The list of what is never counted as clean says that it is about commands with the text `ros2`.
+    assert 'In a command that contains the text `ros2`, what cannot be judged is listed in `checks_skipped`' in text
+    assert '(without that text, `bash -c "$CMD"` gives `none`)' in text
+    assert '`ros2 run my_package "$EXE"` is `none`' in text

@@ -28,6 +28,7 @@ import skill_validate_hook as validate  # noqa: E402
 import skill_workspace_hook as workspace_hook  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from tests.test_workspace_checks import found, make_package  # noqa: E402
+from tests.timing import cpu_clock  # noqa: E402
 
 
 @pytest.fixture
@@ -689,8 +690,8 @@ def test_the_place_of_an_edit_is_looked_up_among_the_later_replacements(tmp_path
     edits.append({"old_string": "zz", "new_string": "yyy", "replace_all": True})
     looked = count(validate.bisect, "bisect_right")
     text, places, _written = validate._apply_edits(str(path), edits)
-    # The place and both ends of the text written of each of the 20 edits before.
-    assert len([args for args in looked if len(args[0]) == 300]) == 60
+    # The place of each of the 20 edits before, and the start of the 300 lines they left alone.
+    assert len([args for args in looked if len(args[0]) == 300]) == 21
     assert [text[start:end] for start, end in places[:-1]] == [edit["new_string"] for edit in edits[:-1]]
     assert places[-1] is None and text.count("yyy") == 300
 
@@ -721,13 +722,15 @@ def test_places_after_replace_all_are_those_of_going_through_every_replacement(t
         if old == "\0":
             continue
         new = pick.choice(["", "c", "ccc"])
-        starts, at = [], middle.find(old)
+        # Text that is removed takes the line break behind it along, where there is one.
+        gone = old + "\n" if not new and old != "\n" and old + "\n" in middle else old
+        starts, at = [], middle.find(gone)
         while at >= 0:
             starts.append(at)
-            at = middle.find(old, at + len(old))
+            at = middle.find(gone, at + len(gone))
         _text, places, _written = validate._apply_edits(str(path), [
             first, {"old_string": old, "new_string": new, "replace_all": True}])
-        assert places[0] == moved_as_before(place, starts, len(old), len(new)), (text, first, old, new)
+        assert places[0] == moved_as_before(place, starts, len(gone), len(new)), (text, first, old, new)
         kept += places[0] is not None
     assert kept > 200
 
@@ -767,6 +770,43 @@ def test_the_syntax_tree_does_not_outlast_the_check():
         validate._python_tree = real
     gc.collect()
     assert len(made) == 2 and [reference() for reference in made] == [None, None]
+
+
+def test_a_python_file_is_parsed_once_for_its_ros_context_and_its_checks(tmp_path, monkeypatch, count):
+    path = tmp_path / "node.py"
+    path.write_text("import os, rclpy\nend = 1\ndef f():\n    global x\n")
+    edit = {"old_string": "end = 1", "new_string": "global end"}
+
+    def parsed(tool, **tool_input):
+        monkeypatch.setattr(validate, "_read_hook_payload", lambda: (
+            tool, {"file_path": str(path), **tool_input}, str(tmp_path), {}))
+        calls = count(validate.ast, "parse")
+        return len(validate._event_mode_issues()[0]), len(calls)
+    assert parsed("Edit", **edit) == (1, 1)
+    assert parsed("Write", content=path.read_text()) == (1, 1)
+    # Text without the name of a ROS module is not parsed to find out that it imports none.
+    path.write_text("import os\nend = 1\n")
+    assert parsed("Edit", **edit) == parsed("Write", content="import time\nglobal end\n") == (0, 0)
+    # The file as edited, then as it is on disk.
+    path.write_text('"""\nimport rclpy\n"""\nend = 1\n')
+    assert parsed("Edit", **edit) == (0, 2)
+    # A manifest answers before either is read.
+    (tmp_path / "package.xml").write_text("<package><buildtool_depend>ament_python</buildtool_depend></package>")
+    assert parsed("Edit", **edit) == (1, 1)
+
+
+@pytest.mark.no_cover
+@pytest.mark.parametrize("part", [
+    "a, ", "import ", "import a, \\\n", ";import ", "from a import (\n", "if :", "if;", "\\\n", "; ",
+    '\\"""', "''' ", '"', "\"'", "# '\n", " ", "x"])
+def test_the_imports_of_a_large_text_that_does_not_parse_are_found_in_linear_time(part):
+    seconds = cpu_clock()
+    for before in ("", "import ", "if ", '"""', "x = '"):
+        text = "def broken(:\nrclpy\n" + before + part * (400000 // len(part)) + "\\"
+        code = validate._Code(text)
+        code.__dict__["tree"] = None  # the parser is not what is measured
+        assert not validate._has_ros_marker(text, "node.py", code)
+    assert seconds() < 3
 
 
 # ---------------------------------------------------------- the workspace hook

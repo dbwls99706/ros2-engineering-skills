@@ -230,8 +230,9 @@ mode, the plugin asks for a high-confidence finding and for any part that was no
 beside a low-confidence finding. A low-confidence finding alone is only reported.
 
 The analysis works from names, so `none` is no permission to run a command. It misses, among
-others, the spawners of `controller_manager` started with `ros2 run`, a GPIO or PID controller
-whose name does not end in `controller`, and topics of your own application. See the
+others, `ros2 launch`, a program started by its path, and topics of your own application. It also
+reports commands that only might move hardware: every `ros2 run controller_manager spawner`, also
+for `joint_state_broadcaster` and with `--inactive`. See the
 [known gaps](SKILL_CONTRACT.md#commands-that-can-move-hardware).
 
 The manual check also honors `ROS2_SKILL_ACTUATION=off`. `ask` changes nothing here: only the

@@ -13,6 +13,8 @@ import sys
 
 import pytest
 
+from tests.test_discovery_reference import LOCALHOST_ONLY
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
@@ -119,6 +121,154 @@ def test_an_unambiguous_ros_import_or_include_is_enough(path, content):
     assert [issue['message'] for issue in report['issues'] if 'time.sleep' in issue['message']]
 
 
+SLEEP = 'time.sleep(1)\n'
+BROKEN = 'def broken(:\n'  # Python cannot parse a file with this line
+IMPORTS = {
+    'second of a list': 'import time, rclpy\n',
+    'second of a list, aliased': 'import time as t, rclpy.node as n\n',
+    'second statement of the line': 'import time; import rclpy\n',
+    'on the line of a try': 'try: import rclpy\nexcept ImportError: pass\n',
+    'message module': 'import sensor_msgs.msg\n',
+    'message module, aliased': 'import time, sensor_msgs.msg as m\n',
+    'message module from its package': 'from sensor_msgs import msg\n',
+    'a file of the message module': 'import geometry_msgs.msg._twist\n',
+    'continued line': 'import time, \\\n    rclpy\n',
+    'form feed': '\f\timport time, rclpy\n',
+    'byte order mark': '\ufeffimport time, rclpy\n',
+    'windows line ends': 'import time, rclpy\r\nx = 1\r\n',
+    'old mac line ends': 'import time\rimport rclpy\r',
+}
+NO_IMPORTS = {
+    'docstring': '"""\nimport rclpy\n"""\nimport time\n',
+    'string': "x = '''\nfrom sensor_msgs.msg import Image\n'''\nimport time\n",
+    'comment': '# import rclpy\nimport time\n',
+    'comment after a colon': '# note: import rclpy first\nimport time\n',
+    'string after a colon': "x = 'usage: import rclpy'\n",
+    'string after a semicolon': "x = 'a; import rclpy'\n",
+    'dict value': "x = {'usage': 'import rclpy', 'more': 'try: import rclpy'}\n",
+    'module of the package': 'from .rclpy import x\nfrom . import rclpy\n',
+    'other packages': 'import rclpy_like, my_msgs_tool.msg\nfrom a.sensor_msgs.msg import x\n',
+    'alias only': 'import time as rclpy\n',
+    'package without its messages': 'import sensor_msgs, tf2_ros\nfrom sensor_msgs import tools\n',
+}
+
+
+def _sleeps(tool_input, tool='Write', cwd=None):
+    """The lines at which the hook warns about time.sleep()."""
+    issues = _event(tool_input, tool=tool, cwd=cwd)['issues']
+    return [issue['line'] for issue in issues if 'time.sleep' in issue['message']]
+
+
+def _adapter_text(tool_input, tool, tmp_path):
+    """What claude_hook.py passes on to the model for the same event."""
+    result = subprocess.run(
+        [sys.executable, '-B', str(ROOT / 'scripts/claude_hook.py'), 'PreToolUse'],
+        input=json.dumps({'session_id': 'context', 'cwd': str(tmp_path), 'hook_event_name': 'PreToolUse',
+                          'tool_name': tool, 'tool_input': tool_input}),
+        capture_output=True, text=True, timeout=15, env={**os.environ, 'XDG_CACHE_HOME': str(tmp_path / 'cache')})
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout).get('hookSpecificOutput', {}).get('additionalContext', '')
+
+
+@pytest.mark.parametrize('rest', ['', BROKEN], ids=['parses', 'does not parse'])
+@pytest.mark.parametrize('name', sorted(IMPORTS) + sorted(NO_IMPORTS))
+def test_the_import_statements_of_a_python_file_decide(tmp_path, name, rest):
+    text = {**IMPORTS, **NO_IMPORTS}[name] + rest + SLEEP
+    line = len(text.lstrip('\ufeff').splitlines()) if '\f' not in text else 2 + bool(rest)
+    expected = [line] if name in IMPORTS else []
+    path = tmp_path / 'node.py'
+    assert _sleeps({'file_path': str(path), 'content': text}) == expected
+    # The same import in the file on disk, and an edit that writes only the call.
+    path.write_bytes((text + 'end = 1\n').encode('utf-8'))
+    edit = {'file_path': str(path), 'old_string': 'end = 1', 'new_string': 'time.sleep(2)'}
+    assert _sleeps(edit, tool='Edit') == [at + 1 for at in expected]
+    # Text of an unnamed file is read the same way.
+    assert _sleeps({'file_path': '', 'content': text}) == expected
+
+
+@pytest.mark.parametrize('name', ['second of a list', 'message module', 'docstring'])
+def test_the_adapter_passes_on_the_same_judgement(tmp_path, name):
+    text = {**IMPORTS, **NO_IMPORTS}[name] + SLEEP
+    path = tmp_path / 'node.py'
+    written = _adapter_text({'file_path': str(path), 'content': text}, 'Write', tmp_path)
+    path.write_text(text.replace(SLEEP, 'end = 1\n'), encoding='utf-8')
+    edits = [{'old_string': 'end = 1', 'new_string': SLEEP}]
+    edited = _adapter_text({'file_path': str(path), 'edits': edits}, 'MultiEdit', tmp_path)
+    assert ('time.sleep' in written) is ('time.sleep' in edited) is (name in IMPORTS)
+
+
+@pytest.mark.parametrize('broken', ['', BROKEN], ids=['parses', 'does not parse'])
+def test_an_import_typed_into_a_docstring_is_no_context(tmp_path, broken):
+    path = tmp_path / 'tool.py'
+    path.write_text('"""Tool.\n\nusage\n"""\nimport time\nend = 1\n' + broken, encoding='utf-8')
+    typed = {'old_string': 'usage', 'new_string': 'import rclpy'}
+    sleep = {'old_string': 'end = 1', 'new_string': 'time.sleep(1)'}
+    both = {'file_path': str(path), 'edits': [typed, sleep]}
+    assert _sleeps(both, tool='MultiEdit') == []
+    both['edits'] = [{'old_string': 'import time', 'new_string': 'import time, rclpy'}, typed, sleep]
+    assert _sleeps(both, tool='MultiEdit') == [6]
+
+
+@pytest.mark.parametrize('size', [pre._CONTEXT_HEAD_BYTES, pre._EDIT_READ_MAX], ids=['rebuilt', 'too large to rebuild'])
+def test_the_head_of_a_large_file_on_disk_may_end_inside_a_string(tmp_path, size):
+    tail = "import time\ntext = '''" + 'x y\n' * (size // 4) + "'''\nend = 1\n"
+    edit = {'old_string': 'end = 1', 'new_string': 'time.sleep(1)'}
+    for number, (head, found) in enumerate([
+            ('import os, rclpy\n', True), ('"""\nimport rclpy\n"""\n', False),
+            ('"""\nimport rclpy\n' + 'x y\n' * (size // 4) + '"""\n', False)]):  # the docstring goes on behind the head
+        path = tmp_path / f'node{number}.py'
+        path.write_text(head + tail, encoding='utf-8')
+        assert bool(_sleeps({'file_path': str(path), **edit}, tool='Edit')) is found
+
+
+def test_an_import_below_the_head_of_the_file_counts_only_when_it_is_written(tmp_path):
+    path = tmp_path / 'node.py'
+    path.write_text('import time\n' + '# pad\n' * (pre._CONTEXT_HEAD_BYTES // 6)
+                    + 'import os, rclpy\nend = 1\n', encoding='utf-8')
+    sleep = {'old_string': 'end = 1', 'new_string': 'time.sleep(1)'}
+    assert _sleeps({'file_path': str(path), **sleep}, tool='Edit') == []
+    written = {'old_string': 'import os', 'new_string': 'import sys'}
+    assert len(_sleeps({'file_path': str(path), 'edits': [written, sleep]}, tool='MultiEdit')) == 1
+
+
+@pytest.mark.parametrize('statement, expected', [
+    ('import os, launch', True), ('import os; from launch import LaunchDescription', True),
+    ('import launch_testing.actions as a', True), ('import os, launchpad', False),
+    ('"""\nfrom launch import LaunchDescription\n"""', False)])
+def test_the_launch_modules_of_a_launch_named_file_are_read_from_its_statements(tmp_path, statement, expected):
+    for rest in ('', BROKEN):
+        text = statement + '\n' + rest + SLEEP
+        assert bool(_sleeps({'file_path': '/w/robot.launch.py', 'content': text})) is expected
+        assert _sleeps({'file_path': '/w/robot.py', 'content': text}) == []
+
+
+@pytest.mark.parametrize('text', [
+    '    import os, rclpy\n    time.sleep(1)\n',  # indented, as cut out of a function
+    'if x: import rclpy\n    )\ntime.sleep(1)\n',
+    'from rclpy.\ntime.sleep(1)\n',  # still being typed
+    "x = 'open\nimport rclpy\ntime.sleep(1)\n",
+    '"""doc""" "\nimport rclpy\ntime.sleep(1)\n',
+])
+def test_incomplete_python_is_read_line_by_line(text):
+    assert len(_sleeps({'file_path': '/w/node.py', 'content': text})) == 1
+
+
+def test_text_and_syntax_tree_give_the_same_imports():
+    """What is read from text that does not parse, held against the tree of the Python files of this repository."""
+    seen = 0
+    for path in sorted(path for folder in ('scripts', 'tests', 'examples') for path in (ROOT / folder).rglob('*.py')):
+        text = path.read_text(encoding='utf-8')
+        tree, plain = pre._Code(text), pre._Code(text)
+        plain.__dict__['tree'] = None
+        expected, found = [sorted((module, first, list(names)) for module, names, first, _last in imports)
+                           for imports in map(pre._python_imports, (tree, plain))]
+        assert [item[:2] for item in found] == [item[:2] for item in expected], path
+        # The names of `from x import (` that stand on the next lines are not read from text.
+        assert all(names == whole[:len(names)] for (*_, names), (*_, whole) in zip(found, expected)), path
+        seen += len(expected)
+    assert seen > 300
+
+
 def test_launch_import_counts_only_in_a_launch_named_file():
     content = ('from launch import LaunchDescription\n'
                'x = Node(node_executable="talker")\n')
@@ -211,8 +361,11 @@ def test_manual_file_check_is_not_scoped(tmp_path):
 
 @pytest.mark.parametrize('distro,fragment', [
     (None, 'ROS_DISTRO is not set'), ('', 'ROS_DISTRO is not set'),
-    ('jazzy', 'Use ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST instead'),
-    ('rolling', 'Use ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST instead')])
+    # A name this check does not know is no reason to prescribe the replacement either.
+    ('unknown', 'ROS_DISTRO names no distribution'), ('humbel', 'ROS_DISTRO names no distribution'),
+    ('eloquent', 'ROS_DISTRO names no distribution'), ('noetic', 'ROS_DISTRO names no distribution'),
+    ('jazzy', 'replace a 1 with ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST'),
+    ('rolling', 'Where 1 was meant to confine discovery, set ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST')])
 def test_localhost_only_advice_is_conditional_when_the_distro_is_unknown(monkeypatch, distro, fragment):
     if distro is None:
         monkeypatch.delenv('ROS_DISTRO', raising=False)
@@ -222,7 +375,43 @@ def test_localhost_only_advice_is_conditional_when_the_distro_is_unknown(monkeyp
                 pre.check_content('export ROS_LOCALHOST_ONLY=1\n', 'bringup.py')]
     assert len(messages) == 1 and fragment in messages[0] and 'since Iron' in messages[0]
     # An unknown distribution must not be told to switch variables outright.
-    assert ('Humble and earlier' in messages[0]) is (not distro)
+    assert ('Humble and earlier' in messages[0]) is (distro not in ('jazzy', 'rolling'))
+
+
+@pytest.mark.parametrize('distro', ['iron', 'jazzy', 'kilted', 'lyrical', 'rolling'])
+@pytest.mark.parametrize('name, line', [
+    ('n.py', 'os.environ["ROS_LOCALHOST_ONLY"] = "1"'), ('n.py', 'os.environ["ROS_LOCALHOST_ONLY"] = "0"'),
+    ('n.py', 'x = os.getenv("ROS_LOCALHOST_ONLY")'), ('n.py', 'os.environ.pop("ROS_LOCALHOST_ONLY", None)'),
+    ('n.py', 'os.environ["ROS_LOCALHOST_ONLY"] = str(int(alone))'),
+    ('n.cpp', 'setenv("ROS_LOCALHOST_ONLY", "0", 1);')])
+def test_localhost_only_advice_holds_for_every_value(monkeypatch, distro, name, line):
+    """0 leaves discovery open (rcl): LOCALHOST in its place would cut the robot off."""
+    monkeypatch.setenv('ROS_DISTRO', distro)
+    message, = [issue['message'] for issue in pre.check_content(line + '\n', name) if 'LOCALHOST' in issue['message']]
+    removed = distro not in ('iron', 'jazzy')
+    assert ('removed in Kilted' in message) is removed and ('still read' in message) is not removed
+    assert ' 1 ' in message and 'for a 0' in message
+    # An inherited 1 is cancelled by the 0 as long as the variable is read, so the 0 must not simply go.
+    assert 'remove it' not in message and ('cancels an inherited 1' in message) is not removed
+    assert 'instead' not in message
+
+
+@pytest.mark.parametrize('distro', ['foxy', 'galactic', 'humble'])
+def test_localhost_only_is_the_right_variable_before_iron(monkeypatch, distro):
+    monkeypatch.setenv('ROS_DISTRO', distro)
+    assert pre.check_content('os.environ["ROS_LOCALHOST_ONLY"] = "0"\n', 'n.py') == []
+
+
+def test_the_new_variable_alone_gets_no_advice(monkeypatch):
+    monkeypatch.setenv('ROS_DISTRO', 'jazzy')
+    assert pre.check_content('os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "SUBNET"\n', 'n.py') == []
+
+
+@pytest.mark.parametrize('distro, status', sorted(LOCALHOST_ONLY.items()))
+def test_the_advice_and_the_references_agree_on_each_distribution(monkeypatch, distro, status):
+    monkeypatch.setenv('ROS_DISTRO', distro)
+    text = ''.join(issue['message'] for issue in pre.check_content('x = "ROS_LOCALHOST_ONLY"\n', 'n.py'))
+    assert ('still read' in text, 'removed in Kilted' in text) == (status == 'deprecated', status == 'removed')
 
 
 def test_advice_wording_does_not_overstate_the_defect():

@@ -310,8 +310,20 @@ MapMetaData info          # resolution, width, height, origin
 int8[] data               # occupancy values
 ```
 
-- **Cell values:** `-1` = unknown, `0` = free, `100` = occupied.
-  Values 1–99 represent probability of occupancy.
+- **Cell values:** the message definition calls them "application dependent", so what a
+  value means depends on the publisher. Take the threshold from the publisher's
+  contract, and test for negative values first:
+
+  | Publisher | Unknown | Free | Occupied | Between |
+  |---|---|---|---|---|
+  | `nav2_map_server`, `trinary` mode (default) | `-1` | `0` | `100` | not used |
+  | `nav2_map_server`, `scale` mode | `-1` | `0` | `100` | occupancy, scaled |
+  | `nav2_map_server`, `raw` mode | `-1` | the pixel value as it is | the pixel value as it is | pixel values up to `100` |
+  | Nav2 costmap topics | `-1` | `0` | `100` lethal, `99` inscribed | `1`–`98`: scaled cost, not a probability |
+  | A binary grid (the example of the message definition) | `-1` | `0` | `1` | not used |
+
+  A check for `== 100` finds no obstacle in a binary grid and misses the cells of a
+  costmap where the robot center would already be in collision (`99`).
 - **Data layout:** Row-major, starting from the origin (lower-left corner).
   Index = `y * width + x`.
 
@@ -550,8 +562,15 @@ Every ROS 2 action server reports goal status using these codes:
 
 - **Feedback should be lightweight** — published at high frequency during execution.
   Do not put large data (images, point clouds) in feedback.
-- **Result is published once** when the goal reaches a terminal state
-  (SUCCEEDED, CANCELED, or ABORTED).
+- **The result is not a topic.** It is ready when the goal reaches a terminal state
+  (SUCCEEDED, CANCELED, or ABORTED), and a client asks for it through the get-result
+  service: `get_result_async()` in `rclpy`, `result_callback` in `rclcpp_action`.
+  Feedback and status are topics.
+- **The server keeps a result for a limited time** after the goal ended. The default is
+  15 minutes on Humble and 10 seconds from Jazzy on, but for `rclpy` servers still 15
+  minutes on Jazzy. A client that asks later gets status `UNKNOWN`. To change it, set
+  `result_timeout` of the server (seconds in `rclpy`; in `rclcpp_action` it is
+  `result_timeout.nanoseconds` of the server options).
 - **Goal IDs are UUIDs** — unique across the system and across time.
 
 ```python

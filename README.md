@@ -215,8 +215,8 @@ To be asked before most recognized hardware commands (experimental):
 export ROS2_SKILL_ACTUATION=ask
 ```
 
-The hook does not recognize `ros2 launch`, `ros2 bag play`, or the controller spawners, and
-it does not inspect commands inside external script files.
+The hook does not recognize `ros2 launch` or `ros2 bag play`, and it does not inspect
+commands inside external script files.
 
 [PowerShell and other values](docs/CLIENT_COMPATIBILITY.md#hook-settings) ·
 [Hook behavior and configuration](docs/SKILL_CONTRACT.md#claude-protocol-adapter)

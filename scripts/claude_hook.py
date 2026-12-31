@@ -370,8 +370,7 @@ def fresh_conventions(payload, report):
     issues = report.get('issues')
     if not isinstance(issues, list):
         return
-    log = _session_log(payload, '.conventions')
-    shown = _log_lines(log)
+    shown = _log_lines(_session_log(payload, '.conventions'))
     kept, new = [], []
     for issue in issues:
         key = issue.get('key') if isinstance(issue, dict) else None
@@ -380,8 +379,15 @@ def fresh_conventions(payload, report):
                 continue
             new.append(key)
         kept.append(issue)
-    _log_append(log, [key for key in new if re.fullmatch(r'[\w/]{1,80}', key)])
     report['issues'] = kept
+
+
+def remember_conventions(payload, report, feedback):
+    """Keep which message conventions *feedback* gives whole: one its limits cut off is shown at a later write."""
+    _log_append(_session_log(payload, '.conventions'), [
+        issue['key'] for issue in report['issues']
+        if issue.get('category') == 'convention' and isinstance(issue.get('key'), str)
+        and re.fullmatch(r'[\w/]{1,80}', issue['key']) and str(issue.get('message')) in feedback])
 
 
 def _relative_path(text):
@@ -2440,6 +2446,8 @@ def run_validator(event, payload):
         return notice('skipped: invalid validator output (' + str(exc) + ').'), '', 0
     if not feedback:
         return {}, '', 0
+    if event == 'PreToolUse':
+        remember_conventions(payload, report, feedback)
     if confirm:
         # "ask" hands the decision to the user. It never grants: there is no
         # "allow" here, and a blocking exit above always takes precedence.

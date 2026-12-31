@@ -759,17 +759,26 @@ none of this, so no bound changes its verdicts.
 
 Known gaps, where `status` is `none` and `ask` does not ask:
 
-- `ros2 run` is judged by a word with `teleop` in it and by the command in its
-  `--prefix`, not by what the program does. `spawner`, `unspawner`,
-  `hardware_spawner` and `ros2_control_node` of `controller_manager` are not
-  recognized, although they can activate or stop controllers and hardware.
+- `ros2 run` is judged by a word with `teleop` in it, by the command in its
+  `--prefix`, and by the programs `spawner`, `unspawner`, `hardware_spawner` and
+  `ros2_control_node` of `controller_manager`, not by what another program does.
+  A program started by its path (`.../lib/controller_manager/spawner`) is not
+  seen.
 - The command topic of a controller is recognized when the name of the
-  controller ends in `controller` or the message type is a motion type.
-  `/gpio_controller/commands` and `/pid_controller/reference` are found; a GPIO
-  controller named `gpio` (`/gpio/commands`) and a PID controller named `pid`
-  (`/pid/reference`) are not.
+  controller ends in `controller`, when the message type is a motion type, and
+  for the pairs that ros2_controllers uses: `commands` with `Float64MultiArray`
+  or `DynamicInterfaceGroupValues`, and `reference` with `MultiDOFCommand`. So
+  `/gpio/commands` and `/pid/reference` are found with those types; the topics
+  `joint_references` and `wrench_reference` of an admittance controller are
+  found only below a name that ends in `controller`.
 - A topic of one application, such as `/safety/motion_permit`, is not known to
   the check.
+
+The other way round, the four programs of `controller_manager` are findings in
+every form: `spawner` with `--inactive`, `--load-only` or `--help`, for
+`joint_state_broadcaster`, which only reads state, and with mock hardware too. An
+option or a name that is misread must not make a finding go away, so `ask` asks
+for all of them.
 
 So `none` is no permission to run a command, and `ask` is neither an approval
 step for every command nor a physical safety boundary.
@@ -792,20 +801,22 @@ the table is not guessed at: whether it takes a value is unknown, so the command
 position is too.
 
 The literal part of a `ros2` command is classified first — `/$NS/cmd_vel` and
-`ROS_DOMAIN_ID=$ID ros2 topic pub /cmd_vel ...` are still findings. What cannot
-be judged is listed in `checks_skipped` as `actuation: <reason>` and never
-counted as clean: unbalanced quoting, a command name that is a variable or
-substitution (which covers `bash -c "$CMD"`, `ssh host "$CMD"`,
-`trap "$CMD" EXIT` and `env -S "$CMD"`), an `eval` with a dynamic part (reported
-alongside any finding from its literal part), a dynamic word where `sg` decides
-its command, commands piped into a shell, a `ros2` target that is not literal
-and matches no known pattern, an unrecognized option of the tools above,
-`kubectl exec` without `--`, the arguments of `parallel`, `script`, `flock`,
-`chroot`, and `screen`, a `ros2` command in the arguments of another program
-(see above), a request that cannot be read, `ros2 param load`, an unrecognized
-ros2 option, PowerShell, and `cmd`. An unrelated dynamic command in the same
-call, such as `eval "$(ssh-agent -s)"` before a `ros2` command, is reported as
-unread as well.
+`ROS_DOMAIN_ID=$ID ros2 topic pub /cmd_vel ...` are still findings. In a command
+that contains the text `ros2`, what cannot be judged is listed in
+`checks_skipped` as `actuation: <reason>` and never counted as clean (without
+that text, `bash -c "$CMD"` gives `none`): unbalanced quoting, a command name
+that is a variable or substitution (which covers `bash -c "$CMD"`, `ssh host
+"$CMD"`, `trap "$CMD" EXIT` and `env -S "$CMD"`), an `eval` with a dynamic part
+(reported alongside any finding from its literal part), a dynamic word where
+`sg` decides its command, commands piped into a shell, a `ros2` target that is
+not literal and matches no known pattern (for `ros2 run`, the package, or the
+program of `controller_manager`; `ros2 run my_package "$EXE"` is `none`), an
+unrecognized option of the tools above, `kubectl exec` without `--`, the
+arguments of `parallel`, `script`, `flock`, `chroot`, and `screen`, a `ros2`
+command in the arguments of another program (see above), a request that cannot
+be read, `ros2 param load`, an unrecognized ros2 option, PowerShell, and `cmd`.
+An unrelated dynamic command in the same call, such as `eval "$(ssh-agent -s)"`
+before a `ros2` command, is reported as unread as well.
 
 `ROS2_SKILL_ACTUATION` selects the delivery: `advise` (default) adds context
 for the model and leaves the permission flow alone; `ask` requests the user's
@@ -828,25 +839,47 @@ Automatic checks apply only where ROS context is confirmed for the file itself.
 PreToolUse source advice needs an unambiguous ROS import or include in the text
 being written (`rclpy`, `launch_ros`, `rclcpp/...`, a `*_msgs`/`*_interfaces`
 message module), a valid ROS package manifest in the file's directory or above
-it, or such an import in the first 64 KiB of the file already on disk. A
-`package.xml` counts only when it parses as a `<package>` that declares an
-`ament_*` build; the file name alone, `from launch import ...`, and names
-starting with `ament_` are not evidence. A payload without a path needs the
-import in its text. Without confirmed context the hook says nothing: missing a
-helper file outside any package is preferred to advising a web project to use
-node timers. The manual `--file` check is not scoped, because the user named the
-file. `global` and the deprecated launch_ros keywords (`node_executable=`,
-`node_name=`, `node_namespace=`) are read from the Python syntax tree; text
-that does not parse is matched with a narrower pattern. An Edit or MultiEdit
-is checked on the file as the edit leaves it: only the lines it writes are
-reported, at the line they take in that file (line 0 when that cannot be told).
-When that file has no syntax tree (it does not parse, is larger than 1 MiB, is
-missing without being created by the edit, or the edit does not apply), the
-edited text is checked alone. Text that is only `name=value` then counts as
-keyword arguments cut out of a call, so a lone assignment such as
+it, or such an import in the first 64 KiB of the file already on disk.
+The import statements of a Python file are read from its syntax tree, in any
+order and form; text in a docstring or string is no import, and a message
+package alone (`import sensor_msgs`) does not count. Text that does not parse
+is read for import statements line by line, without its comments and strings;
+an `#include` in a block comment of a C/C++ file still counts. For an
+Edit or MultiEdit the text being written is the lines it writes, as the edited
+file has them, so an import that an edit completes counts and one that a later
+edit takes back does not. A `package.xml` counts only when it parses as a
+`<package>` that declares an `ament_*` build; the file name alone, `from launch
+import ...`, and names starting with `ament_` are not evidence. A payload
+without a path needs the import in its text. Without confirmed context the hook
+says nothing: missing a helper file outside any package is preferred to advising
+a web project to use node timers. The manual `--file` check is not scoped,
+because the user named the file. `global` and the deprecated launch_ros keywords
+(`node_executable=`, `node_name=`, `node_namespace=`) are read from the Python
+syntax tree; text that does not parse is matched with a narrower pattern.
+
+An Edit or MultiEdit is checked on the file as the edits leave it, and gives
+what a Write of that file gives on the lines the edits write, at their line in
+that file. A line is written when an edit put text in it, took text out of it,
+joined it with another or cut it in two; a whole line that is removed leaves the
+lines around it as they were. A pattern that already stood on a written line is
+reported with it, also when only a comment on that line changed. Each message
+convention names the place where the edited file imports the type, in its first
+64 KiB or on a written line; an edit that only removes text gives none. Removed
+text takes the line break behind it along, as Claude Code does it.
+
+When the edited file cannot be rebuilt (it is larger than 1 MiB, cannot be
+decoded, is missing without being created by the edit, or the edit does not
+apply), each new text is checked alone and its findings name line 0. The same
+holds for `global` and the launch_ros keywords when the edited file does not
+parse, with the line where it can be told. Text that is only `name=value` then
+counts as keyword arguments cut out of a call, so a lone assignment such as
 `node_name = LaunchConfiguration('name')` is reported, and a deprecated keyword
 passed through an alias that only the file imports (`RosNode`) is reported only
 while the file on disk is at most 1 MiB and parses.
+
+One write can give many findings, and the adapter passes on 12: the first of each
+kind comes first, then the message conventions, then the repeats. A convention
+that is cut off is shown at a later write.
 
 Stop validates a launch-named file under the same per-file rule: a valid ROS package above
 it, or a launch import or `generate_launch_description` in its own text. A ROS package
