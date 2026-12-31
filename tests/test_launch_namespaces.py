@@ -498,6 +498,60 @@ def test_real_duplicates_below_a_helper_or_a_group_in_a_variable(tmp_path, text,
                     "from launch_ros.actions import Node, PushRosNamespace\n\n\n" + text) == found
 
 
+BUILDERS = {
+    "extend": "    items = [PushRosNamespace(ns)]\n    items.extend(actions)\n    return GroupAction(items)\n",
+    "append": "    items = [PushRosNamespace(ns)]\n    for one in actions:\n        items.append(one)\n"
+              "    return GroupAction(items)\n",
+    "grow": "    items = [PushRosNamespace(ns)]\n    items += actions\n    return GroupAction(items)\n",
+    "join": "    items = [PushRosNamespace(ns)] + actions\n    return GroupAction(items)\n",
+    "insert": "    actions.insert(0, PushRosNamespace(ns))\n    return GroupAction(actions)\n",
+    "spread": "    return GroupAction([PushRosNamespace(ns), *actions])\n"}
+BUILT = ("from launch import LaunchDescription\nfrom launch.actions import GroupAction\n"
+         "from launch.conditions import IfCondition\nfrom launch.substitutions import LaunchConfiguration\n"
+         "from launch_ros.actions import Node, PushRosNamespace\n\n\n")
+PLACED = {
+    "list": "    return LaunchDescription([{0}, {1}])\n",
+    "variable": "    robots = [{0}, {1}]\n    return LaunchDescription(robots)\n",
+    "append": "    robots = []\n    robots.append({0})\n    robots.append({1})\n    return LaunchDescription(robots)\n",
+    "group": "    return LaunchDescription([GroupAction([{0}, {1}])])\n",
+    "add_action": "    ld = LaunchDescription()\n    ld.add_action({0})\n    ld.add_action({1})\n    return ld\n"}
+
+
+@pytest.mark.parametrize("second", ["robot1", "robot2"])
+@pytest.mark.parametrize("placed", PLACED)
+@pytest.mark.parametrize("builder", BUILDERS)
+def test_nodes_given_to_a_helper_that_pushes_are_neither_lost_nor_an_error(tmp_path, builder, placed, second):
+    """Whether they are below the same namespace is not followed through the helper."""
+    calls = [f"in_ns('{ns}', [{CAM}])" for ns in ("robot1", second)]
+    assert severity(tmp_path, BUILT + "def in_ns(ns, actions):\n" + BUILDERS[builder] + "\n\n"
+                    "def generate_launch_description():\n" + PLACED[placed].format(*calls)) == "warning"
+
+
+def _parts(many):
+    return "".join(f"def part{n}():\n    actions = [PushRosNamespace('part{n}')]\n    actions.append("
+                   + CAM.replace("cam", f"part{n}") + ")\n    return GroupAction(actions)\n\n\n" for n in range(many))
+
+
+@pytest.mark.parametrize("many", [1, 2, 4, 5, 6, 9])
+@pytest.mark.parametrize("body", [
+    "    return LaunchDescription([{cam}, {parts}, {cam}])\n",
+    "    return LaunchDescription([{parts}, {cam}, {cam}])\n",
+    f"    sim = {CAM[:-1]}, condition=IfCondition(LaunchConfiguration('sim')))\n"
+    "    return LaunchDescription([sim, {parts}, {cam}])\n"], ids=["around", "behind", "variable"])
+def test_other_helpers_that_push_do_not_hide_a_duplicate(tmp_path, many, body):
+    """A helper that builds its group in a list may push for what follows, as far as the check sees."""
+    body = body.format(cam=CAM, parts=", ".join(f"part{n}()" for n in range(many)))
+    text = BUILT + _parts(many) + "def generate_launch_description():\n" + body
+    assert severity(tmp_path, text) in ("warning", "error")
+
+
+@pytest.mark.parametrize("many", [1, 5, 9])
+def test_other_helpers_that_push_make_no_duplicate(tmp_path, many):
+    parts = ", ".join(f"part{n}()" for n in range(many))
+    assert severity(tmp_path, BUILT + _parts(many) + "def generate_launch_description():\n    return "
+                    f"LaunchDescription([{CAM}, {parts}, {CAM.replace('cam', 'rear')}])\n") is None
+
+
 @pytest.mark.parametrize("ns, of_root, of_other, found", [
     ("'robot'", "/", "", None), ("'robot'", "/arm", "arm", None), ("LaunchConfiguration('ns')", "/", "", None),
     ("LaunchConfiguration('ns')", "/arm", "arm", None), ("'robot'", "/robot", "", "error"),

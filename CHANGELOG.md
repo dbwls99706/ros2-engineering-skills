@@ -456,6 +456,9 @@ Launch files (`scripts/launch_validator.py`, `scripts/launch_supervisor.py`):
   same holds for a node that is given to a function of the file that pushes a
   namespace, and for the nodes added after a call of a function that adds such
   a push: these are now a warning.
+- Two robots that such a function puts in two namespaces were an error for
+  `launch_validator.py` when a list in a variable holds both. This is now a
+  warning.
 - Two launch descriptions that are filled with `add_action()` and returned on
   different paths are no longer an error when both have a node of the same
   name, but a warning.

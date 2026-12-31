@@ -1374,7 +1374,9 @@ class LaunchFileVisitor(ast.NodeVisitor):
                     parts = (None,)
                 elif holds and pushed is not None:
                     parts = (() if pushed.startswith("/") else parts) + tuple(filter(None, pushed.split("/")))
-                found[taken, parts] = None
+                # Behind an absolute namespace it no longer matters what the pushes before it did.
+                absolute = holds and pushed is not None and pushed.startswith("/")
+                found[tuple(outcome) if absolute else taken, parts] = None
             ways = found if len(found) <= _MOST_WAYS else {((), (None,)): None}
         names = [(None if None in parts else "/".join(parts), taken) for taken, parts in ways]
         if len({name for name, _ in names}) < 2:
@@ -2330,6 +2332,7 @@ class _PlaceVisitor(LaunchFileVisitor):
         self._added: dict = {}           # description -> what add_action() has pushed to it
         self._pushers: dict = {}         # see _pushes_inside() and _adds_a_push()
         self._read_before: set = set()   # id(name) of a function that _visit_call() read before what it is given
+        self._possible: dict = {}  # index of a node -> the first of the namespaces that the first reading gives it
         self._placed_by: list = []       # (description, _turn, the nodes) of an add_action() call
         self._turn = 0                   # goes up with each such call that may change the namespace
         self._crooked = False            # add_action() in a branch, a loop or another function
@@ -2806,7 +2809,7 @@ class _PlaceVisitor(LaunchFileVisitor):
         elif self._pushes_inside(node.func):  # the actions it is given may come to stand below that push
             self.visit(node.func)  # but the function itself is called here
             self._read_before.add(id(node.func))
-            self._inside(super().visit_Call, node, _held=self._held or id(node), _frame=("given", id(node)),
+            self._inside(super().visit_Call, node, _held=id(node), _frame=("given", id(node)),
                          _group_namespace_stack=[], _base=0)
         else:
             super().visit_Call(node)
@@ -3003,6 +3006,7 @@ class _PlaceVisitor(LaunchFileVisitor):
             self._settle(node)
             by_name.setdefault(node.name, []).append(node)
         held = [name for name, nodes in by_name.items() if any(node.held is not None for node in nodes)]
+        self._possible = {index: text for _, text, index, _ in reversed(first.node_names) if not text.startswith("<")}
         first.node_names = [entry for entry in first.node_names
                             if entry[0] not in held and entry[2] not in self._never]
         first._on_humble = {index: entries for index, entries in first._on_humble.items()
@@ -3160,19 +3164,21 @@ class _PlaceVisitor(LaunchFileVisitor):
         by_text: dict = {}   # (variable, namespace as written, it is absolute) -> {conditions as written: node}
         by_place: dict = {}  # place -> {what decides: nodes}
         by_humble: dict = {}
-        written: dict = {}   # namespace as written -> {conditions as written: the first node}
+        written: dict = {}   # namespace as written, or one it may have -> {conditions as written: the first node}
         ends = _Ends()
         dropped: list = []   # (node, earlier node) of which the finding goes away
         lines: set = set()   # with a finding
         for node in nodes:
             found: list = []  # (severity, the earlier node, namespace, remark)
             text, beside = node.written, None
-            if text is not None:
-                before = written.setdefault(text, {})
+            near = self._possible.get(node.index) if text is None else text
+            if near is not None:
+                before = written.setdefault(near, {})
                 beside = next((other for conds, other in before.items()
                                if not self._conditions_mutually_exclusive(conds, node.written_conds)), None)
                 node.noted = beside is not None
                 before.setdefault(node.written_conds, node)
+            if text is not None:
                 earlier = by_text.setdefault((node.held, text, node.absolute), {})
                 found += self._decide([(one, conds) for conds, one in earlier.items()], node.written_conds, text)
                 earlier.setdefault(node.written_conds, node.index)
