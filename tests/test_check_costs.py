@@ -400,6 +400,40 @@ def test_a_shared_callback_and_its_definition_are_read_once(tmp_path, count):
     assert (len(uses), len(read)) == (2, 1)  # the second callback binds its parameter again: nothing is said
 
 
+def test_names_and_stored_attributes_are_worked_out_once_for_all_the_calls(tmp_path, count):
+    many = 200
+    lines = ["import rclpy", "from rclpy.node import Node", "from std_msgs.msg import String", "from os import *",
+             "", "Text = String", "", "", "def show(first, second, third):", "    pass", "", "", "class Driver(Node):",
+             "    def __init__(self):", "        super().__init__('driver')", "        self.other = 1"]
+    lines += [f"        self.create_subscription(Text, 't{number}', {callback}, 10)"
+              for number in range(many) for callback in ("show", "self.on_text")]
+    lines += ["", "    def on_text(self, first, second, third):", "        pass", ""]
+    make_package(tmp_path, files={"demo/driver.py": "\n".join(lines)})
+    followed, places = count(checks, "_follow_names"), count(checks, "_module_order")
+    checks._stored_attributes.cache_clear()
+    package = checks.find_packages(tmp_path)[0]
+    path = tmp_path / "demo" / "demo" / "driver.py"
+    tree = checks._source_tree(path)[1]
+    assert len(checks._callback_signatures(package, path, tree)) == 2 * many  # each call is reported, as before
+    assert checks._stored_attributes.cache_info().misses == 1
+    assert [args[1].id for args in followed] == ["show"]
+    places.clear()
+    checks._star_names(package, path, tree)
+    assert places == []  # what the star import brings was kept
+
+
+def test_the_scopes_of_a_file_are_not_worked_out_for_calls_of_what_it_imports(count):
+    """A launch file is mostly calls of imported names with keywords; no function of the file is among them."""
+    source = "from launch_ros.actions import Node\n\n\ndef build():\n    return [{}]\n"
+    package = checks.Package(Path("demo"), "demo")
+    scopes = count(checks, "_scope_bindings")
+    for call, looked_up in (("Node(package='demo')", False), ("build(size=1)", True)):
+        tree = checks._parse(source.format(", ".join([call] * 50)))
+        scopes.clear()
+        assert len(checks._local_keywords(package, Path("demo/demo.launch.py"), tree)) == 50 * looked_up
+        assert bool(scopes) is looked_up
+
+
 def test_the_comments_of_a_file_are_read_once_for_all_its_timers(tmp_path, count):
     make_package(tmp_path, files={
         "demo/driver.py": module(f"node.create_timer(5, print)  # {rate} Hz" for rate in range(1, 31)),

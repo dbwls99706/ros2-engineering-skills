@@ -1447,6 +1447,19 @@ class TestScriptsOfTheOtherSetupFiles:
         assert installed_run(package, tmp_path) == "ran"
         assert found(tmp_path / "ws", "entry-point") == []
 
+    @pytest.mark.parametrize("name,text", [
+        ("setup.cfg", "[options.packages.find]\nwhere = .\n"), ("setup.cfg", "[options]\npackage_dir =\n    = .\n"),
+        ("setup.cfg", "[options]\npackage_dir =\n    demo = demo\n"),
+        ("setup.py", "package_dir={'': '.'}, "), ("setup.py", "package_dir={'demo': 'demo'}, "),
+        ("setup.py", "package_dir={'': './', 'demo.sub': './demo/sub'}, ")])
+    def test_a_mapping_that_changes_nothing_is_judged(self, tmp_path, name, text):
+        entry = "entry_points={'console_scripts': ['go = demo.other:main']}"
+        texts = {"setup.cfg": "", "setup.py": "", name: text}
+        files = self.files("setup.cfg", texts["setup.cfg"], texts["setup.py"] + entry)
+        package = package_files(tmp_path / "ws", files)
+        assert installed_run(package, tmp_path) != "ran"
+        assert len(found(tmp_path / "ws", "entry-point")) == 1
+
     # Which declaration setuptools takes: setup.py before setup.cfg, and [project] before both. No finding for one
     # that is not the one installed, or where the releases of setuptools differ.
     @pytest.mark.parametrize("extra,entry", [
@@ -1558,8 +1571,8 @@ class TestEntryPoints:
         "def run():\n    pass\n", "async def run():\n    pass\n", "class run:\n    pass\n",
         "run = make_main()\n", "from .app import run\n", "from .app import *\n", "from .app import go as run\n"])
     def test_function_defined_in_another_form_is_found(self, tmp_path, definition):
-        make_package(tmp_path, scripts={"driver": "demo.driver:run"},
-                     files={"demo/driver.py": "import rclpy\n" + definition})
+        make_package(tmp_path, scripts={"driver": "demo.driver:run"}, files={
+            "demo/driver.py": "import rclpy\n" + definition, "demo/app.py": "def run():\n    pass\n\n\ngo = run\n"})
         assert found(tmp_path) == []
 
     def entry(self, tmp_path, definition):
@@ -2045,6 +2058,40 @@ def generate_launch_description():
     def test_a_directory_below_another_is_installed_under_its_last_name(self, tmp_path, path, reported):
         # install(DIRECTORY bringup/launch bringup/config DESTINATION share/${PROJECT_NAME}), as in ros2_control_demos.
         assert len(self.given(tmp_path, f"[{path}]", file="bringup/config/params.yaml")) == reported
+
+    PLACED = [  # (setup.py data_files or CMake install rules, directory below share/demo that params.yaml goes to)
+        ("[('share/demo', glob('config/*.yaml'))]", ""),
+        ("[(os.path.join('share', NAME), ['config/params.yaml'])]", ""),
+        ("[('share/' + NAME, ['package.xml'] + glob(os.path.join('config', '*.yaml')))]", ""),
+        ("[(f'share/{NAME}/params', glob('config/*'))]", "params"),
+        ("[('share/demo', glob('config/**', recursive=True))]", ""), ("RULES", ""),
+        ("install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME})", ""),
+        ("install(FILES config/params.yaml DESTINATION share/${PROJECT_NAME}/)", ""),
+        ("file(GLOB FOUND config/*.yaml)\ninstall(FILES ${FOUND} DESTINATION share/demo)", ""),
+        ("install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/params)", "params"),
+        ("install(DIRECTORY config DESTINATION share/${PROJECT_NAME}/etc)", "etc/config")]
+
+    @pytest.mark.parametrize("rule,directory", PLACED)
+    def test_a_file_is_found_where_the_build_file_installs_it(self, tmp_path, rule, directory):
+        python = not rule.startswith(("install", "file"))
+        setup = ("import os\nfrom glob import glob\nfrom setuptools import setup\n\nNAME = 'demo'\nRULES = []\n"
+                 "RULES.append(('share/demo', glob('config/*.yaml')))\n"
+                 f"setup(name=NAME, version='1', packages=['demo'], data_files={rule})\n")
+        cmake = f"cmake_minimum_required(VERSION 3.8)\nproject(demo)\n{rule}\nament_package()\n"
+        for number, place in enumerate({"", "params", "etc/config", "elsewhere", directory}):
+            root = tmp_path / str(number)
+            path = ", ".join(f"'{part}'" for part in [*place.split("/"), "params.yaml"] if part)
+            for style in (f"os.path.join(get_package_share_directory('demo'), {path})",
+                          f"PathJoinSubstitution([FindPackageShare('demo'), {path}])"):
+                package = package_files(root / str(len(style)), {
+                    "package.xml": f"<package format='3'><name>demo</name><export><build_type>"
+                                   f"{'ament_python' if python else 'ament_cmake'}</build_type></export></package>",
+                    "setup.py" if python else "CMakeLists.txt": setup if python else cmake,
+                    "config/params.yaml": "other:\n  ros__parameters:\n    rate: 20.0\n",
+                    "launch/demo.launch.py": launch(
+                        f"Node(package='demo', executable='driver', name='driver', parameters=[{style}])",
+                        extra=self.IMPORTS)})
+                assert len(found(package, "parameter-section")) == (place == directory), (place, style)
 
     def test_a_launch_file_in_a_deeper_directory_still_finds_the_file(self, tmp_path):
         # The file may be installed as launch/sim.launch.py or as launch/sim/sim.launch.py.
@@ -2610,6 +2657,7 @@ class TestParameterNames:
     def test_a_node_class_named_through_a_module(self, tmp_path, line, base, judged):
         source = NODE.replace("from rclpy.node import Node", line).replace("Driver(Node)", f"Driver({base})")
         make_package(tmp_path, files={
+            "demo/rclpy.py": "node = None\n",
             "demo/driver.py": source, "config/params.yaml": "driver:\n  ros__parameters:\n    rate_hz: 1.0\n",
             "launch/demo.launch.py": launch("LifecycleNode(package='demo', executable='driver', name='driver', "
                                             "parameters=['config/params.yaml'], remappings=[('comand', '/x')])")})
@@ -3304,6 +3352,7 @@ class TestDependencies:
     def test_relative_and_ordinary_imports_are_ignored(self, tmp_path):
         make_package(tmp_path, files={
             "demo/driver.py": NODE + "from . import helpers\nfrom .camera_msgs import Frame\nimport numpy\n",
+            "demo/helpers.py": "", "demo/camera_msgs.py": "Frame = 1\n",
             "demo/broken.py": "import sensor_msgs.msg (\n"})
         assert found(tmp_path) == []
 
@@ -4099,7 +4148,8 @@ class TestLifecycle:
         launch("LifecycleNode(package='demo', executable='driver', name='driver', namespace='')"),
         launch("Node(package='demo', executable='driver')",
                "Node(package='nav2_lifecycle_manager', executable='lifecycle_manager')"),
-        launch("Node(package='demo', executable='driver')", extra="from lifecycle_msgs.msg import Transition"),
+        launch("Node(package='demo', executable='driver')", "step(Transition.TRANSITION_CONFIGURE)",
+               extra="from lifecycle_msgs.msg import Transition"),
         launch("Node(package='demo', executable='driver')", "EmitEvent(event=ChangeState(transition_id=1))"),
     ])
     def test_launch_file_that_manages_the_node_is_silent(self, tmp_path, launch_text):
@@ -4850,6 +4900,8 @@ class TestCallbackSignatures:
          "takes 1 required argument besides self; rclpy calls it with no argument"),
         ("self.create_subscription(String, 'a', self.cb, 10)", "async def cb(self):\n    pass",
          "takes no argument besides self"),
+        ("self.create_subscription(String, 'a', self.cb, 10)", "def cb(self, *, key):\n    pass",
+         "takes no positional argument besides self; rclpy calls it with the message"),
     ])
     def test_signature_no_distribution_can_call(self, tmp_path, call, method, expected):
         make_package(tmp_path, files={"demo/driver.py": with_callbacks(f"self.endpoint = {call}", method)})
@@ -4888,7 +4940,6 @@ class TestCallbackSignatures:
         ("self.create_subscription(String, 'a', self.cb, 10)", "@throttled\ndef cb(self):\n    pass"),
         ("self.create_subscription(String, 'a', self.cb, 10)",
          "def cb(self):\n    pass\n\ndef cb(self, msg):  # noqa: F811\n    pass"),
-        ("self.create_subscription(String, 'a', self.cb, 10)", "def cb(self, *, key):\n    pass"),
         ("self.create_subscription(String, 'a', self.cb, 10)", "def cb():\n    pass"),
         ("self.create_subscription(String, 'a', lambda: None, 10)", "def cb(self):\n    pass"),
         ("self.create_subscription(String, 'a', partial(self.cb, 1), 10)", "def cb(self):\n    pass"),
@@ -5857,7 +5908,7 @@ class TestPathsThatCannotBeLookedUp:
 
     @pytest.mark.parametrize("line,reported", [
         ("from {long} import x", None), ("from demo.{long} import x", "has no module"),
-        ("from demo.{long}.inner import x", None), ("from .{long} import x", None), ("import {long}", None),
+        ("from demo.{long}.inner import x", None), ("from .{long} import x", "has no module"), ("import {long}", None),
         ("import demo.{long}", None), ("from demo.other import {long}", "defines no"),
         ("from demo import {long}", "defines no"),
     ])
@@ -6385,6 +6436,11 @@ class TestStringMethods:
         assert issue["severity"] == "error" and issue["line"] == 10
         assert f"Flags.{name}() returns None here; {shown}, print()" in issue["message"]
 
+    @pytest.mark.parametrize("nots,reported", [(1500, 1), (1501, 0)])
+    def test_a_test_with_very_many_nots_is_read(self, tmp_path, nots, reported):
+        body = f"def __str__(self):\n        if {'not ' * nots}True:\n            return None\n        return 'x'\n"
+        assert len(self.findings(tmp_path, body)) == reported
+
     def test_explicit_none_is_reported_once_per_method(self, tmp_path):
         issue, = self.findings(
             tmp_path, "def __str__(self):\n        if not self.flags:\n            return None\n        return None\n")
@@ -6671,10 +6727,16 @@ class TestLocalKeywords:
 
     @pytest.mark.parametrize("signature", [
         "def spawners(controller_names, **options):", "@wraps\ndef spawners(controller_names):",
-        "async def spawners(controller_names):"])
+        "@wraps\nasync def spawners(controller_names):"])
     def test_function_that_may_take_anything_is_not_judged(self, tmp_path, signature):
         source = signature + "\n    return controller_names\n\n\ndef load(name, files):\n    return {call}\n"
         assert self.findings(tmp_path, "spawners([name], controller_params_file=files)", source) == []
+
+    def test_a_coroutine_function_is_judged_as_any_other(self, tmp_path):
+        """The arguments are bound when it is called, before it is awaited: TypeError, as for a plain def."""
+        source = "async def spawners(controller_names):\n    return 1\n\n\ndef load(name, files):\n    return {call}\n"
+        issues = self.findings(tmp_path, "spawners([name], controller_params_file=files)", source)
+        assert [(issue["line"], issue["severity"]) for issue in issues] == [(9, "error")]
 
     def test_parameter_or_local_of_the_same_name_is_not_the_function(self, tmp_path):
         source = ("def spawners(controller_names):\n    return controller_names\n\n\n"

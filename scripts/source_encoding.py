@@ -16,8 +16,10 @@ import bisect
 import codecs
 import datetime
 import importlib.util
+import io
 import math
 import re
+import tokenize
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -86,6 +88,22 @@ def decode(raw: bytes, python: bool) -> str:
 def decode_path(path, raw: bytes) -> str:
     """decode() for the file *path* names."""
     return decode(raw, is_python(path))
+
+
+def comment_spans(text: str) -> list:
+    """(line, start column, end column) of each comment of the Python source *text*; lines count from 1.
+
+    Text that Python cannot read as tokens gives the comments before the place
+    where the reading stops, or none.
+    """
+    found: list = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.COMMENT:
+                found.append((token.start[0], token.start[1], token.end[1]))
+    except (tokenize.TokenError, SyntaxError, ValueError):  # an IndentationError is a SyntaxError
+        pass
+    return found
 
 
 def strip_bom(text: str) -> str:

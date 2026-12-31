@@ -1338,6 +1338,28 @@ class TestBinder:
         assert isinstance(module.single_value("x"), ast.Constant)
         assert [module.single_value(name) for name in ("y", "z", "w")] == [None, None, None]
 
+    def test_what_an_import_a_definition_or_an_assignment_gives_a_name(self):
+        tree, named = bindings(
+            "import os.path\nimport os.path as p\nfrom a.b import c\nfrom . import d\nfrom .e import f as g\n"
+            "x = y = 1\nz: int = 2\nw: int\nfor v in []:\n    pass\ndef h():\n    pass\n")
+        given = {name: [ast.unparse(item) if isinstance(item, ast.expr) else getattr(item, "name", item)
+                        for item in held] for name, held in named["Module"].sources.items()}
+        assert given == {"os": ["os"], "p": ["os.path"], "c": ["a.b.c"], "d": [".d"], "g": [".e.f"],
+                         "x": ["1"], "y": ["1"], "z": ["2"], "h": ["h"]}  # w holds nothing, and v is not read
+
+    def test_a_name_declared_global_or_nonlocal_is_given_where_it_lives(self):
+        tree, named = bindings("a = 1\ndef f():\n    global a\n    a = 2\n    b = 3\n    def g():\n"
+                               "        nonlocal b\n        b = 4\n")
+        assert [item.value for item in named["Module"].sources["a"]] == [1, 2]
+        assert [item.value for item in named["f"].sources["b"]] == [3, 4]
+        assert "a" not in named["f"].sources and "b" not in named["g"].sources
+
+    def test_global_at_module_level_leaves_the_name_where_it_is(self):
+        tree, named = bindings("global a\na = 1\ndef f():\n    return a\n")
+        module = named["Module"]
+        assert "a" in module.value_bound and module.count["a"] == 1
+        assert checks._resolve(named["f"], "a") is module
+
     def test_lookup_follows_legb_and_skips_class_scopes(self):
         tree, named = bindings("x = 1\nclass K:\n    x = 2\n    def m(self):\n        return x\n"
                                "def f():\n    y = 1\n    def g():\n        return y\n")

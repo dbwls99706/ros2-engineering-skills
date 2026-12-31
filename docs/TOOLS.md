@@ -97,9 +97,9 @@ look for the files in the install space.
 
 Before it reports a misspelled endpoint name, the check looks for that name in quotes in the
 other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`,
-`.h`), YAML, XML, and JSON. A match, even in a comment, can hide the warning, because the tool cannot tell
-how the name is used there. Other files, such as `.xacro` or a source outside every package,
-are not searched.
+`.h`), YAML, XML, and JSON. A match can hide the warning, because the tool cannot tell how the name is used
+there. Comments in Python and C++ do not count; those in YAML and XML do. Other files, such as
+`.xacro` or a source outside every package, are not searched.
 
 Some checks use rules common to the supported ROS 2 distributions: a callback signature or
 an `rclpy` keyword is reported only when it fails on all of them. Import and interface
