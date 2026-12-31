@@ -871,6 +871,18 @@ def test_what_follows_from_the_packages_is_worked_out_once(tmp_path, count):
     assert first["issues"] == [] and first["workspaces"] is not full[-1]["workspaces"]
 
 
+def test_the_directories_left_out_are_listed_once(tmp_path, count):
+    for number in range(20):
+        make_package(tmp_path / "src", name=f"demo{number}")
+        (tmp_path / "old" / str(number)).mkdir(parents=True)
+        (tmp_path / "old" / str(number) / "COLCON_IGNORE").write_text("")
+    listed, record = count(workspace_hook, "left_out"), workspace_hook._Record()
+    workspace_hook._collect(str(tmp_path), workspace_hook.time.monotonic() + 60, record)
+    # Before the search, and when it is finished: not for each package that is checked.
+    assert len(listed) <= 3 and [item["path"] for item in record.snapshot()["left_out"]] == sorted(
+        f"old/{number}" for number in range(20))
+
+
 def test_packages_found_later_are_told_apart_from_those_before(tmp_path, monkeypatch):
     for number in range(3):
         make_package(tmp_path / f"ws{number}" / "src", name=f"demo{number}")

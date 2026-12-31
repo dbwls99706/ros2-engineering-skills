@@ -465,6 +465,27 @@ def test_manifest_records_every_installed_file(source):
         assert installer.sha256_file(dst / relative) == digest
 
 
+@pytest.mark.parametrize('version', ['"1.3.0"', "'1.3.0'", '1.3.0', '"1.3.0"   # released', "\n    '1.3.0'"])
+def test_the_hooks_of_an_installed_copy_name_the_version_of_its_record(source, version):
+    skill = source / 'SKILL.md'
+    text = skill.read_text(encoding='utf-8')
+    assert 'version: "1.3.0"' in text
+    skill.write_text(text.replace('version: "1.3.0"', 'version: ' + version), encoding='utf-8')
+    for path in (ROOT / 'scripts').glob('*.py'):
+        shutil.copy2(path, source / 'scripts')
+    dst = target(source)
+    recorded = installer.install(source, dst)['source_version']
+    # The copy has no plugin.json to fall back on. What stands on a line of its own the hooks do not read.
+    expected = None if '\n' in version else recorded
+    env = dict(os.environ, SKILL_WORKSPACE=str(source.parent / 'ws'))
+    (source.parent / 'ws').mkdir()
+    for script, payload in (('skill_validate_hook.py', {'tool_name': 'Write', 'tool_input': {
+            'file_path': 'a.py', 'content': ''}}), ('skill_stop_hook.py', {}), ('skill_workspace_hook.py', {})):
+        done = subprocess.run([sys.executable, '-B', str(dst / 'scripts' / script)], input=json.dumps(payload),
+                              capture_output=True, text=True, env=env, timeout=30)
+        assert (recorded, json.loads(done.stdout)['bundle_version']) == ('1.3.0', expected), script
+
+
 def test_manifest_excludes_bytecode(source):
     (source / 'scripts/__pycache__').mkdir()
     (source / 'scripts/__pycache__/temp.pyc').write_bytes(b'test')

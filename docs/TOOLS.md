@@ -8,8 +8,8 @@ when you want to run a tool by hand. By default, the plugin adds no files to you
 
 Python 3.10 or later is needed, and PyYAML for the checks that read YAML; see
 [Python environments](CLIENT_COMPATIBILITY.md#python-environments). Only building and
-running packages needs ROS 2. Every tool prints its options with `--help`, except the
-two hook scripts named below, which start their check.
+running packages needs ROS 2. Every tool prints its options with `--help`. The two hook
+scripts named below take no other argument: `SKILL_WORKSPACE` names the directory they check.
 
 ## Common commands
 
@@ -341,9 +341,14 @@ changes during the session.
 
 Combines the cross-file checks of `workspace_checks.py` with the errors of
 `launch_validator.py`. It is a report, not a gate: it exits with 0 also when its `status` is
-`fail`. Its size and time are limited, and a partial run says so. It has no `--help`.
+`fail`. Its size and time are limited, and a partial run says so. An argument other than
+`--help` is refused with 1, and nothing is checked.
 
 `ROS2_SKILL_WORKSPACE_EXCLUDE` leaves directories out of this check only.
+
+`SKILL_WORKSPACE` must name an existing directory that can be listed. Otherwise this check and
+`skill_stop_hook.py` check nothing, still exit with 0, and name the path in `checks_skipped`.
+A `~` is expanded by the shell, not by them.
 
 ### `skill_stop_hook.py`
 
@@ -352,10 +357,12 @@ submodules and repositories inside the workspace. In a clean repository there is
 to check.
 
 Files that belong to no repository are candidates whether they changed or not, and so are all
-files when Git is missing or cannot answer. Depth, time, and skipped directories such as
-`build/` limit the search, and a run that ends early says so.
+files when Git is missing or cannot answer. Depth limits that search, but not the files Git
+lists. Time and skipped directories such as `build/` limit both, and a run that ends early
+says so. A file or directory that cannot be read is named in `checks_skipped`.
 
-It is advisory and does not replace a build. It has no `--help`.
+It is advisory and does not replace a build. It exits with 1 when there are errors, and also
+for an argument other than `--help`, with which it checks nothing.
 
 Automatic runs skip launch files and package manifests that do not belong to ROS. Setting
 `SKILL_WORKSPACE` turns this filter off, so unrelated files such as `deploy.launch.py` or a
@@ -363,9 +370,10 @@ PEAR `package.xml` can then produce findings.
 
 `SKILL_RUNS_LOG` makes it append to a log. Leave it unset or blank for read-only work:
 
+- `0`, `false`, `no`, or `off`, in any letter case, writes no log.
 - `1`, `true`, or `yes`, in any letter case, writes `.skill-runs.log` in the root of the workspace.
 - Any other value is a file path. An absolute path is used as it is, and a relative one starts at
-  that root. `0`, `false`, and `off` do not turn the log off: each creates a file of that name.
+  that root. Write `./off` for a file with one of the names above.
 
 A log that cannot be written is not reported. It does not change the result of the check.
 

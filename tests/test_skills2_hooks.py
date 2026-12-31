@@ -1998,6 +1998,70 @@ class TestStopHookNav2YamlLint:
             encoding='utf-8')
         assert validate_nav2_yaml(str(f)) == []
 
+    # The ways a parameter file may name the section of a node, all read alike by rcl_yaml_param_parser
+    # of the five distributions.
+    _SECTIONS = {
+        'plain': '{node}:\n{body}', 'absolute': '/{node}:\n{body}', 'in a namespace': '/robot_1/{node}:\n{body}',
+        'relative': 'robot_1/{node}:\n{body}', 'any namespace': '/**/{node}:\n{body}',
+        'one level': '/*/{node}:\n{body}', 'nested': 'robot_1:\n  {node}:\n{inner}',
+        'nested absolute': '/robot_1:\n  {node}:\n{inner}',
+    }
+
+    def _lint(self, tmp_path, text, name='nav2_params.yaml'):
+        f = tmp_path / name
+        f.write_text(text, encoding='utf-8')
+        return validate_nav2_yaml(str(f))
+
+    @pytest.mark.parametrize('distro', ['foxy', 'galactic', 'humble', 'jazzy', 'kilted', 'lyrical', 'rolling', None])
+    @pytest.mark.parametrize('section', _SECTIONS)
+    def test_a_section_is_read_whatever_its_namespace(self, tmp_path, monkeypatch, section, distro):
+        monkeypatch.delenv('ROS_DISTRO', raising=False)
+        if distro:
+            monkeypatch.setenv('ROS_DISTRO', distro)
+        for node, parameter, old_until, text in (
+                ('bt_navigator', 'default_bt_xml_filename: old.xml', ('foxy',), 'pre-Galactic BT navigator parameter'),
+                ('recoveries_server', 'recovery_plugins: [spin]', ('foxy', 'galactic'), 'pre-Humble recovery naming')):
+            body = '  ros__parameters:\n    ' + parameter + '\n'
+            inner = '    ros__parameters:\n      ' + parameter + '\n'
+            for name in ('nav2_params.yaml', 'params.yaml'):
+                issues = self._lint(tmp_path, self._SECTIONS[section].format(node=node, body=body, inner=inner), name)
+                assert len(issues) == (distro not in old_until)
+                for issue in issues:
+                    assert issue['severity'] == 'warning' and text in issue['message']
+                    assert ('confirm the target distro' in issue['message']) == (distro in ('rolling', None))
+
+    @pytest.mark.parametrize('text,found', [
+        # every parameter is commented out, and a navigator of another name
+        ('recoveries_server:\n  ros__parameters:\n', 'recovery'),
+        ('/robot/recoveries_server:\n  ros__parameters: {}\n', 'recovery'),
+        ('my_nav:\n  ros__parameters:\n    plugin_lib_names: [nav2_wait_action_bt_node]\n'
+         '    default_bt_xml_filename: a.xml\n', 'BT navigator'),
+        ('/robot/**:\n  ros__parameters:\n    default_bt_xml_filename: a.xml\n'
+         'amcl:\n  ros__parameters:\n    x: 1\n', 'BT navigator'),
+        ('a: &x\n  ros__parameters:\n    recovery_plugins: [spin]\n    self: *x\n/recoveries_server: *x\n', 'recovery'),
+    ])
+    def test_a_section_without_the_usual_form_still_warns(self, tmp_path, monkeypatch, text, found):
+        monkeypatch.setenv('ROS_DISTRO', 'humble')
+        issue, = self._lint(tmp_path, text)
+        assert issue['severity'] == 'warning' and found in issue['message']
+
+    @pytest.mark.parametrize('text', [
+        '/robot/behavior_server:\n  ros__parameters:\n    behavior_plugins: [spin]\n',
+        # the name of a parameter, of a node that only ends in the name, of a topic and of a service elsewhere
+        'bt_navigator:\n  ros__parameters:\n    recoveries_server: true\n',
+        'bt_navigator:\n  ros__parameters:\n    /robot/recoveries_server: true\n',
+        'not_bt_navigator:\n  ros__parameters:\n    default_bt_xml_filename: a.xml\n    amcl: 1\n',
+        '/robot/old_recoveries_server:\n  ros__parameters:\n    x: 1\n',
+        'amcl:\n  ros__parameters:\n    topic: /robot/recoveries_server\n    list: [/bt_navigator]\n',
+        'services:\n  recoveries_server:\n    image: nav\n',
+        # the old name as the parameter of another node, or one level further down
+        'amcl:\n  ros__parameters:\n    x: 1\nmy_node:\n  ros__parameters:\n    default_bt_xml_filename: a.xml\n',
+        'bt_navigator:\n  ros__parameters:\n    group:\n      default_bt_xml_filename: a.xml\n',
+    ])
+    def test_a_name_that_is_no_node_gives_no_warning(self, tmp_path, monkeypatch, text):
+        monkeypatch.setenv('ROS_DISTRO', 'humble')
+        assert self._lint(tmp_path, text) == []
+
     def test_modern_humble_config_clean(self, tmp_path, monkeypatch):
         monkeypatch.setenv('ROS_DISTRO', 'humble')
         f = tmp_path / 'nav2_params.yaml'

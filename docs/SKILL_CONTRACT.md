@@ -136,13 +136,16 @@ repeated, so neither check hides the other.
 A start that saw the whole of a workspace with no package is recorded, so a
 package made in the session counts as new; a home directory and the filesystem
 root are not recorded, and a record made for another checked root is not used.
+When `SKILL_WORKSPACE` names a directory that is not there or cannot be listed,
+both checks say so in `checks_skipped`, with the path as it was written, and the
+start is recorded as one that saw nothing whole: a later Stop with a corrected
+path calls nothing new.
 
 The record says two things apart. What the start did not list may have been
 there all along, so each is needed for its own answer:
 
 - `baseline_complete`: no limit and no unread file kept a finding out of the
-  list. Without it, no finding is called new. Missing PyYAML does not count: when
-  it is installed later in the session, old parameter findings are called new.
+  list. Without it, no finding is called new.
 - `packages_complete`: every package was recorded with its fingerprint. Without
   it, no package counts as made in the session.
 
@@ -152,7 +155,34 @@ a package made later is still known as the session's, and its findings are hande
 those of any changed package. A package whose files were all listed both at the start and
 now still counts as changed when its fingerprint differs, so a session that edits its
 sources is held to them even when an archive beside them cuts the start short. A package
-listed whole at one end only is neither changed nor unchanged. A record written by 1.10.0 or
+listed whole at one end only is neither changed nor unchanged.
+
+The record also keeps what the start did not look at, because a finding or a package that
+appears only since then is no work of the session:
+
+- `left_out`: the directories left out by `ROS2_SKILL_WORKSPACE_EXCLUDE` or an ignore
+  marker (at most 1000 directories and 64 KiB; with more, the record says neither what was
+  left out nor `packages_complete`). A package found later in one of them does not count as
+  made in the session, also when the session did make it there. When a package was searched
+  at one end only for such a reason, no finding is called new, since the findings of other
+  packages come and go with it. When an excluded directory lies inside a package and was
+  excluded at one end only, that package counts neither as changed nor as unchanged.
+- `bundle_version`: the release that made the record. Another release may find more, or say
+  a finding in other words, so with another or an unknown one no finding is called new. A
+  record made before 1.14.0 names no release.
+- `not_run`: the checks that did not run, now those of parameter files without PyYAML. Their
+  findings are not called new; those of the other checks are.
+
+A finding is known again by its file, its check and its text without the line numbers in it, so
+an edit that only moves lines, also in another package that the text names, makes no finding new.
+Two findings of one report that differ only in such a line, for example two publishers in a file
+that do not match the same subscription, are still two: a second one that comes later is new.
+
+In each case the findings and tests of a package whose fingerprint differs are handed over as
+usual, and the other findings go to the user. The report keeps findings under its limit of 40 by
+the same rule.
+
+A record written by 1.10.0 or
 earlier is read as a partial start, and none of its findings is carried over: its keys do
 not say which copy of a package a finding came from, so such a finding is shown to the user
 once more rather than hidden.
@@ -198,10 +228,21 @@ colcon accepts, or `unittest discover` with a second directory to start in. A
 selection option given twice counts with its last names only, as colcon reads
 it, while every name after a `--packages-skip` is taken as left out, and a line
 with a word that belongs to no option, which colcon refuses, reaches nothing. A
+run that reaches the package counts also when it leaves out some or all of its
+tests: with `-k`, `-m`, `--lf`, `--ignore` for a single file, `--deselect
+FILE::TEST` or one test file as the path, and with such words behind colcon's
+`--pytest-args` or `--ctest-args`. That the only test was left out would be
+known only from the test files and the result, and the hook reads neither. A
 command is no test run when its arguments or test paths come from elsewhere: a
 `PYTEST_ADDOPTS=` (pytest, colcon), `COLCON_DEFAULTS_FILE=` or `COLCON_HOME=`
-(colcon) with a value in front of it, `pytest @file`, `--pyargs`,
-`-o addopts=...` or `-o testpaths=...`. The same holds for `python -m unittest`
+(colcon) with a value in front of it, `pytest @file`, `--pyargs`, `-c FILE` or
+`--config-file FILE`, or `-o` with `addopts`, `testpaths`, `norecursedirs`,
+`python_files`, `python_classes` or `python_functions`, in any spelling pytest
+has for them and also behind colcon's `--pytest-args`. The file is not read, so
+a run with `-c pytest.ini`, which pytest reads anyway, does not count either;
+`-c /dev/null`, which asks for no file, does. A configuration file that pytest
+finds by itself, and a variable exported earlier, are not looked at: a run that
+they narrow counts. The same holds for `python -m unittest`
 with an option that is not read here (`-c`, `-sDIR` or `--start-directory=DIR`
 in one word, a shortened one, `--`) and with `discover` anywhere but in first
 place.
@@ -264,7 +305,12 @@ The command named is `cd <package> && python3 -m pytest test -q`, with every
 path quoted, and, when the name is unique in the package's workspace,
 `colcon test --packages-select <name>` started in that workspace. A package is
 followed whatever the length of its path (a record key longer than 200
-characters is kept as a digest). When no command can be written for it, because
+characters is kept as a digest) and whatever its name. The name is shown, and
+put into the `colcon` command, only when it consists of letters, digits, `_` and
+`-` and starts with a letter or a digit, which is what `catkin_pkg` accepts, and
+letters of other scripts. For any other name the tests are not asked for, and one
+note says for how many packages. A name of more than 100 characters is shown
+shortened, without the `colcon` command. When no command can be written for it, because
 its path holds characters a command here is not built from or is too long for
 one line, the handover names the package, says why, and asks for
 `python3 -m pytest -q` in the package directory. A package whose path is not a
@@ -548,7 +594,10 @@ but cannot be cut short. The report holds at most 40 findings, of which 24 and
 holds at most 4000 characters after its `ROS 2 validation:` prefix. Test
 commands, `Skipped:` lines and the findings of the changed-file check are placed
 within the same bounds, and a finding longer than its room is shortened in the
-middle, keeping its beginning and end. A run that stops at a limit says so in a
+middle, keeping its beginning and end. The changed-file check gives at most 12
+findings and 12 `Skipped:` lines in the message of one Stop, first the lines about
+the whole check (a time limit, PyYAML missing), then those about single files;
+what is left follows at the next Stops, and what was never given comes first. A run that stops at a limit says so in a
 `Skipped:` line; a partial result is labelled as partial. A home directory and
 the filesystem root are not searched. In a directory with no `package.xml` under
 it the check reports nothing and nothing is said; the adapter keeps only the
@@ -576,9 +625,13 @@ every directory left out on purpose (`[NOT SEARCHED]`) and what the run tells
 besides (`[NOTE]`: the workspaces of the tree, the `--full` command); `--json`
 adds `unread`, `not_searched` and `notes`, and `external` to each finding. The exit status is 1 when a finding
 has severity `error`, 2 when the path is not a directory, and 0 otherwise. The
-start report uses the hook-report contract (version 1.10.0): it adds `packages`,
+start report uses the hook-report contract (version 1.11.0): it adds `packages`,
 `package_state` and `bundle_version`, and each finding carries the `check`
-identifier from the table above and, since 1.10.0, `external`. Since 1.9.0 it
+identifier from the table above and, since 1.10.0, `external`. Since 1.11.0 it
+carries `left_out`, the directories the search leaves out on purpose, each as
+`{"path", "reason"}`: `excluded` (by `ROS2_SKILL_WORKSPACE_EXCLUDE`, listed also
+when the directory does not exist), `ignored` (an ignore marker) or `link` (a
+link that is not followed). Since 1.9.0 it
 also carries `root` (the directory checked, which the paths are relative to),
 `workspaces` (each workspace of the tree, relative to `root`), `notes` (what
 the run tells besides findings and gaps; never a partial result),
@@ -901,7 +954,8 @@ kind comes first, then the message conventions, then the repeats. A convention
 that is cut off is shown at a later write.
 
 Stop validates a launch-named file under the same per-file rule: a valid ROS package above
-it, or a launch import or `generate_launch_description` in its own text. A ROS package
+it, or a launch import or `generate_launch_description` in its own text (an import statement
+that only stands in a comment or a string is none). A ROS package
 elsewhere in the repository does not put an unrelated `deploy.launch.py` in scope, and the
 manifest is read from disk, so one committed earlier still scopes a launch file added beside
 it. Naming the workspace with `SKILL_WORKSPACE` turns this filter off, and the one for
@@ -911,17 +965,31 @@ validated. The validation functions are unchanged; only the selection for automa
 Stop selects existing Git-modified/untracked candidates before validation; a
 documentation-only change needs no Python directory walk. The changes inside
 submodules, repositories nested in the work tree and clones under an ignored
-directory are listed too; in a workspace that is no repository, each clone in
+directory are listed too, each asked as the repository it is: `GIT_DIR`,
+`GIT_WORK_TREE` and the other variables that name a repository, which Git sets for its
+hooks, count for the workspace itself only; in a workspace that is no repository, each clone in
 it is asked, and the files outside them are scanned. When Git cannot identify
 the change set of the workspace, or not in time, one depth-limited scan collects
-candidates; when it cannot tell the changes of a repository further in, or not
+candidates (a file that Git lists is one at any depth); when it cannot tell the changes of a repository further in, or not
 in time, the files of that repository are scanned, changed or not, after the
 files Git did list were checked. Both paths retain build/vendor/hidden-directory
 exclusions, also when they look for clones in an ignored directory, and stay
-within the task workspace. Repositories nested more than four levels deep, and
-those past the first 256, are neither asked nor scanned. When a repository was
+within the task workspace. In an ignored directory, what colcon built or installed
+is not searched: it holds `COLCON_IGNORE` with `.built_by` or `.colcon_install_layout`.
+Any other directory with `COLCON_IGNORE` is searched last, after every other file
+was checked; a renamed colcon log directory is one of these. `AMENT_IGNORE` and `CATKIN_IGNORE` change nothing here.
+Repositories nested more than four levels deep, and those past the first 256
+(counted by themselves in the directories searched last), are neither asked nor scanned. When a repository was
 not asked, could not be read or did not answer in time, or the Stop time runs
-out, a `checks_skipped` note says what was not listed or checked. The Git
+out, a `checks_skipped` note says what was not listed or checked. A changed file
+that cannot be read, or a directory that cannot be listed, is named in such a note with the
+reason, also when only `git status` met it; it is no finding, and a file that is gone is
+not mentioned. An automatic run says this only when a ROS package holds the path or is in the
+workspace, and always for a `package.xml` and for a path that names Nav2. When a single
+package is the workspace and its own directory is closed, only the workspace check says so.
+The plugin leaves the note out when the workspace check of the same directory names every path in it.
+A read that the disk does not answer ends the check at its time limit, with what was found.
+The Git
 settings that hide a changed submodule (`submodule.<name>.ignore`,
 `diff.ignoreSubmodules`) do not apply to the submodules of a repository that is
 asked. A submodule that Git shows as unchanged is not asked: clones in its
@@ -946,8 +1014,8 @@ backslash or a byte that is not UTF-8 is shown with the backslash doubled and
 such a byte as `\xNN` (another unpaired surrogate as `\uNNNN`); every other
 path, and every path on Windows, is shown unchanged. The mapping is
 one-to-one, so `file` still names exactly one file, and
-`hook_contract.from_display` gives the path back. The contract stays at
-1.10.0 because no key, type or field changes: before, a name that is not
+`hook_contract.from_display` gives the path back. That did not change the
+contract, because no key, type or field changed: before, a name that is not
 UTF-8 stopped the hook with no report, and the only value that changes is
 that of a POSIX name with a backslash.
 

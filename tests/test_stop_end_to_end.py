@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -18,7 +19,8 @@ SYNTAX_ERROR = 'from launch import LaunchDescription\ndef generate_launch_descri
 
 
 def git(root, *args):
-    subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', *args],
+    subprocess.run(['git', '-C', str(root), '-c', 'commit.gpgsign=false', '-c', 'user.name=Test',
+                    '-c', 'user.email=test@example.invalid', *args],
                    check=True, capture_output=True)
 
 
@@ -46,7 +48,7 @@ def session(tmp_path):
                               input=json.dumps(payload), timeout=60)
         assert done.returncode == 0 and 'Traceback' not in done.stderr, done.stderr
         return json.loads(done.stdout)
-    run.root = root
+    run.root, run.env = root, env
     return run
 
 
@@ -141,3 +143,105 @@ def test_php_package_manifests_bring_no_ros_2_message(session, mode):
         (session.root / name).mkdir()
         (session.root / name / 'package.xml').write_text(manifest)
     assert session('Stop', mode=mode) == {}
+
+
+CLOSED = '''import builtins
+opened = builtins.open
+def closed(path, *args, **kwargs):
+    if str(path).endswith('x.launch.py'):
+        raise PermissionError(13, 'Permission denied', str(path))
+    return opened(path, *args, **kwargs)
+builtins.open = closed
+'''
+
+
+def test_a_launch_file_that_cannot_be_read_is_told_once_and_is_no_finding(session, tmp_path):
+    mine = make_package(session.root / 'src', name='mine', installed=('launch',), files={'launch/x.launch.py': LAUNCH})
+    committed(session.root)
+    assert session('SessionStart') == {}
+    (mine / 'launch' / 'x.launch.py').write_text(SYNTAX_ERROR)
+    site = tmp_path / 'site'
+    site.mkdir()
+    (site / 'sitecustomize.py').write_text(CLOSED)
+    session.env['PYTHONPATH'] = str(site)
+    output = session('Stop')
+    assert 'decision' not in output and output['systemMessage'].count('x.launch.py') == 1
+    del session.env['PYTHONPATH']
+    assert 'syntax' in json.dumps(session('Stop'))  # what was not read is not taken for told
+
+
+# --- what was not checked --------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('count', [11, 12, 14])
+@pytest.mark.parametrize('mode', [None, 'off'])
+def test_a_missing_pyyaml_is_said_first_beside_many_files_that_were_not_checked(session, tmp_path, mode, count):
+    git(session.root, 'init', '-q')
+    for number in range(count):  # manifests that do not tell whether they are of ROS
+        folder = session.root / 'data' / f'p{number:02d}'
+        folder.mkdir(parents=True)
+        (folder / 'package.xml').write_text('<package>\n  <name>x</name>\n')
+    (session.root / 'nav2_params.yaml').write_text('amcl:\n  ros__parameters: [unclosed\n')
+    blocked = tmp_path / 'blocked'
+    blocked.mkdir()
+    (blocked / 'yaml.py').write_text("raise ImportError('no PyYAML here')\n")
+    session.env['PYTHONPATH'] = str(blocked)
+    text = session('Stop', mode=mode)['systemMessage']
+    assert 'Skipped: nav2_yaml: PyYAML is not installed' in text
+    seen = {name for name in re.findall(r'data/(p\d\d)/package.xml: not checked', text)}
+    while 'systemMessage' in (output := session('Stop', mode=mode)):
+        now = set(re.findall(r'data/(p\d\d)/package.xml: not checked', output['systemMessage']))
+        assert now and not now & seen and 'PyYAML' not in output['systemMessage']
+        seen |= now
+    assert seen == {f'p{number:02d}' for number in range(count)}
+
+
+def test_a_nav2_file_is_checked_beside_many_files_that_were_not(session):
+    pytest.importorskip('yaml')
+    git(session.root, 'init', '-q')
+    for number in range(14):
+        folder = session.root / 'data' / f'p{number:02d}'
+        folder.mkdir(parents=True)
+        (folder / 'package.xml').write_text('<package>\n  <name>x</name>\n')
+    (session.root / 'nav2_params.yaml').write_text('amcl:\n  ros__parameters: [unclosed\n')
+    text = session('Stop')['systemMessage']
+    assert 'YAML syntax error' in text and 'PyYAML' not in text
+
+
+# --- a pytest run whose tests a configuration file chooses -----------------------------------------------------------
+
+@pytest.mark.parametrize('options,ran,asked', [
+    ('', True, False),
+    ('-c /dev/null', True, False),
+    ('-c only.ini', False, True),
+    ('-c only.ini src/demo', False, True),
+    ('-c other.ini', False, True),
+    ('--config-file=other.ini', False, True),
+    ('-qc other.ini', False, True),
+    ('-c=other.ini', False, True),
+    ('-c files.ini', False, True),
+    ('-o=addopts=--co', False, True),
+    ('-o python_files=check_*.py', False, True),
+    ('--collect-only', False, True),
+    ('-c pytest.ini', True, True),  # what the file holds is not read
+])
+def test_a_run_whose_tests_a_configuration_file_chooses_is_asked_for_once(session, tmp_path, options, ran, asked):
+    marker = tmp_path / 'ran'
+    demo = make_package(session.root / 'src', name='demo', files={
+        'test/test_one.py': 'def test_it():\n    open(%r, "a").close()\n' % str(marker)})
+    (session.root / 'elsewhere').mkdir()
+    (session.root / 'elsewhere' / 'test_two.py').write_text('def test_other():\n    pass\n')
+    for name, text in (('only.ini', 'addopts = --collect-only'), ('other.ini', 'testpaths = elsewhere'),
+                       ('files.ini', 'python_files = check_*.py'), ('pytest.ini', '')):
+        (session.root / name).write_text('[pytest]\n' + text + '\n')
+    assert session('SessionStart') == {}
+    (demo / 'demo' / 'driver.py').write_text((demo / 'demo' / 'driver.py').read_text() + '# changed\n')
+    command = ('python3 -m pytest -q ' + options).strip()
+    session('PreToolUse', tool_name='Bash', tool_input={'command': command})
+    env = {key: value for key, value in session.env.items() if key not in ('PYTEST_ADDOPTS', 'PYTEST_PLUGINS')}
+    subprocess.run([sys.executable, '-B', '-m', 'pytest', '-p', 'no:cacheprovider', *shlex.split(command)[3:]],
+                   cwd=session.root, env=env, capture_output=True, timeout=120)
+    assert marker.exists() == ran
+    output = session('Stop')
+    assert ('decision' in output) == asked
+    assert ('demo: `cd src/demo && python3 -m pytest test -q`' in output.get('reason', '')) == asked
+    assert session('Stop') == {}

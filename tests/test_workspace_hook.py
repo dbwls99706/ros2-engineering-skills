@@ -16,6 +16,7 @@ import pytest
 from scripts import claude_hook
 from scripts import skill_workspace_hook as hook
 from tests.test_workspace_checks import LAUNCH, make_package
+from tests.timing import cpu_clock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / 'scripts' / 'skill_workspace_hook.py'
@@ -51,11 +52,13 @@ class TestReport:
         report, done = run_hook({'cwd': str(workspace)})
         assert done.returncode == 0 and done.stderr == ''
         assert set(report) == {'hook', 'version', 'bundle_version', 'root', 'packages', 'issues_count', 'issues',
-                               'checks_skipped', 'notes', 'workspaces', 'not_searched', 'package_state', 'status'}
+                               'checks_skipped', 'notes', 'workspaces', 'not_searched', 'left_out', 'package_state',
+                               'status'}
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         assert f'version: "{report["bundle_version"]}"' in skill
         assert report['root'] == os.path.realpath(workspace)
         assert report['notes'] == [] and report['workspaces'] == ['.'] and report['not_searched'] == []
+        assert report['left_out'] == []
         assert report['package_state'] == [{
             'package': 'demo', 'path': 'src/demo', 'tests': None, 'workspace': '.', 'same_name': [],
             'fingerprint': report['package_state'][0]['fingerprint']}]
@@ -444,6 +447,52 @@ class TestVersions:
             text = plugin if isinstance(plugin, str) else json.dumps(plugin)
             (tmp_path / '.claude-plugin' / 'plugin.json').write_text(text, encoding='utf-8')
         assert hook_contract.bundle_version(tmp_path) == expected
+
+    @pytest.mark.parametrize('block,expected', [
+        ("metadata:\n  version: '2.3.4'\n", '2.3.4'),
+        ('metadata:\n    author: a\n\n    # version: "9.9.9"\n    version: "2.3.4"   # released\n', '2.3.4'),
+        ('metadata:  # facts\n  version : 2.3.4\n', '2.3.4'),
+        ('"metadata":\n  "version": 2.3.4\n', '2.3.4'),
+        ("'metadata':\n  'version': 2.3.4\n", '2.3.4'),
+        ('metadata:\n  note: "a\n  version: 9.9.9"\n  version: 2.3.4\n', '2.3.4'),
+        ('metadata:\n  note: |\n    version: 9.9.9\n  version: 2.3.4\n', '2.3.4'),
+        ('metadata:\n  tags: [a,\n  b]\n  inner:\n    version: 9.9.9\n  version: 2.3.4\n', '2.3.4'),
+        ('metadata:\n  list:\n  - version: 9.9.9\n  version: 2.3.4\nversion: 9.9.9\n', '2.3.4'),
+        ('description: "a\n\n  metadata:\n    version: 9.9.9"\nmetadata:\n  version: 2.3.4\n', '2.3.4'),
+        # what is not certain, or is no version, is not given
+        ('metadata: {version: 2.3.4}\n', None),
+        ('metadata:\n  version: !!str 2.3.4\n', None),
+        ('metadata:\n  version:\n    2.3.4\n', None),
+        ('metadata:\n  version: 2.3.4\n    beta\n', None),
+        ('metadata:\n  version: 2.3.4-rc1\n', None),
+        ('metadata:\n  version: 2.3.4#a\n', None),
+        ('metadata:\n  inner:\n    version: 9.9.9\n', None),
+        ('metadata:\n  note: "a\n  version: 9.9.9"\n', None),
+        ('metadata:\n  note: "a\n  version: 9.9.9"\n  version: !!str 2.3.4\n', None),
+        ('metadata:\n  note: "a\n  version: 9.9.9"\n  version: >-\n    2.3.4\n', None),
+        ('metadata:\n  note: "a\n  version: 9.9.9"\n  version: &v 2.3.4\n', None),
+        ('metadata:\n  note: "a\n  version: 9.9.9"\n  version:\n    2.3.4\n', None),
+        ('metadata:\n  version: 1.1.1\n  version: 2.3.4\n', None),
+        ('metadata:\n  version: 1.1.1\nmetadata:\n  version: 2.3.4\n', None),
+        ('metadata:\n  version: 1.1.1\n  "versio\\x6e": 2.3.4\n', None),
+    ])
+    def test_the_version_is_read_as_yaml_gives_it(self, tmp_path, block, expected):
+        from scripts import hook_contract
+        for end in ('\n', '\r\n'):
+            text = ('---\nname: x\n' + block + '---\nbody\n').replace('\n', end)
+            (tmp_path / 'SKILL.md').write_bytes(text.encode())
+            assert hook_contract.bundle_version(tmp_path) == expected
+        yaml = pytest.importorskip('yaml')
+        if expected is not None:
+            assert str(yaml.safe_load(block)['metadata']['version']) == expected
+
+    @pytest.mark.no_cover
+    def test_a_long_front_matter_is_read_in_a_moment(self):
+        from scripts import hook_contract
+        for line in ('  note: "a\n', '  [[[ "\n', '  a b c d\n', "  k: 'x\n", '  - - - x: |\n', '\t \n'):
+            used = cpu_clock()
+            hook_contract._metadata_version('metadata:\n' + line * 4000 + '  version: 1.2.3\n')
+            assert used() < 2, line
 
     def test_every_hook_reports_both_versions(self, workspace, tmp_path):
         from scripts import hook_contract

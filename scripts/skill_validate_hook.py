@@ -4432,7 +4432,7 @@ def _report_versions():
         import hook_contract
         return hook_contract.CONTRACT_VERSION, hook_contract.read_release()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.10.0', lambda deadline: None
+        return '1.11.0', lambda deadline: None
     finally:
         sys.path.pop(0)
 

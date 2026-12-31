@@ -693,7 +693,7 @@ class TestHookReport:
     def test_each_state_says_its_workspace_and_the_other_copies(self, tmp_path, monkeypatch, capsys):
         worktrees(tmp_path, "ws_a", "ws_b")
         report = report_of(tmp_path, monkeypatch, capsys)
-        assert report["version"] == "1.10.0" and report["root"] == os.path.realpath(tmp_path)
+        assert report["version"] == "1.11.0" and report["root"] == os.path.realpath(tmp_path)
         assert report["workspaces"] == ["ws_a", "ws_b"] and report["not_searched"] == []
         assert report["notes"][0].startswith("checked as 2 separate workspaces")
         assert report["checks_skipped"] == []

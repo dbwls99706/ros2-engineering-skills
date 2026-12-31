@@ -558,7 +558,10 @@ running session does not see a later change.
 
 Turning off only `SessionStart` leaves the check at Stop on. Without the record from the start, it
 cannot tell old findings from new ones and hands each of them to the agent once. The same happens
-in a resumed, compacted, or forked session that has no record; one that has a record keeps it. To
+in a resumed, compacted, or forked session that has no record; one that has a record keeps it.
+When you resume a session with another exclusion or ignore marker, or after an update of the
+plugin, the findings it did not see at the start are not called new. They are shown to you, and
+only those in packages that the session changed are handed to the agent. To
 see the findings without handing them to the agent, use `ROS2_SKILL_WORKSPACE=advise`. To end the
 checks at Stop, turn off `Stop`; `all` turns off every hook of this plugin.
 

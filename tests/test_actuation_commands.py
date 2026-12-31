@@ -540,7 +540,7 @@ def test_report_carries_the_structured_result_in_both_modes():
     assert manual.returncode == 0 and event.returncode == 0
     for result, mode in ((manual, 'manual'), (event, 'event')):
         report = json.loads(result.stdout)
-        assert report['mode'] == mode and report['version'] == '1.10.0'
+        assert report['mode'] == mode and report['version'] == '1.11.0'
         assert report['status'] == 'pass'
         assert report['actuation'] == {'status': 'detected', 'confidence': 'high', 'reasons': []}
         assert report['issues'][0]['category'] == 'actuation'
@@ -2210,7 +2210,7 @@ def test_a_change_behind_a_query_name_reaches_the_report(command):
     report = json.loads(_validator('--command', command).stdout)
     assert report['actuation'] == {'status': 'detected', 'confidence': 'high', 'reasons': []}
     assert [issue['category'] for issue in report['issues']] == ['actuation']
-    assert (report['status'], report['version']) == ('pass', '1.10.0')
+    assert (report['status'], report['version']) == ('pass', '1.11.0')
 
 
 def _merging(parameters, depth=7):

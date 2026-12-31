@@ -18,7 +18,7 @@ import skill_stop_hook as hook
 
 def git(root, *args):
     return subprocess.run(
-        ['git', '-C', str(root), '-c', 'user.name=Test',
+        ['git', '-C', str(root), '-c', 'commit.gpgsign=false', '-c', 'user.name=Test',
          '-c', 'user.email=test@example.invalid', *args],
         check=True, capture_output=True, text=True)
 
@@ -61,7 +61,7 @@ def test_package_subdirectory_keeps_modified_and_untracked_files_in_scope(
     unusual.write_text('new')
     (package / 'package.xml').write_text('<package/>')
     (package / 'nav.yaml').write_text('node: {}')
-    for directory in ['build', 'vendor', '.hidden', 'a/b/c/d/e/f/g']:
+    for directory in ['build', 'vendor', '.hidden', 'a/b/c/d/e/f/build']:
         ignored = package / directory
         ignored.mkdir(parents=True, exist_ok=True)
         (ignored / 'ignored.launch.py').write_text('ignored')
@@ -93,9 +93,9 @@ def test_unknown_git_state_scans_once_and_keeps_exclusions(tmp_path, monkeypatch
     real_walk = os.walk
     roots = []
 
-    def count_walk(root):
+    def count_walk(root, **kwargs):
         roots.append(root)
-        return real_walk(root)
+        return real_walk(root, **kwargs)
 
     monkeypatch.setattr(hook.os, 'walk', count_walk)
     launches, manifests, yaml_files = hook._validation_files(str(tmp_path))
@@ -311,12 +311,12 @@ def _record(monkeypatch, root):
     """(directories below *root* walked, directories git was asked in) by the calls that follow."""
     walked, asked, walk, ask = [], [], os.walk, hook._git
 
-    def recorded(top):
-        for item in walk(top):
+    def recorded(top, **kwargs):
+        for item in walk(top, **kwargs):
             walked.append(os.path.relpath(item[0], root))
             yield item
     monkeypatch.setattr(hook.os, 'walk', recorded)
-    monkeypatch.setattr(hook, '_git', lambda args, cwd, listing: (asked.append(cwd), ask(args, cwd, listing))[1])
+    monkeypatch.setattr(hook, '_git', lambda args, cwd, *rest: (asked.append(cwd), ask(args, cwd, *rest))[1])
     return walked, asked
 
 
@@ -345,6 +345,133 @@ def test_a_workspace_inside_an_ignored_directory_is_looked_through_alone(tmp_pat
     walked, _asked = _record(monkeypatch, ws)
     assert hook._validation_files(str(ws))[0] == [str(ws / 'src' / 'driver' / 'launch' / 'driver.launch.py')]
     assert walked == ['.', 'src', os.path.join('src', 'driver')]
+
+
+@pytest.fixture
+def two_trees(tmp_path):
+    """A repository that ignores src/ and a linked worktree of it: {name: directory}."""
+    main, tree = tmp_path / 'main', tmp_path / 'tree'
+    main.mkdir()
+    (main / '.gitignore').write_text('src/\n')
+    committed(main)
+    git(main, 'worktree', 'add', '-q', str(tree))
+    return {'main': main, 'linked': tree}
+
+
+def git_names(monkeypatch, top, *names):
+    """Set those of the variables Git sets for a hook in the repository of *top*."""
+    where = git(top, 'rev-parse', '--absolute-git-dir').stdout.strip()
+    values = {'GIT_DIR': where, 'GIT_WORK_TREE': str(top), 'GIT_INDEX_FILE': os.path.join(where, 'index'),
+              'GIT_COMMON_DIR': str(top.parent / 'main' / '.git'), 'GIT_PREFIX': ''}
+    for name in names:
+        monkeypatch.setenv(name, values[name])
+
+
+LOCATIONS = [(), ('GIT_DIR',), ('GIT_DIR', 'GIT_WORK_TREE'), ('GIT_DIR', 'GIT_INDEX_FILE', 'GIT_PREFIX'),
+             ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE')]
+
+
+@pytest.mark.parametrize('names', LOCATIONS, ids='+'.join)
+@pytest.mark.parametrize('kind', ['main', 'linked'])
+def test_a_nested_repository_is_asked_as_the_repository_it_is(two_trees, monkeypatch, capsys, kind, names):
+    top = two_trees[kind]
+    changed = package(top / 'src' / 'robot', 'robot')
+    (top / 'src' / 'robot' / '.gitignore').write_text('*.launch.py\n')
+    git(top / 'src' / 'robot', 'init', '-q')
+    git(top / 'src' / 'robot', 'add', '-f', '.')  # tracked, and matched by .gitignore as well
+    git(top / 'src' / 'robot', 'commit', '-qm', 'baseline')
+    package(top / 'src' / 'clean', 'clean', launch=BROKEN)  # an old error that is committed
+    committed(top / 'src' / 'clean')
+    git_names(monkeypatch, top, *names)
+    before = dict(os.environ)
+    assert _run_main(top, monkeypatch, capsys)[1]['issues'] == []
+    changed.write_text(BROKEN)
+    code, report = _run_main(top, monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(changed)]
+    assert report['checks_skipped'] == [] and dict(os.environ) == before
+
+
+@pytest.mark.parametrize('names', LOCATIONS, ids='+'.join)
+def test_a_submodule_is_asked_as_the_repository_it_is(tmp_path, monkeypatch, capsys, names):
+    package(tmp_path / 'upstream', 'sub')
+    package(tmp_path / 'upstream' / 'old', 'old', launch=BROKEN)
+    committed(tmp_path / 'upstream')
+    root = tmp_path / 'main'
+    root.mkdir()
+    git(root, 'init', '-q')
+    git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(tmp_path / 'upstream'), 'src/sub')
+    git(root, 'commit', '-qm', 'with a submodule')
+    launch = root / 'src' / 'sub' / 'launch' / 'sub.launch.py'
+    launch.write_text(BROKEN)
+    git_names(monkeypatch, root, *names)
+    code, report = _run_main(root, monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(launch)]
+    assert report['checks_skipped'] == []
+
+
+def test_a_hook_that_git_runs_in_a_linked_worktree_finds_the_change_in_a_clone(two_trees, tmp_path):
+    top, out = two_trees['linked'], tmp_path / 'out'
+    launch = package(top / 'src' / 'robot', 'robot')
+    committed(top / 'src' / 'robot')
+    launch.write_text(BROKEN)
+    script = two_trees['main'] / '.git' / 'hooks' / 'post-checkout'
+    script.parent.mkdir(exist_ok=True)
+    script.write_text('#!/bin/sh\nprintf %%s "$GIT_DIR" > "%s.dir"\n"%s" -B "%s" < /dev/null > "%s"\n' % (
+        out, sys.executable, hook.__file__, out))
+    script.chmod(0o755)
+    env = {key: value for key, value in os.environ.items() if key not in ('SKILL_WORKSPACE', 'CLAUDE_PROJECT_DIR')}
+    subprocess.run(['git', '-c', 'core.hooksPath=' + str(script.parent), 'checkout', '-q', '-b', 'other'],
+                   cwd=top, env=env, capture_output=True, timeout=60)
+    assert Path(str(out) + '.dir').read_text()  # Git did name its repository
+    report = json.loads(out.read_text())
+    assert [issue['file'] for issue in report['issues']] == [str(launch)] and report['checks_skipped'] == []
+
+
+def test_a_clone_as_the_workspace_is_asked_as_itself_beside_the_variables_of_the_repository_around_it(
+        two_trees, monkeypatch, capsys):
+    top = two_trees['main']
+    launch = package(top / 'src' / 'robot', 'robot')
+    committed(top / 'src' / 'robot')
+    launch.write_text(BROKEN)
+    git_names(monkeypatch, top, 'GIT_DIR', 'GIT_WORK_TREE')
+    code, report = _run_main(top / 'src' / 'robot', monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(launch)]
+    assert report['checks_skipped'] == []
+
+
+def test_the_workspace_itself_follows_git_dir(tmp_path, monkeypatch, capsys):
+    # A work tree whose repository lies elsewhere, as for files kept with `git --git-dir`.
+    ws = tmp_path / 'ws'
+    launch = package(ws / 'robot', 'robot')
+    package(ws / 'clean', 'clean', launch=BROKEN)
+    committed(ws)
+    (ws / '.git').rename(tmp_path / 'elsewhere.git')
+    launch.write_text(BROKEN)
+    monkeypatch.setenv('GIT_DIR', str(tmp_path / 'elsewhere.git'))
+    monkeypatch.setenv('GIT_WORK_TREE', str(ws))
+    code, report = _run_main(ws, monkeypatch, capsys)
+    assert code == 1 and [issue['file'] for issue in report['issues']] == [str(launch)]
+    assert report['checks_skipped'] == []
+
+
+def test_a_nested_repository_keeps_the_settings_of_the_user(two_trees, monkeypatch):
+    top, given, run = two_trees['main'], {}, subprocess.run
+    package(top / 'src' / 'robot', 'robot')
+    committed(top / 'src' / 'robot')
+    git_names(monkeypatch, top, 'GIT_DIR')
+    settings = {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'safe.directory', 'GIT_CONFIG_VALUE_0': '*',
+                'GIT_CEILING_DIRECTORIES': '/nowhere'}
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+
+    def record(args, **kwargs):
+        given[args[args.index('-C') + 1]] = kwargs['env']
+        return run(args, **kwargs)
+    monkeypatch.setattr(hook.subprocess, 'run', record)
+    hook._git_touched_paths(str(top))
+    outer, inner = given[str(top)], given[str(top / 'src' / 'robot')]
+    assert 'GIT_DIR' in outer and 'GIT_DIR' not in inner
+    assert {name: inner.get(name) for name in settings} == settings
 
 
 def test_git_that_cannot_answer_in_time_leaves_a_note(tmp_path, monkeypatch):
@@ -455,8 +582,8 @@ def test_a_scan_that_takes_all_its_time_leaves_some_to_check_what_it_found(tmp_p
         (tmp_path / ('d%d' % n)).mkdir()
     clock, walk = _clock(monkeypatch), os.walk
 
-    def slow_walk(top):
-        for item in walk(top):
+    def slow_walk(top, **kwargs):
+        for item in walk(top, **kwargs):
             clock[0] += 1.0
             yield item
     monkeypatch.setattr(hook, '_git_touched_paths', lambda *args: None)
@@ -712,7 +839,7 @@ def _unreadable(root, count):
 
 @pytest.mark.parametrize('count,named', [(2, 2), (20, 20), (43, 40)])
 def test_the_repositories_git_cannot_read_share_one_note(tmp_path, monkeypatch, capsys, count, named):
-    # The adapter reads the first 12 notes: one for each clone would hide the note on the file that was not checked.
+    # The adapter gives 12 notes at a Stop: one for each clone would put off the note on the file that was not checked.
     pytest.importorskip('yaml')
     names = _unreadable(tmp_path, count)
     params = tmp_path / names[0] / 'nav2_params.yaml'
@@ -980,6 +1107,36 @@ def test_a_syntax_error_names_its_line(tmp_path):
     assert issue['line'] == 3 and issue['severity'] == 'error'
 
 
+# --- a launch-named file outside a ROS package ---------------------------------------------------------------------
+
+LAUNCH_IMPORTS = {
+    'first': 'import launch\n', 'listed': 'import os, launch\n', 'dotted': 'import os, launch.actions as actions\n',
+    'behind a semicolon': 'import os; import launch_ros\n', 'continued': 'import os, \\\n    launch\n',
+    'guarded': 'try: import launch\nexcept ImportError: raise\n', 'from': 'from launch_ros.actions import Node\n',
+    'nested': 'def build():\n    from launch import LaunchDescription\n    return LaunchDescription([])\n',
+    'below a docstring': '"""Text.\n"""\nimport os, launch\n', 'old line ends': 'import os\r\nimport sys, launch\r\n',
+    'entry point': 'generate_launch_description = None\n',
+}
+OTHER_TEXT = {
+    'docstring': '"""How it was done before:\n\nfrom launch import LaunchDescription\n"""\nimport os\n',
+    'string': "TEXT = '''\nimport launch\n'''\n", 'comment': '# import launch\nimport os\n',
+    'own module': 'from .launch import start\nimport app.launch\n', 'alias': 'import app as launch\n',
+    'name': 'import launcher, os\nlaunch = launcher.launch\n',
+}
+
+
+@pytest.mark.parametrize('broken', [False, True], ids=['parses', 'broken'])
+@pytest.mark.parametrize('name', [*LAUNCH_IMPORTS, *OTHER_TEXT])
+def test_a_launch_file_outside_a_package_is_told_by_its_statements(tmp_path, monkeypatch, capsys, name, broken):
+    git(tmp_path, 'init', '-q')
+    launch = tmp_path / 'deploy.launch.py'
+    text = {**LAUNCH_IMPORTS, **OTHER_TEXT}[name] + ('def deploy(:\n' if broken else '')
+    launch.write_bytes(text.encode())
+    _code, report = _run_main(tmp_path, monkeypatch, capsys)
+    errors = [issue['message'] for issue in report['issues']]
+    assert len(errors) == (name in LAUNCH_IMPORTS) and all(('Syntax error' in text) == broken for text in errors)
+
+
 # --- Nav2 YAML read as rcl reads a parameter file ------------------------------------------------
 
 LEGACY = 'recoveries_server:\n  ros__parameters:\n    plugins: ["spin"]\n'
@@ -997,6 +1154,13 @@ def _nav2(tmp_path, monkeypatch, capsys, text, distro=None):
 
 def _legacy_warning(report):
     return [i for i in report['issues'] if i['severity'] == 'warning' and 'recoveries_server' in i['message']]
+
+
+def test_nav2_section_in_a_namespace_is_reported_in_a_changed_file(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('yaml')
+    code, report = _nav2(tmp_path, monkeypatch, capsys, '/robot_1/' + LEGACY, 'humble')
+    assert code == 0 and report['status'] == 'pass' and len(_legacy_warning(report)) == 1
+    assert report['checks_skipped'] == []
 
 
 def test_nav2_yaml_invalid_date_lints_normally(tmp_path, monkeypatch, capsys):

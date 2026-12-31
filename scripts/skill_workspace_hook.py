@@ -14,7 +14,8 @@ COLCON_IGNORE, AMENT_IGNORE or CATKIN_IGNORE file is not searched either. Both
 apply to this check only: the check of the files a session changed is not
 narrowed by them.
 Output: one JSON report on stdout, in the schema of the other hooks. The exit
-status is always 0: this is a report, never a gate.
+status of a report is always 0: it is never a gate. The hook takes no argument
+but --help; any other one is refused with 1, and there is no report.
 
 Nothing is built, imported or run. A workspace without a package.xml, a home
 directory and the filesystem root produce an empty report.
@@ -32,7 +33,15 @@ import warnings
 from pathlib import Path
 
 HOOK = 'ros2-engineering-skills:workspace'
-VERSION = '1.10.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
+USAGE = """usage: SKILL_WORKSPACE=DIRECTORY python3 skill_workspace_hook.py
+
+Compares the files of a ROS 2 workspace with each other and prints one JSON report. Nothing is built or run.
+The directory is SKILL_WORKSPACE, else `cwd` of the hook event on stdin, else CLAUDE_PROJECT_DIR, else the
+current directory. ROS2_SKILL_WORKSPACE_EXCLUDE lists directories in it that are left out.
+The report is limited in time, packages and findings, and says so when it is partial.
+workspace_checks.py DIRECTORY is the command for manual use; its --full lifts the limits on packages and files.
+Exit status: 0 with a report, also one with errors; 1 for an argument it does not take."""
+VERSION = '1.11.0'  # the hook-report contract; hook_contract.CONTRACT_VERSION when it loads
 EXCLUDE_ENV = 'ROS2_SKILL_WORKSPACE_EXCLUDE'
 MAX_ISSUES = 40
 # The launch validator's warnings are mostly style advice (a missing argument
@@ -197,11 +206,12 @@ def exclusions():
     return [part for part in os.environ.get(EXCLUDE_ENV, '').split(os.pathsep) if part.strip()]
 
 
-def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, progress=None):
+def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, progress=None, unread=None):
     """(issues, complete). *complete* is False when the time limit cut the loop short.
 
     *progress*, when given, is called with the issues found so far after each
-    launch file.
+    launch file. A file that cannot be read is no finding: *unread* (Scope.unread)
+    gets the reason when no other check has met it.
     """
     issues = []
     for package in packages:
@@ -214,7 +224,13 @@ def _launch_issues(packages, workspace_checks, launch_validator, deadline=None, 
                 return issues, False
             try:
                 too_large = path.stat().st_size > workspace_checks.MAX_FILE_BYTES
-            except OSError:
+                with open(path, 'rb'):
+                    pass
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                if unread is not None:
+                    unread.setdefault(str(path), f'unreadable: {exc.strerror or type(exc).__name__}')
                 continue
             # The per-file limit holds here too; the report already names the file as not read.
             if too_large or not _is_launch_description(path, path.relative_to(package.root)):
@@ -315,6 +331,31 @@ def package_states(workspace, packages=None, deadline=None):
     return _states(packages, workspace, deadline, complete=complete)[0]
 
 
+_LEFT_OUT = re.compile(r'(.*)/ \((?:(excluded)|(COLCON_IGNORE|AMENT_IGNORE|CATKIN_IGNORE)|a link to .*)\)', re.S)
+
+
+def _left_out(pruned):
+    """[(directory, reason)] of the entries of Scope.pruned (`src/x/ (COLCON_IGNORE)`), in their order."""
+    found = []
+    for entry in pruned:
+        said = _LEFT_OUT.fullmatch(str(entry))
+        if said is not None:
+            found.append((said[1], 'excluded' if said[2] else 'ignored' if said[3] else 'link'))
+    return found
+
+
+def left_out(pruned):
+    """[{path, reason}] of every directory, relative to the workspace, that the search leaves out on purpose.
+
+    An excluded directory is listed whether or not it is there: that is the
+    setting, which tells two reports apart that were made with different ones.
+    """
+    reasons = dict.fromkeys(_modules()[0]._normalized(exclusions()), 'excluded')
+    for directory, reason in _left_out(pruned):
+        reasons.setdefault(directory, reason)
+    return [{'path': path, 'reason': reasons[path]} for path in sorted(reasons)]
+
+
 def not_searched(pruned):
     """The directories, relative to the workspace, that the search left out and colcon would not.
 
@@ -322,12 +363,7 @@ def not_searched(pruned):
     listed: an exclusion (ROS2_SKILL_WORKSPACE_EXCLUDE) and a link that leads
     outside the workspace are. A same-name package may sit in one of them.
     """
-    found = []
-    for entry in pruned:
-        directory, _, reason = str(entry).partition('/ (')
-        if reason == 'excluded)' or reason.startswith('a link to '):
-            found.append(directory)
-    return found
+    return [directory for directory, reason in _left_out(pruned) if reason != 'ignored']
 
 
 def collect(workspace, deadline=None):
@@ -355,6 +391,7 @@ def _survey(workspace, deadline=None, scope=None, record=None):
     if _too_broad(workspace):
         return [], [], []
     workspace_checks, launch_validator, _contract = _modules()
+    scope = scope if scope is not None else workspace_checks.Scope()
     issues, skipped, packages = workspace_checks.check_workspace(workspace, deadline, exclusions(), scope=scope)
     if not packages:
         # Nothing is claimed about a directory with no package in it, but a
@@ -363,11 +400,15 @@ def _survey(workspace, deadline=None, scope=None, record=None):
     if record is not None:
         record.publish(issues=list(issues), skipped=list(skipped), stage='validating launch files',
                        waiting=len(_recordable(packages)))
-    checked = issues
+    checked, unread = issues, dict(scope.unread)
     found, complete = _launch_issues(
         packages, workspace_checks, launch_validator, deadline,
-        None if record is None else (lambda found: record.publish(issues=checked + found)))
+        None if record is None else (lambda found: record.publish(issues=checked + found)), scope.unread)
     issues = issues + found
+    if len(scope.unread) > len(unread):  # the note was made before these files were met
+        root = Path(os.path.realpath(workspace))
+        skipped = [note for note in skipped if note != workspace_checks._unread_note(unread, root)] + [
+            workspace_checks._unread_note(scope.unread, root)]
     if not complete:
         skipped = skipped + ['time limit reached: not every launch file was validated']
     external = workspace_checks.external_test(packages)
@@ -388,7 +429,7 @@ class _Record:
         self._lock = threading.Lock()
         self._values = {'issues': [], 'skipped': [], 'packages': 0, 'states': [], 'waiting': 0,
                         'stage': 'looking for packages', 'notes': [], 'workspaces': [], 'not_searched': [],
-                        'root': None, 'external': None, 'session': None, 'bundle_version': None}
+                        'left_out': [], 'root': None, 'external': None, 'session': None, 'bundle_version': None}
 
     def publish(self, **values):
         with self._lock:
@@ -411,10 +452,15 @@ def _collect(workspace, deadline, record):
     root = Path(os.path.realpath(workspace))  # Path.resolve() raises on a link loop up to Python 3.12
     real = str(root)
     session = _session_scope(record.payload, real, contract)
-    record.publish(root=real, session=session)
+    record.publish(root=real, session=session, left_out=left_out([]))
+    closed = contract and os.environ.get('SKILL_WORKSPACE') and contract.unreadable_root(workspace)
+    if closed:
+        record.publish(skipped=[closed])
+        release.join(max(deadline - time.monotonic(), 0.0))
+        return
     respelled = None if session is not None else _respelled_scope(record, real, contract)
 
-    placed = {}  # what follows from the packages alone, worked out once for those the search found
+    placed = {}  # what follows from the packages, or the directories left out, alone: worked out once for each
 
     def found(packages):
         # What the finished search established: the same in every later snapshot.
@@ -422,7 +468,11 @@ def _collect(workspace, deadline, record):
             placed.update(packages=tuple(packages), external=workspace_checks.external_test(packages),
                           workspaces=sorted({Path(os.path.relpath(unit, real)).as_posix()
                                              for unit in workspace_checks.units(packages)}))
-        return {'notes': list(scope.info), 'not_searched': not_searched(list(scope.pruned)),
+        if placed.get('pruned') != tuple(scope.pruned):
+            placed.update(pruned=tuple(scope.pruned), not_searched=not_searched(list(scope.pruned)),
+                          left_out=left_out(list(scope.pruned)))
+        return {'notes': list(scope.info), 'not_searched': list(placed['not_searched']),
+                'left_out': list(placed['left_out']),
                 'workspaces': list(placed['workspaces']), 'external': placed['external']}
 
     def checked(issues, skipped, packages):
@@ -469,8 +519,9 @@ def _session_scope(payload, root, contract):
     """The session's scope from the adapter (SCOPE_KEY), or None when it is absent, malformed or of another root.
 
     {version: 1, root, packages: {record key: fingerprint}, packages_complete,
-    baseline: [key] or None, shown: [key]}. The form and the root are
-    checked; who sent it is not: it only changes which findings the limit
+    baseline: [key] or None, shown: [key]}, and what hook_contract.session_changes
+    compares besides, which reads it as unknown when it is malformed. The form
+    and the root are checked; who sent it is not: it only changes which findings the limit
     on listed findings keeps first (_kept). *root* is compared as text, the
     adapter sends it with its links resolved: nothing is read from the disk
     here, and no input raises. _respelled_scope reads another spelling.
@@ -511,22 +562,23 @@ def _respelled_scope(record, root, contract):
     return contract.beside(resolve, 'scope root')
 
 
-def _kept(issues, ranked, scope, states, contract):
+def _kept(issues, ranked, scope, states, contract, report=None):
     """The numbers of the findings the limit keeps, MAX_ISSUES of them.
 
     Without a scope, the first of *ranked* (errors first, of one severity the
     workspace's own first). With one, first the findings the session can be
-    held to and has not been given: in a package it changed since the start
-    (its fingerprint differs, or it is new when the start recorded every
-    package) or not reported at the start. All places of one finding are
-    kept or left together, but the first such finding is kept in part rather
-    than not at all. The rest are filled in the order of *ranked*.
+    held to and has not been given, by the rule the adapter hands them over by
+    (hook_contract.session_changes; *report* holds what that compares besides
+    *states* and *issues*): in a package it changed since the start, or not
+    reported at the start. All places of one finding are kept or left together,
+    but the first such finding is kept in part rather than not at all. The rest
+    are filled in the order of *ranked*.
     """
     if scope is None:
         return ranked[:MAX_ISSUES]
-    now = contract.package_states({'package_state': states})
-    changed = contract.changed_packages(scope['packages'], now, scope['packages_complete'])
-    baseline = set(scope['baseline']) if scope['baseline'] is not None else None
+    report = dict(report or {}, package_state=states, issues=issues)
+    now = contract.package_states(report)
+    changed, baseline = contract.session_changes(scope, report)
     shown = set(scope['shown'])
     inside = {}  # file -> whether it lies in a changed package
 
@@ -537,16 +589,19 @@ def _kept(issues, ranked, scope, states, contract):
             inside[file] = contract.package_of(file, now) in changed
         return inside[file]
 
-    groups = {}
+    # Grouped without the lines their text names: kept in part, such findings would be numbered in another way when
+    # the adapter reads the report (hook_contract.finding_keys).
+    keys, groups = contract.finding_keys(issues), {}
     for number in ranked:
         groups.setdefault(contract.finding_key(issues[number]), []).append(number)
     kept = []
-    for key, numbers in groups.items():
+    for numbers in groups.values():
         room = MAX_ISSUES - len(kept)
         if room <= 0:
             break
-        if key in shown or not (baseline is not None and key not in baseline
-                                or in_changed(issues[numbers[0]].get('file'))):
+        waiting = {keys[number] for number in numbers} - shown
+        if not waiting or not (baseline is not None and waiting - baseline
+                               or in_changed(issues[numbers[0]].get('file'))):
             continue
         if len(numbers) <= room:
             kept.extend(numbers)
@@ -598,7 +653,7 @@ def main():
         order = workspace_checks.SEVERITY_ORDER
         ranked = sorted(range(len(issues)), key=lambda number: (
             order.get(issues[number]['severity'], 3), bool(external(issues[number].get('file'))), number))
-        kept = _kept(issues, ranked, report['session'], report['states'], contract)
+        kept = _kept(issues, ranked, report['session'], report['states'], contract, report)
         if status == 'fail' and not any(issues[number]['severity'] == 'error' for number in kept):
             kept = sorted(kept, key=ranked.index)[:-1] + [ranked[0]]
         kept = set(kept)
@@ -621,6 +676,7 @@ def main():
         'notes': report['notes'],
         'workspaces': report['workspaces'],
         'not_searched': report['not_searched'],
+        'left_out': report['left_out'],
         'package_state': report['states'],
         'status': status,
     }, indent=2))
@@ -629,6 +685,10 @@ def main():
 
 def run():
     """The command: the report, then out, even past a step that is still waiting on the disk."""
+    contract = _modules()[2]
+    status = contract.answer_arguments(sys.argv[1:], USAGE) if contract else None
+    if status is not None:
+        sys.exit(status)
     stalled = main()
     sys.stdout.flush()
     sys.stderr.flush()
