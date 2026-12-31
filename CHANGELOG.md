@@ -758,7 +758,7 @@ Package generator (`scripts/create_package.py`):
 - A new package appears only when it is complete. A failed run used to leave a
   part of it, and the next run then said that the package already exists.
 - Two `create_package.py` runs at the same time could mix their files in one
-  package. One of them now stops.
+  package. One of them now stops, and says that the package exists.
 - `create_package.py` accepted C++ package names that cannot compile: `main`,
   and names that the system headers declare, such as `signal`, `clock`, `index`
   or `stat`. It now refuses them before it writes. The second group needs a C++

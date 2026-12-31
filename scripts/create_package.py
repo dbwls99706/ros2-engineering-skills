@@ -2404,9 +2404,13 @@ def _remove_tree(directory: Path) -> bool:
 
 
 def _remove_made(made: Sequence[Path]) -> List[str]:
-    """Remove the new files and empty directories of this run; returns what is left."""
+    """Remove the new files and empty directories of this run; returns what is left.
+
+    A directory that holds anything stays and is not named: what is ours in it
+    is named itself, and the rest belongs to someone else.
+    """
     return [str(path) for path in reversed(made)
-            if not _settle(lambda: not os.path.lexists(path),
+            if not _settle(lambda: not os.path.lexists(path) or path.is_dir() and any(path.iterdir()),
                            lambda: path.rmdir() if path.is_dir() else path.unlink())]
 
 
@@ -2443,7 +2447,12 @@ def _write_new_package(sink: _Sink, pkg: Path) -> None:
         complete = True
         if os.path.lexists(pkg):
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(pkg))
-        os.rename(staged, pkg)
+        try:
+            os.rename(staged, pkg)
+        except OSError:
+            if os.path.lexists(pkg):  # another run was faster
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(pkg)) from None
+            raise
     except BaseException as exc:
         placed = complete and not os.path.lexists(staged)
         left = [] if _remove_tree(staging) else [str(staging)]

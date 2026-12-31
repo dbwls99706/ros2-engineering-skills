@@ -542,6 +542,23 @@ def test_only_one_of_several_runs_makes_a_new_package(tmp_path):
     assert contents(tmp_path / 'ws' / 'demo') == expected(tmp_path, 'python', winner)
 
 
+def test_a_package_that_appears_at_the_last_moment_is_kept(tmp_path, monkeypatch, capsys):
+    """The directory above it is new, and now holds the package of the other run."""
+    pkg = tmp_path / 'ws' / 'src' / 'demo'
+
+    def rename(source, target, real=os.rename):
+        pkg.mkdir()
+        (pkg / 'package.xml').write_text('of the other run')
+        real(source, target)
+
+    monkeypatch.setattr(generator.os, 'rename', rename)
+    with pytest.raises(SystemExit) as stopped:
+        generator.main(['demo', '--dest', str(pkg.parent), '--type', 'python'])
+    err = capsys.readouterr().err
+    assert stopped.value.code == 1 and f"File exists: '{pkg}'" in err and 'Delete' not in err
+    assert os.listdir(pkg.parent) == ['demo'] and contents(pkg) == {'package.xml': b'of the other run'}
+
+
 @posix_only
 def test_a_killed_run_leaves_the_old_files_and_the_next_run_names_them(tmp_path):
     """SIGKILL in the middle of the changes: no handler can run, so the next run has to say it."""
