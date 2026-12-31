@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reference and generator runtime gates, run in their own container and CI job
-# so they do not share the core suite's 600 s budget. Each file under
+# so they do not share the budget of the core suite. Each file under
 # tests/reference_gates/ registers its gates through gate_or_skip; a failing
 # gate does not stop the others, and the suite fails at the end if any gate
 # FAILED or a declared gate has no result. Gates create only isolated mock or

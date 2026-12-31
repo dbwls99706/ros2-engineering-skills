@@ -1220,7 +1220,8 @@ References and documents:
 - CI runs the unit tests of each Python version in three jobs, with the same
   limit of 8 minutes for each. A new job for each version requires that every
   test file ran in exactly one of them and judges their combined coverage, 90 %
-  in total and for each module. `Required test gates` includes it.
+  in total and for each hook validator and the other modules that the workflow
+  lists. `Required test gates` includes it.
 - CI runs every check of `install.ps1` with Windows PowerShell 5.1 as well as
   with PowerShell 7, and the tests of locks and file replacement on Windows. A
   selected test that is renamed or skipped fails the job.

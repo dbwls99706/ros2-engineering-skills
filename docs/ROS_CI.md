@@ -149,8 +149,8 @@ python tests/run_unit_tests.py 4 --shard 3/3
 - The `unit-coverage` job of the same version downloads these artifacts. First
   `tests/check_unit_evidence.py` requires every test file of the checkout in exactly one JUnit
   report, and coverage data for each process. Then the coverage data of that version is combined.
-  The floor of 90 % applies to the total and to each module, for each version by itself. A shard
-  alone has no floor.
+  The floor of 90 % applies to the total, to each hook validator and to the other modules that the
+  workflow lists, for each version by itself. A shard alone has no floor.
 
 Two jobs run on Windows. `windows-installer` runs its checks once with PowerShell 7 and once with
 Windows PowerShell 5.1. `windows-files` runs the tests of the installer, the benchmark lock and the

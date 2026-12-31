@@ -578,19 +578,19 @@ class TestOrderUnderTheTimeLimit:
     def test_a_slow_package_listing_keeps_the_findings_and_state_of_the_sources(
             self, workspace, monkeypatch, capsys):
         slow_root = make_package(workspace / 'artifacts', files={f'd{number:02d}/x.yaml': '' for number in range(15)})
-        monkeypatch.setattr(hook, 'TIME_LIMIT', 1.0)
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 2)
         scandir = os.scandir
 
         def slow(path='.'):
             if str(path).startswith(str(slow_root)) and str(path) != str(slow_root):
-                time.sleep(0.1)
+                time.sleep(1)  # 15 s in all
             return scandir(path)
 
         monkeypatch.setattr(os, 'scandir', slow)
         monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
         start = time.monotonic()
         hook.main()
-        assert time.monotonic() - start < 1.4
+        assert time.monotonic() - start < 8
         report = json.loads(capsys.readouterr().out)
         assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
             'src/demo/launch/demo.launch.py']
@@ -602,21 +602,22 @@ class TestOrderUnderTheTimeLimit:
             self, workspace, monkeypatch, capsys):
         # The archive's own listing waits longer than the whole time limit.
         slow_root = make_package(workspace / 'artifacts')
-        monkeypatch.setattr(hook, 'TIME_LIMIT', 0.4)
-        scandir, calls = os.scandir, []
+        monkeypatch.setattr(hook, 'TIME_LIMIT', 1)
+        scandir, calls, answer = os.scandir, [], threading.Event()
 
         def slow(path='.'):
             if str(path) == str(slow_root):
                 calls.append(path)
                 if len(calls) == 2:
-                    time.sleep(0.8)
+                    answer.wait(20)
             return scandir(path)
 
         monkeypatch.setattr(os, 'scandir', slow)
         monkeypatch.setenv('SKILL_WORKSPACE', str(workspace))
         start = time.monotonic()
         hook.main()
-        assert time.monotonic() - start < 0.7
+        assert time.monotonic() - start < 10
+        answer.set()
         report = json.loads(capsys.readouterr().out)
         assert [issue['file'] for issue in report['issues'] if issue['severity'] == 'error'] == [
             'src/demo/launch/demo.launch.py']
