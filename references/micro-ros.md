@@ -630,7 +630,7 @@ rclc_parameter_set_double(&param_server, "publish_rate_hz", 100.0);
 | Agent crashes with segfault | Client-agent version mismatch | Match micro-ROS version to ROS 2 distro exactly |
 | MCU watchdog resets | Callback takes too long, starves RTOS | Move heavy computation to separate RTOS task; reduce timer rate |
 | Timestamps are wrong | MCU clock not synchronized | Use `rmw_uros_sync_session(timeout_ms)` after connecting |
-| Subscriber callback never fires | Executor handle count too low or QoS mismatch | Verify handle count; BEST_EFFORT pub needs BEST_EFFORT sub |
+| Subscriber callback never fires | Executor handle count too low or QoS mismatch | Verify handle count; the Agent's endpoints are Fast DDS endpoints, and with DDS a BEST_EFFORT pub needs a BEST_EFFORT sub |
 | Cannot create more publishers | `RMW_UXRCE_MAX_PUBLISHERS` exceeded | Increase the limit in colcon.meta and rebuild firmware |
 | "memory region RAM overflowed" | Firmware binary exceeds MCU RAM | Reduce entity counts, disable unused msg packages, use `-Os` |
 

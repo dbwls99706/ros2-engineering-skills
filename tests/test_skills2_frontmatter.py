@@ -5,12 +5,13 @@ import os
 import re
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
 import yaml
 
-from tests.doc_markdown import read, source_versions
+from tests.doc_markdown import parts, read, source_versions
 from tests.test_skill_contract import bundle as contract_bundle  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,6 +142,28 @@ class TestPluginPackaging:
                     )
 
 
+def release_headings(changelog):
+    """[(version, date or None)] of the visible release headings; ValueError for a heading that is none.
+
+    `Unreleased` may stand first. Every heading counts, so that no other spelling is passed over.
+    """
+    found = []
+    for index, (title, _text) in enumerate(parts(changelog, 2)[1:]):
+        if title == 'Unreleased' and index == 0:
+            continue
+        match = re.fullmatch(r'(\d+\.\d+\.\d+)(?: - (\d{4}-\d{2}-\d{2}))?', title)
+        if match is None:
+            raise ValueError(f'not a release heading: {title}')
+        if match[2]:
+            date.fromisoformat(match[2])
+        if match[1] in [version for version, _day in found]:
+            raise ValueError(f'version {match[1]} has two headings')
+        found.append((match[1], match[2]))
+    if not found or found[0][1] is None:
+        raise ValueError('the newest release has no date')
+    return found
+
+
 class TestVersionConsistency:
     def _hook_version(self, script, tmp_path, extra_args=()):
         result = subprocess.run(
@@ -171,12 +194,31 @@ class TestVersionConsistency:
         }
         assert re.fullmatch(r'\d+\.\d+\.\d+', skill_version)
         assert versions == {skill_version}
-        changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
-        release = re.search(r'^## (\d+\.\d+\.\d+) - (\d{4}-\d{2}-\d{2})$',
-                            changelog, re.MULTILINE)
-        assert release is not None
-        assert release.group(1) == skill_version
+        assert release_headings(read('CHANGELOG.md'))[0][0] == skill_version
         assert source_versions(read('README.md')) == [skill_version]
+
+    RELEASES = '# Changelog\n\n## 1.2.3 - 2026-01-02\n\nText.\n\n## 1.2.2 - 2026-01-01\n\n## 1.0.0\n'
+
+    @pytest.mark.parametrize('added', ['', '## Unreleased\n\n### Fixed\n\n'])
+    def test_release_headings_are_read(self, added):
+        text = self.RELEASES.replace('## 1.2.3', added + '## 1.2.3')
+        assert release_headings(text) == [('1.2.3', '2026-01-02'), ('1.2.2', '2026-01-01'), ('1.0.0', None)]
+
+    @pytest.mark.parametrize('old, new', [
+        ('## 1.2.3 - 2026-01-02', '## 1.2.3 - 2026-02-30'), ('## 1.2.3 - 2026-01-02', '## 1.2.3 - 2026-13-01'),
+        ('## 1.2.3 - 2026-01-02', '## 1.2.3'), ('## 1.2.3', '## [1.3.0] - 2026-01-03\n\n## 1.2.3'),
+        ('## 1.2.3', '## v1.3.0 - 2026-01-03\n\n## 1.2.3'), ('## 1.2.3', '## Version 1.3.0 - 2026-01-03\n\n## 1.2.3'),
+        ('## 1.0.0', '## 1.2.3 - 2025-01-01\n\n## 1.0.0'), ('## 1.0.0', '## Unreleased\n\n## 1.0.0'),
+        ('## 1.2.2 - 2026-01-01', '## 1.2.2 (2026-01-01)'), (RELEASES, '# Changelog\n'),
+    ])
+    def test_a_heading_that_is_no_release_is_refused(self, old, new):
+        with pytest.raises(ValueError):
+            release_headings(self.RELEASES.replace(old, new))
+
+    @pytest.mark.parametrize('hidden', [
+        '<!--\n## 1.3.0 - 2026-01-03\n-->', '```text\n## 1.3.0 - 2026-01-03\n```', '~~~\n## 1.3.0 - 2026-01-03\n~~~'])
+    def test_a_heading_that_is_not_shown_is_no_release(self, hidden):
+        assert release_headings(self.RELEASES.replace('## 1.2.3', hidden + '\n\n## 1.2.3'))[0][0] == '1.2.3'
 
     @pytest.mark.parametrize('readme, seen', [
         ('Source version: **1.2.3** ([release notes](CHANGELOG.md#123---2026-01-01))', ['1.2.3']),

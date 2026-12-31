@@ -248,8 +248,10 @@ def test_a_stopped_run_shows_what_the_parts_had_printed(tmp_path):
     assert process.returncode == 143 and 'reached' in stdout
 
 
+@pytest.mark.parametrize('job', ['ros2-integration', 'unit-tests', 'unit-coverage', 'windows-installer',
+                                 'windows-files'])
 @pytest.mark.parametrize('outcome', ['success', 'failure', 'cancelled', 'skipped', 'missing'])
-def test_workflow_summary_does_not_accept_non_success(outcome):
+def test_workflow_summary_does_not_accept_non_success(job, outcome):
     path = ROOT / '.github/workflows/test.yml'
     if not path.is_file():
         pytest.skip('workflow absent in installed bundle')
@@ -258,9 +260,9 @@ def test_workflow_summary_does_not_accept_non_success(outcome):
     gate = jobs['ci-gate']
     results = {name: {'result': 'success'} for name in gate['needs']}
     if outcome == 'missing':
-        results.pop('ros2-integration')
+        results.pop(job)
     else:
-        results['ros2-integration']['result'] = outcome
+        results[job]['result'] = outcome
     assert gate['if'] == 'always()'
     script = gate['steps'][0]['run'].split("<<'PYCODE'\n", 1)[1].rsplit('PYCODE', 1)[0]
     result = subprocess.run([sys.executable, '-S', '-c', script], capture_output=True,
@@ -276,20 +278,30 @@ def test_workflow_summary_does_not_accept_non_success(outcome):
 
 def test_unit_job_is_bounded_without_removing_coverage_or_diagnostics():
     workflow = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())
-    job = workflow['jobs']['unit-tests']
-    assert job['timeout-minutes'] == 12
+    job, coverage = workflow['jobs']['unit-tests'], workflow['jobs']['unit-coverage']
+    assert job['timeout-minutes'] == 12 and coverage['timeout-minutes'] <= 5
     commands = '\n'.join(step.get('run', '') for step in job['steps'])
     assert 'timeout --signal=TERM --kill-after=10s 8m' in commands
     assert 'python tests/run_unit_tests.py 4 ' in commands
     assert 'faulthandler_timeout=60' in commands
     assert '--cov=scripts' in commands and job['env']['COVERAGE_FILE']
-    combined = commands.index('python -m coverage combine\n')
-    assert combined < commands.index('python -m coverage xml\n')
-    assert combined < commands.index('python -m coverage report --show-missing --fail-under=90')
     assert '--junitxml=pytest-results-{part}.xml' in commands
     assert 'set -o pipefail' in commands
-    assert any(step.get('if') == 'always()' and 'pytest-output.log' in step.get('with', {}).get('path', '')
-               for step in job['steps'])
+    kept, = [step['with']['path'].split() for step in job['steps']
+             if step.get('if') == 'always()' and 'upload-artifact' in step.get('uses', '')]
+    assert {'pytest-output.log', 'pytest-results-*.xml', 'test-environment.txt'} < set(kept)
+    # The coverage data goes with them, under the name that the next job looks for.
+    data = Path(job['env']['COVERAGE_FILE']).name
+    assert 'cp "$COVERAGE_FILE".* .\n' in commands and data + '.*' in kept
+    assert Path(coverage['env']['COVERAGE_FILE']).name == data
+    commands = '\n'.join(step.get('run', '') for step in coverage['steps'])
+    combined = commands.index('python -m coverage combine unit-evidence/*/\n')
+    assert commands.index('python tests/check_unit_evidence.py unit-evidence') < combined
+    assert combined < commands.index('python -m coverage xml\n')
+    assert combined < commands.index('python -m coverage report --show-missing --fail-under=90')
+    download, = [step['with'] for step in coverage['steps'] if 'download-artifact' in step.get('uses', '')]
+    # Merged into one directory, the files of one shard would replace those of the other.
+    assert download['path'] == 'unit-evidence' and not download.get('merge-multiple')
 
 
 def test_context_gate_requires_real_measurement_and_preserves_failure():

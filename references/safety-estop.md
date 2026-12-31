@@ -160,9 +160,11 @@ The callback judges the gap too, because that watchdog can run too late to see i
 History semantics: [DDS reliability and history](https://fast-dds.docs.eprosima.com/en/v2.14.5/fastdds/dds_layer/core/policy/standardQosPolicies.html#historyqospolicy).
 
 > **RxO reminder:** DEADLINE is request-vs-offered. The publisher must *offer* a
-> deadline ≤ the subscriber's requested 500 ms or the pair silently never matches —
-> the #1 cause of "my e-stop subscriber receives nothing." Verify with
-> `ros2 topic info /safety/motion_permit -v`.
+> deadline ≤ the subscriber's requested 500 ms, or with a DDS-based RMW the pair
+> silently never matches — the #1 cause of "my e-stop subscriber receives nothing."
+> Verify with `ros2 topic info /safety/motion_permit -v`. `rmw_zenoh_cpp` has no such
+> check and does not implement DEADLINE: it accepts `deadline_callback` without an error
+> and never calls it, so the steady-clock watchdog alone notices a lost heartbeat.
 
 ### Latched stop state alongside the heartbeat
 
@@ -860,7 +862,7 @@ commissioning test.
 | Symptom | Why it happens | Fix |
 |---|---|---|
 | Robot keeps moving after safety node crashes | Stop is a "send true to stop" message — fail-dangerous | Heartbeat permit + DEADLINE event; silence engages the stop (Section 2) |
-| E-stop subscriber never receives the permit | DEADLINE RxO mismatch — publisher offers no (or a longer) deadline | Offer deadline ≤ requested on the publisher; check `ros2 topic info -v` |
+| E-stop subscriber never receives the permit | DEADLINE RxO mismatch with a DDS-based RMW — publisher offers no (or a longer) deadline | Offer deadline ≤ requested on the publisher; check `ros2 topic info -v` |
 | Planner "wins" against the e-stop's zero command | Competing writers bypass the stop decision | Mux selects inputs; the final gate fences motion and directly emits the stop (Section 3) |
 | Node publishes `/cmd_vel` directly, bypassing the gate | Producers not remapped; command ownership is unenforced | Remap through mux selection and the final gate; only the gate enclave may publish `/cmd_vel` |
 | Zero command visible on the topic, robot keeps moving | The driver discarded the zero as "no command", the vendor call failed, or a competing publisher overwrote it | Verify all four links — command ownership, driver translation, submission plus remote-acceptance evidence, measured hardware response (Section 3) |

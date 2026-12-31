@@ -104,7 +104,8 @@ evidence must not be treated as success.
 
 The `Required test gates` job requires every declared Test-workflow dependency
 to report success. Failure, cancellation, skip, or a missing result fails the
-summary. Client discovery is a separate workflow and must also be inspected for
+summary; a job with a matrix, such as the unit tests, succeeds only when each of its
+jobs did. Client discovery is a separate workflow and must also be inspected for
 the exact revision. Older commits keep their historical results; a later passing
 commit does not retroactively validate an earlier one. A lone green check is not
 evidence that all workflow suites ran.
@@ -122,6 +123,34 @@ provide the corresponding execution evidence. Hardware behavior remains untested
 Sources: [Docker build drivers](https://docs.docker.com/build/builders/drivers/),
 [Docker init process](https://docs.docker.com/reference/cli/docker/container/run/#init),
 and [GNU timeout](https://www.gnu.org/software/coreutils/manual/html_node/timeout-invocation.html).
+
+## Unit tests outside the containers
+
+The `unit-tests` job of the Test workflow runs the repository Python tests on Python 3.10 to 3.14.
+Each version is divided into two jobs (shards), and each shard into four processes:
+
+```bash
+python tests/run_unit_tests.py 4 --shard 1/2
+python tests/run_unit_tests.py 4 --shard 2/2
+```
+
+- `tests/run_unit_tests.py` divides the test files that it finds, so a new file needs no entry. It
+  gives the same shares on every machine. A shard that does not exist or has no file is an error.
+  A large file can get its measured time in `SECONDS`, to keep the shares about equal.
+- A shard has 8 minutes for the tests. When they do not fit, add a shard to the matrix and to the
+  command; do not raise the limit.
+- Each shard uploads `unit-evidence-<version>-<shard>`, also after a failure or a timeout: the
+  output, the JUnit reports, the environment, and the coverage data.
+- The `unit-coverage` job of the same version downloads these artifacts. First
+  `tests/check_unit_evidence.py` requires every test file of the checkout in exactly one JUnit
+  report, and coverage data for each process. Then the coverage data of that version is combined.
+  The floor of 90 % applies to the total and to each module, for each version by itself. A shard
+  alone has no floor.
+
+Two jobs run on Windows. `windows-installer` runs its checks once with PowerShell 7 and once with
+Windows PowerShell 5.1. `windows-files` runs the tests of the installer, the benchmark lock and the
+replacement of files that `tests/run_windows_tests.py` lists. A test in that list that is renamed,
+removed or skipped fails the job; after such a change, update the list.
 
 ## Offline XML schema validation
 

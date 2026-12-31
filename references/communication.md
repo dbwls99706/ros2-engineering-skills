@@ -1375,7 +1375,7 @@ For high-bandwidth data (images, point clouds):
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Publisher sends, subscriber receives nothing | QoS mismatch | Check with `ros2 topic info -v`, align reliability/durability |
+| Publisher sends, subscriber receives nothing | With a DDS-based RMW often a QoS mismatch (`rmw_zenoh_cpp` has none, see section 9) | Check with `ros2 topic info -v`, align reliability/durability |
 | Subscriber gets messages but with huge delay | Large message + RELIABLE + small buffer | Increase depth or switch to BEST_EFFORT for sensor data |
 | Service call hangs forever | A wait blocks the response callback group or all workers | Prefer async request + callback return; verify group separation and available workers |
 | Action feedback not arriving | Client not spinning | Ensure client node is being spun (e.g., in MultiThreadedExecutor) |

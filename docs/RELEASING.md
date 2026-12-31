@@ -65,7 +65,7 @@ A run for a pull request is no substitute. It checks out a temporary merge commi
 Actions API lists the branch head as its `head_sha`. Compare the release SHA with the
 `git rev-parse HEAD` that the run recorded in its artifacts:
 
-- Test: `test-environment.txt` in `unit-evidence-*`
+- Test: `test-environment.txt` in each `unit-evidence-<version>-<shard>`
 - Client discovery: `revision.txt` in `client-discovery`
 - Release gate: `release-gate-revision.txt` in `release-gate`
 

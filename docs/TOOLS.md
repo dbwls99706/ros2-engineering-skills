@@ -339,6 +339,10 @@ and without `--portable` the two plugin files must have the same one. With
 past means that the planned review is due, not that the content is wrong or a link is
 broken.
 
+It compares the version of `SKILL.md` with those of `plugin.json` and `marketplace.json`. The
+versions in the README, the changelog and the evaluation files are not read by this tool; the test
+suite compares them.
+
 For this repository:
 
 ```bash

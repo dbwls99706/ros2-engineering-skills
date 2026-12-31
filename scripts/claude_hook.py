@@ -161,7 +161,8 @@ DISABLE_ENV = 'ROS2_SKILL_DISABLE_HOOKS'
 # context for the model and leaves the permission flow alone; "ask" requests
 # the user's confirmation; "off" disables the analysis in the validator.
 # Unknown values mean "advise". Neither mode is a safety function: if this
-# hook fails or times out the client runs the tool call without asking.
+# hook fails or times out the client normally runs the tool call without
+# asking. docs/CLIENT_COMPATIBILITY.md, "When a hook fails", has the exception.
 ACTUATION_ENV = 'ROS2_SKILL_ACTUATION'
 _ACTUATION_STATES = ('none', 'detected', 'not_evaluated', 'off')
 _SESSION_ID = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
