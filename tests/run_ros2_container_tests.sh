@@ -47,7 +47,7 @@ python3 scripts/create_package.py test_hw_pkg --type hardware_interface --dest "
 # Awkward names: the class of the first is LifecycleNode like its base class. The second is also the
 # name of a lint test and sorts before the imports of its tests, and its maintainer looks like the
 # declaration of an encoding.
-python3 scripts/create_package.py lifecycle_ --type cpp --component --dest "$WS/src"
+python3 scripts/create_package.py lifecycle --type cpp --component --dest "$WS/src"
 python3 scripts/create_package.py copyright --type python --dest "$WS/src" --maintainer-name 'Hong (coding: ROS2)'
 cd "$WS"
 colcon build --executor sequential --event-handlers console_direct+ \
@@ -82,13 +82,18 @@ mv /ws/consumer/src/CMakeLists.txt.in /ws/consumer/src/CMakeLists.txt
     source "$WS/install/setup.bash"
     colcon build --executor sequential --event-handlers console_direct+
     source install/setup.bash
+    if [[ "$ROS_DISTRO" == rolling ]]; then
+        # The source overlay of the image replaced the setup.bash of ROS. The new one leaves out this folder,
+        # where the URDF parser is, which the ResourceManager loads as a plugin.
+        export LD_LIBRARY_PATH="/opt/ros/rolling/lib/$(gcc -print-multiarch):${LD_LIBRARY_PATH:-}"
+    fi
     timeout --signal=TERM --kill-after=5s 60s install/hw_consumer/lib/hw_consumer/consumer
 )
 
 echo '=== Generated C++ node named like its base class: every callback calls the base class ==='
 # Without the namespace it would call itself. The base class inherits two of the four
 # callbacks from LifecycleNodeInterface, so either name is right.
-symbols="$(nm -uDC "$WS/build/lifecycle_/liblifecycle__lib.so")"
+symbols="$(nm -uDC "$WS/build/lifecycle/liblifecycle_lib.so")"
 for callback in on_configure on_activate on_deactivate on_cleanup; do
     if ! grep -qE " U rclcpp_lifecycle::[A-Za-z_:]+::$callback\\(" <<< "$symbols"; then
         printf '%s of the generated node does not call the base class\n' "$callback" >&2
@@ -98,7 +103,7 @@ done
 
 # Preserve the existing Rolling exclusion, without calling it a runtime pass.
 # Hardware object and interface package tests still execute on every distro.
-test_pkgs=(test_cpp_pkg test_component_pkg lifecycle_ test_iface_pkg test_hw_pkg)
+test_pkgs=(test_cpp_pkg test_component_pkg lifecycle test_iface_pkg test_hw_pkg)
 pytest_extra=()
 colcon_pytest_extra=()
 python_tests='test_copyright test_flake8 test_node_creation test_pep257'

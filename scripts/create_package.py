@@ -3026,6 +3026,9 @@ def _name_findings(name: str, kind: str, *, component: bool = False, lifecycle: 
             notes.append(rejects + "of rclcpp or gtest declare that name: whether the message package "
                          "builds depends on the distribution, and a C++ node or test that includes its messages "
                          "does not compile")
+    if kind in ("cpp", "hardware_interface") and name.endswith("_") and not errors:
+        notes.append("the schema of package.xml has no names that end with an underscore: the package builds, but "
+                     "its xmllint test fails")
     if kind == "cpp" and name == "main":
         errors.append("the generated src/main.cpp defines main(), and a namespace of that name "
                       "in the same file does not compile")

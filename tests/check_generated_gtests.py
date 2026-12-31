@@ -13,7 +13,7 @@ NODE_TESTS = ('NodeCreation', 'PublishRateOverride', 'ManagedPublisherTransition
 REQUIRED = {
     'test_cpp_pkg': ('TestCppPkgTest', NODE_TESTS),
     'test_component_pkg': ('TestComponentPkgTest', NODE_TESTS),
-    'lifecycle_': ('LifecycleTest', NODE_TESTS),
+    'lifecycle': ('LifecycleTest', NODE_TESTS),
     'test_hw_pkg': ('TestHwPkgTest', ('InterfaceCreation', 'OnInitWithEmptyInfo')),
     'test_iface_pkg': None,  # interfaces only, the generator writes no gtest
 }

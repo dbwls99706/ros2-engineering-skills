@@ -100,6 +100,9 @@ Hooks:
 
 Package generator (`scripts/create_package.py`):
 
+- A C++ or hardware package with a name that ends with an underscore builds,
+  but its own `xmllint` test fails, because the schema of `package.xml` has no
+  such names. `create_package.py` now says so.
 - `create_package.py` refuses a maintainer email that is not valid in a
   `package.xml`, such as `dev@localhost` or `a@@b.com`, in every generator
   function too. It used to write a package that the ROS build tools cannot
@@ -1153,7 +1156,7 @@ References and documents:
   inserted line break cuts in two; it has its own test.
 - The import statements that are read from text that does not parse are held
   against the syntax tree, and their cost against the size of the text.
-- The ROS jobs also build a C++ component named `lifecycle_` and run `colcon
+- The ROS jobs also build a C++ component named `lifecycle` and run `colcon
   test` for a Python package named `copyright`, and count the tests that
   passed.
 - `tests/test_generator_writes.py` makes every file operation of the generator

@@ -1017,12 +1017,20 @@ class TestNameValidation:
         ("main_app", ("--type", "cpp")), ("main", ("--type", "python")),
         ("main", ("--type", "hardware_interface")), ("lifecycle_demo", ("--type", "cpp")),
         ("lifecycle", ("--type", "cpp")), ("lifecycle", ("--type", "cpp", "--component")),
-        ("lifecycle_", ("--type", "cpp")), ("lifecycle", ("--type", "interfaces")),
+        ("lifecycle", ("--type", "interfaces")),
         ("lifecycle", ("--type", "python")), ("lifecycle", ("--type", "python", "--lifecycle")),
         ("lifecycle", ("--type", "hardware_interface"))])
     def test_name_that_collides_only_in_other_code_is_accepted(self, tmp_path, name, args):
         result = run_env(name, *args, "--dest", str(tmp_path))
         assert (result.returncode, result.stderr) == (0, "")
+
+    @pytest.mark.parametrize("kind", ["cpp", "hardware_interface"])
+    def test_a_name_that_the_schema_of_package_xml_lacks_is_noted(self, tmp_path, kind):
+        """REP 149: letters and digits, with single underscores between them."""
+        result = run_env("arm_", "--type", kind, "--dest", str(tmp_path))
+        assert result.returncode == 0 and (tmp_path / "arm_" / "package.xml").is_file()
+        assert result.stderr.startswith("Note: the schema of package.xml") and "xmllint test fails" in result.stderr
+        assert run_env("a_1_b", "--type", kind, "--dest", str(tmp_path)).stderr == ""
 
     @pytest.mark.parametrize("name", sorted(generator._IMPORTED_BY_RCLPY | generator._IMPORTED_BY_TESTS))
     def test_name_of_a_module_that_rclpy_or_the_lint_tests_need_is_rejected(self, tmp_path, monkeypatch, name):
@@ -1485,7 +1493,8 @@ class TestTrailingUnderscore:
         *(("demo_a", ("--type", kind, "--robots", "2", "--sros2")) for kind in ("cpp", "python"))])
     def test_other_names_and_types_stay_accepted(self, tmp_path, name, args):
         result = run_env(name, *args, "--dest", str(tmp_path))
-        assert (result.returncode, result.stderr) == (0, "")
+        assert result.returncode == 0
+        assert len(result.stderr.splitlines()) == name.endswith("_") == ("xmllint test fails" in result.stderr)
 
     @pytest.mark.parametrize("kind,options", [
         pytest.param(kind, options, id="-".join([kind, *(key for key, value in options.items() if value)]))

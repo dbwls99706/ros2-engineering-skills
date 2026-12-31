@@ -370,8 +370,9 @@ the target distribution.
   compiler is installed, it also rejects names that the system headers declare, such as
   `signal` or `index`. It does not check names of the ROS C libraries, such as `rcl_init`,
   or of Python modules that only some distributions import, such as `typeguard`. A name that ends
-  with an underscore is refused for Python packages, and for C++ packages with `--robots`. It prints a
-  note when a name check depends on the host and cannot decide.
+  with an underscore is refused for Python packages, and for C++ packages with `--robots`. For other
+  C++ and hardware packages, a note says that their own `xmllint` test fails with such a name. A note
+  also appears when a name check depends on the host and cannot decide.
 - `--maintainer-email` takes only an address that the ROS build tools accept in `package.xml`:
   `name@domain.tld` in ASCII. They cannot read a package with `dev@localhost`.
 - `--force` overwrites every file that the selected options generate, including your edits,

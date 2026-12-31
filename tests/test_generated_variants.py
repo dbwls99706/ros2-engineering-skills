@@ -153,7 +153,7 @@ def test_ros_ci_covers_optional_generated_variants():
     script = (Path(__file__).parent / 'run_ros2_container_tests.sh').read_text()
     assert 'test_component_pkg --type cpp --component' in script
     assert 'test_lifecycle_pkg --type python --lifecycle' in script
-    assert 'test_pkgs=(test_cpp_pkg test_component_pkg lifecycle_ test_iface_pkg test_hw_pkg)' in script
+    assert 'test_pkgs=(test_cpp_pkg test_component_pkg lifecycle test_iface_pkg test_hw_pkg)' in script
     assert 'check_generated_lifecycle.py" test_lifecycle_pkg --plain-package test_py_pkg' in script
 
 

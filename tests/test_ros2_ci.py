@@ -1256,7 +1256,7 @@ def _core_gtest_block(tmp_path, results, distro='jazzy'):
 
 @pytest.mark.parametrize('distro,results,missing', [
     ('jazzy', ALL_RAN, []),
-    ('jazzy', {}, ['test_cpp_pkg', 'test_component_pkg', 'lifecycle_', 'test_hw_pkg']),
+    ('jazzy', {}, ['test_cpp_pkg', 'test_component_pkg', 'lifecycle', 'test_hw_pkg']),
     ('jazzy', {**ALL_RAN, 'test_component_pkg': _gtest_xml('test_component_pkg', 'NodeCreation')},
      ['test_component_pkg']),
     ('jazzy', {**ALL_RAN, 'test_cpp_pkg': ALL_RAN['test_component_pkg']}, ['test_cpp_pkg']),
