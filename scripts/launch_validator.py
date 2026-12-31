@@ -958,7 +958,7 @@ class LaunchFileVisitor(ast.NodeVisitor):
         found: list = [] if pairs is not None or unsure is None else [(unsure, _unknown_at(given))]
         for name, value in pairs or ():
             if _literal(name) == "ros_namespace":
-                found.append(((), _from_root(_literal(value))))
+                found.append(((), _unknown_at(value) if _literal(value) is None else _from_root(_literal(value))))
             elif _literal(name) is None and unsure is not None:
                 found.append((unsure, _unknown_at(given)))
         return [] if self._keeps_namespace(given) else found
@@ -1522,6 +1522,8 @@ class LaunchFileVisitor(ast.NodeVisitor):
             near = alike.setdefault(hands.of(self.written[node][1]), [])
             first, severity, extra = self.paths.judge(near, node, extra) if near else (first, "warning", _GIVEN)
             near.append(node)
+            if severity != "error" and "<set at" in ns:  # see check_duplicates()
+                return
         line, first_line = (self.written[one][1].lineno for one in (node, first))
         ns = re.sub(r"<set at (\d+):\d+>", r"<set at line \1>", ns)
         if not _line_has_suppression(self.source, line):
@@ -3013,6 +3015,7 @@ class _PlaceVisitor(LaunchFileVisitor):
             self._settle(node)
             by_name.setdefault(node.name, []).append(node)
         held = [name for name, nodes in by_name.items() if any(node.held is not None for node in nodes)]
+        before = first.node_names
         self._possible = {index: text for _, text, index, _ in reversed(first.node_names) if not text.startswith("<")}
         first.node_names = [entry for entry in first.node_names
                             if entry[0] not in held and entry[2] not in self._never]
@@ -3027,6 +3030,8 @@ class _PlaceVisitor(LaunchFileVisitor):
             else:
                 first.node_names += [(name, node.written, node.index, node.written_conds)
                                      for node in nodes if node.written is not None]
+                several = {node.index for node in nodes if node.written is None}  # they may get one of several
+                first.node_names += [entry for entry in before if entry[2] in several]
 
     def compare_calls(self, first: LaunchFileVisitor, tree: ast.Module) -> None:
         """Add to *first* a node that an entry point gets from two calls of the same function.
@@ -3181,6 +3186,8 @@ class _PlaceVisitor(LaunchFileVisitor):
             found: list = []  # (severity, the earlier node, namespace, remark)
             text, beside = node.written, None
             near = self._possible.get(node.index) if text is None else text
+            if near is not None and "<set at" in near:
+                near = None
             if near is not None:
                 before = written.setdefault(near, {})
                 beside = next((other for conds, other in before.items()
@@ -3249,7 +3256,7 @@ class _PlaceVisitor(LaunchFileVisitor):
     def _unsure(self, node: _Placed, ends: _Ends) -> list:
         """[(node, remark)] with the first one that the file does not prove to be apart from *node*, or []."""
         for other in ends.near(node, self._loose):
-            if (other is node or other.held == node.held and other.written == node.written
+            if (other is node or node.written is not None and other.held == node.held and other.written == node.written
                     or self._conditions_mutually_exclusive(other.conds, node.conds)
                     or self._conditions_mutually_exclusive(other.written_conds, node.written_conds)):
                 continue
@@ -4198,6 +4205,7 @@ class _Hands:
         self._functions: dict = {}  # name -> the defs of that name
         self._found: dict = {}      # id(node) or key of _loads -> what of() gives, while it is looked for: nothing
         self._plain: dict = {}      # id(def) -> see _hands_on()
+        self._takers: dict = {}     # id(expression) -> itself, for each that takes one value out of a table
         self._tree = tree
         stack: list = [(tree, (id(tree),))]
         while stack:
@@ -4219,8 +4227,10 @@ class _Hands:
             found = self._from(node)
         except RecursionError:
             return frozenset()
-        hands = frozenset(one for one in found if one[0] == "call")
-        return hands | {("turn", id(node))} if hands and any(one[0] == "turn" for one in found) else hands
+        if not any(one[0] == "call" for one in found):
+            return frozenset()
+        hands = frozenset(one for one in found if one[0] in ("call", "bound"))
+        return hands | {("turn", id(node))} if any(one[0] == "turn" for one in found) else hands
 
     def picked(self, node: ast.AST) -> frozenset:
         """The dicts, tables and variables from which it may never be taken: _Paths does not follow all of them."""
@@ -4229,8 +4239,16 @@ class _Hands:
         except RecursionError:
             return frozenset()
 
+    def one_of(self, first: ast.AST, second: ast.AST) -> bool:
+        """They are two values of one dict or table, and another function than theirs takes one out of it."""
+        values = {who: what for _, who, what in self.picked(first)}
+        both = self.picked(second)
+        return any(values.get(who, what) != what for _, who, what in both) and any(
+            who in self._takers and self._scope(self._takers[who]) is not self._scope(second) for _, who, _ in both)
+
     def _from(self, node: ast.AST) -> frozenset:
-        """{(kind, who takes it, id(what is taken))}: "call", "held", or "turn" for a loop that takes one a turn."""
+        """{(kind, who takes it, id(what is taken))}: "call", "held", "bound" for one of the values
+        of a variable, or "turn" for a loop that takes one a turn."""
         if id(node) in self._found:
             return self._found[id(node)]
         self._found[id(node)] = frozenset()
@@ -4241,7 +4259,7 @@ class _Hands:
                 name = parent.func.attr if isinstance(parent.func, ast.Attribute) else getattr(parent.func, "id", "")
                 if name in _READING:
                     break
-                if name in _GROW and isinstance(parent.func, ast.Attribute):
+                if name in _GROW and isinstance(parent.func, ast.Attribute) and name not in self._functions:
                     if isinstance(parent.func.value, ast.Name):
                         found |= self._uses(parent, parent.func.value.id)
                 elif not self._passes(parent, name):
@@ -4252,7 +4270,11 @@ class _Hands:
                 if isinstance(self._around.get(id(parent)), (ast.List, ast.Tuple)):  # a row of a table
                     found.add(("held", id(parent), id(child)))
             elif isinstance(parent, ast.Subscript) and child is parent.value:
+                self._takers[id(parent)] = parent
                 found |= {("held", id(parent), id(node)), ("turn", id(parent), 0)}
+            elif isinstance(parent, ast.Attribute) and parent.attr == "get":
+                self._takers[id(parent)] = parent
+                found.add(("held", id(parent), id(node)))
             elif isinstance(parent, ast.NamedExpr):
                 found |= self._uses(parent, parent.target.id)
             elif isinstance(parent, ast.comprehension) and child is parent.iter:
@@ -4265,6 +4287,8 @@ class _Hands:
             for target in targets:
                 if isinstance(target, ast.Name):
                     found |= self._uses(parent, target.id)
+                    if self._names.bound(target.id) > 1:  # each use has one of its values
+                        found.add(("bound", id(parent), 0))
                     if (len(targets) == 1 and not self._loads_of(parent, target.id)
                             and not isinstance(self._around[id(parent)], ast.ClassDef)):
                         found.add(("held", id(parent), 0))  # nothing takes it from there
@@ -4383,6 +4407,9 @@ class _Meetings:
         if together is False:
             apart = all(self._in_two_arms(first, node) for first in earlier[:_MOST_PAIRS])
             return earlier[0], "warning", self._BRANCH if apart else self._ONE
+        if together and all(self.hands.one_of(self._calls[first], self._calls[node])
+                            for first in earlier[:_MOST_PAIRS]):
+            together = None
         severity, remark = ("error", remark) if together else ("warning", self._SOME)
         pairs = earlier[:_MOST_PAIRS] if len(earlier) > 1 and not self._is_plain(node) else []
         met = next((first for first in pairs if self._together([first], node) is not False), earlier[0])

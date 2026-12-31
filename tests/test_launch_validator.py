@@ -5773,6 +5773,9 @@ class Robot:
     def group(self, node):
         return GroupAction([PushRosNamespace(self.name), node])
 
+    def add_action(self, node):
+        self.held = self.group(node)
+
 
 """ + _ENTRY
 
@@ -5798,9 +5801,17 @@ class TestAnErrorNeedsTwoNodesThatCertainlyMeet:
         "    return LaunchDescription([\n"
         "        GroupAction([PushRosNamespace(LaunchConfiguration('a'), condition=IfCondition(simulated)), NODE]),\n"
         "        GroupAction([PushRosNamespace(LaunchConfiguration('b'), condition=IfCondition(simulated)), NODE])])\n",
+        "    left, right = Robot('l'), Robot('r')\n    left.add_action(NODE)\n    right.add_action(NODE)\n"
+        "    return LaunchDescription([left.held, right.held])\n",
+        "    ld = LaunchDescription()\n    node = NODE\n    ld.add_action(front(node, 'l'))\n"
+        "    node = NODE\n    ld.add_action(front(node, 'r'))\n    return ld\n",
+        "    return LaunchDescription([table()['real']])\n\n\n"
+        "def table():\n    return {'simulated': NODE, 'real': NODE}\n",
     ], ids=["pushes joined with a list", "imported functions", "an imported function with two conditions",
             "a function that sets a condition", "a method", "an entry of a dict", "any entry of a dict",
-            "a table that is filtered", "a variable that nothing uses", "two namespaces set at launch"])
+            "a table that is filtered", "a variable that nothing uses", "two namespaces set at launch",
+            "a method named like that of a description", "one variable for both",
+            "an entry of a dict that a function returns"])
     def test_it_is_no_error(self, tmp_path, node, body):
         assert "error" not in self._found(tmp_path, body, node)
 
@@ -5811,8 +5822,10 @@ class TestAnErrorNeedsTwoNodesThatCertainlyMeet:
         "    return LaunchDescription([PushRosNamespace(LaunchConfiguration('ns')), NODE, NODE])\n",
         "    return LaunchDescription([SetLaunchConfiguration('ros_namespace', LaunchConfiguration('ns')), "
         "NODE, NODE])\n",
+        "    return LaunchDescription([GroupAction([NODE, NODE], "
+        "launch_configurations={'ros_namespace': LaunchConfiguration('ns')})])\n",
     ], ids=["one list given away", "given to one function in the same way", "a push joined with a list",
-            "one push", "one namespace set at launch"])
+            "one push", "one namespace set at launch", "a namespace set for one group"])
     def test_it_stays_an_error(self, tmp_path, node, body):
         assert self._found(tmp_path, body, node) == ["error"]
 
@@ -5822,3 +5835,32 @@ class TestAnErrorNeedsTwoNodesThatCertainlyMeet:
         source += f"    nodes = {{'l': {node}, 'r': {node}}}\n    return LaunchDescription({given})\n"
         issues = validate_file(write_launch_file(tmp_path, "entries.launch.py", source))
         assert [issue.severity for issue in issues if "Duplicate" in issue.message] == ["error"]
+
+    def test_a_push_of_a_function_before_both_is_a_warning(self, tmp_path, node):
+        body = "    ld = LaunchDescription()\n    ld.add_action(GroupAction([push('r'), NODE, NODE]))\n    return ld\n"
+        body += "\n\ndef push(name):\n    return PushRosNamespace(name)\n"
+        assert self._found(tmp_path, body, node) == ["warning"]
+
+    @pytest.mark.parametrize("nodes", [
+        "NODE if pick('simulated') else NODE", "in_namespace('left', NODE), in_namespace('right', NODE)",
+        "{'simulated': NODE, 'real': NODE}[pick('kind')]",
+    ], ids=["one of two", "two namespaces", "an entry of a dict"])
+    def test_nodes_that_may_differ_in_a_namespace_set_at_launch_get_no_warning(self, tmp_path, node, nodes):
+        body = f"    return LaunchDescription([PushRosNamespace(LaunchConfiguration('ns')), {nodes}])\n"
+        body += "\n\ndef in_namespace(name, node):\n    return GroupAction([PushRosNamespace(name), node])\n"
+        assert self._found(tmp_path, body, node) == []
+
+    @pytest.mark.parametrize("body, severity", [
+        ("    return LaunchDescription([OpaqueFunction(function=setup)])\n\n\n"
+         "TABLE = {'simulated': [NODE], 'real': [NODE]}\n\n\n"
+         "def setup(context):\n    return TABLE[LaunchConfiguration('kind').perform(context)]\n", "warning"),
+        ("    return LaunchDescription([OpaqueFunction(function=setup)])\n\n\n"
+         "TABLE = {'simulated': [NODE, NODE], 'real': []}\n\n\n"
+         "def setup(context):\n    return TABLE.get(LaunchConfiguration('kind').perform(context))\n", "error"),
+        ("    settings = pick('settings')\n    group = GroupAction([NODE, NODE], launch_configurations=settings)\n"
+         "    return LaunchDescription([group])\n", "error"),
+    ], ids=["one entry of a dict of the module", "two nodes in one entry", "settings of one group"])
+    def test_a_file_without_a_push(self, tmp_path, node, body, severity):
+        source = _PLACES.replace("PUSH", "ComposableNodeContainer") + _ENTRY + body.replace("NODE", node)
+        issues = validate_file(write_launch_file(tmp_path, "tables.launch.py", source))
+        assert [issue.severity for issue in issues if "Duplicate" in issue.message] == [severity]
