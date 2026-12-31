@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 
 import yaml
 
@@ -22,7 +23,8 @@ def test_discovery_frontloads_ros_and_keeps_negative_boundary():
     assert all(model not in description for model in ('Astra', 'Fable', 'GPT-6'))
     client = yaml.safe_load((ROOT / 'agents/openai.yaml').read_text(encoding='utf-8'))
     assert client['policy']['allow_implicit_invocation'] is True
-    assert '$ros2-engineering-skills' in client['interface']['default_prompt']
+    # The rule of scripts/validate_skill.py: '$ros2-engineering-skills-old' would be another skill.
+    assert re.search(r'\$ros2-engineering-skills(?![A-Za-z0-9_:-])', client['interface']['default_prompt'])
     assert 'Load only needed references' in client['interface']['default_prompt']
 
 

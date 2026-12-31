@@ -350,6 +350,12 @@ jobs:
       - name: Refuse the same targets with Windows PowerShell 5.1
         shell: powershell
         run: .\tests\installer_alias_check.ps1
+      - name: Keep changed and added files of a replaced installation
+        shell: pwsh
+        run: .\tests\installer_backup_check.ps1
+      - name: Keep the same files with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\installer_backup_check.ps1
       - name: Exercise the benchmark helper's JSON writes on Windows
         shell: pwsh
         run: |

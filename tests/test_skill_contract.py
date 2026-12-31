@@ -121,6 +121,72 @@ def test_custom_metadata_values_must_be_strings(bundle):
     assert contract.validate(bundle)['status'] == 'fail'
 
 
+VERSIONS = {  # each place of the version, and the words that name it in a report
+    'SKILL.md': 'metadata.version in SKILL.md',
+    '.claude-plugin/plugin.json': 'version in .claude-plugin/plugin.json',
+    '.claude-plugin/marketplace.json': 'plugins[0].version in .claude-plugin/marketplace.json',
+}
+
+
+def set_version(root, place, value):
+    """Write another version in one of the VERSIONS; 'absent' removes it."""
+    if place == 'SKILL.md':
+        text = (root / place).read_text(encoding='utf-8')
+        line = '' if value == 'absent' else '  version: ' + json.dumps(value) + '\n'
+        (root / place).write_text(text.replace('  version: "1.3.0"\n', '  other: x\n' + line), encoding='utf-8')
+        return
+
+    def update(manifest):
+        entry = manifest['plugins'][0] if 'plugins' in manifest else manifest
+        entry.update(version=value)
+        if value == 'absent':
+            del entry['version']
+    change(root, place, update)
+
+
+@pytest.mark.parametrize('value', ['absent', None, '', ' ', '\n'])
+@pytest.mark.parametrize('places', [*([place] for place in VERSIONS), list(VERSIONS)],
+                         ids=['skill', 'plugin', 'marketplace', 'all'])
+def test_a_version_that_is_missing_everywhere_is_not_the_same_version(bundle, places, value):
+    for place in places:
+        set_version(bundle, place, value)
+    report = contract.validate(bundle)
+    assert report['status'] == 'fail'
+    for place in places:
+        if place == 'SKILL.md' and value is None:  # stops at the type, as for a number
+            assert report['errors'] == ['metadata must map strings to strings']
+            break
+        assert [error for error in report['errors'] if VERSIONS[place] in error], (place, report)
+    portable = contract.validate(bundle, portable=True)
+    assert portable['status'] == ('fail' if 'SKILL.md' in places else 'pass'), portable
+
+
+def test_a_portable_copy_has_a_version_without_the_plugin_files(bundle):
+    for place in list(VERSIONS)[1:]:
+        (bundle / place).unlink()
+    assert contract.validate(bundle, portable=True)['errors'] == []
+    path = bundle / 'SKILL.md'
+    path.write_text(path.read_text(encoding='utf-8').replace('metadata:\n  version: "1.3.0"\n', ''), encoding='utf-8')
+    assert contract.validate(bundle, portable=True)['errors'] == [
+        'Repository policy: metadata.version in SKILL.md must be a nonempty string']
+
+
+@pytest.mark.parametrize('module', ['', 'raise ImportError("a library is missing")\n', None],
+                         ids=['empty', 'cannot-start', 'plain-directory'])
+def test_a_pyyaml_that_cannot_be_used_counts_as_none(bundle, module):
+    # A directory of that name on the path is a package for Python too.
+    (bundle.parent / 'modules/yaml').mkdir(parents=True)
+    if module is not None:
+        (bundle.parent / 'modules/yaml/__init__.py').write_text(module, encoding='utf-8')
+    command = [sys.executable, '-B', str(ROOT / 'scripts/validate_skill.py'), '--root', str(bundle)]
+    if module is None:  # an installed package goes before a plain directory, unless there is none
+        command[1:1] = ['-S']
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, 'PYTHONPATH': str(bundle.parent / 'modules')})
+    assert done.returncode == 1 and done.stderr == ''
+    assert json.loads(done.stdout)['errors'] == ['PyYAML is required: python -m pip install -r requirements.txt']
+
+
 def test_empty_body(bundle):
     path = bundle / 'SKILL.md'
     path.write_text(path.read_text().split('# ROS 2')[0])
@@ -240,12 +306,86 @@ def test_bad_codex_metadata(bundle, yaml):
     assert contract.validate(bundle)['status'] == 'fail'
 
 
+NAMED = 'Use $ros2-engineering-skills'
+
+
+@pytest.mark.parametrize('prompt,named', [
+    (NAMED, True), (NAMED + ' for this task', True), (NAMED + '.', True), (NAMED + ', then stop', True),
+    (NAMED + "'s checks", True), (NAMED + '/references', True), (NAMED + '\nfor this task', True),
+    (NAMED + '\uc73c\ub85c \uac80\ud1a0', True), (NAMED + '\u00e9', True),
+    ('Use `$ros2-engineering-skills`, please', True), ('Use **$ros2-engineering-skills**', True),
+    ('($ros2-engineering-skills)', True), ('[$ros2-engineering-skills](skill://x) now', True),
+    ('$other$ros2-engineering-skills', True), (NAMED + '-old, now $ros2-engineering-skills', True),
+    (NAMED + '-old for this task', False), (NAMED + '-v2', False), (NAMED + 'X', False), (NAMED + '2', False),
+    (NAMED + '_x', False), (NAMED + '-', False), (NAMED + ': review this', False), (NAMED + ':review', False),
+    ('Use $ros2-engineering:ros2-engineering-skills', False), ('Use ros2-engineering-skills', False),
+    ('Use $ROS2-engineering-skills', False), ('Use $ros2-engineering-skill', False)])
+def test_the_codex_prompt_names_this_skill_and_no_other(bundle, prompt, named):
+    # Codex takes the longest run of these characters after "$" for the name.
+    path = bundle / 'agents/openai.yaml'
+    text = path.read_text(encoding='utf-8')
+    path.write_text(text.replace('"Use $ros2-engineering-skills for this task"', json.dumps(prompt)), encoding='utf-8')
+    for portable in (False, True):
+        report = contract.validate(bundle, portable=portable)
+        assert (report['errors'] == []) is named, report
+        assert named or report['errors'][0].startswith(
+            'Codex default_prompt must mention $ros2-engineering-skills as a separate name')
+
+
 @pytest.mark.parametrize('field,value', [('review_after', '2026-09-06'),
                                          ('reviewed_on', '2026-09-08'), ('reviewed_on', 'bad'),
                                          ('id', ''), ('url', 'http://example.com'), ('covers', [])])
 def test_bad_source_registry(bundle, field, value):
     change(bundle, 'docs/sources.json', lambda d: d['sources'][0].update({field: value}))
     assert contract.validate(bundle, sources=True, today=TODAY)['status'] == 'fail'
+
+
+BAD_URLS = [
+    '', 'http://example.org/', 'https:', 'https://', 'https:///path', 'https://:443', 'https://:443/x',
+    'https://user@/x',
+    'https://example.org:bad/path', 'https://example.org:65536/', 'https://example.org:0/', 'https://example.org:+443/',
+    'https://example.org:4_4/', 'https://example.org:443:443/', 'https://bad host/path', 'https://example.org/a b',
+    ' https://example.org/', 'https://example.org/\n', 'https://exa\tmple.org/', 'https://a..b/',
+    'https://.example.org/',
+    'https://example.org\\x/', 'https://[::1/', 'https://[::1]x/', 'https://[1.2.3.4]/', 'https://[zz]/',
+    'https://1.2.3.999/', 'https://300.1.1.1/', 'https://1.2.3/']
+GOOD_URLS = [
+    'https://example.org', 'https://example.org/a/b?c=d#e', 'https://example.org?x=1', 'https://example.org:8443/',
+    'https://example.org./x', 'HTTPS://EXAMPLE.org/', 'https://user@example.org/', 'https://a_b.example.org/',
+    'https://192.0.2.1/', 'https://1.example.org/', 'https://a.b.c1/', 'https://[::1]:443/x', 'https://[2001:db8::1]/',
+    'https://\ud55c\uad6d.example/', 'https://\u0939\u093f\u0928\u094d\u0926\u0940.example/',
+    'https://b\u00fccher.example/',
+    'https://example.org/a_(b)']
+
+
+@pytest.mark.parametrize('overdue', ['error', 'warn'])
+@pytest.mark.parametrize('url', BAD_URLS)
+def test_a_source_url_nobody_can_open_is_refused(bundle, url, overdue):
+    change(bundle, 'docs/sources.json', lambda d: d['sources'][0].update({'url': url}))
+    name = json.loads((bundle / 'docs/sources.json').read_text(encoding='utf-8'))['sources'][0]['id']
+    report = contract.validate(bundle, sources=True, today=TODAY, overdue=overdue)
+    assert report['status'] == 'fail'
+    assert report['errors'] == ['Source must use a valid HTTPS URL: ' + name]
+
+
+@pytest.mark.parametrize('url', GOOD_URLS)
+def test_every_valid_https_url_is_accepted(bundle, url):
+    change(bundle, 'docs/sources.json', lambda d: d['sources'][0].update({'url': url}))
+    assert contract.validate(bundle, sources=True, today=TODAY)['errors'] == []
+
+
+JSON_FILES = ['.claude-plugin/plugin.json', '.claude-plugin/marketplace.json', 'hooks/hooks.json', 'docs/sources.json']
+
+
+@pytest.mark.parametrize('relative', JSON_FILES)
+@pytest.mark.parametrize('written,value', [
+    ('NaN', 'NaN'), ('Infinity', 'Infinity'), ('-Infinity', '-Infinity'), ('[{"deep": NaN}]', 'NaN'),
+    ('null', None), ('"NaN"', None), ('"Infinity"', None), ('1e3', None)])
+def test_only_standard_json_is_accepted(bundle, relative, written, value):
+    path = bundle / relative
+    path.write_text(path.read_text(encoding='utf-8').rstrip()[:-1] + ', "x-note": ' + written + '}', encoding='utf-8')
+    report = contract.validate(bundle, sources=True, today=TODAY)
+    assert report['errors'] == ([] if value is None else ['Nonstandard JSON value: ' + value])
 
 
 def test_duplicate_source_ids(bundle):

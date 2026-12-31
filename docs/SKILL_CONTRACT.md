@@ -8,13 +8,19 @@ profile keeps client-only hook, model, context, and invocation settings out of
 that frontmatter. Additional standard fields are `license`, `compatibility`,
 `metadata`, and experimental `allowed-tools`; the last is intentionally unused
 because the skill should not pre-authorize tools. Custom metadata values are
-strings. Names, descriptions, and compatibility text follow the specification's
-64-, 1024-, and 500-character limits respectively. Duplicate keys are errors.
+strings. `metadata.version` is optional in the specification and required here, also
+in a portable copy; `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`
+have to give the same version. Names, descriptions, and compatibility text follow the
+specification's 64-, 1024-, and 500-character limits respectively. Duplicate keys are
+errors.
 
 The validator enforces this repository's profile, not every extension accepted
 by every client. It checks local file references and rejects paths escaping the
-bundle. It never fetches a link or imports a user's launch file. A missing file,
-invalid document, or unavailable parser is not a successful validation.
+bundle. The `default_prompt` in `agents/openai.yaml` has to mention the skill as
+`$ros2-engineering-skills`; as in Codex, a letter, digit, `_`, `-`, or `:` right after
+it makes it another name. The validator never fetches a link or imports a user's
+launch file. A missing file, invalid document, or unavailable parser is not a
+successful validation.
 
 ```bash
 python3 scripts/validate_skill.py --root . --check-sources
@@ -905,8 +911,9 @@ reported, not only the first. `--overdue warn` reports them without failing and
 is used only by the pull-request job, because a contributor cannot clear a
 review date; the weekly Source review and the Release gate keep the default and
 fail. A malformed or future review date, a window that ends before it starts, a
-missing covered file, a non-HTTPS URL, and a duplicate id are errors in both
-modes. Reviews due within 14 days are listed as warnings.
+missing covered file, a URL that is not a valid HTTPS URL (its host and port are
+checked, nothing is fetched), and a duplicate id are errors in both modes. The
+JSON files must be standard JSON, without `NaN` or `Infinity`. Reviews due within 14 days are listed as warnings.
 
 Primary references: [Agent Skills](https://agentskills.io/specification),
 [authoring practices](https://agentskills.io/skill-creation/best-practices),

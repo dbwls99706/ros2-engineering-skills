@@ -43,12 +43,13 @@ def _source():
     return copy
 
 
-def _run(*args, script=None, env=None):
+def _run(*args, script=None, env=None, cwd=None):
     return subprocess.run(
         ['bash', str(script or _source() / 'install.sh'), *map(str, args)],
         capture_output=True,
         text=True,
         env=env,
+        cwd=cwd,
     )
 
 
@@ -481,7 +482,7 @@ def test_successful_force_leaves_no_staging_backup_or_lock(tmp_path):
     for mode in ((), ('--link',)):
         parent = tmp_path / ('link' if mode else 'copy')
         target = parent / 'ros2-engineering-skills'
-        _fake_install(target)
+        assert _run('--target', target).returncode == 0
         result = _run('--target', target, '--force', *mode)
         assert result.returncode == 0, result.stderr
         assert result.stderr == ''
@@ -561,18 +562,67 @@ def test_install_sh_names_the_problem_without_a_traceback(tmp_path):
         assert 'Traceback' not in result.stderr
 
 
-def test_install_sh_fails_closed_when_the_manifest_cannot_be_checked(tmp_path):
-    # Without scripts/install_skill.py beside it, the check cannot run.
+def _elsewhere(tmp_path, place, directory):
+    """Options of a run that finds the Python modules in directory by PYTHONPATH, in its current directory, or
+    installed for the python3 of a virtual environment."""
+    env = {name: value for name, value in os.environ.items() if name != 'PYTHONPATH'}
+    if place == 'site-packages':
+        environment = tmp_path / 'environment'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', environment], check=True, timeout=60)
+        site, = environment.glob('lib/python*/site-packages')
+        (site / 'modules.pth').write_text(f'{directory}\n', encoding='utf-8')
+        env['PATH'] = f"{environment / 'bin'}{os.pathsep}{env['PATH']}"
+    if place == 'PYTHONPATH':
+        env['PYTHONPATH'] = str(directory)
+    return {'env': env, 'cwd': directory if place == 'current-directory' else tmp_path}
+
+
+@pytest.mark.parametrize('place', ['nowhere', 'PYTHONPATH', 'current-directory', 'site-packages'])
+@pytest.mark.parametrize('other,present', [('checkout', None), ('accepts-everything', None),
+                                           ('checkout', 'install_skill.py'), ('checkout', 'validate_skill.py')])
+def test_install_sh_fails_closed_when_the_manifest_cannot_be_checked(tmp_path, place, other, present):
+    # Without scripts/install_skill.py and the module it needs beside it, the check cannot run.
+    # A module of that name from another place, such as another checkout, says nothing.
     source = tmp_path / 'source'
     source.mkdir()
     for name in ('install.sh', 'SKILL.md'):
         shutil.copy2(ROOT / name, source / name)
+    if present:
+        (source / 'scripts').mkdir()
+        shutil.copy2(ROOT / 'scripts' / present, source / 'scripts')
+    modules = _source() / 'scripts'
+    if other == 'accepts-everything':
+        modules = tmp_path / 'modules'
+        modules.mkdir()
+        (modules / 'install_skill.py').write_text(
+            'def read_manifest(path):\n    return {}, []\n\n\ndef identity_errors(manifest):\n    return []\n',
+            encoding='utf-8')
     dst = _legacy(tmp_path)
-    (dst / 'INSTALL_PROVENANCE.json').write_text(
-        '{"schema_version": 1, "skill_name": "ros2-engineering-skills"}', encoding='utf-8')
-    result = _run('--target', dst, '--force', '--dry-run', script=source / 'install.sh')
-    assert result.returncode == 1
-    assert 'the manifest could not be checked' in result.stderr
+    for name in ('ros2-engineering-skills', 'another-skill'):
+        (dst / 'INSTALL_PROVENANCE.json').write_text(
+            json.dumps({'schema_version': 1, 'skill_name': name}), encoding='utf-8')
+        result = _run('--target', dst, '--force', '--dry-run', script=source / 'install.sh',
+                      **_elsewhere(tmp_path, place, modules))
+        assert result.returncode == 1, result.stdout
+        assert 'the manifest could not be checked' in result.stderr
+
+
+@pytest.mark.parametrize('place', ['nowhere', 'PYTHONPATH', 'current-directory'])
+def test_install_sh_runs_no_module_from_another_place(tmp_path, place):
+    # Such as the json.py of a project that the terminal happens to be in.
+    modules, ran = tmp_path / 'modules', tmp_path / 'ran'
+    modules.mkdir()
+    for name in ('json', 'argparse', 'install_skill', 'validate_skill'):
+        (modules / f'{name}.py').write_text(f'open({str(ran)!r}, "a").write("{name} ")\n', encoding='utf-8')
+    dst = _legacy(tmp_path)
+    manifest = {'schema_version': 1, 'skill_name': 'ros2-engineering-skills', 'layout': 'knowledge-only'}
+    (dst / 'INSTALL_PROVENANCE.json').write_text(json.dumps(manifest), encoding='utf-8')
+    for flags in (('--dry-run',), ()):
+        result = _run('--target', dst, '--force', *flags, **_elsewhere(tmp_path, place, modules))
+        assert result.returncode == 0, result.stderr
+        assert 'the previous installation is a hook-free copy' in result.stderr
+        assert not ran.exists(), ran.read_text(encoding='utf-8')
+    assert (dst / 'LEGACY_INSTALL.json').is_file()
 
 
 # ------------------------------------------------------ install.ps1 twins (pwsh)
@@ -622,9 +672,11 @@ def test_ps1_stale_lock_refuses_and_successful_force_leaves_nothing(tmp_path):
     assert result.returncode != 0 and 'stale lock exists' in result.stdout + result.stderr
     assert stale.read_text(encoding='utf-8') == 'stale' and lock.is_dir()
     lock.rmdir()
-    result = _pwsh('-Target', target, '-Force')
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert not stale.exists() and _leftovers(tmp_path) == []
+    shutil.rmtree(target)
+    for flags in ((), ('-Force',)):
+        result = _pwsh('-Target', target, *flags)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (target / 'SKILL.md').is_file() and _leftovers(tmp_path) == []
 
 
 # An interpreter older than the bundle needs (README: Python 3.10+). It runs
@@ -831,7 +883,8 @@ def test_identity_cases_cover_every_key_that_convertfrom_json_refuses():
 
 # ---------------------------------------- the checkout itself, and other checkouts
 
-PS1_FLAGS = {'--force': '-Force', '--link': '-Link', '--dry-run': '-DryRun'}
+PS1_FLAGS = {'--force': '-Force', '--link': '-Link', '--dry-run': '-DryRun',
+             '--discard-local-changes': '-DiscardLocalChanges'}
 SHELL_INSTALLERS = ['sh', pytest.param('ps1', marks=needs_pwsh)]
 GIT_ENV = {**{key: value for key, value in os.environ.items() if not key.startswith('GIT_')},
            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
@@ -861,6 +914,14 @@ def _repository(path):
     _git(path, 'commit', '--quiet', '-m', 'only commit')
     (path / 'uncommitted.txt').write_text('not in any commit', encoding='utf-8')
     return path
+
+
+def _with_scripts(checkout):
+    """Add what the installers need to check a copy and to compare it with an earlier one."""
+    (checkout / 'scripts').mkdir()
+    for name in ('install_skill.py', 'validate_skill.py'):
+        shutil.copy2(ROOT / 'scripts' / name, checkout / 'scripts' / name)
+    return checkout
 
 
 def _tree(root):
@@ -1080,7 +1141,7 @@ def test_target_and_checkout_are_compared_again_right_before_the_swap(tmp_path, 
 
 @pytest.mark.parametrize('installer', SHELL_INSTALLERS)
 def test_a_sibling_of_the_checkout_still_installs_through_a_linked_parent(tmp_path, installer):
-    checkout = _repository(tmp_path / 'real/checkout')
+    checkout = _with_scripts(_repository(tmp_path / 'real/checkout'))
     (tmp_path / 'workspace').symlink_to(tmp_path / 'real', target_is_directory=True)
     before = _tree(checkout)
     for name in ('ros2-engineering-skills', 'checkout-2'):  # the second starts like the checkout's own name

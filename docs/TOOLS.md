@@ -325,14 +325,18 @@ A log that cannot be written is not reported. It does not change the result of t
 Installs and verifies the portable skill. It changes no client settings and registers no
 hooks. Unlike `create_package.py --force`, its `--force` replaces the whole directory and
 stops when it detects local changes; see
-[replacing an installation](CLIENT_COMPATIBILITY.md#replacing-an-installation).
+[replacing an installation](CLIENT_COMPATIBILITY.md#replacing-an-installation). The options
+`--check-runtime`, `--record-copy`, and `--local-files` are for `install.sh` and `install.ps1`,
+which run them on the copies they make and replace.
 
 ### `validate_skill.py`
 
 Checks the metadata, local paths, and packaging of this repository or of an installed copy.
-It does not show that a client activates the skill. With `--check-sources` it also checks
-the recorded review dates of the sources. A date in the past means that the planned review
-is due, not that the content is wrong or a link is broken.
+It does not show that a client activates the skill. The version of the skill is required,
+and without `--portable` the two plugin files must have the same one. With
+`--check-sources` it also checks the recorded review dates of the sources. A date in the
+past means that the planned review is due, not that the content is wrong or a link is
+broken.
 
 For this repository:
 

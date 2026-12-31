@@ -7,6 +7,7 @@ Requires PyYAML for YAML parsing; --help works without third-party packages.
 
 import argparse
 from datetime import date
+import ipaddress
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -21,6 +22,9 @@ FIELDS = {'name', 'description', 'license', 'compatibility', 'metadata',
 # regular expression. docs/sources.json `claude-hooks-matcher`.
 EXACT_MATCHER = re.compile(r'[A-Za-z0-9_\- ,|]*')
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
+# Codex reads "$" and the longest run of these characters as the name of a skill
+# (codex-rs/skills/src/mentions.rs), so one of them after a name makes another name.
+AFTER_MENTION = r'(?![A-Za-z0-9_:-])'
 FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.S)
 
 
@@ -37,12 +41,19 @@ def skill_frontmatter(path):
     return split_frontmatter(Path(path).read_text(encoding='utf-8'))[0]
 
 
-def yaml_object(text):
+def pyyaml():
+    """The yaml module; ValueError when there is none that can be used."""
     try:
         import yaml
-    except ImportError as exc:
+        yaml.SafeLoader  # a plain directory named yaml on the path can be imported too
+    except (ImportError, AttributeError) as exc:
         raise ValueError('PyYAML is required: python -m pip install -r '
                          'requirements.txt') from exc
+    return yaml
+
+
+def yaml_object(text):
+    yaml = pyyaml()
 
     class UniqueLoader(yaml.SafeLoader):
         pass
@@ -81,7 +92,10 @@ def json_object(path):
                 raise ValueError('Duplicate JSON key: ' + key)
             result[key] = value
         return result
-    result = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+
+    def constant(value):  # NaN, Infinity and -Infinity: Python reads them, other JSON readers do not
+        raise ValueError('Nonstandard JSON value: ' + value)
+    result = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique, parse_constant=constant)
     if not isinstance(result, dict):
         raise ValueError('Expected a JSON object: ' + str(path))
     return result
@@ -104,15 +118,39 @@ def bundled_file(root, relative):
 
 DUE_SOON_DAYS = 14
 
+# A host name: labels of any script, without the characters that end a host or cannot stand in one (WHATWG URL).
+_LABEL = r'[^\s\x00-\x1f\x7f"#%/:<>?@\[\\\]^`{|}.]+'
+_HOST_AND_PORT = re.compile(r'(?:\[[^][]*\]|[^][:]*)(?::[0-9]+)?')
+_HOST = re.compile(_LABEL + r'(?:\.' + _LABEL + r')*\.?')
+
+
+def is_https_url(text):
+    """Whether text is an absolute HTTPS URL with a host and a usable port. Nothing is fetched."""
+    if re.search(r'[\s\x00-\x1f\x7f]', text):
+        return False  # urlsplit drops tabs, line breaks and leading blanks without a word
+    try:
+        url = urlsplit(text)
+        host = url.hostname
+        if url.scheme != 'https' or not host or url.port == 0 or not _HOST_AND_PORT.fullmatch(
+                url.netloc.rpartition('@')[2]):
+            return False
+        if '[' in url.netloc:
+            return ipaddress.ip_address(host).version == 6
+        if host.rstrip('.').rpartition('.')[2].isdecimal():
+            return ipaddress.ip_address(host.rstrip('.')).version == 4
+    except ValueError:
+        return False
+    return _HOST.fullmatch(host) is not None
+
 
 def check_sources(root, today):
     """Check the registry structure and return its review-date findings.
 
     Structural defects raise ValueError and are errors in every mode: a bad or
-    future review date, a window that ends before it starts, a non-HTTPS URL,
-    a duplicate id, or a missing covered file. A review that is merely past its
-    date is returned rather than raised, so every overdue entry is reported and
-    the caller decides whether that fails the run.
+    future review date, a window that ends before it starts, a URL that
+    is not a valid HTTPS URL, a duplicate id, or a missing covered file. A
+    review that is merely past its date is returned rather than raised, so every
+    overdue entry is reported and the caller decides whether that fails the run.
     """
     registry = json_object(bundled_file(root, 'docs/sources.json'))
     entries = registry.get('sources')
@@ -129,9 +167,8 @@ def check_sources(root, today):
         seen.add(key)
         if not isinstance(entry.get('url'), str):
             raise ValueError('Source URL must be a string: ' + key)
-        url = urlsplit(entry['url'])
-        if url.scheme != 'https' or not url.netloc:
-            raise ValueError('Source must use an HTTPS URL: ' + key)
+        if not is_https_url(entry['url']):
+            raise ValueError('Source must use a valid HTTPS URL: ' + key)
         try:
             reviewed = date.fromisoformat(entry['reviewed_on'])
             due = date.fromisoformat(entry['review_after'])
@@ -303,6 +340,9 @@ def validate(root, installed=False, sources=False, today=None, portable=False,
             isinstance(k, str) and isinstance(v, str) for k, v in custom.items()
         ):
             raise ValueError('metadata must map strings to strings')
+        # Optional in the Agent Skills specification. The installer records it.
+        if not custom.get('version', '').strip():
+            errors.append('Repository policy: metadata.version in SKILL.md must be a nonempty string')
         if not body.strip():
             raise ValueError('Skill instructions are empty')
         metrics.update(lines=len(text.splitlines()), body_bytes=len(body.encode('utf-8')))
@@ -324,14 +364,20 @@ def validate(root, installed=False, sources=False, today=None, portable=False,
             market = json_object(bundled_file(root, '.claude-plugin/marketplace.json'))
             if plugin.get('name') != 'ros2-engineering':
                 errors.append('Unexpected Claude plugin name')
+            entries = market.get('plugins')
+            if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+                raise ValueError('Marketplace must contain exactly one plugin entry')
+            # Before the comparisons, for which two missing versions are the same.
+            for field, manifest in (('version in .claude-plugin/plugin.json', plugin),
+                                    ('plugins[0].version in .claude-plugin/marketplace.json', entries[0])):
+                version = manifest.get('version')
+                if not isinstance(version, str) or not version.strip():
+                    errors.append(field + ' must be a nonempty string')
             if plugin.get('version') != custom.get('version'):
                 errors.append('Plugin and skill versions differ')
             # Root SKILL.md and hooks/hooks.json use default plugin discovery.
             if 'skills' in plugin or 'hooks' in plugin:
                 errors.append('Do not duplicate default root skill or hooks registration')
-            entries = market.get('plugins')
-            if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
-                raise ValueError('Marketplace must contain exactly one plugin entry')
             if (entries[0].get('name') != plugin.get('name')
                     or entries[0].get('version') != plugin.get('version')
                     or entries[0].get('source') != './'):
@@ -377,8 +423,9 @@ def validate(root, installed=False, sources=False, today=None, portable=False,
         for field in ('display_name', 'short_description', 'default_prompt'):
             if not isinstance(interface.get(field), str) or not interface[field].strip():
                 raise ValueError('Codex interface.' + field + ' is empty')
-        if '$' + name not in interface['default_prompt']:
-            errors.append('Codex default_prompt must mention the actual skill name')
+        if not re.search(r'\$' + name + AFTER_MENTION, interface['default_prompt']):
+            errors.append('Codex default_prompt must mention $' + name + ' as a separate name: '
+                          'a letter, digit, "_", "-" or ":" right after it makes it another name')
         policy = config.get('policy')
         if not isinstance(policy, dict) or type(policy.get('allow_implicit_invocation')) is not bool:
             errors.append('Codex invocation policy must use a Boolean')
