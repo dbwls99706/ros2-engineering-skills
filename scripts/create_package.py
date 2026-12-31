@@ -2580,6 +2580,8 @@ def _update_package(sink: _Sink, pkg: Path) -> None:
     made: List[Path] = []
     touched: List[str] = []
     try:
+        if _plan_update(sink, pkg) != (changed, new_files, new_dirs):  # another run ended before the backup was ours
+            raise OSError(errno.EBUSY, "the package changed during this run", str(pkg))
         for rel in changed:
             _copy_file(pkg / rel, backup / "before" / rel)
             _mkdir((backup / "new" / rel).parent)

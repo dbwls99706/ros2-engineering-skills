@@ -559,6 +559,24 @@ def test_a_package_that_appears_at_the_last_moment_is_kept(tmp_path, monkeypatch
     assert os.listdir(pkg.parent) == ['demo'] and contents(pkg) == {'package.xml': b'of the other run'}
 
 
+def test_an_update_stops_when_another_one_has_just_ended(tmp_path, monkeypatch, capsys):
+    """It ends after this run looked at the files, and before this run makes its backup directory."""
+    generate(tmp_path, 'python', 'Carol')
+    os.unlink(tmp_path / 'demo' / 'setup.cfg')  # the only file that this run has to write
+    options = ['demo', '--dest', str(tmp_path), '--type', 'python', '--force', '--maintainer-name']
+
+    def open_backup(pkg, real=generator._open_backup):
+        monkeypatch.setattr(generator, '_open_backup', real)
+        generator.main([*options, 'Bob'])
+        return real(pkg)
+
+    monkeypatch.setattr(generator, '_open_backup', open_backup)
+    with pytest.raises(SystemExit) as stopped:
+        generator.main([*options, 'Carol'])
+    assert stopped.value.code == 1 and 'changed during this run' in capsys.readouterr().err
+    assert contents(tmp_path / 'demo') == expected(tmp_path, 'python', 'Bob')
+
+
 @posix_only
 def test_a_killed_run_leaves_the_old_files_and_the_next_run_names_them(tmp_path):
     """SIGKILL in the middle of the changes: no handler can run, so the next run has to say it."""
