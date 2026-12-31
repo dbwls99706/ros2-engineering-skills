@@ -262,6 +262,8 @@ The tool follows the paths of a function for this: `if` expressions, `match`, `t
 statement that may fail, `except*`, `finally`, and loops. Two nodes of which only one can start,
 such as a fallback in `except ImportError`, are a warning, and so are two that each may start
 without the other. It says nothing about several nodes that one place in a loop creates.
+A function of another module, a method, or a function that sets a condition or a namespace may
+place each node elsewhere, so two nodes that go through different calls of this kind are a warning.
 
 Two conditions count as the same, or an `IfCondition` and an `UnlessCondition` as opposite, only
 when their text is the same and has one value. A variable, a dict item or an attribute that changes
@@ -273,7 +275,8 @@ variable, or the turns of a loop: an `IfCondition` and an `UnlessCondition` in o
 It works out the namespace of a node as `launch` does. It counts what `PushRosNamespace`, a group
 with `scoped=False` or `forwarding=False`, and a launch configuration named `ros_namespace` do to
 the nodes behind them, and leaves out what a fixed condition such as `IfCondition('false')` turns
-off. A namespace that depends on a condition is an error only when the names are equal for each
+off. When a namespace comes from a launch argument, only two nodes that certainly share it are
+reported. A namespace that depends on a condition is an error only when the names are equal for each
 outcome, otherwise a warning. An event handler starts its nodes outside of the group around it;
 on Humble a `TimerAction` does so too. A node without a namespace counts as one in `/`. A component
 container counts as a node; the names of components are not compared. A second copy of a node that

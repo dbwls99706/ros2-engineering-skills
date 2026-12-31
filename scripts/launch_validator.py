@@ -470,7 +470,7 @@ def _outcomes(guard: tuple) -> list:
 
 def _unknown_at(node: Any) -> str:
     """What stands for the namespace that *node* may set: two nodes behind it share it, whatever it is."""
-    return f"/<set at line {node.lineno}>"
+    return f"/<set at {node.lineno}:{node.col_offset}>"
 
 
 def _from_root(namespace: Optional[str]) -> Optional[str]:
@@ -529,7 +529,8 @@ class LaunchFileVisitor(ast.NodeVisitor):
         self.written: list[tuple[str, ast.Call, Optional[str], tuple]] = []
         self.pushes = "ros_namespace" in source
         self.paths: Any = None  # a _Meetings; without one, nodes under the same conditions are built together
-        self._alike: dict = {}  # place in *written* -> those of its name, namespace and conditions
+        # place in *written* -> those of its name, namespace and conditions, by _Hands.of()
+        self._alike: dict = {}
         # Enclosing function definitions, so `return` statements can be
         # attributed to the function they leave.
         self._function_stack: list[str] = []
@@ -867,11 +868,11 @@ class LaunchFileVisitor(ast.NodeVisitor):
     def visit_BinOp(self, node: ast.BinOp) -> None:
         """`[...] + [...]` is one list of actions."""
         self.visit(node.left)
-        left = self._leaves.get(id(node.left), [])
+        left = self._left_by(node.left)
         self._group_namespace_stack += left
         self.visit(node.right)
         del self._group_namespace_stack[len(self._group_namespace_stack) - len(left):]
-        self._leaves[id(node)] = [*left, *self._leaves.get(id(node.right), [])]
+        self._leaves[id(node)] = [*left, *self._left_by(node.right)]
 
     def _left_by(self, item: ast.AST) -> list:
         """What an action that has been visited does to the namespace of those behind it (see __init__)."""
@@ -884,13 +885,15 @@ class LaunchFileVisitor(ast.NodeVisitor):
             if name not in _PUSHES:
                 return [((), None)]  # a wrapper from another module: what it pushes is unknown
             given = item.args[0] if item.args else self._get_keyword_value(item, "namespace")
-            return [] if _absent(item, "namespace", ("namespace",)) else [(guard, _literal(given))]
+            return [] if _absent(item, "namespace", ("namespace",)) else [
+                (guard, _unknown_at(item) if _literal(given) is None else _literal(given))]
         if name in _WRITERS:
             key = _literal(item.args[0] if item.args else self._get_keyword_value(item, "name"))
             value = item.args[1] if len(item.args) > 1 else self._get_keyword_value(item, "value")
             if key != "ros_namespace":
                 return [] if key is not None else [(guard + unsure, _unknown_at(item))]
-            return [(guard, _from_root(_literal(value)) if name == "SetLaunchConfiguration" else "/")]
+            return [(guard, "/" if name != "SetLaunchConfiguration"
+                     else _unknown_at(item) if _literal(value) is None else _from_root(_literal(value)))]
         given = item.args[0] if item.args else self._get_keyword_value(item, "launch_configurations")
         if name == "ResetLaunchConfigurations":
             sets = [((), "/"), *self._configured(given, unsure)]
@@ -1446,7 +1449,8 @@ class LaunchFileVisitor(ast.NodeVisitor):
             others = [entry for entry in self.node_names if entry[2] not in self._on_humble]
             found = self._agree(found, self._duplicates(others + list(itertools.chain(*self._on_humble.values()))))
         for node, (name, ns, *verdict) in sorted(found.items()):
-            self._add_duplicate(name, ns, node, *verdict)
+            if verdict[1] == "error" or "<set at" not in ns:  # only a certain one where launch sets the namespace
+                self._add_duplicate(name, ns, node, *verdict)
 
     def _duplicates(self, entries: list) -> dict:
         """{node: (name, namespace, earlier node, severity, remark)} for entries like those of node_names.
@@ -1512,12 +1516,14 @@ class LaunchFileVisitor(ast.NodeVisitor):
                                                      or id(self.written[node][1]) == ends[0]):
             severity, extra = "warning", " (an event handler may start one of them after the other has ended)"
         if severity == "error":  # as written; the paths of the function may keep the two apart
-            alike = self._alike.setdefault(first, [first])
+            hands = self.paths.hands
+            alike = self._alike.setdefault(first, {hands.of(self.written[first][1]): [first]})
             self._alike[node] = alike
-            if self.paths is not None:
-                first, severity, extra = self.paths.judge(alike, node, extra)
-            alike.append(node)
+            near = alike.setdefault(hands.of(self.written[node][1]), [])
+            first, severity, extra = self.paths.judge(near, node, extra) if near else (first, "warning", _GIVEN)
+            near.append(node)
         line, first_line = (self.written[one][1].lineno for one in (node, first))
+        ns = re.sub(r"<set at (\d+):\d+>", r"<set at line \1>", ns)
         if not _line_has_suppression(self.source, line):
             self.issues.append(Issue(
                 self.filepath, line, severity,
@@ -1612,6 +1618,7 @@ _LONGEST = 80  # characters of a namespace that are compared, from its end
 _MAY_CHANGE = " (may change)"  # behind "if" or "unless": two of these do not exclude each other
 _APART = " (the check cannot tell whether both are placed in one namespace)"
 _TIMER = " (on Humble, a TimerAction starts its actions outside of the group around it)"
+_GIVEN = " (the check cannot tell whether launch gets both of them in one namespace)"
 _LATER = " (on Jazzy and later; on Humble, a TimerAction starts its actions outside of the group around it)"
 
 
@@ -3041,7 +3048,9 @@ class _PlaceVisitor(LaunchFileVisitor):
             node = nodes.get(id(self._value(made.body[-1].value)))
             calls = [one for one in ast.walk(scope) if isinstance(one, ast.Call) and id(one.func) in places]
             calls.sort(key=lambda call: (call.lineno, call.col_offset))
-            pair = next((pair for pair in zip(calls, calls[1:]) if node and first.paths.both(scope, *pair)), None)
+            hands = first.paths.hands
+            pair = next((pair for pair in zip(calls, calls[1:]) if node and hands.of(pair[0]) == hands.of(pair[1])
+                         and first.paths.both(scope, *pair)), None)
             if node and pair and not _line_has_suppression(first.source, pair[1].lineno):
                 first.issues.append(Issue(
                     first.filepath, pair[1].lineno, "error",
@@ -3180,7 +3189,9 @@ class _PlaceVisitor(LaunchFileVisitor):
                 before.setdefault(node.written_conds, node)
             if text is not None:
                 earlier = by_text.setdefault((node.held, text, node.absolute), {})
-                found += self._decide([(one, conds) for conds, one in earlier.items()], node.written_conds, text)
+                found += [one for one in self._decide(
+                    [(one, conds) for conds, one in earlier.items()], node.written_conds, text)
+                    if one[0] == "error" or "<set at" not in text]
                 earlier.setdefault(node.written_conds, node.index)
             if node.shown:
                 own = (text, node.conds, node.written_conds, node.late, node.timer, node.certain, node.owner,
@@ -3715,11 +3726,15 @@ class _Paths:
         for held, before in self._read(node.value, store, exits):
             for _, after in self._read(node.slice, before, exits):
                 self._fail(exits, after)
-                inside = _NOTHING.union(*(values for key, values in after.items() if key[0] in held
-                                          and (place is None or key[1] in (None, place))))
-                each = [frozenset((one,)) for one in inside] or [_NOTHING]
+                each = self._stored(held, place, after) or [_NOTHING]
                 found += [(one, after) for one in ([held] if isinstance(node.slice, ast.Slice) else each)]
         return found
+
+    @staticmethod
+    def _stored(held: frozenset, place: Optional[str], store: dict) -> list:
+        """What the key *place* of these tables may stand for, or any key when the file does not show it."""
+        return [frozenset((one,)) for one in _NOTHING.union(*(
+            values for key, values in store.items() if key[0] in held and (place is None or key[1] in (None, place))))]
 
     def _read_List(self, node: Any, store: dict, exits: dict) -> list:
         return [self._list(node, held, after) for held, after in self._read_all(node.elts, store, exits)]
@@ -3858,6 +3873,10 @@ class _Paths:
             return self._take_out(on, store, _literal(node.args[0]) if name == "pop" and node.args else None)
         if name in _READING:
             return [(_NOTHING, store)]
+        if on is not None and name == "get" and node.args:
+            place = _literal(node.args[0])
+            inside = self._stored(on, place, store)
+            return [(one, store) for one in inside + ([] if inside and place is not None else [held])]
         held |= on or _NOTHING
         return [self._list(node, self._elements(held, store) if name in _COPYING else held, store)]
 
@@ -4164,6 +4183,157 @@ class _Paths:
         return name if self._function.is_builtin(name) or name in self._function.classes else None
 
 
+class _Hands:
+    """What the file gives a node to before launch gets it, as far as this check does not know what that does.
+
+    A function of another module, a method or a dict may leave an action out,
+    or put it into a group with a namespace or a condition of its own. Two
+    nodes are certain to meet only when they went through the same hands.
+    """
+
+    def __init__(self, tree: ast.AST, names: ImportNames):
+        self._names = names
+        self._around: dict = {}     # id(node) -> the node around it
+        self._loads: dict = {}      # (id(function or module), name) -> its uses there and in what stands in it
+        self._functions: dict = {}  # name -> the defs of that name
+        self._found: dict = {}      # id(node) or key of _loads -> what of() gives, while it is looked for: nothing
+        self._plain: dict = {}      # id(def) -> see _hands_on()
+        self._tree = tree
+        stack: list = [(tree, (id(tree),))]
+        while stack:
+            node, scopes = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._functions.setdefault(node.name, []).append(node)
+                scopes += (id(node),)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                for scope in scopes:
+                    self._loads.setdefault((scope, node.id), []).append(node)
+            for child in ast.iter_child_nodes(node):
+                if not isinstance(child, (ast.Constant, ast.expr_context)):
+                    self._around[id(child)] = node
+                    stack.append((child, scopes))
+
+    def of(self, node: ast.AST) -> frozenset:
+        """The calls that take it. Two nodes of which this is equal went through the same hands."""
+        try:
+            found = self._from(node)
+        except RecursionError:
+            return frozenset()
+        hands = frozenset(one for one in found if one[0] == "call")
+        return hands | {("turn", id(node))} if hands and any(one[0] == "turn" for one in found) else hands
+
+    def picked(self, node: ast.AST) -> frozenset:
+        """The dicts, tables and variables from which it may never be taken: _Paths does not follow all of them."""
+        try:
+            return frozenset(one for one in self._from(node) if one[0] == "held")
+        except RecursionError:
+            return frozenset()
+
+    def _from(self, node: ast.AST) -> frozenset:
+        """{(kind, who takes it, id(what is taken))}: "call", "held", or "turn" for a loop that takes one a turn."""
+        if id(node) in self._found:
+            return self._found[id(node)]
+        self._found[id(node)] = frozenset()
+        found: set = set()
+        child, parent = node, self._around.get(id(node))
+        while isinstance(parent, (ast.expr, ast.keyword, ast.comprehension)):
+            if isinstance(parent, ast.Call) and child is not parent.func:
+                name = parent.func.attr if isinstance(parent.func, ast.Attribute) else getattr(parent.func, "id", "")
+                if name in _READING:
+                    break
+                if name in _GROW and isinstance(parent.func, ast.Attribute):
+                    if isinstance(parent.func.value, ast.Name):
+                        found |= self._uses(parent, parent.func.value.id)
+                elif not self._passes(parent, name):
+                    found.add(("call", self._same(parent, child), 0))
+            elif isinstance(parent, ast.Dict) or isinstance(parent, ast.BinOp) and not isinstance(parent.op, ast.Add):
+                found.add(("held", id(parent), id(child)))
+            elif isinstance(parent, (ast.List, ast.Tuple)):
+                if isinstance(self._around.get(id(parent)), (ast.List, ast.Tuple)):  # a row of a table
+                    found.add(("held", id(parent), id(child)))
+            elif isinstance(parent, ast.Subscript) and child is parent.value:
+                found |= {("held", id(parent), id(node)), ("turn", id(parent), 0)}
+            elif isinstance(parent, ast.NamedExpr):
+                found |= self._uses(parent, parent.target.id)
+            elif isinstance(parent, ast.comprehension) and child is parent.iter:
+                found |= self._turns(parent, parent.target)
+                if parent.ifs:
+                    found.add(("held", id(parent), id(node)))
+            child, parent = parent, self._around.get(id(parent))
+        if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    found |= self._uses(parent, target.id)
+                    if (len(targets) == 1 and not self._loads_of(parent, target.id)
+                            and not isinstance(self._around[id(parent)], ast.ClassDef)):
+                        found.add(("held", id(parent), 0))  # nothing takes it from there
+                elif isinstance(target, ast.Subscript):
+                    found.add(("held", id(parent), 0))
+        elif isinstance(parent, (ast.For, ast.AsyncFor)) and child is parent.iter:
+            found |= self._turns(parent, parent.target)
+        elif isinstance(parent, ast.Return):
+            function = self._scope(parent)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name not in _ENTRY_NAMES:
+                found |= self._uses(function, function.name)
+        self._found[id(node)] = frozenset(found)
+        return self._found[id(node)]
+
+    def _scope(self, node: Any) -> ast.AST:
+        while node is not self._tree:
+            node = self._around[id(node)]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                break
+        return node
+
+    def _loads_of(self, node: ast.AST, name: str) -> list:
+        return self._loads.get((id(self._scope(node)), name), [])
+
+    def _uses(self, node: ast.AST, name: str) -> frozenset:
+        """_from() for all uses of a variable that *node* binds or fills."""
+        key = (id(self._scope(node)), name)
+        if key not in self._found:
+            self._found[key] = frozenset()
+            self._found[key] = frozenset().union(*map(self._from, self._loads.get(key, ())))
+        return self._found[key]
+
+    def _turns(self, loop: Any, target: ast.AST) -> frozenset:
+        names = {one.id for one in ast.walk(target) if isinstance(one, ast.Name)}
+        return frozenset({("turn", id(loop), 0)}).union(*(self._uses(loop, name) for name in names))
+
+    def _passes(self, call: ast.Call, name: str) -> bool:
+        """What *call* gets goes on to launch as it is, or into an action of launch that this check reads."""
+        if name in _COPYING or name in ("partial", "chain") or self._names.of_launch(call):
+            return True
+        made: Any = self._functions.get(name, ()) if isinstance(call.func, ast.Name) else ()
+        return len(made) == 1 and self._names.bound(name) == 1 and self._hands_on(made[0])
+
+    def _same(self, call: ast.Call, given: ast.AST) -> Any:
+        """Equal for two calls that are written alike but for what is *given*."""
+        others = [*call.args, *call.keywords]
+        if any(self._names.bound(one.id) > 1 for one in ast.walk(call) if isinstance(one, ast.Name)
+               and id(one) not in {id(inner) for inner in ast.walk(given)}):
+            return id(call), id(given)
+        return (ast.dump(call.func), *("given" if one is given else ast.dump(one) for one in others))
+
+    def _hands_on(self, function: Any) -> bool:
+        """The function of the file has one way, sets no condition, and changes no namespace."""
+        if id(function) not in self._plain:
+            self._plain[id(function)] = False  # for one that calls itself
+            inside = [one for statement in function.body for one in ast.walk(statement)]
+            self._plain[id(function)] = not function.decorator_list and not any(
+                isinstance(one, (ast.If, ast.While) + _WAYS) or isinstance(one, ast.comprehension) and one.ifs
+                or isinstance(one, ast.keyword) and one.arg in ("condition", "launch_configurations", None)
+                or isinstance(one, ast.Call) and not self._is_known(one) for one in inside)
+        return self._plain[id(function)]
+
+    def _is_known(self, call: ast.Call) -> bool:
+        name = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+        action = self._names.action(call)
+        return name in _GROW or name in _READING or self._passes(call, name) and action not in _PUSHES and (
+            "LaunchConfiguration" not in action or action == "LaunchConfiguration")
+
+
 class _Meetings:
     """Whether nodes that are written under the same conditions are started together."""
 
@@ -4175,12 +4345,19 @@ class _Meetings:
         self._tree = tree
         self._names = names
         self._calls = calls
+        self._handed: Optional[_Hands] = None
         self._scopes: dict = {}     # id(node) -> the def around it, or the module
         self._functions: dict = {}  # id(scope) -> _Function
         self._classes: dict = {}    # name -> class, for the exceptions of the file
         self._plain: dict = {}      # place -> nothing in its function keeps the node apart from another one
         self._staying: dict = {}    # place -> see _stays()
         self._steps = 0
+
+    @property
+    def hands(self) -> _Hands:
+        if self._handed is None:
+            self._handed = _Hands(self._tree, self._names)
+        return self._handed
 
     def _find_scopes(self) -> None:
         """Fill in what the walk over the file finds; most files have no pair to judge and need none."""
@@ -4243,7 +4420,8 @@ class _Meetings:
 
     def _is_plain(self, node: int) -> bool:
         if node not in self._plain:
-            self._plain[node] = self._stays(node) and not self._function_of(node).chosen(self._calls[node])
+            self._plain[node] = (self._stays(node) and not self._function_of(node).chosen(self._calls[node])
+                                 and not self.hands.picked(self._calls[node]))
         return self._plain[node]
 
     def _together(self, earlier: list, node: int) -> Optional[bool]:
@@ -4300,6 +4478,8 @@ class _Meetings:
             return together if all(any(map(self._stays, side)) for side in sides if side) else None
         if {side for way in ways for side, _ in way} != wanted and not any(
                 function.inside(self._calls[node], _WAYS) or function.replaced(self._calls[node]) for node in nodes):
+            if len({self.hands.picked(self._calls[node]) for node in nodes}) > 1:
+                return None
             return together  # this check has lost sight of it
         # Not for sure, so each may also start alone.
         return ways | {frozenset((one,)) for way in ways for one in way} | {_NOTHING}

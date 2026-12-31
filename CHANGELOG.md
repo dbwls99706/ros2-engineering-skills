@@ -442,6 +442,11 @@ Launch files (`scripts/launch_validator.py`, `scripts/launch_supervisor.py`):
 - A second copy of a node that `OnProcessExit` or `OnShutdown` starts after the
   first one has ended was an error when a variable held it. It is now a
   warning, as it was for a node written in the handler.
+- `launch_validator.py` reported an error for two nodes that an imported
+  function, a method, or a function that sets a condition may place apart, for
+  an entry of a dict that is never taken, and for a node in a variable that
+  nothing uses. These are a warning now, unless both nodes go through the same
+  call.
 - `launch_validator.py` compared conditions by their text only. A flag that
   changes between two nodes was taken for one value: an `IfCondition` and an
   `UnlessCondition` that both start their node were not reported, and two nodes

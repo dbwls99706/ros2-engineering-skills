@@ -5227,13 +5227,13 @@ class TestNodesAreComparedWhereTheyArePlaced:
         source += "    return LaunchDescription([robot()])\n"
         assert [severity for severity, _ in self._found(tmp_path, source, push)] == ["warning"]
 
-    def test_nodes_beside_a_variable_keep_their_verdict(self, tmp_path, push):
-        # Written under a namespace set at launch, two nodes have never been compared.
+    def test_two_nodes_behind_one_push_meet_in_any_namespace(self, tmp_path, push):
         source = _ENTRY + """
     x = Node(package='p', executable='e', name='x', output='screen')
     return LaunchDescription([x, GroupAction([PUSH(LaunchConfiguration('ns')), NODE, NODE])])
 """
-        assert self._found(tmp_path, source, push) == []
+        assert self._found(tmp_path, source, push) == [
+            ("error", "Duplicate node name 'd' in namespace '<set at line 13>' (first defined at line 13)")]
 
     def test_a_push_without_a_namespace_is_read(self, tmp_path, push):
         source = _PLACES + _ENTRY + _NODES + """
@@ -5745,3 +5745,80 @@ class TestOtherLaunchFormats:
         write_launch_file(tmp_path, "robot.launch.yaml", "launch: []\n")
         code, out, _ = _main(monkeypatch, capsys, tmp_path)
         assert code == 0 and out == "No *.launch.py or *_launch.py files found.\n"
+
+
+_X = "Node(package='a', executable='b', name='x', output='screen')"
+_CONTAINER = """ComposableNodeContainer(package='rclcpp_components', executable='component_container',
+        name='x', namespace='', output='screen', composable_node_descriptions=[])"""
+_HANDED = _PLACES + """
+from launch.conditions import IfCondition, UnlessCondition
+from launch_ros.actions import ComposableNodeContainer
+from robots import front, rear, when
+
+simulated = LaunchConfiguration('simulated')
+
+
+def pushed(name):
+    return [PushRosNamespace(name)]
+
+
+def guarded(condition, node):
+    return GroupAction([node], condition=condition)
+
+
+class Robot:
+    def __init__(self, name):
+        self.name = name
+
+    def group(self, node):
+        return GroupAction([PushRosNamespace(self.name), node])
+
+
+""" + _ENTRY
+
+
+@pytest.mark.parametrize("node", [_X, _CONTAINER], ids=["Node", "ComposableNodeContainer"])
+class TestAnErrorNeedsTwoNodesThatCertainlyMeet:
+    def _found(self, tmp_path, body, node):
+        path = write_launch_file(tmp_path, "handed.launch.py", _HANDED + body.replace("NODE", node))
+        return [issue.severity for issue in validate_file(path) if "Duplicate" in issue.message]
+
+    @pytest.mark.parametrize("body", [
+        "    return LaunchDescription([GroupAction(pushed('l') + [NODE]), GroupAction(pushed('r') + [NODE])])\n",
+        "    return LaunchDescription([front(NODE), rear(NODE)])\n",
+        "    return LaunchDescription([when(IfCondition(simulated), NODE), when(UnlessCondition(simulated), NODE)])\n",
+        "    return LaunchDescription([guarded(IfCondition(simulated), NODE), "
+        "guarded(UnlessCondition(simulated), NODE)])\n",
+        "    return LaunchDescription([Robot('l').group(NODE), Robot('r').group(NODE)])\n",
+        "    nodes = {'simulated': NODE, 'real': NODE}\n    return LaunchDescription([nodes.get('real')])\n",
+        "    nodes = {'simulated': NODE, 'real': NODE}\n    return LaunchDescription([nodes.get(pick('kind'))])\n",
+        "    table = [(pick('simulated'), NODE), (not pick('simulated'), NODE)]\n"
+        "    return LaunchDescription([node for wanted, node in table if wanted])\n",
+        "    old = NODE\n    new = NODE\n    return LaunchDescription([new])\n",
+        "    return LaunchDescription([\n"
+        "        GroupAction([PushRosNamespace(LaunchConfiguration('a'), condition=IfCondition(simulated)), NODE]),\n"
+        "        GroupAction([PushRosNamespace(LaunchConfiguration('b'), condition=IfCondition(simulated)), NODE])])\n",
+    ], ids=["pushes joined with a list", "imported functions", "an imported function with two conditions",
+            "a function that sets a condition", "a method", "an entry of a dict", "any entry of a dict",
+            "a table that is filtered", "a variable that nothing uses", "two namespaces set at launch"])
+    def test_it_is_no_error(self, tmp_path, node, body):
+        assert "error" not in self._found(tmp_path, body, node)
+
+    @pytest.mark.parametrize("body", [
+        "    return LaunchDescription([when(IfCondition(simulated), [NODE, NODE])])\n",
+        "    return LaunchDescription([front(NODE), front(NODE)])\n",
+        "    return LaunchDescription([PushRosNamespace(LaunchConfiguration('ns'))] + [NODE, NODE])\n",
+        "    return LaunchDescription([PushRosNamespace(LaunchConfiguration('ns')), NODE, NODE])\n",
+        "    return LaunchDescription([SetLaunchConfiguration('ros_namespace', LaunchConfiguration('ns')), "
+        "NODE, NODE])\n",
+    ], ids=["one list given away", "given to one function in the same way", "a push joined with a list",
+            "one push", "one namespace set at launch"])
+    def test_it_stays_an_error(self, tmp_path, node, body):
+        assert self._found(tmp_path, body, node) == ["error"]
+
+    @pytest.mark.parametrize("given", ["[nodes.get('l'), nodes.get('r')]", "list(nodes.values())"])
+    def test_all_entries_of_a_dict_meet(self, tmp_path, node, given):
+        source = _PLACES.replace("PUSH", "ComposableNodeContainer") + _ENTRY
+        source += f"    nodes = {{'l': {node}, 'r': {node}}}\n    return LaunchDescription({given})\n"
+        issues = validate_file(write_launch_file(tmp_path, "entries.launch.py", source))
+        assert [issue.severity for issue in issues if "Duplicate" in issue.message] == ["error"]
