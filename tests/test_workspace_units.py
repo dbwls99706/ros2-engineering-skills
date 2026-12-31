@@ -260,6 +260,43 @@ class TestSourceEncoding:
         (merged,), failure = source_encoding.load_yaml("b: &b {x: 1}\nc:\n  <<: *b\n  y: 2\n")
         assert failure is None and merged["c"] == {"x": 1, "y": 2}
 
+    # The names below are those rcl_yaml_param_parser gives on Humble, Jazzy, Kilted, Lyrical and Rolling.
+    @pytest.mark.parametrize("text,sections", [
+        ("a:\n  ros__parameters:\n    x: 1\n    y: 2\n", {"a": {"x": 3, "y": 4}}),
+        ("a:\n  b:\n    c:\n      d:\n        e:\n          ros__parameters:\n            x: 1\n",
+         {"a/b/c/d/e": {"x": 7}}),
+        # A node below a node, in both orders.
+        ("a:\n  ros__parameters:\n    x: 1\n  b:\n    ros__parameters:\n      y: 1\n",
+         {"a": {"x": 3}, "a/b": {"y": 6}}),
+        ("a:\n  b:\n    ros__parameters:\n      y: 1\n  ros__parameters:\n    x: 1\n",
+         {"a/b": {"y": 4}, "a": {"x": 6}}),
+        # What is written twice is read as one; the last line counts.
+        ("a:\n  ros__parameters:\n    x: 1\na:\n  ros__parameters:\n    y: 1\n    x: 2\n", {"a": {"y": 6, "x": 7}}),
+        ("a:\n  ros__parameters:\n    x: 1\n  ros__parameters:\n    y: 1\n", {"a": {"x": 3, "y": 5}}),
+        ("n:\n  a:\n    ros__parameters:\n      x: 1\nn:\n  a:\n    ros__parameters:\n      y: 1\n",
+         {"n/a": {"x": 4, "y": 8}}),
+        ("n/a:\n  ros__parameters:\n    x: 1\nn:\n  a:\n    ros__parameters:\n      y: 1\n", {"n/a": {"x": 3, "y": 7}}),
+        # The end of a nested key takes one part off the name, not the key.
+        ("n:\n  b/c:\n    ros__parameters:\n      x: 1\n  a:\n    ros__parameters:\n      x: 1\n",
+         {"n/b/c": {"x": 4}, "n/b/a": {"x": 7}}),
+        ("b/c:\n  ros__parameters:\n    x: 1\na:\n  ros__parameters:\n    x: 1\n", {"b/c": {"x": 3}, "a": {"x": 6}}),
+        # Groups are left out, and what looks like a key in a value or in a group is none of the section.
+        ("a:\n  ros__parameters:\n    g:\n      x: 1\n    t: |\n      x: 1\n    x: 1\n", {"a": {"t": 5, "x": 7}}),
+        ("a:\n  ros__parameters:\n    # \u2028 \x85\n    x: 1\n    y: 1\n", {"a": {"x": 4, "y": 5}}),
+        ("a:\n  ros__parameters:\n", {}), ("a: 1\n", {}), ("ros__parameters:\n  x: 1\n", {}),
+        ("- a\n", None), ("", None), ("a: &x\n  ros__parameters:\n    x: 1\nb: *x\n", None),
+    ])
+    def test_the_sections_of_a_parameter_file_are_those_rcl_reads(self, text, sections):
+        pytest.importorskip("yaml")
+        assert source_encoding.parameter_sections(text) == (sections, None)
+
+    def test_a_parameter_file_that_cannot_be_read_says_why(self):
+        pytest.importorskip("yaml")
+        sections, failure = source_encoding.parameter_sections("a: [unclosed\n")
+        assert sections is None and failure.syntax
+        sections, failure = source_encoding.parameter_sections("a:\n  ros__parameters:\n    x: !!bool maybe\n")
+        assert sections is None and not failure.syntax and failure.line == 3
+
     def test_unknown_profile_is_a_caller_error(self):
         pytest.importorskip("yaml")
         with pytest.raises(ValueError):
@@ -322,6 +359,16 @@ class TestSourceEncoding:
         code = ("import sys; sys.modules['yaml'] = None; sys.path.insert(0, sys.argv[1]); "
                 "import source_encoding; print(source_encoding.load_yaml('a: 1'))")
         done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(spec.origin).parent)],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == "(None, 'PyYAML is not installed')"
+
+    def test_a_directory_named_yaml_on_the_path_is_a_missing_pyyaml(self, tmp_path):
+        spec = importlib.util.find_spec("source_encoding")
+        (tmp_path / "yaml").mkdir()
+        code = ("import sys; sys.path = [sys.argv[1], sys.argv[2]] + [p for p in sys.path if 'packages' not in p]; "
+                "import source_encoding; print(source_encoding.load_yaml('a: 1'))")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(spec.origin).parent), str(tmp_path)],
                               capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == "(None, 'PyYAML is not installed')"
@@ -1182,6 +1229,9 @@ def test_a_php_package_manifest_is_neither_a_package_nor_left_unread(tmp_path, m
     (PECL_2, False), (PEAR_1, False),
     ('<package format="3"><name>a</name></package>', True),
     ('<package format="2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><name>a</name></package>', True),
+    ('<package format="3" xmlns="http://example.org/package"><name>a</name></package>', True),
+    ('<package xmlns="http://example.org/package"><buildtool_depend>ament_cmake</buildtool_depend></package>', True),
+    ('<package xmlns:x="http://example.org/x"><x:build_type>ament_cmake</x:build_type></package>', None),
     ('<package format="4"><name>a</name></package>', None),
     ('<package><name>a</name><buildtool_depend>ament_cmake</buildtool_depend></package>', True),
     ('<package><name>a</name><buildtool_depend>catkin</buildtool_depend></package>', True),

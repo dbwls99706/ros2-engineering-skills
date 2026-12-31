@@ -34,6 +34,11 @@ MANIFESTS = {
     'no build declaration': ('<package><name>x</name></package>', False),
     'other root element': ('<project><buildtool_depend>ament_cmake</buildtool_depend></project>',
                            False),
+    'default namespace': (AMENT_PYTHON.replace('format="3"', 'format="3" xmlns="http://example.org/package"'), True),
+    'build declaration of another namespace': (
+        '<package xmlns:x="http://example.org/x"><x:build_type>ament_cmake</x:build_type></package>', False),
+    'PECL': ('<package packagerversion="1.10.13" version="2.0" xmlns="http://pear.php.net/dtd/package-2.0">'
+             '<name>apcu</name></package>', False),
     'not xml': ('{"name": "web"}', False),
     'empty': ('', False),
 }

@@ -336,6 +336,19 @@ _MANIFEST_MAX_BYTES = 256 * 1024
 _ROS_FORMATS = ('1', '2', '3')
 
 
+def manifest_tag(element, root):
+    """The name of *element* as the package.xml with this *root* writes it.
+
+    catkin_pkg compares names as they are written and lets `xmlns` stand on any
+    tag (1.1.1 package.py L587-594), so a namespace of the root, which its
+    children inherit, is no part of a name. Another namespace is: `<x:depend>`
+    is not a <depend>, and its name is returned with the namespace.
+    """
+    tag = element.tag if isinstance(element.tag, str) else ''
+    space = root.tag.rpartition('}')[0]
+    return tag[len(space) + 1:] if space and tag.startswith(space + '}') else tag
+
+
 def ros_manifest_shape(path):
     """Whether the package.xml at *path* has the shape of a ROS package manifest.
 
@@ -360,8 +373,7 @@ def ros_manifest_shape(path):
     fmt = root.attrib.get('format')
     if fmt is not None:
         return True if fmt.strip() in _ROS_FORMATS else None
-    declared = [node.text for node in root.iter()
-                if isinstance(node.tag, str) and node.tag.rsplit('}', 1)[-1] in ('buildtool_depend', 'build_type')]
+    declared = [node.text for node in root.iter() if manifest_tag(node, root) in ('buildtool_depend', 'build_type')]
     if any(isinstance(text, str) and text.strip().startswith(('ament_', 'catkin')) for text in declared):
         return True
     return None

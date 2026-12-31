@@ -569,10 +569,11 @@ def _is_ros_package_manifest(path):
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError, ValueError, LookupError):
         return False
-    if root.tag != 'package':
+    if root.tag.rsplit('}', 1)[-1] != 'package':
         return False
-    declared = [node.text for tag in ('buildtool_depend', 'build_type')
-                for node in root.iter(tag)]
+    # The names in the namespace of the root, as hook_contract.manifest_tag reads them.
+    names = {space + tag for space in ('', root.tag[:-len('package')]) for tag in ('buildtool_depend', 'build_type')}
+    declared = [node.text for node in root.iter() if node.tag in names]
     return any(isinstance(text, str) and text.strip().startswith('ament_')
                for text in declared)
 

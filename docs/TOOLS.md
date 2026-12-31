@@ -91,7 +91,9 @@ and YAML launch files are not analyzed.
 
 Install rules are checked for whole directories. A `config/` directory that the launch file
 needs and no rule mentions is reported. When a rule installs only `config/other.yaml`, a
-missing `config/params.yaml` is not. After a build, look for the files in the install space.
+missing `config/params.yaml` is not. A directory is not judged either when a rule may install
+it without naming it, such as `install(DIRECTORY ./ ...)` or `glob('*/*.yaml')`. After a build,
+look for the files in the install space.
 
 Before it reports a misspelled endpoint name, the check looks for that name in quotes in the
 other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`,

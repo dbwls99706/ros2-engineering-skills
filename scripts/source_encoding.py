@@ -12,13 +12,14 @@ loader below imports PyYAML when it is called and says so when it is missing.
 """
 
 import base64
+import bisect
 import codecs
 import datetime
 import importlib.util
 import math
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 BOM = '\ufeff'
 # What decoding raises: undecodable bytes (UnicodeError), a coding line
@@ -225,6 +226,11 @@ def _loader(profile: str):
         yaml_implicit_resolvers = {
             first: [(tag, pattern) for tag, pattern in resolvers if tag != timestamp]
             for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+        aliased = False  # an alias (`*name`) was read
+
+        def fetch_alias(self):
+            self.aliased = True
+            super().fetch_alias()
 
         def key_repeated(self, node, key):
             node.written = list(node.value)
@@ -259,19 +265,33 @@ def _mark_line(mark) -> Optional[int]:
     return mark.line + 1 if mark is not None and getattr(mark, 'line', None) is not None else None
 
 
+def _all_documents(loader) -> list:
+    documents = []
+    while loader.check_data():
+        documents.append(loader.get_data())
+    return documents
+
+
 def load_yaml(text, profile: str = 'ros_params', single: bool = False):
     """(documents, None) for the YAML *text*, or (None, YamlFailure).
 
     *text* is str or bytes (bytes are decoded by PyYAML, which reports an
     encoding error as a syntax error). With *single* the first document alone
-    is returned, None for an empty text. Every exception PyYAML raises while it
-    builds values is caught here and only here: the try body is PyYAML's own
-    code running on data nobody vetted, and what it raises for a bad value
-    (KeyError, AttributeError, ValueError, RecursionError, ConstructorError) is
-    not a defect of the caller.
+    is returned, None for an empty text.
+    """
+    return _read_yaml(text, profile, (lambda loader: loader.get_single_data()) if single else _all_documents)
+
+
+def _read_yaml(text, profile: str, read: Callable):
+    """(what *read* makes with the loader of *text*, None), or (None, YamlFailure).
+
+    Every exception PyYAML raises while it builds values is caught here and only
+    here: the try body is PyYAML's own code running on data nobody vetted, and
+    what it raises for a bad value (KeyError, AttributeError, ValueError,
+    RecursionError, ConstructorError) is not a defect of the caller.
     """
     try:
-        import yaml  # type: ignore[import-untyped]
+        import yaml.reader  # type: ignore[import-untyped]  # a plain directory named yaml has no reader
     except ImportError:
         return None, YamlFailure(YAML_MISSING)
     syntax_errors = (yaml.reader.ReaderError, yaml.scanner.ScannerError, yaml.parser.ParserError,
@@ -279,13 +299,7 @@ def load_yaml(text, profile: str = 'ros_params', single: bool = False):
     loader = None
     try:
         loader = _loader(profile)(text)  # bytes: the encoding is read here (ReaderError)
-        if single:
-            documents: Any = loader.get_single_data()
-        else:
-            documents = []
-            while loader.check_data():
-                documents.append(loader.get_data())
-        return documents, None
+        return read(loader), None
     except syntax_errors as exc:
         mark = getattr(exc, 'problem_mark', None) or getattr(exc, 'context_mark', None)
         return None, YamlFailure(str(exc), syntax=True, line=_mark_line(mark), error=exc)
@@ -297,6 +311,70 @@ def load_yaml(text, profile: str = 'ros_params', single: bool = False):
     finally:
         if loader is not None:
             loader.dispose()
+
+
+def parameter_sections(text: str):
+    """(sections, None) for the parameter file *text*, or (None, YamlFailure).
+
+    *sections* is {node name with its namespaces: {parameter: line}} as
+    rcl_yaml_param_parser reads the file (parse.c; docs/sources.json): the keys
+    above `ros__parameters` are namespaces and the node name, to any depth, a
+    node may stand below another, and what a repeated key holds is added to the
+    first. The line is the one of the last key that gives the parameter a value;
+    a group of parameters (`limits: {max: 1}`) is left out. *sections* is None
+    for a file rcl does not take because of its form: one that is not a mapping,
+    or that holds an alias.
+
+    The text is parsed once, and its values are built too, so that a value that
+    cannot be built makes the file one that cannot be read, as load_yaml() says.
+    """
+    ends: list = []  # where each line ends, for a text with a line break of YAML that an editor does not count
+    if any(mark in text for mark in '\x85\u2028\u2029'):
+        ends = [index for index, mark in enumerate(text) if mark == '\n']
+
+    def line_of(mark) -> int:
+        return (bisect.bisect_left(ends, mark.index) if ends else mark.line) + 1
+
+    def read(loader):
+        root = loader.get_single_node()
+        if root is None:
+            return None
+        # Read first: a merge key is resolved in the nodes themselves when the values are built.
+        found = None if loader.aliased or root.id != 'mapping' else _sections_below(root, line_of)
+        loader.construct_document(root)
+        return found
+    return _read_yaml(text, 'ros_params', read)
+
+
+def _sections_below(root, line_of: Callable) -> dict:
+    """The sections of a file, named as rcl names them (add_name_to_ns and rem_name_from_ns in namespace.c)."""
+    sections: dict = {}
+    above = ''
+    open_maps = [iter(root.value)]  # a list of its own, however deep the file nests
+    while open_maps:
+        pair = next(open_maps[-1], None)
+        if pair is None:
+            open_maps.pop()
+            # rcl takes the last part off the name, not the last key: behind a
+            # nested key `a/b`, what follows it is still below `a`.
+            above = above.rpartition('/')[0] if len(open_maps) > 1 else ''
+            continue
+        key, value = pair
+        if key.id != 'scalar':
+            continue  # building the values fails on it
+        if key.value.startswith('ros__parameters'):  # as rcl compares it
+            if len(open_maps) == 1 or value.id != 'mapping':
+                continue
+            parameters = sections.setdefault(above, {})
+            for name, given in value.value:
+                if name.id == 'scalar':
+                    parameters.pop(name.value, None)  # the last one counts
+                    if given.id != 'mapping':
+                        parameters[name.value] = line_of(name.start_mark)
+        elif value.id == 'mapping':
+            above = key.value if len(open_maps) == 1 else f"{above}{'' if above.endswith('/') else '/'}{key.value}"
+            open_maps.append(iter(value.value))
+    return sections
 
 
 class ValueBudgetExceeded(ValueError):

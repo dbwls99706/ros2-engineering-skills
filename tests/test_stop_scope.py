@@ -907,6 +907,20 @@ def test_a_php_package_manifest_is_not_checked(tmp_path, monkeypatch, capsys, ma
     assert code == 0 and report['issues'] == [] and report['checks_skipped'] == []
 
 
+@pytest.mark.parametrize('namespace', ['', ' xmlns="http://example.org/package"'], ids=['plain', 'default namespace'])
+def test_a_launch_file_of_a_package_is_checked_whatever_the_namespace_of_its_manifest(
+        tmp_path, monkeypatch, capsys, namespace):
+    git(tmp_path, 'init', '-q')
+    launch = tmp_path / 'demo' / 'launch' / 'demo.launch.py'
+    launch.parent.mkdir(parents=True)
+    launch.write_text('x = (\n')
+    (tmp_path / 'demo' / 'package.xml').write_text(
+        f'<package format="3"{namespace}><name>demo</name><license>MIT</license>'
+        '<export><build_type>ament_python</build_type></export></package>')
+    code, report = _run_main(tmp_path, monkeypatch, capsys)
+    assert code == 1 and "'(' was never closed" in report['issues'][0]['message']
+
+
 def test_a_manifest_without_a_format_is_named_format_1(tmp_path):
     (tmp_path / 'package.xml').write_text('<package><name>a</name><license>MIT</license>'
                                           '<buildtool_depend>ament_cmake</buildtool_depend></package>')
