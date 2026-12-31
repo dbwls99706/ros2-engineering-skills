@@ -464,10 +464,11 @@ Launch files (`scripts/launch_validator.py`, `scripts/launch_supervisor.py`):
   name, but a warning.
 - `launch_validator.py ""` checked the current directory. An empty path, such
   as an unset shell variable, is now an error (exit 1).
-- `create_package.py`, `qos_audit.py` and `workspace_checks.py` stopped with a
-  traceback when a path or a name had characters that the console cannot show,
-  such as Korean on a Western Windows. They now show these as escapes, as
-  `launch_validator.py` and the installer do.
+- `create_package.py`, `qos_audit.py`, `workspace_checks.py` and
+  `eval_runner.py --parity` stopped with a traceback when a path or a name had
+  characters that the console cannot show, such as Korean on a Western Windows.
+  They now show these as escapes, as `launch_validator.py` and the installer
+  do.
 
 QoS tools (`scripts/qos_audit.py`, `scripts/qos_checker.py`, `scripts/rosbag2_qos_checker.py`):
 

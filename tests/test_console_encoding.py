@@ -48,3 +48,10 @@ def test_a_package_is_generated_below_a_path_that_the_console_cannot_show(tmp_pa
     assert done.returncode == 0, done.stderr
     assert b'\\uc791\\uc5c5' in done.stdout
     assert (dest / 'demo' / 'package.xml').is_file()
+
+
+def test_the_place_of_the_history_is_shown_as_far_as_the_console_can(tmp_path):
+    done = _run('eval_runner.py', '--parity', '--history-dir', tmp_path / '기록')
+    assert done.returncode == 0, done.stderr
+    assert b'\\uae30\\ub85d' in done.stdout
+    assert len(list((tmp_path / '기록').iterdir())) == 1

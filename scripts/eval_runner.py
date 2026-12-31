@@ -1106,6 +1106,9 @@ def main():
             f'got: {args.min_pass_rate}', file=sys.stderr)
         sys.exit(2)
 
+    if hasattr(sys.stdout, 'reconfigure'):  # a path may hold what the terminal cannot show
+        sys.stdout.reconfigure(errors='backslashreplace')
+
     # Determine eval directory
     if args.eval_dir is not None:
         eval_dir = args.eval_dir
