@@ -2104,7 +2104,7 @@ def generate_launch_description():
 
     @pytest.mark.no_cover
     def test_a_long_or_nested_path_is_read_in_time(self, tmp_path):
-        many = 3000
+        many = 2000  # Python 3.11 itself cannot parse 3000
         used = cpu_clock()
         for number, path in enumerate((
                 " + ".join(["get_package_share_directory('demo')"] + ["''"] * many + ["'/config/params.yaml'"]),
