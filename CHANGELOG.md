@@ -2,6 +2,1210 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+Tool versions: `workspace_checks.py` 0.6.0, `launch_validator.py`,
+`qos_audit.py`, `qos_checker.py`, `rosbag2_qos_checker.py` and
+`create_package.py` 0.3.0, `install_skill.py` 0.4.0, `eval_runner.py` 1.3.0,
+`benchmark_capture.py` 0.2.0 and `launch_supervisor.py` 0.1.1. The hook-report
+contract is 1.11.0. Packages that an earlier version generated are not changed
+by an update: the corrections of the generator reach only new packages.
+
+### Added
+
+Workspace check (`scripts/workspace_checks.py`):
+
+- `install_scripts` or `script_dir` in `setup.cfg` that names the directory of
+  another package, as after renaming a package, is reported (check
+  `entry-point`).
+
+Installers and skill validation:
+
+- `install.sh --discard-local-changes` and `install.ps1 -DiscardLocalChanges`,
+  only with `--force`: delete the previous installation with its local files,
+  as before. `--dry-run` says in a `previous=` line what happens to it.
+
+Evaluation and benchmark tools:
+
+- `eval_runner.py --parity` has `--history-dir PATH`, which keeps the history
+  in another directory, and `--no-history`, which writes none and still gives
+  the review signal from earlier runs and this one. The report has a field
+  `history_not_written` when no record was written.
+
+### Changed
+
+Workspace check (`scripts/workspace_checks.py`):
+
+- A call of an `async def` with a keyword it does not take is now reported, as
+  for a plain function: Python raises `TypeError` at the call.
+- The contract says how names are looked up and when nothing is said about
+  them.
+- `returns-none` also reports a `__str__` or `__repr__` that can come to its
+  end without a `return`. This is a new error for existing code.
+- An unused `lifecycle_msgs` or `LifecycleNode` import, and an `EmitEvent` that
+  only emits `Shutdown`, no longer count as managing a lifecycle node. A launch
+  file with nothing else now gets the `lifecycle` warning.
+- The contract says what counts as evidence, and which files are test code.
+- The contract says which dependency tags count as a declaration and when an
+  install rule is not judged.
+- The contract says that `parameter-name` reads only parameters written
+  directly below `ros__parameters`, not those in a group.
+- The `parameter-section` message says that the file sets no parameter of the
+  node. It no longer says that the parameters stay at their defaults, because
+  another file, an argument or `SetParameter()` may set them. The Stop hook
+  shows a finding it has shown before once more, because the text is new.
+
+Launch files (`scripts/launch_validator.py`, `scripts/launch_supervisor.py`):
+
+- `launch_validator.py` reports an error when the entry point calls one
+  function twice and launch gets the same node, with a literal name and
+  namespace, from both calls. A workspace that had this defect now fails the
+  check. Nodes that a loop creates in one place are still not counted.
+- `launch_validator.py` now also checks the arguments of `OpaqueFunction`,
+  `IncludeLaunchDescription`, `PushRosNamespace`, `IfCondition` and
+  `UnlessCondition`: a missing required argument and a positional argument too
+  many, such as `OpaqueFunction(setup)`, are errors, as they are for the other
+  constructors.
+- `docs/TOOLS.md` describes how to silence a finding of `launch_validator.py`,
+  also that `# noqa` with a code of another tool does it.
+- A launch file that includes itself is an error only when it builds that
+  include each time it is loaded. When Python code can leave it out, for
+  example with an `if`, a loop or an early `return`, the finding is a warning.
+- `docs/TOOLS.md` says how `launch_validator.py` finds the namespace of a node,
+  and that it does not see a namespace that an included file leaves behind.
+
+QoS tools (`scripts/qos_audit.py`, `scripts/qos_checker.py`, `scripts/rosbag2_qos_checker.py`):
+
+- `qos_audit.py` resolves a module constant in a nested function, a name that a
+  function declares `global` and nothing sets again, and a value assigned
+  earlier on the same line. These endpoints were unresolved before.
+
+Hooks:
+
+- Any change on a line that already has a reported pattern reports it, also
+  when only a comment on that line changes. This is the rule that `global`
+  already followed.
+- `ROS2_SKILL_ACTUATION=ask` asks more often: for every controller spawner,
+  also for `joint_state_broadcaster`, with `--inactive`, and with mock
+  hardware.
+- An import that an edit completes (`import other` to `import rclpy`) now
+  confirms ROS context, and one that a later edit takes back does not.
+- `SKILL_RUNS_LOG` set to `0`, `false`, `no` or `off`, in any letter case,
+  writes no log. Before, each made a file of that name; write `./off` for such
+  a file.
+- The version of the hook reports is 1.11.0. The workspace report has the new
+  field `left_out`: each directory the search leaves out on purpose, with the
+  reason `excluded`, `ignored` or `link`. No other field changes. Session
+  records of 1.13.1 are still read.
+
+Package generator (`scripts/create_package.py`):
+
+- `create_package.py` refuses a maintainer email that is not valid in a
+  `package.xml`, such as `dev@localhost` or `a@@b.com`, in every generator
+  function too. It used to write a package that the ROS build tools cannot
+  read.
+- In a generated hardware package the activation fails, and the hardware stays
+  inactive, when `read()` has not yet given a finite position for every joint.
+  `on_configure()` sets one, so this concerns only code that you change.
+- `create_package.py` refuses a Python package with the name of a module that
+  `rclpy` or the generated lint tests import, such as `flake8`, `pycodestyle`
+  or `pluggy`. Its node or its tests could not run on any distribution.
+- For these fixes, every Python file that `create_package.py` writes has two
+  new lines at the top. So `--force` over a package of an older version changes
+  all of them.
+- For a Python package named like a standard library module, the note also says
+  that its flake8 test fails on Lyrical and Rolling.
+- `create_package.py --force` stops at a read-only file before it writes
+  anything, for root as well. It does not touch a file whose content stays the
+  same, and it writes a changed file as a new file: mode and owner are kept,
+  and another hard link to the old file keeps the old content. It needs space
+  for a second copy of the files that change.
+
+Installers and skill validation:
+
+- `install_skill.py --dry-run` reports `metadata_checked`. It is false without
+  PyYAML, which a dry run still does not need.
+- `install.sh` and `install.ps1` write `LEGACY_INSTALL.json`, the digests of
+  what they copied, into each copy. The next update compares with it.
+- Both warn when they replace a hook-free copy of `install_skill.py` by a full
+  checkout with hooks, and print the note about hooks also for a copy in a
+  `.claude/skills` directory.
+
+Evaluation and benchmark tools:
+
+- `benchmark_capture.py` is 0.2.0. `init` refuses some case ids that worked on
+  Linux before: with control characters, or with two ids that differ only in
+  letter case or in Unicode form. `add-run` needs a file system with file
+  locks.
+- `capture.json` has a new field `prompts`, still in schema 2. The verifier
+  checks it when it is there and requires it when `harness_version` is 0.2.0 or
+  later. Captures of earlier versions and captures written by hand stay valid
+  without it. `status` has a new field `unreferenced_files`. An experiment that
+  is in progress is continued with the version that started it, as before.
+- `eval_runner.py` is 1.3.0. Runs that earlier versions recorded were decided
+  by other rules, so a deprecation streak starts again at the first `--parity`
+  run with this version: with the default setting, three new runs are needed.
+  The old records stay in the files.
+- Scores of `eval_runner.py` change for criteria that contain names: an answer
+  that has only a part of a name scores lower than before, one that has an
+  option, a path or a term in backticks can score higher. The bundled suite
+  still passes 18 of 18.
+- A script that passes an unset variable to `--eval-name`, `--eval-dir`,
+  `--project`, `--target`, `--check-runtime` or `--root` now stops with an
+  error.
+- A benchmark report of `benchmark_capture.py` 0.1.0 can count too few critical
+  failures, because it left a recorded `fail` undecided beside an ungraded
+  criterion. Its `true` and `false` values and all criterion outcomes mean the
+  same. To compare, count again from its `grades.json`.
+- Prompt files of your own suites must be UTF-8. Save a prompt in CP949, Shift
+  JIS or UTF-16 as UTF-8 before `init`. A byte order mark is accepted, and the
+  recorded hash is still the one of the exact bytes. Records of version 0.1.0
+  and records written by hand keep their result.
+- `grades.json` and `key.json` of earlier versions have another
+  `grading_sha256`. Score them with the harness checkout that started the
+  experiment, as before.
+- The runbook says that neither `integrity_valid` nor the order of `runs`
+  proves in which order the sessions ran. The checks themselves are unchanged.
+- `eval_runner.py --parity` refuses to let one history file grow over 20 MiB,
+  which no run could read back.
+
+### Fixed
+
+Workspace check (`scripts/workspace_checks.py`):
+
+- A callback, a message type, a node and a function are now looked up where the
+  code reads the name, by the scope rules of Python. A local function, a
+  parameter, a local import or another assignment of the same name no longer
+  causes a false `callback-signature`, `interface-field`, `keyword-argument` or
+  `name-mismatch` error, and no longer hides a real one.
+- A callback method that the class or one of its methods replaces
+  (`self.on_timer = functools.partial(...)`) is no longer judged by its old
+  signature.
+- A call on `self` in a class inside a node class is no longer taken for a call
+  of the outer node. A class of the file that is itself called `Node` is no
+  longer taken for the one of `rclpy`.
+- `int()` or `float()` of a `ROS_` or `RMW_` variable is also reported when the
+  default is written as `default=`, or `os.getenv` and `os.environ` are
+  imported under another name. An object of the file's own called `environ` is
+  not, nor one that a later star import brings.
+- An endpoint whose type is not known is no longer named as the counterpart of
+  a misspelled name, and a near name offered with such a type keeps the check
+  silent.
+- `global main` at module level, which has no effect, no longer causes an error
+  for the console script.
+- A type that a later `from other_msgs.msg import *` may replace is not judged.
+- A comment, a docstring or a string that nothing uses no longer hides a
+  finding. This holds for `blocking-call` (`# TODO use MultiThreadedExecutor`),
+  `parameter-name` (`allow_undeclared_parameters`, also when it is `False`),
+  `scan-ranges` (`range_min`, `nan`) and `lifecycle` (`# TODO add
+  lifecycle_manager`, the text of a `LogInfo`).
+- A comment in Python or C++ that quotes the misspelled name no longer hides
+  `name-mismatch`, and a C++ raw string with the name (`R"(name)"`) now counts
+  as a use of it.
+- `blocking-call` also reads an `async def` callback and a client that is
+  assigned with an annotation. A function that a callback hands to a thread is
+  no longer reported.
+- A launch file that runs `ros2 lifecycle set` no longer gets a false
+  `lifecycle` warning.
+- `timer-period` reads the whole number of a rate (`.5 Hz`, `1e1 Hz`, `1_000
+  ms`), and leaves ranges, tolerances, fractions, `1,500 ms` and `imu200Hz`
+  alone. A rate later in the comment that agrees with the period is enough.
+- A timer period of more than 308 digits no longer stops the whole check with
+  an `OverflowError`.
+- `returns-none` no longer reports a `return None` that cannot run, for example
+  under `if False:` or after a `return`.
+- The imports and the Python code of a program that is named like a test
+  (`testbench.py`, `motor_test.py`) are checked when a console script runs it.
+- `create_lifecycle_publisher` is checked like `create_publisher`: a missing
+  QoS profile, a wrong keyword and a name that differs slightly are reported.
+- `namespace=None` of a launch node is read as no namespace.
+- `class-attribute` judges the class that each name holds, not its spelling,
+  and reports an assignment once. It no longer reports a name that belongs to
+  another function, and its text no longer speaks of messages for a class that
+  is none.
+- `interface-field` reports a write to a constant, a default or `SLOT_TYPES` of
+  a message, a deleted field, and names such as `msg.Request` that a message
+  does not have. It accepts `X__DEFAULT` and `@optional`.
+- `interface-field` no longer reports a field that the code asks for first,
+  with `hasattr`, `getattr(msg, "x", None)`, `except AttributeError` and the
+  like.
+- `callback-signature` reports a timer callback that takes a `TimerInfo` and
+  something else that rclpy never passes, and any callback with a keyword-only
+  parameter without a default. A timer callback with one plain parameter is no
+  longer reported in a package that uses the `EventsExecutor`.
+- A data file with the name of a missing module (`protocol.yaml`) no longer
+  hides `import-name`.
+- `import-name` reports relative imports of a module or name that does not
+  exist (`from . import absent`, `from .missing import Thing`).
+- `import-name` no longer reports a module that the build makes (an
+  `Extension`, a version file of setuptools_scm, pybind11,
+  `generate_parameter_library`), one of a package that changes its `__path__`,
+  or an import under `with suppress(ImportError)`.
+- `import-name` also sees the modules that a build puts into a new directory,
+  installs as a whole directory or from a list in a variable, or builds for a
+  package in a directory of another name (`package_dir`, `PACKAGE_DIR`). Their
+  imports were reported as errors.
+- `workspace_checks.py` and the hooks read a `package.xml` whose root has a
+  default namespace (`<package format="3" xmlns="...">`). The package was left
+  out as one without a name, and the Stop check passed its broken launch files.
+- A dependency that a condition keeps for ROS 1 (`$ROS_VERSION == 1` or
+  `$ROS_VERSION != 2`), and one below `<export>`, no longer counts as declared.
+  ROS 2 code that imports a package declared only for ROS 1 gets a warning that
+  says so; ROS 1 files of the same package do not.
+- `serial_driver` or `mrpt_serialization` no longer counts as the dependency
+  for `import serial`, nor `pilz_industrial_motion_planner` for `PIL` or
+  `python3-scikit-learn` for `skimage`. Whole names are compared for each
+  module of the table.
+- A file or data folder that only has the name of a module (`robot_msgs`,
+  `serial/readme.md`) no longer hides an undeclared dependency. A module the
+  package ships itself no longer gets a warning: one named in `py_modules`, a
+  package below `package_dir={'': 'src'}`, or one given to
+  `ament_python_install_package(... PACKAGE_DIR ...)`.
+- An import below `if TYPE_CHECKING:` is no longer taken for one of the type
+  checker when the file gives that name a value of its own. No warning for one
+  that never runs: below an alias of the constant, in the `else` of `if not
+  TYPE_CHECKING:`, below `if ready and TYPE_CHECKING:` or `if False:`.
+- An `except ImportError:` branch excuses only the names it gives a value or a
+  flag. One replaced module no longer excuses a second one of the same `try`,
+  nor does an annotation without a value or `exit_code = 1`. A class or
+  function as the replacement, and a flag such as `BACKEND = 'none'` that the
+  `try` sets too, no longer lead to a question.
+- No `parameter-name` warning for a QoS override written in one name
+  (`qos_overrides./scan.publisher.depth`).
+- A comment, `message()`, `find_package()`, `project()`, or a source file such
+  as `src/config.cpp` in `CMakeLists.txt` no longer hides that `config/` is not
+  installed.
+- No warning for a directory that is installed without its name in the build
+  file: `install(DIRECTORY ./ ...)`, `file(GLOB ...)`, a file read with
+  `include()` or `add_subdirectory()`, `os.walk('.')`, `glob('*/*.yaml')` or a
+  list from another module.
+- Comments and docstrings in `setup.py` and in launch files no longer hide a
+  missing install rule or cause a warning. A `setup.py` without `data_files`
+  installs none of the directories, whatever else it names.
+- The warning for a directory without an install rule names the file the launch
+  file needs, not the first file in the directory.
+- A launch file that gives a node the parameter file of another package, a file
+  at an absolute path such as `/etc/robot/params.yaml`, or one in the home
+  directory no longer gets a warning about the file of the same name in its own
+  package. The path is read in order, with the package it starts in.
+- No `parameter-section` warning for a node that `__node` renames through
+  `arguments`, `ros_arguments`, `remappings`, `SetRemap` or `cli_args`, and no
+  `parameter-name` warning from a section of another namespace when `__ns`
+  moves the node. A computed log level or port no longer matters.
+- The sections of a parameter file are read as `rcl` reads them: below any
+  number of namespaces, a node below another node, and a section written twice
+  as one. A file with a YAML alias, which `rcl` refuses, is not judged.
+- `parameter-name` gives the line of the parameter itself, not of the same word
+  in a comment, a text, a group or another section.
+- A directory that a launch file names in a path into another package
+  (`FindPackageShare('nav2_bringup')`, `'rviz'`) no longer counts as a use of
+  the package's own directory.
+- `dict(...)`, `Parameter(...)`, a union or a condition with a dict, and a
+  starred list with one count as parameters written in the launch file, as
+  `{...}` does. A `parameters=` list held in a variable or put together with
+  `+` is read too, unless the file changes the list later
+  (`parameters.append(...)`).
+- Where a module and a package have the same name (`demo/driver.py` and
+  `demo/driver/__init__.py`), an import and a console script are checked
+  against the one Python really imports, the package if it is installed. A
+  script or an import that fails is reported, and a correct one no longer gets
+  an error.
+- The targets of console scripts declared in `setup.cfg` and `pyproject.toml`
+  are checked like those in `setup.py`. Scripts of a package that takes its
+  modules from another directory (`package_dir`, `where`) are not judged by a
+  directory of the same name in the package root.
+- A remap rule whose new name, namespace or node name rcl does not accept
+  (`my-output`, `/x//y`, `__ns` without a leading slash) is reported, because
+  the node does not start. A computed topic name in the node no longer hides a
+  refused rule.
+- A `while` loop is no longer reported when its container has a second name
+  (`:=`, `match`, `with`, a loop over `[seen]`) or when a call, another
+  function or another file may change what its condition reads.
+- `other-client` is reported only when the class shows two separate clients.
+  Another name of the same client, a property, a wait or a `service_is_ready()`
+  elsewhere in the class, in the method that makes the client or through
+  `self.clients`, and a client handed to a helper are no longer reported.
+- A misspelled endpoint name is also looked up in `.hh` and `.hxx` files and in
+  files with an upper case suffix, as the QoS audit reads them.
+
+Launch files (`scripts/launch_validator.py`, `scripts/launch_supervisor.py`):
+
+- `launch_validator.py` and the Stop check passed launch files that Python
+  parses but cannot compile, and that `ros2 launch` therefore cannot load:
+  `await` in a plain `def`, `break` outside a loop, a repeated parameter or
+  keyword, `return` at module level and others. They are now errors at their
+  line, in the workspace hook too. The file is compiled, never run. A file that
+  the compiler cannot finish, or with `finally` blocks nested so deeply that
+  compiling takes seconds, is named as not checked.
+- A `generate_launch_description` that requires an argument or contains `yield`
+  passed both checks, although the launch loader calls it without arguments and
+  needs a launch description back. It is now an error, also through an alias or
+  a `lambda`. When the name is bound on every path but only some of the
+  functions can be used, the warning no longer says that it is left unset; when
+  no path works, it is an error. A decorated `async def` is no longer reported,
+  because the decorator may return an ordinary function.
+- Launch files that load were reported as missing
+  `generate_launch_description()` when they get it from a star import of
+  another package, `match`, `except*`, an unpacked tuple, `:=`, `for`, `with`,
+  a class, a module-level `__getattr__`, `global`, `globals()` or `exec()`. A
+  star import from launch, launch_ros or the standard library does not count,
+  and no other files are selected for the check than before.
+- A branch that ends in `raise` or `sys.exit()`, such as an `except
+  ImportError` that asks to install a package, no longer brings the warning
+  that `generate_launch_description` may be left unset.
+- The search for the entry point took time that doubled with every nested loop
+  at module level and grew with the square of the number of branches (4 s for a
+  file of 79 KB). It now grows with the size of the file.
+- `launch_validator.py` skipped a directory that it could not list without a
+  message and exited with 0. It now reports an error with the directory and the
+  reason, and exits with 1. A path below a directory that may not be entered is
+  said to be unreadable, not missing.
+- An XML or YAML launch file that is passed to `launch_validator.py` was read
+  as Python and got misleading errors. The tool now says that the format is not
+  supported and names the command that loads it. The exit status stays 1. A
+  directory scan still skips these files.
+- Two nodes of one name of which only one can start were reported as an error,
+  in the workspace hook too: the two sides of a conditional expression or of
+  `and` and `or`, the body and the handlers of a `try`, and a node that takes
+  the place of another one. They are now a warning. The paths of the function
+  decide, so a node that is added before a statement fails and another one in
+  its handler, or one in `finally`, stay an error. Below a pushed namespace,
+  two nodes of one name that start together are now an error, not a warning,
+  also when a conditional expression chooses them.
+- `launch_validator.py` missed calls of launch constructors that every
+  supported distribution refuses with a `TypeError`: a parameter given by
+  position and by keyword, or by keyword and in a `**{...}` that is written in
+  the call, and `cmd=` or `process_description=` for a class that sets it
+  itself. They are errors now, in the workspace hook too.
+- `IfCondition` and `UnlessCondition` were not checked when the text was passed
+  as `predicate_expression=`, because the check looked for `predicate=`, a name
+  that launch does not have. Both forms now get the same finding, and
+  `predicate=` is an error that gives the right name. A text with spaces around
+  it is read as launch reads it, and a value such as `True`, `None` or `not
+  use_sim` is an error, because launch refuses it.
+- The warning about a fixed text in `UnlessCondition` said the opposite of what
+  launch does: `UnlessCondition('true')` is never met. The warning now also
+  says whether the action runs.
+- `# noqa` and `# launch-validator: disable` inside a string hid the findings
+  on that line, launch errors in the hooks included. Only a comment counts now.
+  Below a form feed or some Unicode separators, a comment silenced the wrong
+  line, and warnings had a wrong line number.
+- `launch_validator.py` warned about `time.sleep`, `os.system`, `subprocess`
+  and file paths in comments and docstrings, and about such calls named in an
+  ordinary string. A comment that mentions `FindPackageShare` no longer hides a
+  hardcoded path.
+- After a run, `launch_supervisor.py` gives back the wakeup file descriptor for
+  signals that it found. Before, a program that called `run_service()` and had
+  its own event loop no longer got its signals there.
+- `launch_validator.py` passed a `DeclareLaunchArgument` that `launch` refuses
+  while it builds the description: empty `choices`, a `default_value` that is
+  not one of the `choices`, and a default such as `True` or `1` that is not
+  text. These are errors now, in the workspace hook too. Choices that the file
+  computes are not judged.
+- `launch_validator.py` read the path of an included launch file only when it
+  was the positional argument of a class with its usual name. It now also reads
+  `launch_file_path=`, an import alias, and a list of texts. A symbolic or hard
+  link to the file itself is found, a directory is no longer taken for a file,
+  and a path that cannot be read is not called missing. The base class
+  `LaunchDescriptionSource`, which takes no path there, is left alone.
+- A relative path in `IncludeLaunchDescription` was looked up next to the
+  launch file, but `launch` opens it from its working directory. An include of
+  `main.launch.py` in `main.launch.py` was therefore reported as circular, and
+  failed the workspace check, although `launch` may read another file. A
+  relative path is now one warning that says so, also when a file of that name
+  stands beside the launch file.
+- `launch_validator.py` compared node names in namespaces that `launch` does
+  not give them, which failed correct files and missed real duplicates. It now
+  follows a group with `scoped=False` or `forwarding=False`, a
+  `launch_configurations=` argument, `SetLaunchConfiguration`,
+  `UnsetLaunchConfiguration` and `ResetLaunchConfigurations` that change
+  `ros_namespace`, a nested `LaunchDescription`, and functions that push a
+  namespace.
+- A `PushRosNamespace`, group or node with a fixed condition such as
+  `IfCondition('false')` is counted as `launch` does it. A push that depends on
+  a launch argument is an error only when the names are equal for each value.
+- `namespace=None`, `condition=None` and `package=None` count as left out, so a
+  duplicate node name beside them is found.
+- An absolute namespace replaces the namespaces pushed before it, and `/robot`
+  and a pushed `robot` are the same namespace.
+- A node that an event handler starts is compared outside of the group around
+  the handler. For a `TimerAction` in a group with a namespace, the finding is
+  a warning when Humble and later distributions differ.
+- `launch_validator.py` did not compare the names of a
+  `ComposableNodeContainer` with those of other nodes and containers, although
+  `launch_ros` makes it a `Node`. It now does; the names of components are not
+  compared.
+- A second copy of a node that `OnProcessExit` or `OnShutdown` starts after the
+  first one has ended was an error when a variable held it. It is now a
+  warning, as it was for a node written in the handler.
+- `launch_validator.py` compared conditions by their text only. A flag that
+  changes between two nodes was taken for one value: an `IfCondition` and an
+  `UnlessCondition` that both start their node were not reported, and two nodes
+  of which only one starts were an error that stopped the work in the hook.
+  Both are a warning now, for a variable, a dict item, an attribute, `next()`,
+  `pop()` and a launch configuration that an action sets between the nodes. A
+  flag that changes only before or after both keeps its result.
+- A `generate_launch_description` that returns `None` on every path passed the
+  launch check and the Stop hook: one without `return ld`, with `return
+  ld.add_action(...)` or with `return None`. It is now an error, because launch
+  has nothing to start. A function that may return something else on one path
+  is not reported.
+- `launch_validator.py` did not follow a namespace that
+  `ld.add_action(PushRosNamespace(...))` pushes for the actions added after it,
+  and reported nodes and containers of one name behind it as duplicates. The
+  same holds for a node that is given to a function of the file that pushes a
+  namespace, and for the nodes added after a call of a function that adds such
+  a push: these are now a warning.
+- Two launch descriptions that are filled with `add_action()` and returned on
+  different paths are no longer an error when both have a node of the same
+  name, but a warning.
+- `launch_validator.py ""` checked the current directory. An empty path, such
+  as an unset shell variable, is now an error (exit 1).
+
+QoS tools (`scripts/qos_audit.py`, `scripts/qos_checker.py`, `scripts/rosbag2_qos_checker.py`):
+
+- A profile or topic made at module level was read again with the names of the
+  function that uses it. A local `policy = ReliabilityPolicy.RELIABLE` could so
+  hide a real incompatibility, or report one that does not exist. The names
+  inside a value are now those of the place where the value was made.
+- A name that a `match` pattern binds kept its earlier value. It is now
+  unresolved, like a name that a loop binds. A type parameter (`def f[T]`)
+  hides a name of the module too.
+- A name that another function sets through `global` or `nonlocal` kept its
+  first value. It is now unresolved, also when no call to that function is
+  seen. With `--strict` such a file can now exit with 1 instead of 0.
+- A standard profile such as `qos_profile_sensor_data` stayed certain although
+  the file changed it through a second name that is global, nonlocal or a class
+  attribute (`self.qos.reliability = ...`).
+- Any name spelled `rclpy` was taken for the package. A parameter, a variable,
+  a class or `from . import rclpy` is now unresolved, with the reason. An
+  import below the function, an import with `None` as the fallback and an alias
+  of the package are judged.
+- A list or generator expression in a class body was read with the names of the
+  class, which Python does not do.
+- A `:=` in a default value, a decorator or the base classes was not counted as
+  a new value of the name in the scope around it.
+- A standard profile changed under a name that `from rclpy.qos import *` brings
+  stayed certain for the other users of it.
+- Python: a misspelt policy such as `ReliabilityPolicy.reliable` or
+  `ReliabilityPolicy.BESTEFFORT`, which raises an `AttributeError` in `rclpy`,
+  was taken for the policy and gave a certain verdict. Only the names that
+  `rclpy` defines count now, with the deprecated `RMW_QOS_POLICY_*` names of
+  Humble, Jazzy and Kilted.
+- Python: a `create_publisher` or `create_subscription` call that `rclpy`
+  cannot take, with an argument given twice, too many, unknown or missing, was
+  judged by one of the profiles in it. It is now unresolved, with the reason.
+  The same holds for a `QoSProfile` with one argument written twice.
+- Python: a shared `rclpy` profile that was changed through
+  `QoSPresetProfiles.get_from_short_key()`, a subscript, `getattr()`, a loop
+  over the enum or a variable that holds it was judged by its old policies.
+  Endpoints that use the profile are now unresolved. Presets that are one
+  object in `rclpy`, such as `PARAMETERS` and `PARAMETER_EVENTS`, are treated
+  as one.
+- C++: `SensorDataQoS()`, `QoS(10)`, `KeepLast(5)` and the options types
+  without `rclcpp::` were always taken for those of `rclcpp`, also when the
+  file made the name an alias of another class, a function, a variable or a
+  parameter. The name now has to be shown by `using rclcpp::...`, `using
+  namespace rclcpp`, or an alias in the same file, which is followed. Without
+  that, the QoS is unresolved.
+- C++: a policy argument was judged by its last word. `.reliability(fast ?
+  BEST_EFFORT : RELIABLE)`, a variable called `reliable` and a constant of
+  another namespace were so taken for a policy, and an incompatible pair could
+  be reported as compatible, or the reverse. Only an enumerator of `rclcpp` or
+  `rmw` counts now. A namespace alias, a `using enum` name and a cast are
+  unresolved too, so with them a run without `--strict` can exit with 0 instead
+  of 1.
+- C++: a bracket inside a string, such as `puts(")")` in a callback, made the
+  endpoint disappear without a word. A call whose end is really not found, for
+  example because both sides of an `#ifdef` open the same block, is now listed
+  as unresolved, with the topic and QoS in front of the gap; `--strict` then
+  exits with 1.
+- C++: the time for a file with many calls that have no end grew with the
+  square of their number: 17.6 s of CPU time for 4000, now 0.13 s.
+- C++: a string in the place of a depth, such as `keep_last("10")`, was read as
+  the depth 10. It is unresolved now.
+- C++: a raw string with a prefix (`u8R"(")"`, `LR"..."`) was read as an
+  ordinary string, which could hide the endpoints around it.
+- C++: an endpoint in a comment that a backslash carries on to the next line,
+  or below `#if 0`, was counted. A topic, name or comment mark that a backslash
+  splits was not recognised, and the line numbers after a split string were too
+  low. Conditions that are one integer, `true` or `false` are now followed.
+- C++: escapes in a topic were not decoded, so `"\057scan"` did not pair with
+  `"/scan"`. A topic with a NUL, an escape for a character outside ASCII or an
+  escape that C++ does not define is unresolved.
+- C++: the depth `010` was read as 10; it is 8. Hexadecimal and binary depths
+  are read as well, `08` is unresolved, and a number of thousands of digits no
+  longer ends the tool.
+- Publishers made with `create_lifecycle_publisher` were not listed, so their
+  incompatible subscriptions were not found.
+- A call to a `create_publisher` or `create_subscription` that the file itself
+  defines, for example in a wrapper class with another argument order, was read
+  as the call of `rclpy`. It is now unresolved, with the class and line, unless
+  the method hands type, topic and QoS on to `super()` unchanged.
+- C++: a comma between template arguments, as in `&on_msg<int, double>`, ended
+  the callback argument. The rest was taken for options, and an incompatible
+  pair was reported as indeterminate.
+- C++: `rclcpp::SubscriptionOptions{}`, `rclcpp::QoS{10}`, `KeepLast{10}` and
+  names that begin with `::rclcpp::` are read like the forms with `()` and
+  `rclcpp::`.
+- YAML `qos_overrides` written with dots, such as
+  `qos_overrides./scan.subscription.reliability: reliable`, or partly with
+  dots, were not listed as candidates. They are now listed like the nested
+  form. A policy that holds a mapping, `publisher.depth: {a: 1}`, was listed as
+  an endpoint of its own.
+- A policy that a parameter file overrides twice with different values was
+  listed with the last value only. The candidate now has both under `repeated`,
+  and neither under `policies`.
+- A short parameter file whose aliases repeat many `qos_overrides` endpoints
+  could use hundreds of megabytes of memory. It is now skipped with a reason,
+  like other files that are too large once their aliases are expanded.
+- `qos_audit.py ""` audited the current directory. An empty path is now an
+  error (exit 2).
+- `rosbag2_qos_checker.py --sub ""`, as from a variable that is not set, listed
+  the bag and exited with 0. It is now an invalid profile (exit 1), also with
+  `--strict`, where it was exit 2. `qos_checker.py --preset` with an empty
+  `--pub` or `--sub` is refused (exit 2) like one with a value.
+- The warning that a late joiner does not get the last sample told the user to
+  request `RELIABLE` on the subscriber. With a `BEST_EFFORT` publisher the two
+  then do not connect at all. The warning now names both sides, the suggestions
+  say what to change for the given publisher, and the `qos-late-joiner` finding
+  of the workspace check says when the publisher is `BEST_EFFORT` too.
+- Bag metadata with a key written twice was judged by the last value, while
+  rosbag2 reads the first. The file is now refused (exit 1); inside the QoS
+  text of one topic, that topic is inconclusive. rosbag2 does not write such
+  files.
+- `rosbag2_qos_checker.py` reads the recorded policies as rosbag2 does. A
+  quoted number (`reliability: "2"`) was not established and now counts, so a
+  mismatch is found. `RELIABLE`, a name beside a numeric `history` and the
+  reverse, floats such as `10.0`, and one profile outside of a list were
+  accepted and are now not established. So is a list in metadata before version
+  9 and a string from version 9 on. The infinite durations that Foxy recorded
+  are infinite. If rosbag2 cannot read a field, a warning names it.
+- `rosbag2_qos_checker.py ""` read `metadata.yaml` of the current directory. An
+  empty path is now an error (exit 1).
+
+Hooks:
+
+- The advice on a message type is given at the import, not at a comment,
+  docstring or string that names the type. Such a mention used up the advice,
+  so the real import got none.
+- An Edit or MultiEdit is now checked for `time.sleep()`,
+  `spin_until_future_complete()` and `ROS_LOCALHOST_ONLY` in the file as the
+  edits leave it, as the `global` check already was. Before, each new text was
+  checked by itself: changing `monotonic()` to `sleep(1)` in `time.monotonic()`
+  was not reported, a call that a later edit of the same MultiEdit took back
+  was, and `replace_all` gave one finding at line 0 instead of one per place.
+  The message conventions and the test for ROS context read the edited file
+  too.
+- A finding on a line that an edit cuts in two is reported, and removing a
+  whole line no longer reports the untouched line next to it.
+- An edit that only removes text is checked: removing the comment sign from `#
+  global x` is reported. It gives no message convention.
+- Removed text takes the line break behind it along, as the Edit tool of Claude
+  Code does it (observed with 2.1.358). Before, the hook looked at two lines
+  where the client leaves one, and the lines below were named one too high.
+- A Write no longer names message types that only the old file imported, at a
+  line that the new file does not have. The wrong line also used up the one
+  time per session that a type is shown.
+- Many findings of one kind no longer hide another kind: the hook puts the
+  first finding of each kind first, then the message conventions, then the
+  repeats, and the plugin passes on 12. A message convention that does not fit
+  is shown at a later write instead of being lost for the session.
+- A Write with `\r\n` line ends that does not parse is checked for `global` as
+  with `\n`.
+- Large files with `from x.msg import (` lines that are never closed, or with
+  very long lines, no longer run the PreToolUse check into its time limit: 44
+  and 11 seconds for 1 MB became 0.3 and 3. A `)` in a comment inside such an
+  import no longer hides the types after it.
+- `ros2 run controller_manager` with `spawner`, `unspawner`, `hardware_spawner`
+  or `ros2_control_node` is reported as a command that can move hardware, in
+  every form, and `ask` asks for it. A program name that is not literal is
+  reported as not evaluated.
+- Publishing to `<name>/commands` with `Float64MultiArray` or
+  `DynamicInterfaceGroupValues`, to `<name>/reference` with `MultiDOFCommand`,
+  and to `joint_references` or `wrench_reference` of a controller whose name
+  ends in `controller` is reported as well.
+- Outside a ROS package, the advice of the PreToolUse hook no longer depends on
+  how a Python file writes its imports: `import time, rclpy`, `import time;
+  import rclpy`, `import sensor_msgs.msg` and `from sensor_msgs import msg`
+  count as ROS context, as `import rclpy, time` did. A ROS import in a
+  docstring or string no longer gives ROS advice to other Python code.
+- The advice for `ROS_LOCALHOST_ONLY` no longer tells you to set
+  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` for every value. `0` leaves
+  discovery open, so that replacement would have hidden the robot from the
+  network. The text now holds for `1` and `0`, says that Kilted removed the
+  variable, and does not prescribe anything for a `ROS_DISTRO` it does not
+  know.
+- The hook and `references/message-types.md` no longer say that `100` is the
+  only occupied value of an `OccupancyGrid`: the publisher decides. In a Nav2
+  costmap `99` is a collision of the robot center, and a binary grid may use
+  `1`. The hook also says that `position` of a `JointState` may be empty.
+- `references/message-types.md` no longer says that an action result is
+  published: the client asks for it, and the server keeps it for a limited
+  time. The default times per distribution are given.
+- The changed-file check no longer passes over a launch file, `package.xml` or
+  Nav2 file it cannot read, or a directory that it or Git cannot open. One note
+  for each reason names them. Before, the result was `pass` without a word, and
+  the log counted the file as checked. A file that is gone is still not
+  mentioned.
+- The workspace check names a launch file it cannot read in the note on unread
+  files. Before, it skipped the file or gave the failure as an error in the
+  file.
+- A changed launch, package or Nav2 file is checked at any depth when Git lists
+  it. Before, a file more than 6 directories down was left out without a note.
+- A `COLCON_IGNORE` file in an ignored `src/`, or in a clone inside it, no
+  longer hides the changes in that clone from the changed-file check. Only what
+  colcon itself built or installed is left out. Other directories with the file
+  are searched last, so an archive of clones takes no time from the sources.
+- An empty `<name>` in a `package.xml` is an error and an empty `<license>` a
+  warning in the changed-file check, as `catkin_pkg` refuses both. With
+  `SKILL_WORKSPACE` set, this includes manifests that are not from ROS.
+- `bundle_version` in the hook reports is read from every usual form of
+  `metadata.version`: single quotes, no quotes, a comment, another indentation,
+  quoted keys. Before, a portable copy gave null for some of them, and text
+  inside another value could be taken for the version.
+- The changed-file check and the workspace check take `--help`, which prints a
+  text and checks nothing. Any other argument is refused with exit code 1.
+  Before, `--workspace DIR` was dropped, another directory was checked, and the
+  report said `pass`; with the log on, `--help` wrote to it.
+- A file on a disk that does not answer no longer costs the whole report of the
+  changed-file check. What was found by the time limit is reported, with a
+  note.
+- Lifting or adding a directory in `ROS2_SKILL_WORKSPACE_EXCLUDE`, or removing
+  or adding a `COLCON_IGNORE`, `AMENT_IGNORE` or `CATKIN_IGNORE` file, no
+  longer makes old packages and findings look like the work of the session.
+  Before, the turn went on with their tests and with old findings marked as
+  new, also those of other packages that refer to them.
+- A package is followed in the session whatever its name in `package.xml`. A
+  name of more than 81 characters, with a hyphen such as `motor-base`, or with
+  a digit in front dropped the package, and no other package made in the
+  session was asked for its tests. For a name that no command can hold, one
+  note says that its tests are not asked for.
+- Findings of parameter files are not called new when PyYAML was missing at the
+  start of the session and is there later.
+- When `SKILL_WORKSPACE` names a directory that is missing, is a file or cannot
+  be listed, the workspace check and the changed-file check name it in
+  `checks_skipped`. Before, both gave an empty `pass`, the start was recorded
+  as a complete one, and a later check with the right path asked for the tests
+  of untouched packages.
+- After an update during a session, no finding is called new only because the
+  new release finds more or words it in another way. The findings and tests of
+  packages the session changed are still handed over.
+- An edit that only moves lines no longer makes an old finding new when its
+  text names a line, such as the publisher of a QoS mismatch in another
+  package. Such a finding is also not handed over a second time.
+- A Stop in a directory that was removed under the session, such as a deleted
+  worktree, no longer shows `skipped: invalid validator output`.
+- Every reason why the changed-file check did not check something is given,
+  over several Stops when there are more than 12. Before, the thirteenth and
+  later ones were never said, so that beside 12 files of an unknown kind
+  nothing told that PyYAML was missing and the Nav2 files were not checked.
+  Reasons that hold for the whole check now come first in `checks_skipped`, and
+  one longer than its room is shortened instead of dropped. When the report
+  differs at every Stop, what was not given yet comes before what was, instead
+  of the same first 12 each time.
+- A `pytest` run with `-c FILE` or `--config-file FILE`, or with `-o` for
+  `python_files`, `python_classes`, `python_functions` or `norecursedirs`, is
+  no longer taken for a run of the tests of a changed package: the file or
+  setting may choose other tests or run none. The same holds for these and for
+  `-o addopts=...` behind `colcon test --pytest-args`, and for
+  `-o=addopts=...`. `-c /dev/null` still counts.
+- The changed-file check asks a repository nested in the workspace, a submodule
+  or a clone below an ignored `src/`, for its own changes also when `GIT_DIR`,
+  `GIT_WORK_TREE` or a variable like them is set, as in a hook that Git runs in
+  a linked worktree. Before, a broken launch file changed there was missed and
+  the result was `pass` without a note, and an old error could be reported as
+  changed. The workspace itself still follows these variables.
+- The Nav2 check of changed parameter files finds an outdated node or parameter
+  name also when the section is named with its namespace (`/bt_navigator`,
+  `/robot_1/recoveries_server`), as it does for `robot_1: bt_navigator:`. It no
+  longer warns when such a name is only a parameter of another node, or a key
+  of a file that is no parameter file, such as a service in a compose file.
+- For a launch-named file outside a ROS package, the changed-file check reads
+  the imports as Python does: `import os, launch` makes it a launch file, and
+  `from launch import ...` in a docstring no longer does.
+
+Package generator (`scripts/create_package.py`):
+
+- A generated Python lifecycle node said `inactive` before it was configured.
+  It also said `Deactivated` and stopped its timer when deactivation failed and
+  it was still active.
+- `create_package.py --force` could leave a package half old and half new, and
+  could cut off a file, when a write failed: a read-only file, a full disk or
+  Ctrl+C. It now checks every file first, copies the files that will change,
+  replaces each one in a single step, and puts all of them back when anything
+  fails. If a file cannot be put back, or the run was killed, the old files
+  stay in `.create_package-backup` in the package, and the message says how to
+  restore them. A failure is one error message with exit 1 instead of a
+  traceback.
+- A new package appears only when it is complete. A failed run used to leave a
+  part of it, and the next run then said that the package already exists.
+- Two `create_package.py` runs at the same time could mix their files in one
+  package. One of them now stops.
+- `create_package.py` accepted C++ package names that cannot compile: `main`,
+  and names that the system headers declare, such as `signal`, `clock`, `index`
+  or `stat`. It now refuses them before it writes. The second group needs a C++
+  compiler on this machine. A message package is refused when it cannot build
+  on any distribution, and gets a note when that depends on the distribution.
+- A C++ package named `lifecycle` did not compile, because its class has the
+  name of its base class, `LifecycleNode`. The generated node now writes the
+  base class with its namespace, in the constructor and in the four callbacks.
+- `colcon test` ran no test of a generated Python package: it ended with exit 0
+  on Humble and with exit 5 on the other distributions. The generated
+  `setup.py` now declares `pytest`. In a package that you already have, add
+  `extras_require={'test': ['pytest']},` to `setup()` in `setup.py`.
+- A generated Python package whose name has 22 or more characters passes its
+  own flake8 test. Its entry point and the import of its node are over 99
+  columns and now carry `# noqa: E501`.
+- A Python package named `copyright` or `pep257` lost the test of its node,
+  because the lint test of the same name was written over it. With these names,
+  and with `mypy` and `xmllint`, the test is now `test/test_<name>_node.py`, so
+  the hook at the end of a turn also asks for it. An older `test_mypy.py` or
+  `test_xmllint.py` stays when you use `--force`; delete it.
+- A maintainer name that contains `coding:` or `coding=`, such as `Hong
+  (coding: ROS2)`, made every generated Python file unreadable, or readable
+  only with a wrong encoding. The files now begin with a fixed encoding line.
+  With such a name, C++ files begin with a `//` line, because newer versions of
+  ament_copyright would skip the copyright line.
+- The generated node test of a Python package failed the package's own flake8
+  test on Jazzy and newer when the package name sorts before `rclpy`, such as
+  `demo`.
+- `create_package.py --dest ""`, for example from an unset shell variable,
+  wrote into the current directory. It is now a usage error (exit 2).
+- A maintainer name or email that is not valid Unicode text is refused before
+  anything is written, instead of a traceback after some files.
+- `create_package.py --force` no longer writes through a Windows directory
+  junction in a package, as it already refused for a symbolic link.
+- On Humble, a hardware package from `create_package.py` used every command at
+  once as a position: NaN and infinity, and also a command that was written
+  before the hardware was active, so the robot could start with a jump. Now
+  only a finite command of an active hardware counts, as on the newer
+  distributions. This is a simulation template, but a driver that you build
+  from it has the same code.
+- A generated hardware package ignored the `initial_value` of the URDF and
+  always started at 0.0. It now uses the value, and warns when it is not a
+  finite number.
+- A package that includes the header of a generated hardware package could
+  crash on Jazzy and newer, because it saw a class of another size than the
+  library. The CMake target now exports the macros that the header needs.
+- A generated Python node that failed while it shut down skipped the rest of
+  the shutdown, such as destroying the node or restoring the signal handlers.
+  Every step now runs, and no error is lost. Ctrl+C during the start no longer
+  prints a traceback, and a ROS context that the caller started is left alone.
+- A generated Python node whose constructor fails is now always destroyed.
+  Before, this happened only for some errors, and never for a lifecycle node.
+- The README of a generated interface package showed a launch file and a
+  parameter file that the package does not have, and the README of a hardware
+  package a `ros2 launch` command. They now show what is there.
+- An existing package does not change. In a **hardware package**, take over the
+  changes that the README of a newly generated package lists; on Humble this is
+  important, because of the jump above. In a **Python node**, take over
+  `main()` and the `try` block of the constructor from a new package. Or commit
+  your work and use `--force`, which overwrites every generated file.
+- The `package.xml` of a generated C++ or hardware package did not declare
+  `ament_cmake_gtest`, which its `CMakeLists.txt` looks for when tests are
+  built. In a package that you already have, add
+  `<test_depend>ament_cmake_gtest</test_depend>`. A package of these types can
+  no longer have that name.
+- `create_package.py` accepted a Python package name that ends with an
+  underscore, which setuptools cannot build, and with `--robots` a C++ one,
+  whose nodes ROS does not start because of a name like `demo__robot_1`. It now
+  refuses both.
+
+Installers and skill validation:
+
+- `install.sh --force` and `install.ps1 -Force` deleted files that were changed
+  or added in the installation they replaced, without a message. They now keep
+  the previous installation when it holds such files, or when that cannot be
+  told, and print its path. The run still ends with 0. The backup is put above
+  the `skills/` directory, where clients do not search, if it can be moved
+  there by a rename. Files that an editor saved (`*~`, `*.swp`, `*.swo`) count
+  too. An installation made by 1.13.1 or earlier has no record of its files, so
+  the first update from it keeps it once unless it equals the new copy: take
+  over what you need, then delete the backup.
+- `install.sh` said that the previous installation was left unchanged when `mv`
+  had to copy it, as in a container image, and failed halfway. It now names
+  both places.
+- When the terminal was closed, a second signal came, or its messages could not
+  be written, an interrupted `install.sh` could stop before it had put the
+  previous installation back or removed its lock. It now finishes both.
+- `install_skill.py` could leave no installation and no message when it was
+  interrupted (Ctrl-C) between moving the old one aside and the new one into
+  place. It now restores the old one, or names where it is.
+- `source_dirty` in `INSTALL_PROVENANCE.json` missed a file that `git mv` had
+  moved to an excluded name, a new name with ` -> ` in it, and every change in
+  a bundle below a directory with an excluded name; it called a new directory
+  with nothing but excluded files a change.
+- With `status.showUntrackedFiles=no`, or when Git could not list the changes,
+  the source commit was lost as well. It is now recorded, with `source_dirty`
+  null when the changes cannot be read.
+- `install_skill.py` stopped with a decoding error when Git printed a file name
+  that is not valid in the current encoding.
+- With `GIT_DIR` in the environment, as in a hook that Git runs in a linked
+  worktree, the installer recorded the commit of another repository.
+- `install_skill.py --verify` followed a Windows junction in an installation
+  and read what it leads to. It is now reported as a symbolic link.
+- `install.sh` could take the module that checks `INSTALL_PROVENANCE.json` from
+  `PYTHONPATH` or from the current directory: an incomplete checkout passed the
+  check with the files of another one, and a `json.py` in the current directory
+  was run and stopped the update. The modules must now be in this checkout
+  itself.
+- `validate_skill.py` passed when the version was missing or empty in
+  `SKILL.md` and in both plugin files, and with `--portable` when `SKILL.md`
+  had none. It now names each file without a version.
+- `install_skill.py --dry-run` ended with 0 for sources that the installation
+  refuses: without a version, with another error in the metadata, or with a
+  `SKILL.md` that names a file that is not installed. It now runs the validator
+  on a temporary copy and ends with 1.
+- `validate_skill.py` accepted a Codex `default_prompt` that names another
+  skill, such as `$ros2-engineering-skills-old`.
+- `install_skill.py` and `validate_skill.py` ended with a traceback when a
+  plain directory named `yaml` was on the module path and PyYAML was not
+  installed.
+- `validate_skill.py --check-sources` accepted source URLs that nobody can
+  open, such as `https://:443` or a host with a blank. It checks the host and
+  the port now.
+- `validate_skill.py` accepted `NaN` and `Infinity` in the JSON files of the
+  bundle, which other JSON readers refuse.
+
+Evaluation and benchmark tools:
+
+- `benchmark_capture.py init` accepted suites and values that
+  `verify_eval_capture.py` refuses after all sessions have been run: more than
+  100 trials or cases, missing or blank criteria, a blank client, client
+  version, model or case id. Both scripts now use the same rules, and `init`
+  refuses them with exit 2 before it writes anything. A malformed suite gives
+  one message and no traceback, and text that no grading sheet could show is
+  refused as well.
+- A case id such as `../x` made `add-run` write outside `runs/`, and a link in
+  place of `runs/` or of an artifact made it write outside the experiment. All
+  are refused before a file is written.
+- Two `add-run` calls at once could both report success while only one run was
+  recorded. `add-run` now holds a lock on `capture.lock` from before it reads
+  `capture.json` until the new one is in place. A second call waits up to 10
+  seconds and then stops with exit 2. The system frees the lock when a process
+  ends, also after a kill.
+- A failed `add-run` left copies in `runs/` that blocked the same slot, and the
+  message said that the run was recorded. All checks now run before the first
+  write, a failed or interrupted call removes what it made, and the command can
+  be repeated. After a kill, files of the same run are used again; any other
+  file is kept and named in the message, and `status` lists it.
+- A failed `init` left files that the next `init` refused. It now removes what
+  it made and writes `capture.json` last, so an interrupted `init` cannot look
+  like an experiment.
+- A prompt file that changed during an experiment was noticed only by the final
+  verifier, or not at all when it changed before the first run. `init` now
+  records the SHA-256 of every prompt, and every later command refuses a
+  changed prompt and names its case.
+- An empty `--skill-checkout` or `--skill-revision` recorded the commit of the
+  harness as the evaluated revision, an empty `--session-id` a random one, and
+  an empty `--out` with `--force` replaced the grading files of the current
+  directory. `benchmark_capture.py` refuses every option with an empty value.
+- `verify_eval_capture.py` accepted one file as the artifacts of several runs,
+  or as both the output and the trace of a run, when they were hard links. It
+  refuses them, as it did symbolic links. Copy a bundle that a tool stored with
+  hard links before you verify it. Equal answers in separate files are still
+  valid.
+- A damaged `capture.json`, or a git call that does not end, gave a Python
+  traceback in `benchmark_capture.py`. It gives a message.
+- `eval_runner.py --parity` scored one real file as both the skill-on and the
+  skill-off answer, when `outputs_baseline/` was a link to `outputs/` or the
+  files were hard links, and could then report a deprecation candidate. Such
+  evals are now errors with exit 1, also when the file is shared between two
+  evals. Separate files with equal text stay valid.
+- `eval_runner.py` compared rounded or binary numbers with its thresholds: 29
+  of 50 failed `--min-pass-rate 58`, a parity delta of 8.2 - 3.2 missed a
+  threshold of 5, one of 4.975 met it, and three runs with 4.996 gave no review
+  signal. It now compares the exact decimal numbers, and a shown number never
+  contradicts the decision.
+- `eval_runner.py --parity` in an installed copy added a history file that
+  stopped the next update. It writes none there and says so; history that is
+  already there still counts and is never deleted.
+- An empty `--eval-name` ran every eval, and an empty `--eval-dir` the evals of
+  the bundle, with a history record there. Both are refused with exit 2.
+- `install_skill.py` took an empty `--project`, `--target` or
+  `--check-runtime`, and `validate_skill.py` an empty `--root`, for the current
+  directory; with `--project` it installed there. `install.sh --target ""
+  --force` could replace an installation in the current directory. The Python
+  tools refuse them with exit 1, `install.sh` with exit 2. A `.` still means
+  the current directory.
+- `eval_runner.py --parity` ignored a damaged history file, so the review
+  signal was missing without a word. It names the file and exits 1.
+- `benchmark_capture.py` took a checkout with changes for a clean one when a
+  personal Git setting hid the new files, and recorded the commit of another
+  repository when `GIT_DIR` and `GIT_WORK_TREE` named it. A hook of a linked
+  worktree made it refuse a clean checkout. Only the tracked files and the
+  `.gitignore` files of the checkout itself count now. It also refuses a plain
+  copy that lies inside another repository, and a skill checkout with files
+  under `skills/`, which `.gitignore` hides and Claude Code loads.
+- `benchmark_capture.py add-run` accepted one file as both `--trace` and
+  `--output`, so that the whole transcript came on the blinded sheet. It
+  refuses that, also through a link or a hard link, and the slot stays free.
+  Separate files with equal text are still accepted; when an output is equal to
+  a recorded trace, a note says so.
+- On the sheets of `grade-sheet`, a code block or an HTML comment that one
+  answer left open hid the next answer. Each answer is now shown as source text
+  in a code block of its own.
+- `benchmark_capture.py init` and `grade-sheet` wrote into a directory inside
+  the harness checkout, and every later command then refused that checkout as
+  dirty. Both refuse such a directory first, unless a `.gitignore` of the
+  checkout names the files. The examples in the runbook keep the session files
+  outside the checkout.
+- `grade-sheet --force` deleted the recorded grades before it wrote the new
+  sheets, so a full disk lost them. It finishes all new files first, and puts
+  the old ones back when a step fails or is interrupted. After a kill the next
+  call names the directory with the old files.
+- `benchmark_capture.py score` reported `critical_failure: null` when one
+  critical criterion was graded `fail` and another was not graded. It reports
+  `true`.
+- `eval_runner.py --parity` gave no review signal and exit 0 when a history
+  file had no line end after its last record, because the next record was
+  written on the same line. It adds the line end. A damaged record of the same
+  comparison is now an error that names the line, with exit 1, instead of a
+  silent "no candidate". Runs at the same time wait for each other, and a
+  record that could not be written completely is taken back.
+- An eval called `README`, in any letter case, was scored with the guide files
+  in `evals/outputs/` and `evals/outputs_baseline/` as its answers.
+  `eval_runner.py` refuses the name with exit 2.
+- `eval_runner.py` counted another API as a match: a criterion with
+  `rclcpp::QoS`, `rclpy.node.Node` or `setup.py` was met by `rclcpp::Rate`,
+  `rclpy.time.Time` or `setup.cfg`, and two answers that name different APIs
+  could end as a deprecation candidate. It also missed options such as
+  `--log-level`, paths such as `/cmd_vel`, and words in backticks, even in the
+  text of the criterion itself. A name must now occur with all its parts, also
+  in another notation such as a Python import. Words match with their
+  inflections as before.
+- `benchmark_capture.py score` accepted the grades of an experiment with
+  another question, when the suite file, the seed, the session ids and the
+  answers were the same and only the prompt file differed. `grading_sha256` now
+  covers the exact bytes of every prompt.
+- A prompt file with only blanks or a byte order mark, or in another encoding
+  than UTF-8, passed the whole experiment. `benchmark_capture.py init` refuses
+  it before it writes anything, `add-run` refuses a trace with only a byte
+  order mark, and the verifier refuses both in records of version 0.2.0 or
+  later.
+
+References and documents:
+
+- The Velodyne example finds its calibration file: the path is a substitution
+  that launch replaces, not `${ROS_DISTRO}`, which a parameter file keeps as
+  text.
+- `references/perception.md`: the `image_transport` examples compile on all
+  five distributions; the old calls are deprecated on Lyrical and gone on
+  Rolling. The text no longer says that a `compressed` subscriber falls back to
+  another transport: without the plugin it throws `TransportLoadException`.
+- `references/perception.md`, `references/communication.md`: the image type
+  adapter carries stamp, frame and encoding. The old ones published every image
+  without its frame and stamp and called it `bgr8`, and the one in
+  `communication.md` copied wrong pixels for a crop. Its subscription also
+  connects to best-effort cameras now.
+- `references/message-types.md`: `width` and `height` of `CameraInfo` are those
+  of the calibration, with the rule for binning and ROI, and only the second
+  camera of a stereo pair has a `Tx`.
+- `references/message-types.md`: the packed color example no longer reads a
+  `float` through a `uint32_t` pointer, which optimizing compilers may break,
+  and also covers `UINT32` and `rgba` fields.
+- `references/message-types.md`: an image stamp is the time of acquisition, the
+  message definition decides about units (latitude and longitude are in
+  degrees), and a late joiner gets the current static transforms, not all
+  earlier ones.
+- `references/perception.md`: RealSense arguments and topics are those of the
+  current driver, and the point cloud pipeline uses depth that is aligned to
+  the color camera. Raw depth gave a cloud with colors on the wrong points.
+- `references/perception.md`, `references/tf2-urdf.md`: a camera frame is
+  stamped when it arrives, not after it was decoded, and a point found in an
+  image takes the header of that image.
+- `references/perception.md`, `references/nodes-executors.md`: the camera,
+  lidar and IMU subscriptions use the sensor-data profile, so they also connect
+  to best-effort drivers.
+- `references/sensor-integration.md`: the `usb_cam` parameter file reaches the
+  node, and the frame parameter has its real name, `frame_id`.
+- `references/tf2-urdf.md`: describes what a late joiner receives from a static
+  broadcaster, and how the Python class differs between releases.
+- `references/simulation.md`: the actuator model delays by exactly the given
+  number of steps (it was one less, and 0 failed), and no longer compares an
+  angle with a torque.
+- `references/simulation.md`: the randomized physics values all reach the SDF,
+  inertia changes with mass, and a failed run is an error that leaves no file,
+  also when `gz sim` exits with 0 for a world that it cannot load. The two
+  examples did not work together before (`KeyError`).
+- `references/simulation.md`: shows `gz sim --iterations` and `--seed`, says
+  what each of them does not fix, and both IMU examples are valid SDF.
+- `references/simulation.md`: the depth camera and its bridge entries use the
+  same topics. Its points are now on `/depth_camera/depth_image/points`.
+- `references/simulation.md`: lists the systems that a world needs before its
+  sensors publish, with the difference between the Gazebo versions, and the
+  troubleshooting table names a missing system.
+- `references/multi-robot.md`: the fleet adapter numbers its goals, so a late
+  answer to a replaced goal no longer makes a driving robot `MODE_IDLE`. A lost
+  answer is `unknown`, not idle, and rejected, failed and canceled goals are
+  told apart.
+- `references/multi-robot.md`: the task allocator and the fleet adapter use
+  only robots with a running action server and a current position in the right
+  frame. Positions come from TF, because AMCL does not repeat `amcl_pose` for a
+  parked robot, and they keep the time of the measurement. The allocator does
+  not block in its callback, a goal that is rejected at once leaves the robot
+  free, and a task with an uncertain answer is not sent again.
+- `references/navigation.md`: the waypoint example reports a mission as
+  completed only when no waypoint was missed. With `stop_on_failure: false` the
+  action also succeeds after missed waypoints, and `BasicNavigator.getResult()`
+  does not show them. A goal that is accepted after the time limit is canceled.
+- `references/multi-robot.md`: Free Fleet and `multirobot_map_merge` have no
+  apt packages. The text shows the source builds, and the launch of the current
+  Free Fleet adapter instead of a client with a parameter that never existed,
+  and names the Zenoh router and the bridge that the adapter needs.
+- `references/realtime.md`: the real-time executor always ends. A stop that
+  came before the thread was spinning was lost, and the program hung in its
+  destructor. A second `run()` is refused, an exception on the RT thread is
+  reported instead of ending the process, and a refused priority or CPU is an
+  error. The example also shows a complete `main()`, keeps the control group
+  out of the other executor, and no longer calls a subscription a 500 Hz timer.
+- `references/realtime.md`: a node no longer locks and unlocks the memory of
+  the whole process. `munlockall()` in its destructor also released what other
+  components had locked. The lock belongs to `main()`, and a refused lock ends
+  the program.
+- `references/communication.md`: the C++ service client and action client are
+  complete nodes that keep their client. A client in a local variable was gone
+  before the answer came. The examples handle a server that is not ready, a
+  missing answer, a rejected goal and an unknown result, and never send an
+  uncertain request again. The action client can cancel its goal, also before
+  the server has accepted it, and does so when the server does not answer in
+  time.
+- `references/debugging.md`, `micro-ros.md`, `safety-estop.md`,
+  `communication.md` and `deployment.md` gave a BEST_EFFORT or deadline
+  mismatch as the reason for a missing connection without saying that this
+  holds for DDS-based middleware only. `rmw_zenoh_cpp` connects such a pair, so
+  the cause there is another one. It delivers no deadline event either: the
+  heartbeat example needs its watchdog timer there.
+- `docs/TOOLS.md` now says which versions `validate_skill.py` compares: those
+  of `SKILL.md`, `plugin.json` and `marketplace.json`, and not those in the
+  README, the changelog and the evaluation files.
+- A comment in `claude_hook.py` said that a tool call always goes on when the
+  hook fails. It names the exception now, Windows without Git Bash.
+
+### Tests
+
+- New tests import small packages with Python and compare the result with
+  `import-name`. Five old cases imported a module that did not exist and
+  expected no finding; four now have the module, and one expects the error.
+- New tests run small programs against stand-ins for `rclpy` that call each
+  callback once, and compare what Python raises with what the check reports.
+  One old case took an `async def` for a function that accepts any keyword; it
+  now expects the error.
+- New tests compare what `returns-none` says about 4000 generated methods with
+  what Python does. One old case took an unused `lifecycle_msgs` import for a
+  launch file that manages the node; it now uses the import.
+- New tests run the callbacks of the message and signature cases against
+  stand-ins for the generated classes and the executors, and compare the result
+  with the report. One old case took a callback with a required keyword-only
+  parameter for one that cannot be read; it now expects the error.
+- One old case expected a comment in `setup.py` to count as an install rule; it
+  now expects the warning. New tests cover CMake rules, computed `data_files`,
+  ROS 1 conditions, namespaces and every module of the third-party table.
+- The names of 400 generated parameter files were compared with those the
+  released `rcl` libraries of Humble, Jazzy, Kilted, Lyrical and Rolling give.
+  New tests cover paths, renamed nodes, inline parameters and the lines of
+  parameters.
+- New tests for what a package ships: `py_modules`, `package_dir`, `setup.cfg`,
+  `pyproject.toml`, folders without `__init__.py` and CMake install rules,
+  compared with real builds.
+- New tests for conditions and `except` branches around imports, and for the
+  spellings of a QoS override.
+- Calls of launch constructors are run against stand-ins with the signatures of
+  the five distributions, so that an expected error is a `TypeError` that
+  Python raises.
+- The verdicts about the entry point are compared with what the three steps of
+  the launch loader do with each test program, and the rules in
+  `launch_validator.py` and `skill_stop_hook.py` are compared as code.
+- Small launch programs, written by hand and at random, are run on each of
+  their paths with stand-ins for launch, and the verdict on duplicate names is
+  held against what really starts.
+- A test of `launch_supervisor.py` could fail when the garbage collector took a
+  task that nothing referred to. The test keeps it now.
+- The namespaces of 115 small launch files, read from the real `launch` and
+  `launch_ros` of Humble to Rolling, are compared with the findings of
+  `launch_validator.py`, with the nodes written in place and in variables.
+- The namespace cases run with component containers and `LifecycleNode`, too,
+  and a node that is started again after its end has tests in both spellings.
+- 53 pairs of nodes under conditions are compared with a small model that
+  counts the nodes that start, with time tests for a flag that changes for each
+  node.
+- 41 small entry points are called as the launch loader does it, and what they
+  return is compared with the verdict of both programs.
+- Programs that the tests contain are both audited and run with stand-ins for
+  `rclpy`, so each certain type, topic, depth and reliability is compared with
+  what Python uses.
+- Publishers made in a default value or a decorator of a class body are
+  compared with what Python uses there.
+- Where `g++` is installed, the endpoints and lines that the tests expect of
+  C++ are compared with `g++ -E`, and the topics and depths with the compiler.
+- Random edits with fixed seeds are compared with a Write of the file they
+  leave, through a separate model that follows every character. All 58 of 2,090
+  events in which an earlier draft differed had one cause, a line that an
+  inserted line break cuts in two; it has its own test.
+- The import statements that are read from text that does not parse are held
+  against the syntax tree, and their cost against the size of the text.
+- The ROS jobs also build a C++ component named `lifecycle_` and run `colcon
+  test` for a Python package named `copyright`, and count the tests that
+  passed.
+- `tests/test_generator_writes.py` makes every file operation of the generator
+  fail in turn (full disk, denied, another file system, Ctrl+C), once and from
+  there on, and compares the package with its state before the run.
+- The ROS jobs install the generated hardware package and use it from a second
+  package, also through pluginlib and the real `ResourceManager`, on every
+  distribution. The same scenarios run without ROS in
+  `tests/test_generated_hardware_scenarios.py`.
+- The core ROS suite refuses to start when it can see a network or a device, as
+  the gates of the reference suite already do.
+- The source state is tested with real Git repositories and five sets of
+  personal Git settings instead of prepared `git status` text.
+- Both legacy installers are tested with failed and interrupted steps, other
+  file systems, a full disk, a second installer at the same time, unreadable
+  files, links and unusual paths. The Windows job runs
+  `tests/installer_backup_check.ps1` with PowerShell 7 and Windows PowerShell
+  5.1.
+- The dry run and the installation are compared on the same damaged sources.
+- Benchmark records: two calls at once, a killed process at each step, a full
+  disk, failed renames, links out of the experiment, damaged records, and the
+  same verdict of `init` and the verifier for the same suites.
+- Evaluation runner: exact thresholds against an independent calculation with
+  random weights, links in both directions and between two evals, old and new
+  history in one file, and `--parity` in a real installed copy followed by
+  `--verify` and an update. One table gives an empty path to every tool of the
+  evaluation, installation and packaging group.
+- Benchmark records with real Git repositories: personal settings, variables
+  that name another repository, a hook of a linked worktree, and places for the
+  experiment inside and outside the checkout. A full disk, an interrupt and a
+  kill at each step of `grade-sheet --force`. Sheets with 18 kinds of unusual
+  Markdown. The commands of the runbook are run as they are written.
+- Parity history: line ends, six kinds of damage, wrong fields, and four
+  processes that append at once.
+- Pairs of experiments that differ only in a prompt, and 13 kinds of prompt
+  files that are no text, for new and for older records.
+- Names in criteria: every bundled criterion matches its own text, 21 other
+  notations of a name match, and 18 other names do not.
+- Reference examples for cameras, point clouds, sensor subscriptions and Gazebo
+  are taken out of the documents and compiled or run. The reference suite also
+  builds and runs the image type adapter with the installed OpenCV and
+  `cv_bridge`.
+- The fleet adapter, the task allocator and the waypoint example are taken out
+  of the documents and run with futures that the test finishes in a chosen
+  order.
+- The real-time program and the C++ clients are taken out of the documents,
+  compiled and run: with stubs in the unit tests, where events fix the order of
+  the threads, and with the installed `rclcpp` of each distribution in the
+  reference gates.
+- The release gate reads every visible release heading of the changelog:
+  another spelling, a date that does not exist, a version with two headings or
+  a newest release without a date is refused.
+- CI runs the unit tests of each Python version in two jobs, with the same
+  limit of 8 minutes for each. A new job for each version requires that every
+  test file ran in exactly one of them and judges their combined coverage, 90 %
+  in total and for each module. `Required test gates` includes it.
+- CI runs every check of `install.ps1` with Windows PowerShell 5.1 as well as
+  with PowerShell 7, and the tests of locks and file replacement on Windows. A
+  selected test that is renamed or skipped fails the job.
+
 ## 1.13.1 - 2026-12-30
 
 Source bundle version 1.13.1. This release corrects the reference examples

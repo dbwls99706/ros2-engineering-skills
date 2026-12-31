@@ -798,8 +798,8 @@ class TestErrorPaths:
         repo = tmp_path / 'repo'
         repo.mkdir()
         subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
-        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
-                        'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'commit.gpgsign=false', '-c', 'user.name=t',
+                        '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
         assert bench.git_is_dirty(repo) is False
         assert len(bench.git_head(repo)) == 40
         (repo / 'untracked.log').write_text('x', encoding='utf-8')
