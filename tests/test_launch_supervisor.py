@@ -117,7 +117,14 @@ def test_rejects_a_background_thread():
     assert errors == ['The launch supervisor must run in the main thread']
 
 
+def _signal_this_thread(signum):
+    """A signal to the process may go to a thread that an earlier test left, which does not block it."""
+    signal.pthread_kill(threading.main_thread().ident, signum)
+
+
 def test_prestart_stop_does_not_start_the_service(monkeypatch):
+    release = threading.Event()
+    threading.Thread(target=release.wait, daemon=True).start()
     loop = asyncio.new_event_loop()
     install = loop.add_signal_handler
     events = []
@@ -125,7 +132,7 @@ def test_prestart_stop_does_not_start_the_service(monkeypatch):
 
     def install_with_pending_stop(signum, callback):
         install(signum, callback)
-        os.kill(os.getpid(), signum)
+        _signal_this_thread(signum)
 
     class Service:
         async def run_async(self):
@@ -137,7 +144,10 @@ def test_prestart_stop_does_not_start_the_service(monkeypatch):
 
     monkeypatch.setattr(asyncio, 'new_event_loop', lambda: loop)
     monkeypatch.setattr(loop, 'add_signal_handler', install_with_pending_stop)
-    assert run_service(Service()) == 130
+    try:
+        assert run_service(Service()) == 130
+    finally:
+        release.set()
     assert events == ['shutdown']
     assert loop.is_closed()
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == previous_mask
@@ -155,7 +165,7 @@ def test_sigint_during_handler_restore_reaches_previous_handler(monkeypatch):
 
     def remove_with_pending_stop(signum):
         removed = remove(signum)
-        os.kill(os.getpid(), signum)
+        _signal_this_thread(signum)
         events.append(('sent', signum))
         return removed
 
