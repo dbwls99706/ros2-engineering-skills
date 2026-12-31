@@ -270,7 +270,7 @@ def test_workflow_summary_does_not_accept_non_success(job, outcome):
     assert (result.returncode == 0) == (outcome == 'success')
     integration = jobs['ros2-integration']
     assert integration['strategy']['matrix']['ros_distro'] == ['humble', 'jazzy', 'kilted', 'lyrical', 'rolling']
-    assert integration['timeout-minutes'] == 40
+    assert integration['timeout-minutes'] == 45
     assert 'run_ros2_tests.sh' in integration['steps'][1]['run']
     assert integration['steps'][2]['if'] == 'always()'
     assert all(not step.get('continue-on-error') for step in integration['steps'])
@@ -345,7 +345,7 @@ def test_runtime_budgets_nest_inside_the_job_limit():
     core_run, core = runs['run_ros2_container_tests']
     reference_run, reference = runs['run_ros2_reference_tests']
     assert core == budget['bash tests/run_ros2_container_tests.sh'][0]
-    assert core[0] >= 900  # the unit tests alone took 530 s on a slow runner, the other gates take up to 200 s
+    assert core[0] >= 1200  # on slow runners the unit tests alone took 600 s and the other gates 330 s
     assert core[0] + core[1] < core_run[0]
     assert reference[0] + reference[1] < reference_run[0]
     workflow = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())
