@@ -1475,8 +1475,8 @@ class LaunchFileVisitor(ast.NodeVisitor):
                 found[node] = next((one for one in given if one[3] != "error"), given[0])
                 if len(verdicts) > 1 and found[node][3] == "error":  # its remark is about the conditions of the pushes
                     sure = len(given) == len(verdicts)
-                    found[node] = (*given[0][:3], "error", "") if sure else (
-                        *given[0][:3], "warning", self._remark(iter([()]), conds))
+                    remark = _APART if self._remark(iter([()]), conds) == _APART else _SOMETIMES
+                    found[node] = (*given[0][:3], "error", "") if sure else (*given[0][:3], "warning", remark)
         return found
 
     @staticmethod
@@ -1620,6 +1620,7 @@ _LONGEST = 80  # characters of a namespace that are compared, from its end
 _MAY_CHANGE = " (may change)"  # behind "if" or "unless": two of these do not exclude each other
 _APART = " (the check cannot tell whether both are placed in one namespace)"
 _TIMER = " (on Humble, a TimerAction starts its actions outside of the group around it)"
+_SOMETIMES = " (only for some values of the conditions that decide the namespace)"
 _GIVEN = " (the check cannot tell whether launch gets both of them in one namespace)"
 _LATER = " (on Jazzy and later; on Humble, a TimerAction starts its actions outside of the group around it)"
 

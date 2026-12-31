@@ -256,8 +256,8 @@ description. A function that may return something else on one path is not report
 module.
 
 Two nodes with the same name, namespace and conditions are an error when one of them never starts
-without the other. That includes an entry point that calls the same function twice and gets the
-same node each time.
+without the other. That includes an entry point that calls the same function twice when the
+function returns one node.
 The tool follows the paths of a function for this: `if` expressions, `match`, `try` with every
 statement that may fail, `except*`, `finally`, and loops. Two nodes of which only one can start,
 such as a fallback in `except ImportError`, are a warning, and so are two that each may start
@@ -275,14 +275,14 @@ variable, or the turns of a loop: an `IfCondition` and an `UnlessCondition` in o
 It works out the namespace of a node as `launch` does. It counts what `PushRosNamespace`, a group
 with `scoped=False` or `forwarding=False`, and a launch configuration named `ros_namespace` do to
 the nodes behind them, and leaves out what a fixed condition such as `IfCondition('false')` turns
-off. When a namespace comes from a launch argument, only two nodes that certainly share it are
-reported. A namespace that depends on a condition is an error only when the names are equal for each
-outcome, otherwise a warning. An event handler starts its nodes outside of the group around it;
-on Humble a `TimerAction` does so too. A node without a namespace counts as one in `/`. A component
-container counts as a node; the names of components are not compared. A second copy of a node that
-`OnProcessExit` starts after the first one has ended is at most a warning. The tool does not open
-included files: `launch` keeps a namespace that an included file pushes outside of a group for
-everything behind the include, and the tool does not see this.
+off. When a launch argument decides the namespace that is pushed, nodes behind the push are reported
+only when they certainly share it. A namespace that depends on a condition is an error only when the
+names are equal for each outcome, otherwise a warning. An event handler starts its nodes outside of
+the group around it; on Humble a `TimerAction` does so too. A node without a namespace counts as one
+in `/`. A component container counts as a node; the names of components are not compared. A second
+copy of a node that `OnProcessExit` starts after the first one has ended is at most a warning. The
+tool does not open included files: `launch` keeps a namespace that an included file pushes outside
+of a group for everything behind the include, and the tool does not see this.
 
 It reports arguments that make a constructor of `launch` or `launch_ros` raise `TypeError` in
 every supported distribution: a required argument that is missing, a positional argument too

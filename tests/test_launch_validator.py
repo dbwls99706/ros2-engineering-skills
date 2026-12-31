@@ -5864,3 +5864,13 @@ class TestAnErrorNeedsTwoNodesThatCertainlyMeet:
         source = _PLACES.replace("PUSH", "ComposableNodeContainer") + _ENTRY + body.replace("NODE", node)
         issues = validate_file(write_launch_file(tmp_path, "tables.launch.py", source))
         assert [issue.severity for issue in issues if "Duplicate" in issue.message] == [severity]
+
+    def test_the_remark_names_the_condition_of_the_pushes(self, tmp_path, node):
+        # Both have the name /x only when `use_namespace` is false.
+        group = "GroupAction([PushRosNamespace('{}', condition=IfCondition(use_namespace)), NODE])"
+        body = "    use_namespace = LaunchConfiguration('use_namespace')\n"
+        body += f"    return LaunchDescription([{group.format('left')}, {group.format('right')}])\n"
+        path = write_launch_file(tmp_path, "robots.launch.py", _HANDED + body.replace("NODE", node))
+        (issue,) = [issue for issue in validate_file(path) if "Duplicate" in issue.message]
+        assert issue.severity == "warning"
+        assert issue.message.endswith("(only for some values of the conditions that decide the namespace)")
