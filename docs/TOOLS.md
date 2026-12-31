@@ -94,8 +94,8 @@ needs and no rule mentions is reported. When a rule installs only `config/other.
 missing `config/params.yaml` is not. After a build, look for the files in the install space.
 
 Before it reports a misspelled endpoint name, the check looks for that name in quotes in the
-other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.h`), YAML,
-XML, and JSON. A match, even in a comment, can hide the warning, because the tool cannot tell
+other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`,
+`.h`), YAML, XML, and JSON. A match, even in a comment, can hide the warning, because the tool cannot tell
 how the name is used there. Other files, such as `.xacro` or a source outside every package,
 are not searched.
 

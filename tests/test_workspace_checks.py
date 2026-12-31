@@ -955,6 +955,238 @@ class TestSetupWithoutEntryPoints:
                              cmake="project(demo)\nament_package()\n") == []
 
 
+SETUP_FOR_PACKAGES = """\
+from setuptools import setup, find_packages, find_namespace_packages
+
+package_name = 'demo'
+setup(name=package_name, version='1', {packages}
+      entry_points={{'console_scripts': ['go = demo.driver:main']}})
+"""
+MAIN = "def main():\n    print('ran')\n"
+
+
+def package_files(root, files):
+    """Write *files* and a package.xml into root/demo, with an empty demo/__init__.py."""
+    package = root / "demo"
+    manifest = '<?xml version="1.0"?>\n<package format="3">\n  <name>demo</name>\n</package>\n'
+    for relative, text in {"package.xml": manifest, "demo/__init__.py": "", **files}.items():
+        target = package / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return package
+
+
+def installed_run(package, work):
+    """What the script `go` of *package* prints or raises after a real setuptools install below *work*."""
+    prefix = work / "prefix"
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    built = subprocess.run(
+        [sys.executable, "setup.py", "-q", "install", "--prefix", str(prefix), "--single-version-externally-managed",
+         "--record", str(work / "record")], cwd=package, env=environment, capture_output=True, text=True, timeout=60)
+    assert built.returncode == 0, built.stderr
+    script, = [path for path in prefix.rglob("go*") if path.is_file() and path.suffix in ("", ".py")][:1]
+    libraries = {str(path.parent.parent) for path in prefix.rglob("demo/__init__.py")}
+    ran = subprocess.run([sys.executable, str(script)], cwd=work, capture_output=True, text=True, timeout=60,
+                         env={**environment, "PYTHONPATH": os.pathsep.join(libraries)})
+    return ran.stdout.strip() or ran.stderr.strip().splitlines()[-1].split(":")[0]
+
+
+class TestModuleBesideAPackageOfTheSameName:
+    """demo/driver.py and demo/driver/__init__.py: Python reads the package when it is installed."""
+
+    FIND, LIST = "packages=find_packages(),", "packages=['demo'],"
+    # packages=, the text of driver.py and of driver/__init__.py (None: no such file), what the installed script does
+    INSTALLED = [
+        pytest.param(FIND, MAIN, "", "AttributeError", id="module-has-main"),
+        pytest.param(FIND, "", MAIN, "ran", id="package-has-main"),
+        pytest.param(FIND, MAIN, None, "ran", id="module-alone"),
+        pytest.param(FIND, None, MAIN, "ran", id="package-alone"),
+        pytest.param(LIST, MAIN, "", "ran", id="package-left-out"),
+        pytest.param(LIST, "", MAIN, "AttributeError", id="package-left-out-has-main"),
+        pytest.param("packages=find_packages(exclude=['demo.driver']),", MAIN, "", "ran", id="excluded"),
+        pytest.param("packages=find_packages(include=['demo', 'demo.*']),", MAIN, "", "AttributeError", id="included"),
+        pytest.param("packages=[package_name, package_name + '/driver'],", "", MAIN, "ran", id="slash-form"),
+        pytest.param("packages=['demo'], package_data={'': ['py.typed']},", "", MAIN, "AttributeError",
+                     id="data-that-is-no-code"),
+    ]
+
+    def files(self, packages, module, regular):
+        files = {"setup.py": SETUP_FOR_PACKAGES.format(packages=packages), "demo/driver/data.txt": ""}
+        files.update({name: text for name, text in (("demo/driver.py", module), ("demo/driver/__init__.py", regular))
+                      if text is not None})
+        return files
+
+    @pytest.mark.parametrize("packages,module,regular,result", INSTALLED)
+    def test_the_check_says_what_the_installed_script_does(self, tmp_path, packages, module, regular, result):
+        package = package_files(tmp_path / "ws", self.files(packages, module, regular))
+        messages = [issue["message"] for issue in found(tmp_path / "ws", "entry-point")]
+        assert installed_run(package, tmp_path) == result
+        assert len(messages) == (result != "ran"), messages
+
+    @pytest.mark.parametrize("packages", [
+        "packages=PACKAGES,", "packages=find_namespace_packages(),", "packages=find_packages('.'  + ''),",
+        "packages=find_packages(exclude=EXCLUDED),", "packages=['demo'], package_data={'demo': ['driver/*']},",
+        "packages=['demo'], include_package_data=True,", "packages=['demo'], py_modules=['demo.driver.__init__'],",
+        "packages=find_packages(), package_dir={'demo': 'other'},", ""])
+    @pytest.mark.parametrize("module,regular", [(MAIN, ""), ("", MAIN)])
+    def test_an_open_choice_is_not_judged(self, tmp_path, packages, module, regular):
+        package_files(tmp_path, self.files(packages, module, regular))
+        assert found(tmp_path, "entry-point") == []
+
+    def test_an_open_choice_is_judged_when_neither_file_has_the_function(self, tmp_path):
+        package_files(tmp_path, self.files("packages=PACKAGES,", "", ""))
+        issue, = found(tmp_path, "entry-point")
+        assert "demo/driver/__init__.py and demo/driver.py define no 'main'" in issue["message"]
+
+    def test_the_node_of_the_package_is_the_one_that_is_checked(self, tmp_path):
+        package = make_package(tmp_path, files={
+            "launch/demo.launch.py": LAUNCH.replace("output='screen'", "remappings=[('/speed', '/fast')]"),
+            "demo/driver/__init__.py": NODE.replace("'status'", "'speed'")})
+        setup = (package / "setup.py").read_text().replace("packages=['demo']", "packages=['demo', 'demo.driver']")
+        assert "remapping has no effect" in found(tmp_path, "remapping")[0]["message"]
+        (package / "setup.py").write_text(setup)
+        assert found(tmp_path, "remapping") == []
+
+
+class TestScriptsOfTheOtherSetupFiles:
+    """The target of a console script is checked in whichever setup file declares it."""
+
+    CFG = "[options.entry_points]\nconsole_scripts =\n    # go = demo.driver:none\n    go = {target}\n"
+    TOML = "[project]\nname = 'demo'\nversion = '1'\n\n[project.scripts]\ngo = '{target}'\n"
+    PLACES = [pytest.param("setup.cfg", CFG, 4, id="cfg"),
+              pytest.param("pyproject.toml", TOML, 6, id="pyproject", marks=PYPROJECT_READ)]
+
+    def files(self, name, text, entry=""):
+        return {"setup.py": f"from setuptools import setup\nsetup(name='demo', packages=['demo'], {entry})\n",
+                "demo/driver.py": MAIN + "\n\nclass App:\n    @staticmethod\n    def run():\n        print('ran')\n",
+                name: text}
+
+    @pytest.mark.parametrize("target,says,result", [
+        ("demo.driver:typo", "defines no 'typo'", "AttributeError"),
+        ("demo.gone:main", "points at module demo.gone, which does not exist", "ModuleNotFoundError"),
+        ("demo.driver:main", None, "ran"), ("demo.driver:App.run", None, "ran")])
+    @pytest.mark.parametrize("name,text,line", PLACES)
+    def test_a_target_is_checked_as_in_setup_py(self, tmp_path, name, text, line, target, says, result):
+        package = package_files(tmp_path / "ws", self.files(name, text.format(target=target)))
+        issues = found(tmp_path / "ws", "entry-point")
+        assert installed_run(package, tmp_path) == result
+        assert [(issue["file"], issue["line"], issue["severity"]) for issue in issues] == (
+            [(f"demo/{name}", line, "error")] if says else [])
+        assert says is None or says in issues[0]["message"]
+
+    @pytest.mark.parametrize("value", ["rclpy.other:main", "demo.driver", "demo.driver:main main", "%(home)s:main"])
+    def test_a_target_that_is_not_read_here_is_not_judged(self, tmp_path, value):
+        package_files(tmp_path, self.files("setup.cfg", self.CFG.format(target=value)))
+        assert found(tmp_path, "entry-point") == []
+
+    # demo/ in the root of the package is not the installed one: the modules come from src/demo.
+    @pytest.mark.parametrize("name,text", [
+        pytest.param("setup.cfg", CFG + "\n[options]\npackage_dir =\n    = src\n", id="cfg"),
+        pytest.param("pyproject.toml", TOML + "\n[tool.setuptools.package-dir]\n'' = 'src'\n", id="pyproject",
+                     marks=PYPROJECT_READ),
+        pytest.param("setup.cfg", None, id="setup-py")])
+    def test_a_target_in_a_mapped_directory_is_not_judged(self, tmp_path, name, text):
+        entry = "" if text else "package_dir={'': 'src'}, entry_points={'console_scripts': ['go = demo.other:main']}"
+        files = self.files(name, (text or "").format(target="demo.other:main"), entry)
+        package = package_files(tmp_path / "ws", {**files, "src/demo/__init__.py": "", "src/demo/other.py": MAIN})
+        assert installed_run(package, tmp_path) == "ran"
+        assert found(tmp_path / "ws", "entry-point") == []
+
+    # Which declaration setuptools takes: setup.py before setup.cfg, and [project] before both. No finding for one
+    # that is not the one installed, or where the releases of setuptools differ.
+    @pytest.mark.parametrize("extra,entry", [
+        pytest.param({}, "entry_points={'console_scripts': ['go = demo.driver:main']}", id="setup-py"),
+        pytest.param({}, "entry_points=ENTRIES", id="computed"), pytest.param({}, "**settings", id="kwargs"),
+        pytest.param({}, "cmdclass={'install': Install}", id="cmdclass"),
+        pytest.param({"pyproject.toml": "[project]\nname = 'demo'\nversion = '1'\n"}, "", id="project-table"),
+        pytest.param({"pyproject.toml": "[build-system]\nrequires = ['poetry-core']\n"
+                                        "build-backend = 'poetry.core.masonry.api'\n"}, "", id="other-backend")])
+    def test_a_declaration_that_may_not_be_the_installed_one_is_not_judged(self, tmp_path, extra, entry):
+        files = self.files("setup.cfg", self.CFG.format(target="demo.driver:typo"), entry)
+        package_files(tmp_path, {**files, **extra})
+        assert found(tmp_path, "entry-point") == []
+
+    @PYPROJECT_READ
+    @pytest.mark.parametrize("extra,entry,project", [
+        pytest.param({}, "entry_points={'console_scripts': ['go = demo.driver:main']}", TOML, id="setup-py"),
+        pytest.param({"setup.cfg": CFG.format(target="demo.driver:main")}, "", TOML, id="setup-cfg"),
+        pytest.param({}, "", TOML.replace("[project.scripts]", "dynamic = ['scripts']\n[project.scripts]"),
+                     id="dynamic")])
+    def test_a_project_table_beside_another_declaration_is_not_judged(self, tmp_path, extra, entry, project):
+        files = self.files("pyproject.toml", project.format(target="demo.driver:typo"), entry)
+        package_files(tmp_path, {**files, **extra})
+        assert found(tmp_path, "entry-point") == []
+
+    def test_no_code_of_the_package_is_run(self, tmp_path):
+        trap = f"open({str(tmp_path / 'ran')!r}, 'w')\n"
+        files = self.files("setup.cfg", self.CFG.format(target="demo.driver:typo"))
+        package_files(tmp_path, {name: (trap if name.endswith(".py") else "") + text for name, text in files.items()})
+        assert len(found(tmp_path, "entry-point")) == 1 and not (tmp_path / "ran").exists()
+
+
+class TestScriptDirectory:
+    """[install] install_scripts and [develop] script_dir say where the scripts go; ROS 2 runs lib/<package>."""
+
+    ENTRY = "entry_points={'console_scripts': ['go = demo.driver:main']}"
+
+    def judged(self, root, setup_cfg, entry=ENTRY, **files):
+        package_files(root, {
+            "setup.py": f"from setuptools import setup\nsetup(name='demo', packages=['demo'], {entry})\n",
+            "demo/driver.py": MAIN, "setup.cfg": setup_cfg, **files})
+        return [(issue["severity"], issue["line"], issue["message"]) for issue in found(root, "entry-point")]
+
+    @staticmethod
+    def cfg(develop="$base/lib/demo", install="$base/lib/demo"):
+        return f"[develop]\nscript_dir={develop}\n[install]\ninstall_scripts={install}\n"
+
+    def test_the_directories_ros2_pkg_create_writes_are_right(self, tmp_path):
+        assert self.judged(tmp_path, self.cfg()) == []
+
+    @pytest.mark.parametrize("value", [
+        "$base/lib/old_name", "$base/lib/old_name/", "$base//lib/old_name", "\n    $base/lib/old_name",
+        "$base/lib/Demo"])
+    def test_a_wrong_install_directory_is_an_error(self, tmp_path, value):
+        (severity, line, message), = self.judged(tmp_path, self.cfg(install=value))
+        assert (severity, line) == ("error", 4)
+        assert "lib/demo" in message and value.strip().rstrip("/").split("/")[-1] in message
+
+    def test_a_wrong_develop_directory_is_a_warning_for_symlink_installs(self, tmp_path):
+        (severity, line, message), = self.judged(tmp_path, self.cfg(develop="$base/lib/old_name"))
+        assert (severity, line) == ("warning", 2) and "--symlink-install" in message
+
+    def test_both_wrong_is_one_finding_that_names_both(self, tmp_path):
+        (severity, line, message), = self.judged(tmp_path, self.cfg("$base/lib/old_name", "$base/lib/old_name"))
+        assert (severity, line) == ("error", 4) and "script_dir" in message
+
+    def test_the_last_spelling_counts(self, tmp_path):
+        wrong, right = "$base/lib/old_name", "$base/lib/demo"
+        for index, (first, second, issues) in enumerate(((wrong, right, 0), (right, wrong, 1))):
+            text = f"[install]\ninstall_scripts={first}\ninstall-scripts={second}\n"
+            assert len(self.judged(tmp_path / str(index), text)) == issues
+
+    @pytest.mark.parametrize("value", [
+        "$base/bin", "$base/lib/demo/tools", "$base/lib/$dist_name", "$prefix/lib/old_name", "${base}/lib/old_name",
+        "$base/share/old_name", "/opt/tools/lib/old_name", "bin"])
+    def test_a_directory_of_the_users_own_is_not_judged(self, tmp_path, value):
+        assert self.judged(tmp_path, self.cfg(value, value)) == []
+
+    @pytest.mark.parametrize("entry", [
+        ENTRY + ", cmdclass={'install': Install}", ENTRY + ", **settings", "scripts=[]", "entry_points={}"])
+    def test_a_setup_that_may_place_scripts_itself_or_has_none_is_not_judged(self, tmp_path, entry):
+        assert self.judged(tmp_path, self.cfg("$base/lib/old_name", "$base/lib/old_name"), entry) == []
+
+    def test_a_missing_setup_cfg_or_section_is_not_judged(self, tmp_path):
+        assert self.judged(tmp_path, "[flake8]\nmax-line-length = 100\n") == []
+
+    @pytest.mark.parametrize("files", [
+        {"pyproject.toml": "[build-system]\nrequires = ['setuptools']\n"}, {}], ids=["build-system", "cfg-scripts"])
+    def test_other_setup_files_do_not_hide_it(self, tmp_path, files):
+        scripts = "" if files else "[options.entry_points]\nconsole_scripts =\n    go = demo.driver:main\n"
+        issue, = self.judged(tmp_path, scripts + self.cfg(install="$base/lib/old_name"),
+                             self.ENTRY if files else "", **files)
+        assert issue[0] == "error"
+
+
 class TestEntryPoints:
     def test_console_script_module_that_does_not_exist(self, tmp_path):
         make_package(tmp_path, scripts={"driver": "demo.driver:main", "viewer": "demo.viewer:main"})
@@ -2319,9 +2551,12 @@ class TestRemappings:
         assert "remaps 'cmd' to '/robot/cmd'" in issue["message"]
         assert "it uses: command, status" in issue["message"]
 
-    @pytest.mark.parametrize("origin", ["command", "/command", "~/status", "__node", "__ns"])
-    def test_remapping_of_a_name_the_node_uses_is_silent(self, tmp_path, origin):
-        make_package(tmp_path, files={"launch/demo.launch.py": remapped((origin, "/robot/x"))})
+    # __node takes one token: with /robot/x as its value the node would not start.
+    @pytest.mark.parametrize("origin,target", [
+        ("command", "/robot/x"), ("/command", "/robot/x"), ("~/status", "/robot/x"), ("__node", "robot_x"),
+        ("__ns", "/robot/x")])
+    def test_remapping_of_a_name_the_node_uses_is_silent(self, tmp_path, origin, target):
+        make_package(tmp_path, files={"launch/demo.launch.py": remapped((origin, target))})
         assert found(tmp_path) == []
 
     def test_services_and_actions_are_names_too(self, tmp_path):
@@ -2638,6 +2873,46 @@ class TestRemappings:
         message, = self.ruled(tmp_path, origin, "scan", self.IN_R1)
         assert message == (f"remaps '{origin}' to '/x', but rcl does not accept '{origin}' as the name in a remap "
                            "rule, so the node does not start.")
+
+    # The right half has rules of its own: a backreference, a kind or a substitution is not accepted there, a namespace
+    # starts with a slash and a node name is one token.
+    REFUSED_TARGETS = [("scan", target, "name") for target in (
+        "my-output", "/x//y", "2invalid", "", "a__b", "*", "/a/", "~", "/", "\\\\1", "/x/\\\\1", "a.b", "{node}/x",
+        "rostopic://x", "__a", "/a/2b")] + [("__ns", target, "namespace") for target in (
+            "robot", "", "~/a", "//a", "/a__b")] + [("__node", target, "node name") for target in (
+                "bad-name", "a__b", "/robot/x", "")] + [
+                    ("__name", "a/b", "node name"), ("driver:__ns", "robot", "namespace")]
+
+    def retargeted(self, tmp_path, origin, target, name="'scan'", extra=""):
+        make_package(tmp_path, files={"demo/driver.py": NODE.replace("'status'", name), "launch/demo.launch.py": (
+            LAUNCH.replace("output='screen'", f"remappings=[('{origin}', {target}){extra}]"))})
+        return [issue["message"] for issue in found(tmp_path, "remapping")]
+
+    @pytest.mark.parametrize("origin,target,what", REFUSED_TARGETS)
+    def test_a_new_name_rcl_refuses_is_reported(self, tmp_path, origin, target, what):
+        message, = self.retargeted(tmp_path, origin, f"'{target}'")
+        shown = target.replace("\\\\", "\\")
+        assert message == (f"remaps '{origin}' to '{shown}', but rcl does not accept '{shown}' as the new {what} in a "
+                           "remap rule, so the node does not start.")
+
+    @pytest.mark.parametrize("origin,target", [("scan", target) for target in (
+        "'/good'", "'good'", "'~/x'", "'_a'", "'a_'", "'ros'", "'rostopic'", "'x/ros'", "'~/a/b'",
+        "LaunchConfiguration('to')", "['/x/', LaunchConfiguration('to')]")] + [
+            ("__ns", "'/robot'"), ("__ns", "'/'"), ("__ns", "'/a/b'"), ("__ns", "'/a/'"), ("__node", "'front'"),
+            ("driver:__node", "'front'"), ("__ns", "LaunchConfiguration('ns')")])
+    def test_a_new_name_rcl_accepts_or_a_computed_one_is_silent(self, tmp_path, origin, target):
+        assert self.retargeted(tmp_path, origin, target) == []
+
+    def test_a_refused_rule_is_one_finding_whatever_else_is_wrong_with_it(self, tmp_path):
+        message, = self.retargeted(tmp_path / "misspelt", "statsu", "'my-b'")
+        assert message.endswith("so the node does not start.")
+        message, = self.retargeted(tmp_path / "both", "my-a", "'my-b'")
+        assert "does not accept 'my-a' as the name" in message
+
+    @pytest.mark.parametrize("origin,target", [("scan", "my-output"), ("my-scan", "/x"), ("__ns", "robot")])
+    def test_a_topic_name_that_is_not_known_does_not_hide_a_refused_rule(self, tmp_path, origin, target):
+        message, = self.retargeted(tmp_path, origin, f"'{target}'", "self.get_name()", ", ('other', '/y')")
+        assert message.endswith("so the node does not start.")
 
     @pytest.mark.parametrize("call,own", INIT_CALLS)
     def test_a_program_that_does_not_read_the_command_line_starts_with_a_refused_rule(self, tmp_path, call, own):
@@ -3578,6 +3853,18 @@ class TestNameMismatch:
         assert "calls the service 'add_two_int', which nothing in the workspace offers" in issue["message"]
         assert "adder/adder/driver.py:12 offers 'add_two_ints' with the same type (AddTwoInts)" in issue["message"]
 
+    @pytest.mark.parametrize("name,count", [
+        ("extra.hh", 0), ("extra.hxx", 0), ("extra.HPP", 0), ("extra.H", 0), ("extra.CPP", 0), ("extra.YAML", 0),
+        ("extra.h", 0), ("extra.cpp", 0), ("extra.txt", 1)])
+    def test_the_name_in_quotes_in_another_file(self, tmp_path, name, count):
+        endpoint_package(tmp_path, "asker", CLIENT)
+        endpoint_package(tmp_path, "adder", SERVER)
+        (tmp_path / "adder" / name).write_text('service: "add_two_int"\n')
+        assert len(found(tmp_path, "name-mismatch")) == count
+
+    def test_every_file_the_audit_reads_is_searched_for_the_name(self):
+        assert qos_audit.PY_SUFFIXES | qos_audit.CPP_SUFFIXES | qos_audit.YAML_SUFFIXES <= checks.TEXT_SUFFIXES
+
     def test_counterpart_with_other_users_is_still_a_candidate(self, tmp_path):
         endpoint_package(tmp_path, "asker", CLIENT)
         endpoint_package(tmp_path, "adder", SERVER)
@@ -3947,6 +4234,93 @@ class TestInvariantLoops:
     def test_reading_the_container_elsewhere_keeps_it_judged(self, tmp_path):
         template = LOOP.replace("    return topics", "    print(len(to_remove), sorted(to_remove))\n    return topics")
         assert len(self.findings(tmp_path, "while topic in to_remove:\n        topics.remove(topic)", template)) == 1
+
+
+class TestLoopsThatCanEnd:
+    """Each program is run: a loop that ends has no finding, and one that does not has its finding."""
+
+    COUNTED = """
+def main():
+    seen = []
+    {before}
+    turns = 0
+    while 'x' not in seen:
+        {body}
+        turns += 1
+        if turns > 50:
+            raise RuntimeError('endless')
+"""
+
+    def endless(self, tmp_path, source, start="main()"):
+        """Whether the program was stopped as endless; `if turns > 50` is not in the text that is checked."""
+        guard = "        turns += 1\n        if turns > 50:\n            raise RuntimeError('endless')\n"
+        source = textwrap.dedent(source).strip("\n") + "\n"
+        assert guard in source
+        done = subprocess.run([sys.executable, "-c", source + start], capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0 or "RuntimeError: endless" in done.stderr, done.stderr
+        make_package(tmp_path, files={"demo/tools.py": plain_module(source.replace(guard, ""))})
+        return done.returncode != 0, len(found(tmp_path, "invariant-loop"))
+
+    @pytest.mark.parametrize("before,body,ends", [
+        ("print(other := seen)", "other.append('x')", True),
+        ("for other in [seen]:\n        pass", "other.append('x')", True),
+        ("for other in list((seen,)):\n        pass", "other.append('x')", True),
+        ("for _, other in enumerate((seen,)):\n        pass", "other.append('x')", True),
+        ("for other in [max(seen, [])]:\n        pass", "other.append('x')", True),
+        ("for other in (seen for _ in 'a'):\n        pass", "other.append('x')", True),
+        ("match seen:\n        case other:\n            pass", "other.append('x')", True),
+        ("match [seen]:\n        case [other]:\n            pass", "other.append('x')", True),
+        ("from contextlib import nullcontext\n    with nullcontext(seen) as other:\n        pass",
+         "other.append('x')", True),
+        ("other, _ = seen, 1", "other.append('x')", True),
+        ("other = []", "other.append('x')", False),
+        ("for item in seen:\n        print(item)", "pass", False),
+        ("for index, item in enumerate(seen):\n        print(item)", "pass", False),
+    ])
+    def test_a_second_name_of_the_container(self, tmp_path, before, body, ends):
+        source = self.COUNTED.replace("{before}", before).replace("{body}", body)
+        assert self.endless(tmp_path, source) == ((False, 0) if ends else (True, 1))
+
+    @pytest.mark.parametrize("condition,before,body,ends", [
+        # The item, or another name of the condition, is changed without being bound again.
+        ("item in seen", "item = [1]\n    seen.append([1])\n    held = item", "held.append(2)", True),
+        ("RUNNING and 'x' not in seen", "", "stop()", True),
+        ("status not in seen", "status = FLAG\n    seen.append([9])", "FLAG.append(9)", True),
+        ("status not in seen", "status = FLAG\n    seen.append([9])", "change()", True),
+        ("'x' not in seen and rest", "rest = [1]\n    held = rest", "held.clear()", True),
+        # Nothing can change these.
+        ("'x' not in seen and found is None", "found = None", "pass", False),
+        ("item in seen", "item = 'a'\n    seen.append('a')", "FLAG.append(1)", False),
+        ("item in seen", "item = f'{1}'\n    seen.append('1')", "change()", False),
+    ])
+    def test_the_other_names_of_the_condition(self, tmp_path, condition, before, body, ends):
+        source = self.COUNTED.replace("'x' not in seen", condition).replace("{before}", before or "pass").replace(
+            "{body}", body)
+        source = ("RUNNING = True\nFLAG = []\n\n\ndef stop():\n    globals()['RUNNING'] = False\n\n\n"
+                  "def change():\n    FLAG.append(9)\n\n\n" + textwrap.dedent(source).strip("\n") + "\n")
+        assert self.endless(tmp_path, source) == ((False, 0) if ends else (True, 1))
+
+    def test_an_item_another_thread_holds_is_not_judged(self, tmp_path):
+        make_package(tmp_path, files={"demo/tools.py": plain_module("""
+            from threading import Timer
+
+
+            def main():
+                seen = [[1]]
+                item = [1]
+                Timer(0.1, item.append, args=(2,)).start()
+                Timer(0.1, print, args=(item,)).start()
+                while item in seen:
+                    pass
+        """)})
+        assert found(tmp_path, "invariant-loop") == []
+
+    def test_an_item_that_is_not_known_is_judged_when_the_body_calls_nothing_else(self, tmp_path):
+        for name, body, count in (("a", "topics.remove(topic)", 1), ("b", "print(topic)", 0),
+                                  ("c", "topics.remove(topic)\n        spin_once()", 0)):
+            make_package(tmp_path / name, files={"demo/tools.py": plain_module(
+                LOOP.format(loop=f"while topic in to_remove:\n        {body}"))})
+            assert len(found(tmp_path / name, "invariant-loop")) == count, name
 
 
 class TestEnvironmentNumbers:
@@ -4853,6 +5227,86 @@ class TestOtherClient:
     ])
     def test_what_is_consistent_or_cannot_be_decided_is_silent(self, tmp_path, body):
         assert self.findings(tmp_path, body) == []
+
+
+class TestTheSameClient:
+    """Two attributes of self are two clients only when the class shows it."""
+
+    CLASS = ("import rclpy\nfrom rclpy.node import Node\nfrom std_srvs.srv import Trigger\n\n\n"
+             "def block(client):\n    client.wait_for_service()\n\n\n"
+             "class Client(Node):\n    def __init__(self):\n        super().__init__('client')\n"
+             "        self.trigger = self.create_client(Trigger, '/trigger')\n")
+    TWO = "        self.active = self.create_client(Trigger, '/active')\n"
+    RUN = ("\n    def run(self):\n        if self.trigger.wait_for_service(timeout_sec=1.0):\n"
+           "            self.active.call_async(Trigger.Request())\n")
+    READY = ("\n    def run(self):\n        self.trigger.wait_for_service()\n        if self.{}.service_is_ready():\n"
+             "            self.active.call_async(Trigger.Request())\n")
+
+    def messages(self, tmp_path, body, before=CLASS):
+        make_package(tmp_path, depends=("rclpy", "std_srvs"), files={"demo/driver.py": before + body})
+        return [issue["message"] for issue in found(tmp_path, "other-client")]
+
+    @pytest.mark.parametrize("body", [
+        "        self.active = self.trigger\n" + RUN,
+        "        self.active = None\n        self.active = self.trigger\n" + RUN,
+        "\n    @property\n    def active(self):\n        return self.trigger\n" + RUN,
+        "        self.active, self.other = self.trigger, None\n" + RUN,
+        "        client = self.trigger\n        self.active = client\n" + RUN,
+        RUN,
+    ], ids=["alias", "alias-after-none", "property", "unpacked", "through-a-local", "never-assigned-here"])
+    def test_another_name_of_the_client_that_was_waited_for_is_silent(self, tmp_path, body):
+        assert self.messages(tmp_path, body) == []
+
+    def test_an_alias_that_is_replaced_later_is_silent(self, tmp_path):
+        assert self.messages(tmp_path, "        self.active = self.trigger\n" + self.TWO + self.RUN) == []
+
+    def test_a_helper_that_may_return_a_client_it_keeps_is_silent(self, tmp_path):
+        before = self.CLASS.replace("self.create_client(Trigger, '/trigger')", "self.client('/trigger')")
+        assert self.messages(tmp_path, "        self.active = self.client('/trigger')\n" + self.RUN, before) == []
+
+    @pytest.mark.parametrize("body", [
+        TWO + "        self.active.wait_for_service()\n" + RUN,
+        TWO + "        for client in (self.trigger, self.active):\n            client.wait_for_service()\n" + RUN,
+        TWO + ("        self.wait(self.active)\n\n    def wait(self, client):\n"
+               "        client.wait_for_service()\n") + RUN,
+        TWO + "        block(self.active)\n" + RUN,
+        TWO + "\n    def ready(self):\n        return self.active.service_is_ready()\n" + RUN,
+        TWO + READY.format("active"),
+    ], ids=["constructor", "loop", "method", "function", "ready-in-another-method", "ready"])
+    def test_a_client_that_is_waited_for_elsewhere_is_silent(self, tmp_path, body):
+        assert self.messages(tmp_path, body) == []
+
+    FACTORY = ("\n    def make(self, name):\n        client = self.create_client(Trigger, name)\n"
+               "        while not client.wait_for_service(timeout_sec=1.0):\n            pass\n        return client\n")
+
+    @pytest.mark.parametrize("body", [
+        "        self.active = self.make('/active')\n" + FACTORY + RUN,
+        "        self.active = make(self, '/active')\n" + RUN + FACTORY.replace("\n    ", "\n"),
+        "        self.active = None\n        self.active = self.make('/active')\n" + FACTORY + RUN,
+        TWO + "        for client in self.clients:\n            client.wait_for_service()\n" + RUN,
+        TWO + "\n    def ready(self):\n        return all(c.service_is_ready() for c in self.clients)\n" + RUN,
+    ], ids=["method", "function", "none-first", "all-clients", "all-clients-in-another-method"])
+    def test_a_client_that_was_waited_for_when_it_was_made_is_silent(self, tmp_path, body):
+        assert self.messages(tmp_path, body) == []
+
+    @pytest.mark.parametrize("body", [
+        "        self.active = self.make('/active')\n" + FACTORY.replace(
+            "while not client.wait_for_service(timeout_sec=1.0)", "if client is None") + RUN,
+        TWO + "        self.count = len(list(self.clients))\n" + RUN,
+        TWO + FACTORY + RUN,
+    ], ids=["a-factory-that-does-not-wait", "clients-only-counted", "a-factory-of-other-clients"])
+    def test_a_client_that_nothing_waited_for_is_reported(self, tmp_path, body):
+        message, = self.messages(tmp_path, body)
+        assert "sends its request through self.active, which it never waits for" in message
+
+    @pytest.mark.parametrize("body", [
+        TWO + RUN, TWO.replace("/active", "/trigger") + RUN, TWO + READY.format("trigger"),
+        TWO + RUN + "\n    def close(self):\n        self.destroy_client(self.active)\n",
+        "        self.active = None\n" + TWO + RUN,
+    ], ids=["two-services", "one-service", "only-the-other-is-ready", "destroyed", "none-first"])
+    def test_two_clients_are_reported(self, tmp_path, body):
+        message, = self.messages(tmp_path, body)
+        assert "sends its request through self.active, which it never waits for" in message
 
 
 class TestClassAttribute:
