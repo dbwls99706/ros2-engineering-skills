@@ -1019,6 +1019,31 @@ def test_5a_p05_needs_every_scenario_of_the_driver(monkeypatch, tmp_path, listed
     assert P05_LIST and (report.failed == []) is complete, report.lines
 
 
+CLIENT_LIST = re.findall(r'^    \{"(\w+)", \1\},$',
+                         (ROOT / 'tests/fixtures/ros2_5a/driver_clients_real.cpp').read_text(), re.M)
+RT_LIST = re.findall(r'^      \{"(\w+)", \1\},$',
+                     (ROOT / 'tests/fixtures/rclcpp_async_stub/driver_executor.cpp').read_text(), re.M)
+
+
+@pytest.mark.parametrize('check,program,names', [
+    ('check_clients', 'clients_driver', CLIENT_LIST), ('check_rt_executor', 'rt_executor_driver', RT_LIST)])
+def test_5a_drivers_need_every_scenario_to_pass(monkeypatch, tmp_path, check, program, names):
+    gate, _ = _gate_5a(monkeypatch, 'jazzy')
+    driver = tmp_path / 'install/p05_harness/lib/p05_harness' / program
+    driver.parent.mkdir(parents=True)
+    (tmp_path / 'install/setup.bash').touch()
+    failed = {}
+    for case, listed, broken in (('all', names, 'none'), ('one-missing', names[:-1], 'none'),
+                                 ('one-fails', names, names[0])):
+        driver.write_text('#!/bin/bash\nif [[ $1 == --list ]]; then echo "%s"; else [[ $1 != %s ]]; fi\n'
+                          % ('\n'.join(listed), broken))
+        driver.chmod(0o755)
+        report = gate.Report()
+        getattr(gate, check)(report, tmp_path)
+        failed[case] = len(report.failed)
+    assert failed == {'all': 0, 'one-missing': 1, 'one-fails': 1}
+
+
 class _Graph:
     """As much of rclpy as check_rclpy_graph() uses, all endpoints in one process and in simulated
     time: Rate.sleep() takes *sleeps* in turn, and a line that a node logs arrives on /rosout as

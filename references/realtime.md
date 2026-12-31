@@ -97,17 +97,20 @@ cat /sys/devices/system/cpu/isolated  # Should show "2-3"
 ```cpp
 #include <pthread.h>
 #include <sched.h>
+#include <string>
+#include <system_error>
 
+// For the calling thread. Throws when the kernel refuses: a thread that goes on
+// without its priority is not real-time. The usual reason is a missing rtprio
+// limit (section 2).
 void set_thread_rt_priority(int priority)
 {
-  struct sched_param param{};
+  sched_param param{};
   param.sched_priority = priority;  // 1 (lowest) to 99 (highest)
-
-  int ret = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
-  if (ret != 0) {
-    // Common failure: insufficient privileges
-    // Ensure /etc/security/limits.d/ is configured and user is in realtime group
-    std::cerr << "Failed to set RT priority: " << strerror(ret) << std::endl;
+  const int error = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+  if (error != 0) {
+    throw std::system_error(
+      error, std::generic_category(), "SCHED_FIFO priority " + std::to_string(priority));
   }
 }
 ```
@@ -129,19 +132,26 @@ void set_thread_rt_priority(int priority)
 
 ```cpp
 #include <pthread.h>
+#include <string>
+#include <system_error>
 
+// For the calling thread. Throws when the CPU does not exist or is not allowed
+// for this process (cpuset of a container or of a service).
 void pin_thread_to_cpu(int cpu_id)
 {
   cpu_set_t cpuset;
   CPU_ZERO(&cpuset);
   CPU_SET(cpu_id, &cpuset);
-  pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+  const int error = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+  if (error != 0) {
+    throw std::system_error(
+      error, std::generic_category(), "affinity to CPU " + std::to_string(cpu_id));
+  }
 }
-
-// Example: Pin the control thread to isolated CPU 2
-pin_thread_to_cpu(2);
-set_thread_rt_priority(70);
 ```
+
+The control thread calls both before its loop, for example `pin_thread_to_cpu(2)` for
+an isolated CPU and `set_thread_rt_priority(70)`; section 5 shows it in an executor.
 
 ## 4. Memory allocation strategies
 
@@ -154,6 +164,12 @@ control loop, a single 100 µs allocation spike breaks determinism.
 ### Pre-allocation pattern
 
 ```cpp
+#include <memory>
+#include <vector>
+
+#include <rclcpp/rclcpp.hpp>
+#include <trajectory_msgs/msg/joint_trajectory_point.hpp>
+
 class RTController : public rclcpp::Node
 {
 public:
@@ -168,28 +184,6 @@ public:
     cmd_msg_ = std::make_unique<trajectory_msgs::msg::JointTrajectoryPoint>();
     cmd_msg_->positions.resize(NUM_JOINTS);
     cmd_msg_->velocities.resize(NUM_JOINTS);
-
-    // Lock memory pages to prevent page faults.
-    // WARNING: MCL_FUTURE locks ALL future allocations. If the process exceeds
-    // the RLIMIT_MEMLOCK limit, mlockall fails and subsequent mmap/malloc may
-    // also fail. Always check limits before calling.
-    struct rlimit mem_limit;
-    getrlimit(RLIMIT_MEMLOCK, &mem_limit);
-    if (mem_limit.rlim_cur != RLIM_INFINITY) {
-      RCLCPP_WARN(get_logger(),
-        "RLIMIT_MEMLOCK is %lu bytes (not unlimited). "
-        "Set memlock=unlimited in /etc/security/limits.d/ for RT.",
-        mem_limit.rlim_cur);
-    }
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
-      RCLCPP_WARN(get_logger(), "mlockall failed (errno=%d) — RT performance may be degraded",
-                  errno);
-    }
-  }
-
-  ~RTController() override
-  {
-    munlockall();
   }
 
 private:
@@ -200,6 +194,48 @@ private:
   std::unique_ptr<trajectory_msgs::msg::JointTrajectoryPoint> cmd_msg_;
 };
 ```
+
+### Locking the memory of the process
+
+`mlockall()` and `munlockall()` act on the whole process, not on one node.
+`main()`, or one object that lives as long as the process, owns this decision:
+
+```cpp
+#include <cerrno>
+#include <iostream>
+#include <system_error>
+
+#include <sys/mman.h>
+#include <sys/resource.h>
+
+// Call once, from main(). There is no counterpart to call: the kernel releases
+// the locks when the process ends.
+void lock_process_memory()
+{
+  rlimit limit{};
+  if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) {
+    std::cerr << "RLIMIT_MEMLOCK is " << limit.rlim_cur << " bytes. Without CAP_IPC_LOCK, "
+      "mlockall() or a later allocation can fail (section 2)" << std::endl;
+  }
+  if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+    throw std::system_error(errno, std::generic_category(), "mlockall");
+  }
+}
+```
+
+- **Never call `munlockall()` in a node or a component.** It also releases what the
+  other nodes of the container, a driver or a library locked with `mlock()`. A flag
+  "my `mlockall()` succeeded" does not help: the locks of the others go just the same.
+- **A failed lock means no real-time guarantee.** Any access to a page that is not in
+  memory can then stop the control loop. Do not start the control loop, or say
+  clearly that this run is not real-time.
+- **`MCL_FUTURE` with a limit moves the failure to later.** `mlockall()` succeeds
+  while the process is below the limit, and an allocation or a new thread fails when
+  it goes over it. Set `memlock` to `unlimited` (`LimitMEMLOCK=infinity` in a systemd
+  unit).
+- A composable node runs in the process of its container, so the container has to do
+  this. `component_container` does not lock memory: write a small container
+  `main()` that calls `lock_process_memory()` first.
 
 ### Sharing data between RT and non-RT threads
 
@@ -292,22 +328,37 @@ public `msg_` can be sized in place.
 
 ### Separating RT and non-RT callbacks
 
+A callback group only says which callbacks may run at the same time. It has no
+priority. The priority is that of the thread whose executor runs the group, so the
+RT group needs an executor and a thread of its own.
+
 ```cpp
+#include <chrono>
+#include <functional>
+#include <memory>
+
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
+
 class RTControlNode : public rclcpp::Node
 {
 public:
+  using JointState = sensor_msgs::msg::JointState;
+
   RTControlNode() : Node("rt_control")
   {
-    // High-priority group for control loop — MutuallyExclusive to prevent
-    // concurrent access to control state
+    // For the RTExecutor below. MutuallyExclusive: no concurrent access to the
+    // control state. The false (automatically_add_to_executor_with_node) keeps
+    // add_node() of the other executor from taking this group as well.
     rt_group_ = create_callback_group(
-      rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::CallbackGroupType::MutuallyExclusive, false);
 
-    // Low-priority group for diagnostics, parameters, etc.
+    // Diagnostics and other slow work: the executor that gets the node runs it
     non_rt_group_ = create_callback_group(
       rclcpp::CallbackGroupType::Reentrant);
 
-    // Control timer at 500 Hz — in RT group
+    // One control step for each joint state. The publisher sets the rate; for a
+    // rate of its own use create_wall_timer(period, callback, rt_group_).
     rclcpp::SubscriptionOptions rt_opts;
     rt_opts.callback_group = rt_group_;
     joint_state_sub_ = create_subscription<JointState>(
@@ -315,27 +366,32 @@ public:
       std::bind(&RTControlNode::control_callback, this, std::placeholders::_1),
       rt_opts);
 
-    // Diagnostics at 1 Hz — in non-RT group
-    rclcpp::SubscriptionOptions non_rt_opts;
-    non_rt_opts.callback_group = non_rt_group_;
+    // Diagnostics at 1 Hz, in the non-RT group
     diag_timer_ = create_wall_timer(
       std::chrono::seconds(1),
       std::bind(&RTControlNode::publish_diagnostics, this),
       non_rt_group_);
   }
 
+  rclcpp::CallbackGroup::SharedPtr rt_group() const {return rt_group_;}
+
 private:
   void control_callback(const JointState::ConstSharedPtr msg)
   {
-    // This runs in the RT thread — no allocations, no blocking
-    update_control(msg);
+    // This runs in the RT thread: no allocations, no blocking
+    update_control(*msg);
     send_commands();
   }
 
   void publish_diagnostics()
   {
-    // This runs in the non-RT thread — can allocate, log, etc.
+    // This runs in the thread of the other executor: can allocate, log, etc.
+    // Data that the control callback also uses needs section 4.
   }
+
+  // Provided by your controller.
+  void update_control(const JointState & state);
+  void send_commands();
 
   rclcpp::CallbackGroup::SharedPtr rt_group_;
   rclcpp::CallbackGroup::SharedPtr non_rt_group_;
@@ -347,36 +403,138 @@ private:
 ### Custom RT executor
 
 ```cpp
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+#include <rclcpp/rclcpp.hpp>
+
+// Runs one callback group on one thread with its own CPU and priority
+// (functions of section 3). One object is for one run.
 class RTExecutor
 {
 public:
+  ~RTExecutor() {stop();}
+
   void run(rclcpp::Node::SharedPtr node,
            rclcpp::CallbackGroup::SharedPtr rt_group,
            int rt_priority, int cpu_id)
   {
-    // Executor must outlive the thread — store as member
-    rt_executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
-    rt_executor_->add_callback_group(rt_group, node->get_node_base_interface());
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_ || executor_) {
+      throw std::logic_error("RTExecutor::run(): already used or stopped");
+    }
+    auto executor = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+    executor->add_callback_group(rt_group, node->get_node_base_interface());
+    executor_ = std::move(executor);
+    node_ = node;  // the callbacks use it, so it has to live as long as the thread
 
-    // Run on dedicated thread with RT priority
-    rt_thread_ = std::thread([this, rt_priority, cpu_id]() {
-      set_thread_rt_priority(rt_priority);
-      pin_thread_to_cpu(cpu_id);
-      rt_executor_->spin();
+    thread_ = std::thread([this, rt_priority, cpu_id]() {
+      try {
+        pin_thread_to_cpu(cpu_id);
+        set_thread_rt_priority(rt_priority);
+        // stop_ ends the loop. spin() with cancel() alone can miss the end.
+        while (!stop_ && rclcpp::ok()) {
+          executor_->spin_once(std::chrono::milliseconds(100));
+        }
+      } catch (...) {
+        error_ = std::current_exception();
+        failed_ = true;  // after error_: error() reads them in the other order
+      }
     });
   }
 
-  ~RTExecutor()
+  // Before, during or after run(). Waits for the callback that is running, so
+  // never call it from a callback of the RT group.
+  void stop()
   {
-    if (rt_executor_) { rt_executor_->cancel(); }
-    if (rt_thread_.joinable()) { rt_thread_.join(); }
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_ = true;
+    if (executor_) {
+      executor_->cancel();  // only wakes the thread up earlier
+    }
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  // Why the thread ended on its own (no priority, no CPU, an exception from a
+  // callback); nullptr if it did not.
+  std::exception_ptr error() const
+  {
+    return failed_ ? error_ : nullptr;
   }
 
 private:
-  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> rt_executor_;
-  std::thread rt_thread_;
+  std::mutex mutex_;  // run() against stop(); the RT thread never takes it
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> failed_{false};
+  std::exception_ptr error_;
+  rclcpp::Node::SharedPtr node_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
+  std::thread thread_;
 };
 ```
+
+The flag matters when the end comes early. `spin()` and `spin_once()` set the
+`spinning` flag of the executor when they start, and `cancel()` clears it. A
+`cancel()` that comes before `spin()` is therefore lost, and `join()` waits as long
+as the ROS context lives (rclcpp 16 to 33.0, that is Humble to Lyrical and early
+Rolling; rclcpp 33.1 and later keep an early `cancel()` for the next `spin()`). Do
+not call `rclcpp::shutdown()` to get out of it: that ends every node of the process.
+
+`main()` puts the parts together and owns the process: the memory lock, both
+executors and what happens when the RT thread ends.
+
+```cpp
+#include <chrono>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+
+#include <rclcpp/rclcpp.hpp>
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  int exit_code = EXIT_SUCCESS;
+  try {
+    lock_process_memory();  // section 4
+    auto node = std::make_shared<RTControlNode>();
+
+    // All groups of the node except rt_group(), on the main thread
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(node);
+
+    // Only rt_group(), on its own thread
+    RTExecutor rt_executor;
+    rt_executor.run(node, node->rt_group(), 70, 2);
+
+    while (rclcpp::ok() && !rt_executor.error()) {
+      executor.spin_once(std::chrono::milliseconds(100));
+    }
+    rt_executor.stop();
+    if (rt_executor.error()) {
+      std::rethrow_exception(rt_executor.error());
+    }
+  } catch (const std::exception & error) {
+    RCLCPP_FATAL(rclcpp::get_logger("rt_control"), "Control stopped: %s", error.what());
+    exit_code = EXIT_FAILURE;
+  }
+  rclcpp::shutdown();
+  return exit_code;
+}
+```
+
+The program ends when a lock, the priority or the CPU is refused. On a development
+machine without these rights, catch the error at that call and log that the run is
+not real-time. When the RT thread ends, no command is sent any more: the drives need
+a command timeout of their own (`references/safety-estop.md`).
 
 ## 6. Avoiding priority inversion
 
@@ -760,7 +918,7 @@ watch -n 1 cat /proc/interrupts
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Occasional 1–10 ms latency spikes | Page faults from dynamic allocation | Use `mlockall()`, pre-allocate all buffers |
+| Occasional 1–10 ms latency spikes | Page faults from dynamic allocation | Call `mlockall()` once in `main()` (section 4), pre-allocate all buffers |
 | Periodic jitter every 1 second | CPU frequency scaling | Set governor to `performance`: `cpupower frequency-set -g performance` |
 | RT thread starved by non-RT work | Not using isolated CPUs | Isolate CPUs with `isolcpus` kernel parameter |
 | "Operation not permitted" on `sched_setscheduler` | Missing RT privileges | Configure `/etc/security/limits.d/`, add user to `realtime` group |

@@ -5,7 +5,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 find_package(my_robot_interfaces REQUIRED)
 # P05 compile gate: the communication.md server fence (fence.inc) with the runtime driver.
 add_executable(p05_driver src/driver_real.cpp)
@@ -18,5 +20,18 @@ target_link_libraries(waitset_example rclcpp::rclcpp ${std_msgs_TARGETS})
 # R33: executor headers the references name, for the installed rclcpp version.
 add_library(executor_includes OBJECT src/executor_includes.cpp)
 target_link_libraries(executor_includes rclcpp::rclcpp)
-install(TARGETS p05_driver waitset_example DESTINATION lib/${PROJECT_NAME})
+# The communication.md clients (clients/fence.inc) with servers of the driver.
+add_executable(clients_driver src/clients/driver_clients_real.cpp)
+target_link_libraries(clients_driver rclcpp::rclcpp rclcpp_action::rclcpp_action
+  ${my_robot_interfaces_TARGETS})
+# The RTExecutor of realtime.md (rt/fence.inc) on the installed executor, and every
+# block of its real-time program together.
+add_executable(rt_executor_driver src/rt/driver_executor.cpp)
+target_link_libraries(rt_executor_driver rclcpp::rclcpp)
+add_library(rt_program OBJECT src/rt_program.cpp)
+target_link_libraries(rt_program rclcpp::rclcpp ${sensor_msgs_TARGETS} ${trajectory_msgs_TARGETS})
+foreach(example clients_driver rt_executor_driver rt_program)
+  target_compile_options(${example} PRIVATE -Wall -Wextra -Werror)
+endforeach()
+install(TARGETS p05_driver clients_driver rt_executor_driver waitset_example DESTINATION lib/${PROJECT_NAME})
 ament_package()

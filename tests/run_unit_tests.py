@@ -37,6 +37,7 @@ SECONDS = {
     'test_action_reference_runtime.py': 16,
     'test_actuation_commands.py': 63,
     'test_benchmark_capture.py': 17,
+    'test_client_reference.py': 20,
     'test_create_package.py': 29,
     'test_deployment_examples.py': 25,
     'test_destructive_commands.py': 16,

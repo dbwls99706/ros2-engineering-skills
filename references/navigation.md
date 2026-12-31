@@ -788,14 +788,67 @@ To put teleop, a mux and a stop gate in the same chain, use the integrated confi
 ### Sending waypoints programmatically (Python)
 
 ```python
-from math import sin, cos
-from nav2_simple_commander.robot_navigator import BasicNavigator
-from geometry_msgs.msg import PoseStamped
+from math import cos, sin
+
 import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import FollowWaypoints
+from nav2_simple_commander.robot_navigator import BasicNavigator
+from rclpy.action import ActionClient
+
+
+def missed_index(entry):
+    """Humble: a number. Jazzy: MissedWaypoint. Kilted and later: WaypointStatus."""
+    if isinstance(entry, int):
+        return entry
+    return entry.index if hasattr(entry, 'index') else entry.waypoint_index
+
+
+def follow_waypoints(node, client, waypoints, time_limit):
+    """Return (outcome, missed waypoints). Only 'completed' means that none was missed."""
+    if not waypoints:
+        raise ValueError('no waypoints')  # Humble reports success for an empty list
+    if not client.wait_for_server(timeout_sec=5.0):
+        return 'no server', []
+
+    def show(message):
+        node.get_logger().info(
+            f'going to waypoint {message.feedback.current_waypoint}', throttle_duration_sec=2.0)
+
+    goal = FollowWaypoints.Goal()
+    goal.poses = waypoints
+    response = client.send_goal_async(goal, feedback_callback=show)
+    rclpy.spin_until_future_complete(node, response, timeout_sec=5.0)
+    if not response.done():
+        # The robot may have the goal or get it later: do not send it again blindly.
+        # If the server still accepts it, cancel it. That needs a node that spins.
+        response.add_done_callback(
+            lambda late: late.result().accepted and late.result().cancel_goal_async())
+        return 'unknown', []
+    handle = response.result()
+    if not handle.accepted:
+        return 'rejected', []
+
+    finished = handle.get_result_async()
+    rclpy.spin_until_future_complete(node, finished, timeout_sec=time_limit)
+    if not finished.done():
+        handle.cancel_goal_async()
+        rclpy.spin_until_future_complete(node, finished, timeout_sec=5.0)
+    if not finished.done():
+        return 'unknown', []
+    status = finished.result().status
+    missed = [missed_index(entry) for entry in finished.result().result.missed_waypoints]
+    if status == GoalStatus.STATUS_SUCCEEDED:
+        return ('partial' if missed else 'completed'), missed
+    return {GoalStatus.STATUS_ABORTED: 'aborted',
+            GoalStatus.STATUS_CANCELED: 'canceled'}.get(status, 'unknown'), missed
+
 
 def main():
     rclpy.init()
     navigator = BasicNavigator()
+    client = ActionClient(navigator, FollowWaypoints, 'follow_waypoints')
 
     # Wait for Nav2 to be active
     navigator.waitUntilNav2Active()
@@ -808,23 +861,36 @@ def main():
         pose.header.stamp = navigator.get_clock().now().to_msg()
         pose.pose.position.x = x
         pose.pose.position.y = y
-        pose.pose.orientation.x = 0.0
-        pose.pose.orientation.y = 0.0
         pose.pose.orientation.z = sin(yaw / 2)
         pose.pose.orientation.w = cos(yaw / 2)
         waypoints.append(pose)
 
-    navigator.followWaypoints(waypoints)
-
-    while not navigator.isTaskComplete():
-        feedback = navigator.getFeedback()
-        if feedback:
-            print(f'Waypoint {feedback.current_waypoint}/{len(waypoints)}')
-
-    result = navigator.getResult()
-    print(f'Navigation result: {result}')
+    outcome, missed = follow_waypoints(navigator, client, waypoints, time_limit=600.0)
+    if outcome == 'completed':
+        print('All waypoints reached')
+    else:
+        print(f'Mission not completed: {outcome}, missed waypoints: {missed}')
+    if outcome == 'unknown':
+        print('The robot may still move. Check it, then end this program with Ctrl-C')
+        rclpy.spin(navigator)  # a late acceptance is canceled here
     rclpy.shutdown()
 ```
+
+A successful action is not a completed mission. With `stop_on_failure: false` (the value in
+Nav2's `nav2_params.yaml`) the waypoint follower notes a waypoint that it could not reach in
+`missed_waypoints`, goes on, and ends with `SUCCEEDED`. `BasicNavigator.getResult()` reads only
+that status and returns `TaskResult.SUCCEEDED`, so the example uses the action itself.
+
+- Ending this program does not end the mission. After Ctrl-C the robot goes on to the
+  waypoints that are left; stop it with your stop path (`references/safety-estop.md`) or
+  cancel the goal from another client.
+- `missed_waypoints` covers the whole route only when the action succeeded. An aborted or
+  canceled mission did not try every waypoint, and a canceled one returns an empty list.
+- On Humble, a waypoint that was reached but whose task (`waypoint_task_executor_plugin`) failed
+  is not in the list when `stop_on_failure` is false; only the log of the server shows it. The
+  list can also hold entries of a mission that was canceled before.
+- If you use `navigator.followWaypoints()`, check what it returns: a rejected goal gives `False`
+  or `None`, and `getResult()` can then still show the result of the task before it.
 
 ### Waypoint follower configuration
 
@@ -832,6 +898,8 @@ def main():
 waypoint_follower:
   ros__parameters:
     loop_rate: 20
+    # false: go on after a missed waypoint, the action can still succeed
+    # true:  abort the action at the first missed waypoint
     stop_on_failure: false
     waypoint_task_executor_plugin: "wait_at_waypoint"
     wait_at_waypoint:
@@ -992,6 +1060,7 @@ your own smoother or wrap one in open-loop mode, keep that ordering.
 |---|---|---|
 | Robot doesn't move after sending goal | Nav2 nodes not in Active state | Check lifecycle states with `ros2 lifecycle get`; use `nav2_lifecycle_manager` |
 | "No valid pose received" | TF chain broken (map → odom → base_link) | Verify transforms with `ros2 run tf2_tools view_frames` |
+| Mission succeeded but a waypoint was skipped | `stop_on_failure: false`: the action succeeds with entries in `missed_waypoints` | Read `missed_waypoints` of the result (section 8), or set `stop_on_failure: true` |
 | Robot oscillates near goal | Controller gains too aggressive | Reduce `max_vel_theta`, increase `xy_goal_tolerance` |
 | Robot gets stuck at narrow passage | Inflation radius too large for gap | Reduce `inflation_radius` or use `cost_scaling_factor` to soften falloff |
 | "Planning failed" | Start or goal pose inside an obstacle in costmap | Clear costmaps, check sensor data, adjust obstacle layer params |

@@ -29,6 +29,7 @@ except ImportError:  # run as a script: python3 tests/check_5a_reference.py
     from gate_isolation import refused
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'ros2_5a'
+ASYNC_STUB = FIXTURES.parent / 'rclcpp_async_stub'
 DISTRO = os.environ.get('ROS_DISTRO', '')
 
 
@@ -70,17 +71,43 @@ def events_executor_available(version):
 
 # ---------------------------------------------------------------- fence extraction
 
-def action_definition():
+def interface_definition(name):
+    """The text fence of communication.md that defines this interface, e.g. srv/SetMode.srv."""
     found = [f for f in fences('text', files=['communication.md'])
-             if f.code.startswith('# my_robot_interfaces/action/MoveToPosition.action')]
-    assert len(found) == 1, 'expected one MoveToPosition.action fence'
+             if f.code.startswith('# my_robot_interfaces/%s\n' % name)]
+    assert len(found) == 1, 'expected one %s fence' % name
+    return found[0].code
+
+
+def example(document, definition):
+    """The only cpp fence of a reference that defines this class or function."""
+    found = [f for f in fences('cpp', files=[document])
+             if re.search(r'^%s\b[^;]*?\{' % re.escape(definition), strip_cpp(f.code), re.M)]
+    assert len(found) == 1, '%s: expected one fence with %s, found %d' % (document, definition, len(found))
     return found[0].code
 
 
 def server_fence():
-    found = [f for f in fences('cpp', files=['communication.md']) if 'class MoveToPositionServer' in f.code]
-    assert len(found) == 1, 'expected one MoveToPositionServer fence'
-    return found[0].code
+    return example('communication.md', 'class MoveToPositionServer')
+
+
+def client_fences():
+    return '\n'.join(example('communication.md', 'class ' + name)
+                     for name in ('SetModeClient', 'MoveToPositionClient'))
+
+
+THREAD_FUNCTIONS = ('void set_thread_rt_priority', 'void pin_thread_to_cpu')
+
+
+def rt_executor_fences():
+    """RTExecutor with the thread functions it calls."""
+    return '\n'.join(example('realtime.md', name) for name in THREAD_FUNCTIONS + ('class RTExecutor',))
+
+
+def rt_program_fences(*more):
+    """The whole real-time program of realtime.md, in the order of the document."""
+    return '\n'.join(example('realtime.md', name) for name in THREAD_FUNCTIONS + more + (
+        'void lock_process_memory', 'class RTControlNode', 'class RTExecutor', 'int main'))
 
 
 def waitset_fence():
@@ -300,15 +327,23 @@ def prepare(ws):
     ws = Path(ws)
     interfaces = ws / 'src' / 'my_robot_interfaces'
     harness = ws / 'src' / 'p05_harness'
-    (interfaces / 'action').mkdir(parents=True)
-    (harness / 'src').mkdir(parents=True)
-    (interfaces / 'action' / 'MoveToPosition.action').write_text(action_definition(), encoding='utf-8')
+    for name in ('action/MoveToPosition.action', 'srv/SetMode.srv'):
+        (interfaces / name).parent.mkdir(parents=True)
+        (interfaces / name).write_text(interface_definition(name), encoding='utf-8')
+    for name in ('clients', 'rt'):
+        (harness / 'src' / name).mkdir(parents=True)
     shutil.copy(FIXTURES / 'interfaces_CMakeLists.txt.in', interfaces / 'CMakeLists.txt')
     shutil.copy(FIXTURES / 'interfaces_package.xml.in', interfaces / 'package.xml')
     shutil.copy(FIXTURES / 'harness_CMakeLists.txt.in', harness / 'CMakeLists.txt')
     shutil.copy(FIXTURES / 'harness_package.xml.in', harness / 'package.xml')
     shutil.copy(FIXTURES / 'driver_real.cpp', harness / 'src' / 'driver_real.cpp')
     (harness / 'src' / 'fence.inc').write_text(server_fence(), encoding='utf-8')
+    shutil.copy(FIXTURES / 'driver_clients_real.cpp', harness / 'src' / 'clients')
+    (harness / 'src' / 'clients' / 'fence.inc').write_text(client_fences(), encoding='utf-8')
+    for name in ('driver_executor.cpp', 'events.hpp'):
+        shutil.copy(ASYNC_STUB / name, harness / 'src' / 'rt')
+    (harness / 'src' / 'rt' / 'fence.inc').write_text(rt_executor_fences(), encoding='utf-8')
+    (harness / 'src' / 'rt_program.cpp').write_text(rt_program_fences('class RTController'), encoding='utf-8')
     waitset = waitset_fence()
     (harness / 'src' / 'waitset_example.cpp').write_text(
         humble_variant(waitset) if DISTRO == 'humble' else waitset, encoding='utf-8')
@@ -343,15 +378,37 @@ P05_SCENARIOS = {'succeed', 'stop_and_target_same_cycle', 'cancel_vs_completion'
                  'new_goal_while_stopping', 'terminal_exception_releases_busy', 'destroy_running'}
 
 
+CLIENT_SCENARIOS = {'service_answered', 'service_unanswered', 'action_ends', 'action_rejected',
+                    'action_silent_server', 'action_canceled', 'action_forgotten', 'local_client_hears_nothing'}
+RT_SCENARIOS = {'normal', 'stop_before_run', 'stop_during_setup', 'stop_just_before_spinning',
+                'stop_during_a_callback', 'start_and_stop_many_times', 'second_run', 'callback_throws',
+                'priority_refused', 'cpu_refused', 'owner_drops_the_node', 'context_shutdown'}
+
+
 def check_p05(report, ws):
     # F04 / P05 runtime gate N: every scenario of the real-rclcpp driver passes.
+    check_driver(report, ws, 'p05', 'p05_driver', P05_SCENARIOS)
+
+
+def check_clients(report, ws):
+    # The communication.md clients keep their answers and name a lost one unknown.
+    check_driver(report, ws, 'clients', 'clients_driver', CLIENT_SCENARIOS)
+
+
+def check_rt_executor(report, ws):
+    # The realtime.md executor ends in every order of start, stop and failure.
+    check_driver(report, ws, 'rt-executor', 'rt_executor_driver', RT_SCENARIOS)
+
+
+def check_driver(report, ws, label, program, expected):
+    """Every scenario of an installed driver of the harness passes, each in its own process."""
     from concurrent.futures import ThreadPoolExecutor
-    binary = Path(ws) / 'install' / 'p05_harness' / 'lib' / 'p05_harness' / 'p05_driver'
+    binary = Path(ws) / 'install' / 'p05_harness' / 'lib' / 'p05_harness' / program
     setup = Path(ws) / 'install' / 'setup.bash'
     sourced = ['bash', '-c', 'source "$1" && exec "$2" "$3"', '_', str(setup), str(binary)]
     listed = subprocess.run(sourced + ['--list'], capture_output=True, text=True, timeout=10, check=True)
     names = listed.stdout.split()
-    report.check('p05-scenarios', set(names) == P05_SCENARIOS, 'the driver lists %s' % names)
+    report.check('%s-scenarios' % label, set(names) == expected, 'the driver lists %s' % names)
 
     def play(item):
         index, scenario = item
@@ -365,9 +422,9 @@ def check_p05(report, ws):
     with ThreadPoolExecutor(max_workers=3) as pool:
         for scenario, code, out in pool.map(play, enumerate(names)):
             shown = [line for line in out.splitlines() if line.startswith('INFO ')] + out.strip().splitlines()[-1:]
-            report.check('p05-%s' % scenario, code == 0, '; '.join(shown))
+            report.check('%s-%s' % (label, scenario), code == 0, '; '.join(shown))
             if code != 0:
-                report.note('p05-%s' % scenario, out)
+                report.note('%s-%s' % (label, scenario), out)
 
 
 def _endpoint_pair(node, topic, pub_reliability, sub_reliability):
@@ -679,6 +736,8 @@ def check_zenoh(report, ws):
 def graph(ws):
     report = Report()
     report.run('p05', check_p05, ws)
+    report.run('clients', check_clients, ws)
+    report.run('rt-executor', check_rt_executor, ws)
     report.run('rclpy-graph', check_rclpy_graph)
     report.run('localhost-only', check_localhost_only)
     report.run('cft', check_cft)
