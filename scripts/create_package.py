@@ -2510,7 +2510,10 @@ def _open_backup(pkg: Path) -> Path:
         if exc.errno not in _NOT_REPLACEABLE:
             raise
     # The files can be writable in a directory that is not.
-    return Path(tempfile.mkdtemp(prefix="create_package-backup-"))
+    # tempfile.mkdtemp() would try on nearly without end on Windows when this one is not writable either.
+    backup = Path(tempfile.gettempdir()) / f"create_package-backup-{uuid.uuid4().hex[:8]}"
+    backup.mkdir(mode=_PRIVATE_DIR)
+    return backup
 
 
 def _replace_file(pkg: Path, backup: Path, rel: str) -> None:

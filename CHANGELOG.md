@@ -1198,7 +1198,7 @@ References and documents:
 - The release gate reads every visible release heading of the changelog:
   another spelling, a date that does not exist, a version with two headings or
   a newest release without a date is refused.
-- CI runs the unit tests of each Python version in two jobs, with the same
+- CI runs the unit tests of each Python version in three jobs, with the same
   limit of 8 minutes for each. A new job for each version requires that every
   test file ran in exactly one of them and judges their combined coverage, 90 %
   in total and for each module. `Required test gates` includes it.

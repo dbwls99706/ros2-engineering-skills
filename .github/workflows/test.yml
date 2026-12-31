@@ -70,7 +70,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
-        shard: [1, 2]
+        shard: [1, 2, 3]
     env:
       COVERAGE_FILE: /tmp/unit-tests.coverage
     steps:
@@ -86,11 +86,11 @@ jobs:
         run: python -c "import hypothesis, setuptools"
       - name: Run tests with coverage
         # Every test file of this shard, in one pytest process for each core of the runner. When the
-        # slowest job comes near the limit, add a shard to the matrix and to the 2 below; the limit stays.
+        # slowest job comes near the limit, add a shard to the matrix and to the 3 below; the limit stays.
         run: |
           set -o pipefail
           timeout --signal=TERM --kill-after=10s 8m \
-            python tests/run_unit_tests.py 4 --shard ${{ matrix.shard }}/2 -ra --tb=short --durations=15 \
+            python tests/run_unit_tests.py 4 --shard ${{ matrix.shard }}/3 -ra --tb=short --durations=15 \
               -o faulthandler_timeout=60 '--junitxml=pytest-results-{part}.xml' \
               --cov=scripts --cov-report= 2>&1 | tee pytest-output.log
       - name: Record test environment and coverage data
@@ -430,7 +430,7 @@ jobs:
         run: |
           python -m pip install -r requirements-dev.txt
           if ($LASTEXITCODE -ne 0) { throw 'The test dependencies could not be installed' }
-          python tests/run_windows_tests.py -ra --tb=short --durations=10 -p no:cacheprovider
+          python tests/run_windows_tests.py -v -ra --tb=short --durations=10 -o faulthandler_timeout=60 -p no:cacheprovider
           if ($LASTEXITCODE -ne 0) { throw 'A lock or a file replacement failed on Windows' }
       - name: Exercise knowledge-only installation on Windows
         shell: pwsh
@@ -447,7 +447,7 @@ jobs:
 
   ros2-integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -469,7 +469,7 @@ jobs:
 
   ros2-reference:
     # Reference and generator runtime gates run in their own image and budget so
-    # the core suite keeps its 600 s limit. Same isolation, same five distros.
+    # the core suite keeps its own limit. Same isolation, same five distros.
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:

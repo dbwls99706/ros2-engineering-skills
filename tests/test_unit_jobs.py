@@ -141,6 +141,7 @@ def test_the_exit_status_says_whether_anything_is_missing(evidence, capsys):
 
 def test_the_coverage_of_two_shards_is_judged_together(tmp_path):
     """From the tests to the total, with the commands of the two jobs: neither shard alone reaches the floor."""
+    pytest.importorskip('pytest_cov', reason='the ROS containers measure no coverage')
     for name in ('run_unit_tests.py', 'check_unit_evidence.py'):
         (tmp_path / 'tests').mkdir(exist_ok=True)
         shutil.copy2(ROOT / 'tests' / name, tmp_path / 'tests' / name)

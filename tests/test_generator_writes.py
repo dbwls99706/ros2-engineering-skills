@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -228,6 +229,19 @@ def test_force_works_where_files_cannot_be_renamed(tmp_path, error, denied):
     assert contents(pkg) == expected(tmp_path, 'python', 'Bob')
     assert {rel: entry[2] for rel, entry in tree(pkg).items() if len(entry) > 2} == {
         rel: entry[2] for rel, entry in before.items() if len(entry) > 2}
+
+
+def test_a_run_that_may_make_no_directory_anywhere_ends_at_once(tmp_path, monkeypatch):
+    """On Windows, tempfile takes the refusal for a name that is in use, and tries two thousand million others."""
+    generate(tmp_path, 'python', 'Alice')
+    before = tree(tmp_path / 'demo')
+    monkeypatch.setattr(generator.tempfile, '_os', SimpleNamespace(**{**vars(os), 'name': 'nt'}))
+    monkeypatch.setattr(generator.tempfile, 'TMP_MAX', 1000)
+    with Fault(tmp_path, errno.EACCES, at=1, lasting=True, events=frozenset({'os.mkdir'})) as fault:
+        with pytest.raises(OSError, match='Nothing was written'):
+            generate(tmp_path, 'python', 'Bob')
+    assert fault.fired < 5
+    assert tree(tmp_path / 'demo') == before
 
 
 def test_a_failed_overwrite_in_place_is_undone_from_the_checked_copy(tmp_path):

@@ -131,11 +131,12 @@ and [GNU timeout](https://www.gnu.org/software/coreutils/manual/html_node/timeou
 ## Unit tests outside the containers
 
 The `unit-tests` job of the Test workflow runs the repository Python tests on Python 3.10 to 3.14.
-Each version is divided into two jobs (shards), and each shard into four processes:
+Each version is divided into three jobs (shards), and each shard into four processes:
 
 ```bash
-python tests/run_unit_tests.py 4 --shard 1/2
-python tests/run_unit_tests.py 4 --shard 2/2
+python tests/run_unit_tests.py 4 --shard 1/3
+python tests/run_unit_tests.py 4 --shard 2/3
+python tests/run_unit_tests.py 4 --shard 3/3
 ```
 
 - `tests/run_unit_tests.py` divides the test files that it finds, so a new file needs no entry. It

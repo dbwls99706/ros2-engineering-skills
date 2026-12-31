@@ -256,7 +256,8 @@ def adapter_text(tool, tool_input, cwd, session='lines'):
     done = subprocess.run([sys.executable, str(SCRIPTS / 'claude_hook.py'), 'PreToolUse'], input=json.dumps(payload),
                           capture_output=True, text=True, timeout=12,
                           env={**{k: v for k, v in os.environ.items() if k not in ('TOOL_NAME', 'TOOL_INPUT')},
-                               'XDG_CACHE_HOME': str(cwd / 'cache')})
+                               'XDG_CACHE_HOME': str(cwd / 'cache'),
+                               'ROS_DISTRO': 'jazzy'})  # Humble has no message about ROS_LOCALHOST_ONLY
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout).get('hookSpecificOutput', {}).get('additionalContext', '')
 

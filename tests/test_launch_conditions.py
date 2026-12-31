@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from launch_validator import validate_file  # noqa: E402
 from scripts import skill_workspace_hook  # noqa: E402
 from tests.test_workspace_checks import make_package  # noqa: E402
-from tests.timing import cpu_clock  # noqa: E402
+from tests.timing import cpu_seconds  # noqa: E402
 
 HEAD = """from launch import LaunchDescription
 from launch.actions import GroupAction, OpaqueFunction, SetLaunchConfiguration, UnsetLaunchConfiguration
@@ -284,7 +284,7 @@ def test_a_flag_that_changes_for_each_of_many_nodes(tmp_path, before):
         body = "".join((before + line).format(number, number // 2) for number in range(size))
         path = tmp_path / f"many{size}.launch.py"
         path.write_text(HEAD + entry("ld = LaunchDescription()", "d = {}") + body + "    return ld\n")
-        used = cpu_clock()
+        used = cpu_seconds()
         issues = validate_file(str(path))
         spent = used()
         assert sum("Duplicate" in one.message for one in issues) == size // 2
