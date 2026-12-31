@@ -5552,6 +5552,25 @@ def main():
                 LOOP.format(loop=f"while topic in to_remove:\n        {body}"))})
             assert len(found(tmp_path / name, "invariant-loop")) == count, name
 
+    @pytest.mark.parametrize("argument, before, count", [
+        ("topic: str", "", 1), ("*, topic: str = '/scan'", "", 1), ("topic: bytes", "", 1),
+        ("topic", "", 0), ("topic: Topic", "", 0), ("topic: list", "", 0), ("*topic: str", "", 0),
+        ("topic: str", "topic = Topic(topic)", 0)])
+    def test_no_call_changes_a_parameter_of_a_plain_type(self, tmp_path, argument, before, count):
+        """A wait for a topic that reads the list of topics only once."""
+        make_package(tmp_path, files={"demo/tools.py": plain_module(f"""
+            import time
+
+
+            def wait(node, {argument}):
+                names = [name for name, _ in node.get_topic_names_and_types()]
+                {before or "pass"}
+                while topic not in names:
+                    node.get_logger().info('waiting')
+                    time.sleep(1.0)
+        """)})
+        assert len(found(tmp_path, "invariant-loop")) == count
+
 
 class TestEnvironmentNumbers:
     def findings(self, tmp_path, expression):

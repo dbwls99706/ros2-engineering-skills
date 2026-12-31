@@ -1780,7 +1780,8 @@ def _finding_parts(key, issues, baseline):
     if len(issues) > 1:
         places = sorted({str(issue.get('line', 0)) for issue in issues}, key=lambda text: (len(text), text))
         more = len(places) - PLACES_SHOWN
-        tail = ' ({count} places: lines {lines}{more})'.format(
+        tail = ' ({count} on this line)' if len(places) == 1 else ' ({count} places: lines {lines}{more})'
+        tail = tail.format(
             count=len(issues), lines=', '.join(places[:PLACES_SHOWN]), more=' and %d more' % more if more > 0 else '')
     if baseline is not None and key not in baseline:
         tail += HANDOVER_NEW

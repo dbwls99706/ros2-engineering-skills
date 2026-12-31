@@ -3337,3 +3337,8 @@ def test_only_packages_the_session_changed_are_compared_with_its_test_runs(state
     assert 'p01: `cd src/p01 && ' in output['reason'] and 'p03: `cd src/p03 && ' in output['reason']
     assert 'p02: `' not in output['reason']
     assert sorted(set(asked)) == ['src/p01', 'src/p02', 'src/p03']
+
+
+def test_two_findings_on_one_line_name_the_line_once():
+    issue = {'severity': 'warning', 'file': 'a.py', 'line': 6, 'message': 'twice', 'check': 'c'}
+    assert hook._finding_parts('key', [issue, issue], None)[2] == ' (2 on this line)'

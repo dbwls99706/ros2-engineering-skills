@@ -6227,7 +6227,10 @@ def _named_again(func: ast.AST, name: str) -> bool:
 _CONTAINER_CALLS = {"add", "append", "count", "discard", "index", "insert", "remove"}
 
 
-def _steady(func: ast.AST, loop: ast.While, name: str) -> bool:
+_PLAIN_TYPES = {"bool", "bytes", "float", "int", "str"}  # nothing can change such an object
+
+
+def _steady(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], loop: ast.While, name: str) -> bool:
     """*name*, which the body of *loop* never binds, has the same value and state on every pass.
 
     A name of the module is not steady, because another function or file may
@@ -6246,6 +6249,9 @@ def _steady(func: ast.AST, loop: ast.While, name: str) -> bool:
     parameter = any(isinstance(node, ast.arg) and node.arg == name for node in ast.walk(func))
     if not parameter and not bound:
         return False
+    if not bound and any(arg.arg == name and isinstance(arg.annotation, ast.Name) and arg.annotation.id in _PLAIN_TYPES
+                         for arg in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)):
+        return True
     known = not parameter and bound == len(values)
     if known and all(isinstance(value, (ast.Constant, ast.JoinedStr, ast.Compare)) for value in values):
         return True

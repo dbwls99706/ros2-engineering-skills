@@ -87,7 +87,8 @@ Hooks:
   already followed.
 - `ROS2_SKILL_ACTUATION=ask` asks more often: for every controller spawner,
   also for `joint_state_broadcaster`, with `--inactive`, and with mock
-  hardware.
+  hardware. In the default mode `advise`, the same commands now get the
+  warning.
 - An import that an edit completes (`import other` to `import rclpy`) now
   confirms ROS context, and one that a later edit takes back does not.
 - `SKILL_RUNS_LOG` set to `0`, `false`, `no` or `off`, in any letter case,
@@ -833,7 +834,9 @@ Installers and skill validation:
   there by a rename. Files that an editor saved (`*~`, `*.swp`, `*.swo`) count
   too. An installation made by 1.13.1 or earlier has no record of its files, so
   the first update from it keeps it once unless it equals the new copy: take
-  over what you need, then delete the backup.
+  over what you need, then delete the backup. When you go back to 1.13.1, its
+  own `install.sh --force` and `install.ps1 -Force` still delete such files.
+  Its `install_skill.py --force` refuses instead.
 - `install.sh` said that the previous installation was left unchanged when `mv`
   had to copy it, as in a container image, and failed halfway. It now names
   both places.
