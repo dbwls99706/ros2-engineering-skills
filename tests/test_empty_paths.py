@@ -23,6 +23,9 @@ EMPTY = [
     ('install_skill.py', ['--target', '', '--force'], 1),
     ('install_skill.py', ['--target', '', '--verify'], 1),
     ('install_skill.py', ['--check-runtime', ''], 1),
+    ('install_skill.py', ['--record-copy', ''], 1),
+    ('install_skill.py', ['--local-files', '', '.'], 1),
+    ('install_skill.py', ['--local-files', '.', ''], 1),
     ('install.sh', ['--target', ''], 2),
     ('install.sh', ['--target', '', '--force'], 2),
     ('install.sh', ['--target', '', '--force', '--dry-run'], 2),
@@ -36,6 +39,11 @@ EMPTY = [
     ('verify_eval_capture.py', ['', '--suite', SUITE], 1),
     ('verify_eval_capture.py', ['evals/eval.yaml', '--suite', ''], 1),
     ('launch_supervisor.py', [''], 2),
+    ('launch_validator.py', [''], 1),
+    ('qos_audit.py', [''], 2),
+    ('rosbag2_qos_checker.py', [''], 1),
+    ('workspace_checks.py', [''], 2),
+    ('create_package.py', ['new_pkg', '--dest', ''], 2),
 ]
 CURRENT_DIRECTORY = [
     ('install_skill.py', ['--project', '.', '--dry-run']),
@@ -43,6 +51,7 @@ CURRENT_DIRECTORY = [
     ('install_skill.py', ['--check-runtime', '.']),
     ('validate_skill.py', ['--root', '.', '--portable']),
     ('eval_runner.py', ['--eval-dir', './evals']),
+    ('launch_validator.py', ['.']),
 ]
 
 

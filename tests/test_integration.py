@@ -590,7 +590,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 def generate_launch_description():
     return LaunchDescription([
         IncludeLaunchDescription(
-            PythonLaunchDescriptionSource('{launch_name}')
+            PythonLaunchDescriptionSource({str(tmp_path / launch_name)!r})
         ),
     ])
 """

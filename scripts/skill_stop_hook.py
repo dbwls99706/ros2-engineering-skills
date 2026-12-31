@@ -4,7 +4,8 @@
 This hook runs when the skill execution stops. It validates that any generated
 ROS 2 artifacts conform to the skill's engineering principles:
 
-- Launch files: valid Python + generate_launch_description present
+- Launch files: Python that compiles + a generate_launch_description that the
+  launch loader can call
 - package.xml: format 3, <name> and <license> elements with a text
 - Nav2 parameter YAML: a *lightweight lint* for syntax and selected legacy
   identifiers (pre-Humble recovery naming, the pre-Galactic BT navigator
@@ -55,9 +56,11 @@ import time
 import ast
 import importlib.util
 import warnings
+from collections import ChainMap
 from itertools import chain
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any, Mapping, MutableMapping, Optional
 
 
 USAGE = """usage: SKILL_WORKSPACE=DIRECTORY python3 skill_stop_hook.py
@@ -156,144 +159,43 @@ def find_generated_launch_files(workspace):
 # What the module-level name ends up bound to once the module has finished
 # executing. The loader reads the attribute *after* that, so what matters is
 # the final state, not whether some valid definition appeared at any point.
+# The states and the rules down to _entry_state are the same code as in
+# launch_validator.py; a test compares the two.
 _MISSING = 'missing'
-_SYNC = 'sync'              # callable and not a coroutine function — good
-_ASYNC = 'async'            # returns a coroutine, not a LaunchDescription
-_NON_CALLABLE = 'non_callable'   # bound, but to None/a literal/a module
-_UNKNOWN = 'unknown'        # depends on a branch we cannot evaluate
+_SYNC = 'sync'                  # callable without arguments, and not a coroutine function
+_ASYNC = 'async'                # calling it returns a coroutine
+_NON_CALLABLE = 'non_callable'  # None, a literal, a container or a module
+_ARGUMENTS = 'arguments'        # it cannot be called without arguments
+_GENERATOR = 'generator'        # calling it returns a generator
+_NO_RESULT = 'nothing'          # calling it returns None, on every path
+_UNEVALUATED = 'unevaluated'    # an expression this check does not evaluate
+_UNSEEN = 'unseen'              # a star import of another module may have bound it
+# What the states of several execution paths come to (_entry_state).
+_FAILS = 'fails'                # no path binds something the loader can use
+_UNSET = 'unset'                # some path leaves the name unbound
+_PARTLY = 'partly'              # always bound, but not on every path to something the loader can use
+_MODULE = '.'                   # among the names of a module, what no name is: [its tree, its _descriptions()]
+_TRIES = tuple(getattr(ast, name) for name in ('Try', 'TryStar') if hasattr(ast, name))
+_ENTRY_NAMES = ('generate_launch_description', 'generate_test_description')
+
+# Top-level packages whose import marks a module as launch code.
+_LAUNCH_PACKAGES = frozenset(('launch', 'launch_ros', 'launch_testing',
+                              'launch_xml', 'launch_yaml'))
 
 
-def _classify_value(value, symbols):
-    """State that assigning *value* leaves the target in."""
-    if isinstance(value, ast.Lambda):
-        return _SYNC
-    if isinstance(value, (ast.Constant, ast.Dict, ast.List, ast.Tuple,
-                          ast.Set, ast.JoinedStr)):
-        # None, strings, numbers, containers — bound but uncallable.
-        return _NON_CALLABLE
-    if isinstance(value, ast.Name):
-        # An alias is only as good as its target, so `x = None` followed by
-        # `generate_launch_description = x` is just as broken as assigning
-        # None directly, and aliasing a local `async def` is as broken as
-        # declaring the entry point async. A name this module never bound
-        # (a star-import, say) is unresolvable, so assume the author meant
-        # a callable rather than inventing a failure.
-        return symbols.get(value.id, _SYNC)
-    if isinstance(value, (ast.Attribute, ast.Call, ast.Subscript)):
-        return _SYNC  # cannot resolve; assume the author meant a callable
-    return _UNKNOWN
-
-
-def _is_falsy_literal(test):
-    """True for `if False:` / `if 0:` — a branch that never runs."""
+def _is_falsy_literal(test: ast.AST) -> bool:
     return isinstance(test, ast.Constant) and not test.value
 
 
-def _is_truthy_literal(test):
+def _is_truthy_literal(test: ast.AST) -> bool:
     return isinstance(test, ast.Constant) and bool(test.value)
 
 
-def _merge_symbols(variants):
-    """Combine per-branch symbol tables; disagreement means unknown."""
-    merged = {}
-    for name in set().union(*(set(v) for v in variants)):
-        states = {v.get(name, _MISSING) for v in variants}
-        merged[name] = states.pop() if len(states) == 1 else _UNKNOWN
-    return merged
-
-
-def _module_symbols(body, symbols=None):
-    """Map every module-scope name to what it is bound to after *body*.
-
-    Statements are processed in order and later bindings overwrite earlier
-    ones, because that is what the interpreter does: a file that defines
-    the entry point and then rebinds it to None exports None. Stopping at
-    the first valid definition — as this check used to — accepts exactly
-    that file.
-
-    Only module-scope statements bind module attributes, so `if`/`try`/
-    `with` are descended into but functions and classes are not. Tracking
-    every name rather than just the entry point is what lets an alias be
-    resolved through however many hops it takes.
-    """
-    if symbols is None:
-        symbols = {}
-
-    for node in body:
-        if isinstance(node, ast.FunctionDef):
-            symbols[node.name] = _SYNC
-        elif isinstance(node, ast.AsyncFunctionDef):
-            symbols[node.name] = _ASYNC
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                # Cannot see the other module; assume a real function.
-                symbols[alias.asname or alias.name] = _SYNC
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                # `import pkg as name` binds a module, which is not callable.
-                bound = alias.asname or alias.name.split('.')[0]
-                symbols[bound] = _NON_CALLABLE
-        elif isinstance(node, ast.Assign):
-            value_state = _classify_value(node.value, symbols)
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    symbols[target.id] = value_state
-        elif isinstance(node, ast.AnnAssign):
-            # A bare annotation (`generate_launch_description: object`)
-            # binds nothing — it neither creates nor destroys a binding.
-            if node.value is not None and isinstance(node.target, ast.Name):
-                symbols[node.target.id] = _classify_value(node.value, symbols)
-        elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    symbols.pop(target.id, None)
-        elif isinstance(node, ast.If):
-            # A literal test means one branch is dead code; otherwise both
-            # are reachable and a name is definite only where they agree.
-            if _is_falsy_literal(node.test):
-                _module_symbols(node.orelse, symbols)
-            elif _is_truthy_literal(node.test):
-                _module_symbols(node.body, symbols)
-            else:
-                taken = _module_symbols(node.body, dict(symbols))
-                skipped = _module_symbols(node.orelse, dict(symbols))
-                symbols.clear()
-                symbols.update(_merge_symbols([taken, skipped]))
-        elif isinstance(node, ast.Try):
-            # The body may abort part-way, so a binding made there is not
-            # guaranteed. Definite only where every path agrees.
-            variants = [_module_symbols(node.body + node.orelse,
-                                        dict(symbols))]
-            for handler in node.handlers:
-                variants.append(_module_symbols(handler.body, dict(symbols)))
-            symbols.clear()
-            symbols.update(_merge_symbols(variants))
-            _module_symbols(node.finalbody, symbols)
-        elif isinstance(node, ast.With):
-            _module_symbols(node.body, symbols)
-        elif isinstance(node, (ast.For, ast.While)):
-            # A loop body runs zero or more times and `else` runs only when
-            # the loop was not left by `break`, so neither is a certain
-            # binding. Over an empty literal (`for _ in []`) the body
-            # provably never runs and only `else` executes.
-            if _loop_never_runs(node):
-                _module_symbols(node.orelse, symbols)
-            else:
-                variants = [
-                    _module_symbols(node.orelse, dict(symbols)),              # zero iterations
-                    _module_symbols(node.body + node.orelse, dict(symbols)),  # ran, no break
-                    _module_symbols(node.body, dict(symbols)),                # ran, break
-                ]
-                symbols.clear()
-                symbols.update(_merge_symbols(variants))
-
-    return symbols
-
-
-def _loop_never_runs(node):
-    """True for `for _ in []:` / `while False:` — a body that cannot run."""
+def _loop_never_runs(node: ast.AST) -> bool:
+    """`for _ in []:` / `while False:` — a body that provably cannot run."""
     if isinstance(node, ast.While):
         return _is_falsy_literal(node.test)
+    assert isinstance(node, ast.For)
     it = node.iter
     if isinstance(it, (ast.List, ast.Tuple, ast.Set)):
         return not it.elts
@@ -302,9 +204,375 @@ def _loop_never_runs(node):
     return isinstance(it, ast.Constant) and it.value in ('', b'')
 
 
-# Top-level packages whose import marks a module as launch code.
-_LAUNCH_PACKAGES = frozenset(('launch', 'launch_ros', 'launch_testing',
-                              'launch_xml', 'launch_yaml'))
+def _descriptions(tree: ast.AST) -> tuple:
+    """(how the file spells the class LaunchDescription of launch, the names that only hold objects of it).
+
+    A name counts only when each of its bindings in the file, in any scope,
+    says so. The star import of another package may bind any name.
+    """
+    bound: dict = {}
+    read: set = set()  # id(target) of the assignments that are read as a whole
+    for node in ast.walk(tree):
+        names: list = []
+        what: Any = None
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == '*' and (node.level or (node.module or '').partition('.')[0] not in _LAUNCH_PACKAGES):
+                    return set(), set()
+                same = not node.level and node.module in ('launch', 'launch.launch_description')
+                bound.setdefault(alias.asname or alias.name, []).append(
+                    'class' if same and alias.name == 'LaunchDescription' else None)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                module = alias.name if alias.asname else alias.name.partition('.')[0]
+                bound.setdefault(alias.asname or module, []).append('module' if module == 'launch' else None)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names, what = [one.id for one in targets if isinstance(one, ast.Name)], node.value.func
+            read.update(id(one) for one in targets)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and id(node) not in read:
+            names = [node.id]
+        elif isinstance(node, ast.arg):
+            names = [node.arg]
+        elif not isinstance(node, ast.alias):  # a def, a class, `except ... as name`, and what `case` captures
+            names = [name for name in (getattr(node, 'name', ''), getattr(node, 'rest', '')) if name]
+        for name in names:
+            bound.setdefault(name, []).append(what)
+    classes = {name if found[0] == 'class' else f'{name}.LaunchDescription' for name, found in bound.items()
+               if found[0] in ('class', 'module') and found.count(found[0]) == len(found)}
+    return classes, {name for name, found in bound.items()
+                     if all(isinstance(what, ast.AST) and ast.unparse(what) in classes for what in found)}
+
+
+def _gives_none(value: Optional[ast.AST], symbols: Mapping) -> bool:
+    """*value* is None whatever happens: written so, or what a LaunchDescription gives back when it is added to."""
+    if value is None or isinstance(value, ast.Constant):
+        return value is None or value.value is None
+    if isinstance(value, ast.IfExp):
+        return _gives_none(value.body, symbols) and _gives_none(value.orelse, symbols)
+    if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+            and value.func.attr in ('add_action', 'add_entity') and _MODULE in symbols):
+        return False
+    file = symbols[_MODULE]
+    if len(file) == 1:
+        file.append(_descriptions(file[0]))  # only for a file that needs it, and once
+    classes, held = file[1]
+    ld = value.func.value
+    return isinstance(ld, ast.Name) and ld.id in held or isinstance(ld, ast.Call) and ast.unparse(ld.func) in classes
+
+
+def _always_fails(body: list) -> bool:
+    """*body* gives up on every path, on purpose: a function like this is not one that forgets its `return`."""
+    for node in body:
+        if isinstance(node, ast.If) and _always_fails(node.body) and _always_fails(node.orelse):
+            return True
+        if isinstance(node, ast.With) and _always_fails(node.body):
+            return True
+        if isinstance(node, _TRIES) and (_always_fails(node.finalbody) or all(
+                _always_fails(part) for part in [node.body + node.orelse, *(one.body for one in node.handlers)])):
+            return True
+        if isinstance(node, ast.While) and _is_truthy_literal(node.test) and not any(
+                isinstance(inner, (ast.Break, ast.Return)) for inner in ast.walk(node)):
+            return True
+    return _gives_up(body)
+
+
+def _call_outcome(node: Any, symbols: Mapping) -> str:
+    """What the loader's call of the def or lambda *node*, without arguments, comes to."""
+    given = node.args
+    if len(given.posonlyargs) + len(given.args) > len(given.defaults) or None in given.kw_defaults:
+        return _ARGUMENTS
+    body = node.body if isinstance(node.body, list) else [ast.Return(node.body)]
+    given_back = []
+    stack = list(body)
+    while stack:
+        inner = stack.pop()
+        if isinstance(inner, (ast.Yield, ast.YieldFrom)):
+            return _GENERATOR
+        if isinstance(inner, ast.Return):
+            given_back.append(inner.value)
+        if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Its body is its own; its defaults and decorators are evaluated out here.
+            stack.extend(inner.args.defaults + [one for one in inner.args.kw_defaults if one is not None])
+            stack.extend(getattr(inner, 'decorator_list', ()))
+        elif isinstance(inner, ast.ClassDef):
+            stack.extend(inner.bases + [keyword.value for keyword in inner.keywords] + inner.decorator_list)
+        else:
+            stack.extend(ast.iter_child_nodes(inner))
+    if all(_gives_none(value, symbols) for value in given_back) and not _always_fails(body):
+        return _NO_RESULT
+    return _SYNC
+
+
+def _bound_to(symbols: Mapping, name: str) -> frozenset:
+    """The outcomes of *name* in *symbols*; a name nothing binds may still come from a star import."""
+    return symbols.get(name, symbols.get('*', frozenset((_MISSING,))))
+
+
+def _is_bound(symbols: Mapping, name: str) -> bool:
+    """The statements of the module bind *name*, on some path at least."""
+    return not _bound_to(symbols, name) <= {_MISSING, _UNSEEN}
+
+
+def _classify_value(value: Optional[ast.AST], symbols: Mapping) -> frozenset:
+    """The outcomes that assigning *value* leaves the target with; None is a value the file does not show."""
+    if isinstance(value, ast.Lambda):
+        return frozenset((_call_outcome(value, symbols),))
+    if isinstance(value, (ast.Constant, ast.Dict, ast.List, ast.Tuple,
+                          ast.Set, ast.JoinedStr)):
+        return frozenset((_NON_CALLABLE,))
+    if isinstance(value, ast.Name):
+        # An alias is only as good as its target; a name this module never
+        # bound (a star import) is assumed to be the callable it was meant to be.
+        return symbols.get(value.id, frozenset((_SYNC,)))
+    if isinstance(value, ast.IfExp):
+        return _classify_value(value.body, symbols) | _classify_value(value.orelse, symbols)
+    if isinstance(value, ast.NamedExpr):
+        return _classify_value(value.value, symbols)
+    if value is None or isinstance(value, (ast.Attribute, ast.Call, ast.Subscript)):
+        return frozenset((_SYNC,))  # cannot resolve statically; assume a callable
+    return frozenset((_UNEVALUATED,))
+
+
+def _bind(target: ast.AST, value: Optional[ast.AST], symbols: MutableMapping) -> None:
+    """Bind the names of the assignment target *target* to the parts of *value*."""
+    bound = {}
+    stack: list = [(target, value)]
+    while stack:
+        target, value = stack.pop()
+        if isinstance(target, ast.Name):
+            bound[target.id] = _classify_value(value, symbols)
+        elif isinstance(target, ast.Starred):
+            stack.append((target.value, ast.List(elts=[], ctx=ast.Load())))  # it collects a list
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            values: list = [None] * len(target.elts)
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(values) and not any(
+                    isinstance(one, ast.Starred) for one in target.elts + value.elts):
+                values = list(value.elts)
+            stack.extend(reversed(list(zip(target.elts, values))))  # bound from left to right
+    symbols.update(bound)  # at once: `a, b = b, a`
+
+
+def _bind_inside(statement: ast.AST, symbols: MutableMapping) -> None:
+    """Bind the `:=` names in the expressions that *statement* itself evaluates."""
+    stack: list = [(child, False) for child in ast.iter_child_nodes(statement)
+                   if isinstance(child, (ast.expr, ast.withitem))][::-1]  # evaluated from left to right
+    while stack:
+        node, maybe = stack.pop()
+        if isinstance(node, ast.Lambda):
+            continue  # evaluated when it is called, in a scope of its own
+        if isinstance(node, ast.NamedExpr):
+            outcomes = _classify_value(node.value, symbols)
+            symbols[node.target.id] = outcomes | _bound_to(symbols, node.target.id) if maybe else outcomes
+        children = list(ast.iter_child_nodes(node))
+        sure = len(children)  # so many of them, from the first, are evaluated whenever *node* is
+        if isinstance(node, ast.BoolOp):
+            sure = 2  # the operator and the first operand
+        elif isinstance(node, ast.IfExp):
+            sure = 1  # the condition
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            sure = 0
+        stack.extend(reversed([(child, maybe or index >= sure) for index, child in enumerate(children)]))
+
+
+def _always_matches(case: ast.match_case) -> bool:
+    """`case _:` or `case name:`, also as the last alternative: no later case is tried."""
+    pattern: Any = case.pattern
+    while isinstance(pattern, ast.MatchOr) or isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
+        pattern = pattern.patterns[-1] if isinstance(pattern, ast.MatchOr) else pattern.pattern
+    return case.guard is None and isinstance(pattern, ast.MatchAs)
+
+
+def _gives_up(body: list) -> bool:
+    """*body* ends in `raise` or `sys.exit()`: the module is not loaded on this path, on purpose."""
+    return any(isinstance(node, ast.Raise) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+               and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == 'exit'
+               and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id == 'sys'
+               for node in body)
+
+
+def _merge_paths(symbols: MutableMapping, paths: list) -> None:
+    """Bind in *symbols* what the *paths* [(body, its bindings)] leave, with every outcome of each name."""
+    kept = [found for body, found in paths if not _gives_up(body)] or [found for _body, found in paths]
+    symbols.update({name: frozenset().union(*(_bound_to(found, name) for found in kept))
+                    for name in set().union(*(found.maps[0] for _body, found in paths))})
+
+
+def _in_steps(body: list, symbols: ChainMap) -> tuple:
+    """(what *body* binds, what is bound when it is left on the way: by an exception, `break` or `continue`)."""
+    done, partly = symbols.new_child(), symbols.new_child()
+    for statement in body:
+        step = _module_symbols([statement], done.new_child()).maps[0]
+        partly.update({name: _bound_to(partly, name) | outcomes for name, outcomes in step.items()})
+        done.update(step)
+    return done, partly
+
+
+def _module_symbols(body: list, symbols: Optional[ChainMap] = None) -> ChainMap:
+    """Map every module-scope name to what it may be bound to after *body*, a set of the states above.
+
+    Later bindings overwrite earlier ones, as the interpreter does. A def
+    nested in a function or class binds nothing at module scope; a re-export
+    (`from pkg.common import generate_launch_description`) or an alias does.
+    `if`, `match`, `try` and loops bind only on some execution paths: a loop
+    may run zero times and its `else` is skipped after `break`, while a loop
+    over an empty literal provably never runs its body. Each path keeps only
+    what it binds itself, in a map of its own over the names bound before it.
+    """
+    symbols = ChainMap({}) if symbols is None else symbols
+    for node in body:
+        _bind_inside(node, symbols)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.decorator_list:
+                state = _SYNC  # what a decorator returns cannot be told; assume a callable
+            else:
+                state = _ASYNC if isinstance(node, ast.AsyncFunctionDef) else _call_outcome(node, symbols)
+            symbols[node.name] = frozenset((state,))
+        elif isinstance(node, ast.ClassDef):
+            symbols[node.name] = frozenset((_SYNC,))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != '*':
+                    symbols[alias.asname or alias.name] = frozenset((_SYNC,))
+                elif _may_export_an_entry(node):
+                    symbols['*'] = frozenset((_UNSEEN,))
+                    for name in _ENTRY_NAMES:
+                        if name in symbols:
+                            symbols[name] |= {_UNSEEN}
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                # `import pkg as name` binds a module, which is not callable.
+                symbols[alias.asname or alias.name.split('.')[0]] = frozenset((_NON_CALLABLE,))
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                _bind(target, node.value, symbols)
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None:  # a bare annotation binds nothing
+                _bind(node.target, node.value, symbols)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    symbols[target.id] = frozenset((_MISSING,))
+        elif isinstance(node, ast.If):
+            if _is_falsy_literal(node.test):
+                _module_symbols(node.orelse, symbols)
+            elif _is_truthy_literal(node.test):
+                _module_symbols(node.body, symbols)
+            else:
+                paths = []  # no comprehension: up to Python 3.11 it takes a frame more for each `elif`
+                for branch in (node.body, node.orelse):
+                    paths.append((branch, _module_symbols(branch, symbols.new_child())))
+                _merge_paths(symbols, paths)
+        elif isinstance(node, ast.Match):
+            paths = []
+            for case in node.cases:
+                found = symbols.new_child()
+                for pattern in ast.walk(case.pattern):
+                    captured = getattr(pattern, 'rest', None) or getattr(pattern, 'name', None)
+                    if captured:  # `*rest` and `**rest` collect a list and a dict
+                        found[captured] = frozenset((_SYNC if isinstance(pattern, ast.MatchAs) else _NON_CALLABLE,))
+                paths.append((case.body, _module_symbols(case.body, found)))
+            if not _always_matches(node.cases[-1]):
+                paths.append(([], symbols.new_child()))
+            _merge_paths(symbols, paths)
+        elif isinstance(node, _TRIES):
+            done, failed = _in_steps(node.body, symbols)
+            paths = [(node.body + node.orelse, _module_symbols(node.orelse, done))]
+            for handler in node.handlers:
+                found = failed.new_child()
+                if handler.name:
+                    found[handler.name] = frozenset((_NON_CALLABLE,))
+                _module_symbols(handler.body, found)
+                if handler.name:  # deleted when the handler is left
+                    found[handler.name] = frozenset((_MISSING,))
+                paths.append((handler.body, found))
+            _merge_paths(symbols, paths)
+            _module_symbols(node.finalbody, symbols)
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _bind(item.optional_vars, None, symbols)
+            _module_symbols(node.body, symbols)
+        elif isinstance(node, (ast.For, ast.While)):
+            if _loop_never_runs(node):
+                _module_symbols(node.orelse, symbols)
+            else:
+                turn = symbols.new_child()
+                if isinstance(node, ast.For):
+                    _bind(node.target, None, turn)
+                done, left = _in_steps(node.body, turn)
+                turn.update(done.maps[0])
+                paths = [(node.body, turn)]
+                if any(isinstance(inner, (ast.Break, ast.Continue)) for inner in ast.walk(node)):
+                    paths.append(([], left))
+                ended = symbols.new_child()  # after zero or more turns, without a break
+                _merge_paths(ended, [([], symbols.new_child())] + paths)
+                _module_symbols(node.orelse, ended)
+                _merge_paths(symbols, [(node.orelse, ended)] + paths)
+    return symbols
+
+
+def _may_export_an_entry(star: ast.ImportFrom) -> bool:
+    """The star import may bring an entry point: not from launch or the standard library.
+
+    Nor from a relative module: the loader runs the file outside any package,
+    where that import fails.
+    """
+    top = (star.module or '').partition('.')[0]
+    return not star.level and top not in _LAUNCH_PACKAGES and top not in sys.stdlib_module_names
+
+
+def _bound_unseen(tree: ast.AST, name: str) -> bool:
+    """The module may bind *name* while it runs in a way that its statements do not show.
+
+    `global` in a function, exec() at module level, or a write to globals()
+    under this name or one that is not a literal.
+    """
+    def namespace(node: ast.AST, inside: bool) -> bool:
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.args
+                and node.func.id in (('globals',) if inside else ('globals', 'locals', 'vars')))
+
+    stack: list = [(tree, False)]
+    while stack:
+        node, inside = stack.pop()
+        if isinstance(node, ast.Global) and name in node.names:
+            return True
+        if (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and namespace(node.value, inside)
+                and (not isinstance(node.slice, ast.Constant) or node.slice.value == name)):
+            return True
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ('update', 'setdefault', '__setitem__'):
+                if namespace(node.func.value, inside):
+                    return True
+            elif isinstance(node.func, ast.Name) and node.func.id == 'exec':
+                if not inside or any(namespace(argument, inside) for argument in node.args[1:]):
+                    return True
+        inside = inside or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        stack.extend((child, inside) for child in ast.iter_child_nodes(node))
+    return False
+
+
+def _entry_state(tree: ast.Module, symbols: Mapping) -> str:
+    """What the loader finds under generate_launch_description once it has run the module *tree*.
+
+    One of the states above. _SYNC also stands for what the file does not
+    tell: no finding is made of that. States that differ from path to path are
+    _FAILS when no path gives the loader what it needs, _UNSET when one leaves
+    the name unbound, and _PARTLY otherwise.
+    """
+    name = _ENTRY_NAMES[0]
+    found = _bound_to(symbols, name)
+    if found == {_SYNC} or _UNSEEN in found:
+        return _SYNC
+    if _MISSING in found and _is_bound(symbols, '__getattr__') or _bound_unseen(tree, name):
+        return _SYNC  # a module-level __getattr__ answers for a name that is not bound
+    if len(found) == 1 and _UNEVALUATED not in found:
+        return next(iter(found))
+    if not found & {_SYNC, _UNEVALUATED}:
+        return _FAILS
+    return _UNSET if _MISSING in found else _PARTLY
+
+
 # Comments and strings. One that is not closed ends with the text (triple quotes) or with its line.
 _PY_NO_CODE = re.compile(
     r'#[^\n]*'
@@ -386,7 +654,7 @@ def _not_a_launch_description(filepath, tree, symbols):
     the entry point is missed here; `ros2 launch` would fail on it too, and
     naming it `.launch.py` restores the strict check.
     """
-    if symbols.get('generate_test_description', _MISSING) != _MISSING:
+    if _is_bound(symbols, 'generate_test_description'):
         return True
     if filepath.endswith('.launch.py'):
         return False
@@ -476,10 +744,47 @@ def _launch_file_in_scope(filepath, workspace):
         return not _is_absent(error)  # the check says that it could not be read
 
 
+def _syntax_issue(filepath, error):
+    """The finding for a file that Python cannot parse or compile, at the line it names."""
+    issue = {'file': filepath, 'severity': 'error', 'message': f'Syntax error: {error}'}
+    if isinstance(getattr(error, 'lineno', None), int):
+        issue['line'] = error.lineno
+    return issue
+
+
+# The findings about the entry point, by what _entry_state() says of it.
+_ENTRY_FINDINGS = {
+    _MISSING: ('error', 'Missing generate_launch_description function'),
+    _ASYNC: ('error', 'generate_launch_description resolves to a coroutine function — the '
+                      'launch loader calls it directly and would get a '
+                      'coroutine, not a LaunchDescription'),
+    _NON_CALLABLE: ('error', 'generate_launch_description ends up bound to something that is not '
+                             'callable — the launch loader calls whatever the '
+                             'module exports under that name'),
+    _ARGUMENTS: ('error', 'generate_launch_description requires arguments — the launch '
+                          'loader calls it without any'),
+    _GENERATOR: ('error', 'generate_launch_description contains yield — the launch loader '
+                          'calls it directly and would get a generator, not a LaunchDescription'),
+    _NO_RESULT: ('error', 'generate_launch_description returns None on every path — the launch loader '
+                          'needs the LaunchDescription; end the function with `return ld`, because '
+                          'add_action() and add_entity() return None'),
+    _FAILS: ('error', 'generate_launch_description is not a function that the launch loader '
+                      'can call without arguments to get a LaunchDescription, on any execution path'),
+    # Only some execution paths fail. Not provably broken, so a warning rather
+    # than an error: the hook must not fail a launch file whose guard is
+    # always true in practice.
+    _UNSET: ('warning', 'generate_launch_description is only bound on some execution paths '
+                        '— the launch loader fails on any path that '
+                        'leaves it unset'),
+    _PARTLY: ('warning', 'generate_launch_description is not shown to be a function that the '
+                         'launch loader can call without arguments to get a LaunchDescription '
+                         'on every execution path'),
+}
+
+
 def validate_launch_file_syntax(filepath):
-    """Check that a launch file is valid Python and has generate_launch_description."""
+    """Check that a launch file compiles and exports a generate_launch_description the loader can call."""
     issues = []
-    entry = 'generate_launch_description'
     strict = filepath.endswith('.launch.py')
     try:
         with open(filepath, 'rb') as fh:
@@ -505,55 +810,31 @@ def validate_launch_file_syntax(filepath):
     except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
         # ValueError: a NUL byte, on Python before 3.12; the other two: too deeply nested
         if strict or _looks_like_launch_source(raw):
-            issue = {
-                'file': filepath,
-                'severity': 'error',
-                'message': f'Syntax error: {e}',
-            }
-            if isinstance(getattr(e, 'lineno', None), int):
-                issue['line'] = e.lineno
-            issues.append(issue)
+            issues.append(_syntax_issue(filepath, e))
         return issues
+    # `await` in a plain def or `break` outside a loop: Python parses it, but
+    # the import of the file fails all the same.
+    encoding = _source_encoding()
+    failure = encoding.compile_failure(source, tree, filepath) if encoding is not None else None
+    rejected = isinstance(failure, (SyntaxError, ValueError))
+    if rejected and strict:
+        return [_syntax_issue(filepath, failure)]
     try:
-        symbols = _module_symbols(tree.body)
+        symbols = _module_symbols(tree.body, ChainMap({_MODULE: [tree]}))
     except RecursionError:  # Python reads it; this walk of the branches is not that deep
         return [{'file': filepath, 'severity': 'skipped', 'message': 'nested too deeply for this check'}]
-    state = symbols.get(entry, _MISSING)
-    if state == _MISSING and _not_a_launch_description(filepath, tree, symbols):
-        return issues
-    if state == _ASYNC:
-        issues.append({
-            'file': filepath,
-            'severity': 'error',
-            'message': (f'{entry} resolves to a coroutine function — the '
-                        f'launch loader calls it directly and would get a '
-                        f'coroutine, not a LaunchDescription'),
-        })
-    elif state == _NON_CALLABLE:
-        issues.append({
-            'file': filepath,
-            'severity': 'error',
-            'message': (f'{entry} ends up bound to something that is not '
-                        f'callable — the launch loader calls whatever the '
-                        f'module exports under that name'),
-        })
-    elif state == _UNKNOWN:
-        # Only some execution paths bind it. Not provably broken, so a
-        # warning rather than an error: the hook must not fail a launch
-        # file whose guard is always true in practice.
-        issues.append({
-            'file': filepath,
-            'severity': 'warning',
-            'message': (f'{entry} is only bound on some execution paths '
-                        f'— the launch loader fails on any path that '
-                        f'leaves it unset'),
-        })
-    elif state != _SYNC:
-        issues.append({
-            'file': filepath,
-            'severity': 'error',
-            'message': 'Missing generate_launch_description function',
-        })
+    if rejected:  # the tree tells what kind of `_launch.py` file it is, as launch_validator selects them
+        launch = (_is_bound(symbols, 'generate_launch_description')
+                  or _imports_launch(tree) and not _is_test_module(filepath))
+        return [_syntax_issue(filepath, failure)] if launch else issues
+    if failure is not None:
+        issues.append({'file': filepath, 'severity': 'skipped',
+                       'message': f"not known whether Python compiles it ({str(failure) or 'out of memory'})"})
+    state = _entry_state(tree, symbols)
+    if state in _ENTRY_FINDINGS and not (
+            state == _MISSING and _not_a_launch_description(filepath, tree, symbols)):
+        severity, message = _ENTRY_FINDINGS[state]
+        issues.append({'file': filepath, 'severity': severity, 'message': message})
     return issues
 
 

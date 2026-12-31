@@ -749,12 +749,13 @@ python3 scripts/launch_supervisor.py \
 
 This POSIX entry point starts the real launch graph using `LaunchService` with
 its own asyncio loop. Its non-raising SIGINT handler stays active through task,
-async-generator, and executor cleanup, then restores the prior handler. Send
-SIGINT to the supervisor PID for graceful shutdown; a bare SIGTERM to `ros2
-launch` skips the `Shutdown` event and every `OnShutdown` handler (§4), which is
-how a field stack was left with orphaned children. It does not impose a hardware
-stop deadline or guarantee exit from an unresponsive user callback. A process
-manager must still enforce its shutdown deadline and account for every child.
+async-generator, and executor cleanup, then restores the prior handler and
+signal wakeup file descriptor. Send SIGINT to the supervisor PID for graceful
+shutdown; a bare SIGTERM to `ros2 launch` skips the `Shutdown` event and every
+`OnShutdown` handler (§4), which is how a field stack was left with orphaned
+children. It does not impose a hardware stop deadline or guarantee exit from an
+unresponsive user callback. A process manager must still enforce its shutdown
+deadline and account for every child.
 
 The generated-fleet CI uses this shipped entry point, retaining the 10-second
 supervisor limit and zero-exit evidence for every started child. A separate

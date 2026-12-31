@@ -247,16 +247,79 @@ It judges the publishers as they were recorded. What `ros2 bag play` offers can 
 Finds selected defects in Python launch files, such as duplicate node names. It does not start
 the launch file.
 
+It reports a file that Python cannot compile, and a `generate_launch_description` that the launch
+loader cannot use. The loader calls it without arguments and expects a launch description, so a
+required parameter, `async def` or `yield` is an error. So is a function that returns `None` on
+every path: without `return ld` at its end, or with `return ld.add_action(...)`, launch gets no
+description. A function that may return something else on one path is not reported. When the name may come from
+`from my_package.common import *`, the tool reports nothing about it: it does not read the other
+module.
+
+Two nodes with the same name, namespace and conditions are an error when one of them never starts
+without the other. That includes an entry point that calls the same function twice and gets the
+same node each time.
+The tool follows the paths of a function for this: `if` expressions, `match`, `try` with every
+statement that may fail, `except*`, `finally`, and loops. Two nodes of which only one can start,
+such as a fallback in `except ImportError`, are a warning, and so are two that each may start
+without the other. It says nothing about several nodes that one place in a loop creates.
+
+Two conditions count as the same, or an `IfCondition` and an `UnlessCondition` as opposite, only
+when their text is the same and has one value. A variable, a dict item or an attribute that changes
+between the nodes makes the finding a warning, and so does an action that sets the launch
+configuration there, such as `SetLaunchConfiguration` or `launch_configurations=` of a group. The
+tool does not count `launch_arguments` of an included file, a dict that is changed through a second
+variable, or the turns of a loop: an `IfCondition` and an `UnlessCondition` in one turn are opposite.
+
+It works out the namespace of a node as `launch` does. It counts what `PushRosNamespace`, a group
+with `scoped=False` or `forwarding=False`, and a launch configuration named `ros_namespace` do to
+the nodes behind them, and leaves out what a fixed condition such as `IfCondition('false')` turns
+off. A namespace that depends on a condition is an error only when the names are equal for each
+outcome, otherwise a warning. An event handler starts its nodes outside of the group around it;
+on Humble a `TimerAction` does so too. A node without a namespace counts as one in `/`. A component
+container counts as a node; the names of components are not compared. A second copy of a node that
+`OnProcessExit` starts after the first one has ended is at most a warning. The tool does not open
+included files: `launch` keeps a namespace that an included file pushes outside of a group for
+everything behind the include, and the tool does not see this.
+
+It reports arguments that make a constructor of `launch` or `launch_ros` raise `TypeError` in
+every supported distribution: a required argument that is missing, a positional argument too
+many, a parameter that gets two values, and `cmd` for a `Node`, which sets it itself. It decides
+this only from what the call shows. A dict that is written behind `**` counts; a dict in a
+variable, a list written behind `*`, and a misspelled keyword are not reported. For `IfCondition`
+and `UnlessCondition` it also reports a value that is neither text nor a substitution, such as
+`True` or `not use_sim`, a bare word such as `'use_sim'`, and the wrong name `predicate`. A fixed
+text such as `'true'` is a warning that says whether the action runs. For `DeclareLaunchArgument`
+it reports empty `choices`, a text `default_value` that is not one of them, and a default that is a
+number or a bool; `launch` refuses all three. Choices that are computed or held in a variable are
+not judged.
+
+It looks at the path of `IncludeLaunchDescription` when the call writes it out as text. An
+absolute path that does not exist, that cannot be read, or that is not a file is a warning. A
+relative path is always a warning, because `launch` opens it from the directory in which
+`ros2 launch` was started. A file that includes itself, also through a link, is an error when the
+file builds that include each time it is loaded; a `condition=` does not prevent the loop. When
+Python code can leave the include out, or the condition stands in an `OpaqueFunction`, it is a
+warning. The tool does not read a path that is made from `__file__`, `ThisLaunchFileDir()` or
+another substitution, or a source that a variable holds.
+
+A comment `# noqa` or `# launch-validator: disable` silences the findings on its line. `# noqa`
+with a code of another tool, such as `# noqa: E501`, does the same, so check such lines for launch
+errors as well. For a call over several lines, the comment belongs on the line where the finding
+is, which is usually the first line of the call. The same words in a string silence nothing. This
+also applies to the errors that the workspace check takes from this tool.
+
 A directory scan checks every `*.launch.py` file, and a `*_launch.py` file when it looks like
 launch code. It skips `build`, `install`, `log`, `node_modules`, `__pycache__`, and hidden
 directories, but not those with `COLCON_IGNORE`.
 
 It does not descend into symlinked directories either: pass the linked directory itself to check
-its contents. A symlink to a single launch file is checked. A directory that it cannot open is
-skipped without a message, so an exit status of 0 covers only the number of files it reports.
+its contents. A symlink to a single launch file is checked. A directory that it cannot list is an
+error that names it, and the exit status is 1. The number of files in the report counts only
+those that were checked.
 
 Only Python launch files are supported. A scan skips XML and YAML launch files. If you pass one
-directly, it is read as Python and the errors are misleading.
+directly, the tool says so and exits with 1. `ros2 launch <file> --show-args` loads such a file
+without starting it.
 
 ### `skill_validate_hook.py`
 
@@ -332,7 +395,8 @@ the target distribution.
 ### `launch_supervisor.py`
 
 Runs an authorized launch file and handles SIGINT itself. It needs POSIX and a sourced
-ROS 2 environment. It starts real processes, and it is not a hardware stop.
+ROS 2 environment. It starts real processes, and it is not a hardware stop. Code that calls its
+`run_service()` gets back its own SIGINT handler and wakeup file descriptor.
 
 ## Claude Code hooks
 

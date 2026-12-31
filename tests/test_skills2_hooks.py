@@ -108,10 +108,10 @@ class TestStopHookLaunchValidation:
             'import os\n'
             'if os.environ.get("SIM"):\n'
             '    def generate_launch_description():\n'
-            '        return None\n'
+            '        return build()\n'
             'else:\n'
             '    def generate_launch_description():\n'
-            '        return None\n'
+            '        return build()\n'
         )
         assert validate_launch_file_syntax(str(launch)) == []
 
@@ -220,10 +220,10 @@ class TestStopHookNameMatchedNonLaunchFiles:
         for header in ('# -*- coding: cp949 -*-\n# 로봇\n', '# 로봇\n# -*- coding: cp949 -*-\n'):
             assert self._issues(tmp_path, 'launch/legacy.launch.py',
                                 (header + 'def generate_launch_description():\n'
-                                          '    return None\n').encode('cp949')) == []
+                                          '    return build()\n').encode('cp949')) == []
 
     def test_a_launch_file_too_deep_for_the_check_is_skipped(self, tmp_path):
-        source = ('def generate_launch_description():\n    return None\nif a == 0:\n    x = 0\n'
+        source = ('def generate_launch_description():\n    return build()\nif a == 0:\n    x = 0\n'
                   + ''.join(f'elif a == {n}:\n    x = {n}\n' for n in range(1, 1500)))
         issue, = self._issues(tmp_path, 'launch/robot.launch.py', source)
         assert issue['severity'] == 'skipped' and 'nested too deeply' in issue['message']
@@ -252,7 +252,7 @@ class TestStopHookNameMatchedNonLaunchFiles:
     def test_empty_string_loop_never_runs(self, tmp_path):
         issues = self._issues(tmp_path, 'launch/s.launch.py',
                               "for ch in '':\n    def generate_launch_description():\n"
-                              "        return None\n")
+                              "        return build()\n")
         assert [i['severity'] for i in issues] == ['error']
 
     def test_loop_bodies_are_not_certain_bindings(self, tmp_path):
@@ -261,20 +261,20 @@ class TestStopHookNameMatchedNonLaunchFiles:
         issues = self._issues(tmp_path, 'launch/a.launch.py',
                               'for _ in []:\n'
                               '    def generate_launch_description():\n'
-                              '        return None\n')
+                              '        return build()\n')
         assert [i['severity'] for i in issues] == ['error'] and 'Missing' in issues[0]['message']
         for source in ('for i in range(1):\n    break\nelse:\n'
-                       '    def generate_launch_description():\n        return None\n',
+                       '    def generate_launch_description():\n        return build()\n',
                        'for i in range(1):\n    def generate_launch_description():\n'
-                       '        return None\n',
+                       '        return build()\n',
                        'while flag:\n    def generate_launch_description():\n'
-                       '        return None\n'):
+                       '        return build()\n'):
             issues = self._issues(tmp_path, 'launch/b.launch.py', source)
             assert [i['severity'] for i in issues] == ['warning'], source
             assert 'some execution paths' in issues[0]['message']
         assert self._issues(tmp_path, 'launch/c.launch.py',
                             'for _ in []:\n    pass\nelse:\n'
-                            '    def generate_launch_description():\n        return None\n') == []
+                            '    def generate_launch_description():\n        return build()\n') == []
 
 
 class TestStopHookLaunchEntryPointRejections:
@@ -309,7 +309,7 @@ class TestStopHookLaunchEntryPointRejections:
     def test_async_def_is_reported_specifically(self, tmp_path):
         issues = self._issues(tmp_path, 'async.launch.py',
                               'async def generate_launch_description():\n'
-                              '    return None\n')
+                              '    return build()\n')
         assert len(issues) == 1
         assert 'coroutine' in issues[0]['message']
 
@@ -351,7 +351,7 @@ class TestStopHookLaunchEntryPointRejections:
     def test_valid_function_rebound_to_literal_is_rejected(self, tmp_path):
         issues = self._issues(tmp_path, 'reboundstr.launch.py',
                               'def generate_launch_description():\n'
-                              '    return None\n'
+                              '    return build()\n'
                               'generate_launch_description = "later"\n')
         assert len(issues) == 1
         assert issues[0]['severity'] == 'error'
@@ -360,7 +360,7 @@ class TestStopHookLaunchEntryPointRejections:
         # The alias is only as good as its target.
         issues = self._issues(tmp_path, 'asyncalias.launch.py',
                               'async def _build():\n'
-                              '    return None\n'
+                              '    return build()\n'
                               'generate_launch_description = _build\n')
         assert len(issues) == 1
         assert 'coroutine' in issues[0]['message']
@@ -369,14 +369,14 @@ class TestStopHookLaunchEntryPointRejections:
         issues = self._issues(tmp_path, 'deadbranch.launch.py',
                               'if False:\n'
                               '    def generate_launch_description():\n'
-                              '        return None\n')
+                              '        return build()\n')
         assert len(issues) == 1
         assert 'Missing' in issues[0]['message']
 
     def test_deleted_entry_point_is_rejected(self, tmp_path):
         issues = self._issues(tmp_path, 'deleted.launch.py',
                               'def generate_launch_description():\n'
-                              '    return None\n'
+                              '    return build()\n'
                               'del generate_launch_description\n')
         assert len(issues) == 1
         assert 'Missing' in issues[0]['message']
@@ -394,7 +394,7 @@ class TestStopHookLaunchEntryPointRejections:
     def test_chained_async_alias_resolves(self, tmp_path):
         issues = self._issues(tmp_path, 'chained.launch.py',
                               'async def _build():\n'
-                              '    return None\n'
+                              '    return build()\n'
                               'mid = _build\n'
                               'generate_launch_description = mid\n')
         assert len(issues) == 1
@@ -407,10 +407,10 @@ class TestStopHookLaunchEntryPointRejections:
                               'import os\n'
                               'if os.environ.get("SIM"):\n'
                               '    async def _build():\n'
-                              '        return None\n'
+                              '        return build()\n'
                               'else:\n'
                               '    def _build():\n'
-                              '        return None\n'
+                              '        return build()\n'
                               'generate_launch_description = _build\n')
         assert len(issues) == 1
         assert issues[0]['severity'] == 'warning'
@@ -418,7 +418,7 @@ class TestStopHookLaunchEntryPointRejections:
     def test_chained_sync_alias_still_passes(self, tmp_path):
         assert self._issues(tmp_path, 'chainok.launch.py',
                             'def _build():\n'
-                            '    return None\n'
+                            '    return build()\n'
                             'mid = _build\n'
                             'generate_launch_description = mid\n') == []
 
@@ -442,7 +442,7 @@ class TestStopHookLaunchEntryPointRejections:
                               'import os\n'
                               'if os.environ.get("SIM"):\n'
                               '    def generate_launch_description():\n'
-                              '        return None\n')
+                              '        return build()\n')
         assert len(issues) == 1
         assert issues[0]['severity'] == 'warning'
         assert 'some execution paths' in issues[0]['message']

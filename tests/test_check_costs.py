@@ -608,7 +608,7 @@ class Judge(launch_validator.LaunchFileVisitor):
     """check_duplicates() over given (name, namespace, line, conditions)."""
 
     def __init__(self, node_names):
-        self.node_names, self.said = node_names, []
+        self.node_names, self.said, self._on_humble = node_names, [], {}
 
     def _add_duplicate(self, *said):
         self.said.append(said)

@@ -1,8 +1,12 @@
 """Tests for launch_validator.py - ROS 2 launch file static analysis."""
 
+import ast
+import argparse
 import os
+import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +15,7 @@ from tests.timing import cpu_clock
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "scripts", "launch_validator.py")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import launch_validator
 from launch_validator import validate_file, validate_directory, check_raw_patterns, Issue
 
 
@@ -473,7 +478,7 @@ class TestValidateFile:
 
     @pytest.mark.parametrize("argument", [
         "use_sim", "LaunchConfiguration('use_sim')", "PythonExpression(['not ', use_sim])",
-        "'$(var use_sim)'", "'use sim'", "''", "predicate=use_sim"])
+        "'$(var use_sim)'", "'use sim'", "''", "predicate_expression=use_sim"])
     def test_condition_that_is_not_a_bare_word_is_not_an_error(self, tmp_path, argument):
         path = write_launch_file(tmp_path, "other.launch.py", CONDITIONAL_NODES.replace(
             "condition=IfCondition(use_sim)", f"condition=IfCondition({argument})"))
@@ -869,7 +874,7 @@ class TestVersion:
     def test_version_flag(self):
         result = run_script("--version")
         assert result.returncode == 0
-        assert "0.2.0" in result.stdout
+        assert "0.3.0" in result.stdout
 
 
 class TestIssueDisplay:
@@ -964,7 +969,7 @@ class TestEntryPointBinding:
         path = write_launch_file(tmp_path, "nested.launch.py",
                                  "def helper():\n"
                                  "    def generate_launch_description():\n"
-                                 "        return None\n")
+                                 "        return build()\n")
         assert any(i.severity == "error" and "Missing generate_launch_description" in i.message
                    for i in validate_file(path))
 
@@ -974,13 +979,13 @@ class TestEntryPointBinding:
         never = write_launch_file(tmp_path, "never.launch.py",
                                   "for _ in []:\n"
                                   "    def generate_launch_description():\n"
-                                  "        return None\n")
+                                  "        return build()\n")
         assert any(i.severity == "error" and "Missing" in i.message for i in validate_file(never))
         for source in ("for i in range(1):\n    break\nelse:\n"
-                       "    def generate_launch_description():\n        return None\n",
+                       "    def generate_launch_description():\n        return build()\n",
                        "for i in range(1):\n    def generate_launch_description():\n"
-                       "        return None\n",
-                       "if flag:\n    def generate_launch_description():\n        return None\n"):
+                       "        return build()\n",
+                       "if flag:\n    def generate_launch_description():\n        return build()\n"):
             path = write_launch_file(tmp_path, "maybe.launch.py", source)
             entry = [i for i in validate_file(path) if "generate_launch_description" in i.message]
             assert [i.severity for i in entry] == ["warning"], source
@@ -989,7 +994,7 @@ class TestEntryPointBinding:
         both = write_launch_file(tmp_path, "both.launch.py",
                                  "try:\n    from a import generate_launch_description\n"
                                  "except ImportError:\n"
-                                 "    def generate_launch_description():\n        return None\n")
+                                 "    def generate_launch_description():\n        return build()\n")
         assert not any("generate_launch_description" in i.message for i in validate_file(both))
 
     def test_utf8_source_is_read_independently_of_the_locale(self, tmp_path):
@@ -1059,27 +1064,229 @@ class TestDirectoryScope:
 
 # Entry-point shapes shared with the Stop hook: both validators must reach the
 # same verdict, since one runs at turn end and the other in CI and by hand.
+# build() stands for a helper of which the file does not tell what it returns.
 ENTRY_POINT_CASES = [
-    ("def", "def generate_launch_description():\n    return None\n", []),
+    ("def", "def generate_launch_description():\n    return build()\n", []),
     ("reexport", "from my_pkg.common import generate_launch_description\n", []),
-    ("alias", "def _b():\n    return None\ngenerate_launch_description = _b\n", []),
-    ("lambda", "generate_launch_description = lambda: None\n", []),
+    ("alias", "def _b():\n    return build()\ngenerate_launch_description = _b\n", []),
+    ("lambda", "generate_launch_description = lambda: build()\n", []),
     ("factory", "import f\ngenerate_launch_description = f.make()\n", []),
     ("none", "generate_launch_description = None\n", ["error"]),
     ("literal", "generate_launch_description = 'x'\n", ["error"]),
     ("list", "generate_launch_description = []\n", ["error"]),
     ("module", "import os as generate_launch_description\n", ["error"]),
-    ("async", "async def generate_launch_description():\n    return None\n", ["error"]),
-    ("async-alias", "async def _b():\n    return None\ngenerate_launch_description = _b\n", ["error"]),
+    ("async", "async def generate_launch_description():\n    return build()\n", ["error"]),
+    ("async-alias", "async def _b():\n    return build()\ngenerate_launch_description = _b\n", ["error"]),
     ("none-alias", "x = None\ngenerate_launch_description = x\n", ["error"]),
-    ("rebound", "def generate_launch_description():\n    return None\n"
+    ("rebound", "def generate_launch_description():\n    return build()\n"
                 "generate_launch_description = None\n", ["error"]),
-    ("deleted", "def generate_launch_description():\n    return None\n"
+    ("deleted", "def generate_launch_description():\n    return build()\n"
                 "del generate_launch_description\n", ["error"]),
-    ("missing", "def other():\n    return None\n", ["error"]),
-    ("if-only", "if flag:\n    def generate_launch_description():\n        return None\n", ["warning"]),
-    ("empty-loop", "for _ in []:\n    def generate_launch_description():\n        return None\n",
+    ("missing", "def other():\n    return build()\n", ["error"]),
+    ("if-only", "if flag:\n    def generate_launch_description():\n        return build()\n", ["warning"]),
+    ("empty-loop", "for _ in []:\n    def generate_launch_description():\n        return build()\n",
      ["error"]),
+    # The loader calls it without arguments and uses what the call returns.
+    ("needs-argument", "def generate_launch_description(robot):\n    return build()\n", ["error"]),
+    ("needs-positional", "def generate_launch_description(robot, /):\n    return build()\n", ["error"]),
+    ("needs-keyword", "def generate_launch_description(*, robot):\n    return build()\n", ["error"]),
+    ("needs-one-keyword", "def generate_launch_description(a=1, *, b):\n    return build()\n", ["error"]),
+    ("needs-argument-alias", "def _b(robot):\n    return build()\ngenerate_launch_description = _b\n", ["error"]),
+    ("needs-argument-lambda", "generate_launch_description = lambda robot: None\n", ["error"]),
+    ("generator", "def generate_launch_description():\n    yield None\n", ["error"]),
+    ("generator-from", "def generate_launch_description():\n    yield from []\n", ["error"]),
+    ("generator-dead-code", "def generate_launch_description():\n    if False:\n        yield\n    return build()\n",
+     ["error"]),
+    ("generator-nested-default", "def generate_launch_description():\n    def inner(x=(yield)):\n        return x\n"
+                                 "    return build()\n", ["error"]),
+    ("generator-class-base", "def generate_launch_description():\n    class Inner((yield) or object):\n"
+                             "        pass\n    return build()\n", ["error"]),
+    ("generator-lambda", "generate_launch_description = lambda: (yield)\n", ["error"]),
+    ("defaults", "def generate_launch_description(a=1, /, b=2, *args, c=3, **kw):\n    return build()\n", []),
+    ("star-arguments", "def generate_launch_description(*args, **kw):\n    return build()\n", []),
+    ("nested-yield", "def generate_launch_description():\n    def inner():\n        yield 1\n"
+                     "    class C:\n        def m(self):\n            yield 2\n"
+                     "    later = lambda: (yield)\n    return build()\n", []),
+    ("callback-argument", "def _setup(context):\n    return [context]\n"
+                          "def generate_launch_description():\n    return build()\n", []),
+    ("partial", "import functools\ndef _b(robot):\n    return build()\n"
+                "generate_launch_description = functools.partial(_b, 'r1')\n", []),
+    ("decorated", "def supply(f):\n    return lambda: f('r1')\n@supply\n"
+                  "def generate_launch_description(robot):\n    return build()\n", []),
+    ("decorated-async", "def run(f):\n    return lambda: f().close() or build()\n@run\n"
+                        "async def generate_launch_description():\n    return build()\n", []),
+    # Branches: an error when none of them can work, a warning when one can.
+    ("branches-all-bad", "if flag:\n    def generate_launch_description(robot):\n        return build()\n"
+                         "else:\n    def generate_launch_description():\n        yield None\n", ["error"]),
+    ("branches-bad-or-unset", "if flag:\n    async def generate_launch_description():\n        return build()\n",
+     ["error"]),
+    ("branches-one-good", "if flag:\n    def generate_launch_description():\n        return build()\n"
+                          "else:\n    def generate_launch_description(robot):\n        return build()\n", ["warning"]),
+    ("conditional-good", "generate_launch_description = (lambda: build()) if flag else (lambda: 1)\n", []),
+    ("conditional-bad", "generate_launch_description = None if flag else (lambda robot: 1)\n", ["error"]),
+    ("conditional-one-good", "generate_launch_description = (lambda: build()) if flag else None\n", ["warning"]),
+    ("not-evaluated", "generate_launch_description = flag or (lambda: build())\n", ["warning"]),
+    ("if-false", "if False:\n    generate_launch_description = None\nelse:\n"
+                 "    generate_launch_description = lambda: build()\n", []),
+    ("if-true", "if True:\n    generate_launch_description = None\nelse:\n"
+                "    generate_launch_description = lambda: build()\n", ["error"]),
+    ("gives-up", "if flag:\n    def generate_launch_description():\n        return build()\n"
+                 "else:\n    raise SystemExit('not on this robot')\n", []),
+    ("gives-up-exit", "import sys\ntry:\n    from my_pkg.common import generate_launch_description\n"
+                      "except ImportError:\n    sys.exit('install my_pkg')\n", []),
+    # Names bound in other ways than a def, an import or a plain assignment.
+    ("star", "from my_pkg.common import *\n", []),
+    ("star-after-none", "generate_launch_description = None\nfrom my_pkg.common import *\n", []),
+    ("star-in-try", "try:\n    from my_pkg.common import *\nexcept ImportError:\n    raise\n", []),
+    ("star-then-none", "from my_pkg.common import *\ngenerate_launch_description = None\n", ["error"]),
+    ("star-then-deleted", "from my_pkg.common import *\ndel generate_launch_description\n", ["error"]),
+    ("star-stdlib", "from math import *\n", ["error"]),
+    ("star-launch", "from launch.actions import *\nfrom launch_ros.actions import *\n", ["error"]),
+    ("star-relative", "from .common import *\n", ["error"]),  # the loader runs the file outside a package
+    ("match-wildcard", "match flag:\n    case True:\n        def generate_launch_description():\n"
+                       "            return build()\n"
+                       "    case _:\n        generate_launch_description = lambda: build()\n", []),
+    ("match-name", "match flag:\n    case other:\n        generate_launch_description = lambda: other\n", []),
+    ("match-last-alternative", "match flag:\n    case (5 as x) | x:\n"
+                               "        generate_launch_description = lambda: x\n", []),
+    ("match-one-case", "match flag:\n    case True:\n        generate_launch_description = lambda: build()\n",
+     ["warning"]),
+    ("match-guarded", "match flag:\n    case _ if flag:\n        generate_launch_description = lambda: build()\n",
+     ["warning"]),
+    ("match-all-bad", "match flag:\n    case True:\n        generate_launch_description = None\n"
+                      "    case _:\n        pass\n", ["error"]),
+    ("match-capture", "match [len, 1]:\n    case [generate_launch_description, *_]:\n        "
+                      "generate_launch_description = lambda: build()\n    case _:\n        raise RuntimeError\n", []),
+    ("match-rest", "match [1, 2]:\n    case [1, *generate_launch_description]:\n        pass\n"
+                   "    case _:\n        raise RuntimeError\n", ["error"]),
+    ("tuple", "generate_launch_description, x = (lambda: build()), 1\n", []),
+    ("tuple-none", "x, (generate_launch_description, y) = 1, (None, 2)\n", ["error"]),
+    ("tuple-swap", "a, generate_launch_description = None, (lambda: build())\n"
+                   "a, generate_launch_description = generate_launch_description, a\n", ["error"]),
+    ("tuple-call", "import f\ngenerate_launch_description, x = f.pair()\n", []),
+    ("tuple-star", "x, *generate_launch_description = 1, 2, 3\n", ["error"]),
+    ("walrus", "print(end='') if (generate_launch_description := lambda: build()) else None\n", []),
+    ("walrus-in-test", "if (generate_launch_description := (lambda: build())) and flag:\n    pass\n", []),
+    ("walrus-none", "(generate_launch_description := None)\n", ["error"]),
+    ("walrus-in-order", "[(generate_launch_description := None), (generate_launch_description := lambda: build())]\n",
+     []),
+    ("walrus-in-comprehension", "[(generate_launch_description := lambda: build()) for _ in range(flag)]\n",
+     ["warning"]),
+    ("walrus-maybe", "flag and (generate_launch_description := lambda: build())\n", ["warning"]),
+    ("walrus-in-lambda", "x = lambda: (generate_launch_description := 1)\n", ["error"]),
+    ("for-target", "for generate_launch_description in [lambda: build()][:flag]:\n    pass\n", ["warning"]),
+    ("with-target", "import contextlib\nwith contextlib.nullcontext(lambda: build()) as generate_launch_description:\n"
+                    "    pass\n", []),
+    ("with-body", "import contextlib\nwith contextlib.suppress(OSError):\n    def generate_launch_description():\n"
+                  "        return build()\n", []),
+    ("except-name", "try:\n    raise ValueError\nexcept ValueError as generate_launch_description:\n    pass\n",
+     ["error"]),
+    ("class", "class generate_launch_description:\n    pass\n", []),
+    ("module-getattr", "def __getattr__(name):\n    if name == 'generate_launch_description':\n"
+                       "        return lambda: build()\n    raise AttributeError(name)\n", []),
+    ("global", "def install():\n    global generate_launch_description\n    def generate_launch_description():\n"
+               "        return build()\ninstall()\n", []),
+    ("globals", "globals()['generate_launch_description'] = lambda: build()\n", []),
+    ("globals-key", "for name in ('generate_launch_description',):\n    globals()[name] = lambda: build()\n", []),
+    ("globals-update", "def install():\n    globals().update(generate_launch_description=lambda: build())\n"
+                       "install()\n", []),
+    ("exec", "exec('def generate_launch_description():\\n    return build()')\n", []),
+    ("globals-other", "globals()['other'] = lambda: build()\n", ["error"]),
+    ("globals-read", "x = globals().get('generate_launch_description')\n", ["error"]),
+    ("exec-in-function", "def build(code):\n    exec(code)\n", ["error"]),
+    ("left-by-break", "for x in [1, 2]:\n    generate_launch_description = lambda: build()\n"
+                      "    if flag:\n        break\n"
+                      "    generate_launch_description = None\n", ["warning"]),
+    ("left-by-an-exception", "generate_launch_description = None\ntry:\n"
+                             "    generate_launch_description = lambda: build()\n    1 / flag\n"
+                             "    generate_launch_description = None\nexcept ZeroDivisionError:\n    pass\n",
+     ["warning"]),
+    ("handler-overrides", "try:\n    from my_pkg.common import generate_launch_description\n    1 / flag\n"
+                          "except ZeroDivisionError:\n    generate_launch_description = lambda: build()\n", []),
+    ("same-name-twice", "generate_launch_description, generate_launch_description = None, (lambda: build())\n", []),
+    ("deleted-alias", "def _b():\n    return build()\ndel _b\ntry:\n    generate_launch_description = _b\n"
+                      "except NameError:\n    pass\n", ["error"]),
+    ("loop-else", "for x in [1, 2]:\n    generate_launch_description = None\nelse:\n"
+                  "    generate_launch_description = lambda: build()\n", ["warning"]),
+]
+if sys.version_info >= (3, 11):
+    ENTRY_POINT_CASES += [
+        ("except-star", "try:\n    from my_pkg.common import generate_launch_description\n"
+                        "except* ImportError:\n    generate_launch_description = lambda: build()\n", []),
+        ("except-star-none", "try:\n    from my_pkg.common import generate_launch_description\n"
+                             "except* ImportError:\n    generate_launch_description = None\n", ["warning"]),
+        ("except-star-body", "try:\n    def generate_launch_description():\n        return build()\n"
+                             "except* ImportError:\n    raise\n", []),
+    ]
+
+
+# What the entry point gives back when it is called: None is an error when no path gives anything else.
+_LD = "from launch import LaunchDescription\nfrom launch.actions import LogInfo\n\n\n"
+_OWN = "from my_pkg.common import LaunchDescription as Own\n" + _LD  # its add_action() returns the object
+_ENTRY_DEF = "def generate_launch_description():\n"
+_MAKE = _LD + _ENTRY_DEF + "    ld = LaunchDescription()\n"
+_ADD = "ld.add_action(LogInfo(msg='ready'))\n"
+RETURN_CASES = [
+    ("returns-it", _MAKE + "    " + _ADD + "    return ld\n", []),
+    ("falls-off-the-end", _MAKE + "    " + _ADD, ["error"]),
+    ("returns-add-action", _MAKE + "    return " + _ADD, ["error"]),
+    ("returns-add-entity", _MAKE + "    return ld.add_entity(LogInfo(msg='ready'))\n", ["error"]),
+    ("returns-none", _ENTRY_DEF + "    return None\n", ["error"]),
+    ("returns-nothing", _ENTRY_DEF + "    return\n", ["error"]),
+    ("only-pass", _ENTRY_DEF + "    pass\n", ["error"]),
+    ("only-a-docstring", _ENTRY_DEF + "    'Start the robot.'\n", ["error"]),
+    ("lambda", "generate_launch_description = lambda: None\n", ["error"]),
+    ("lambda-add-action", _LD + "ld = LaunchDescription()\ngenerate_launch_description = lambda: " + _ADD, ["error"]),
+    ("alias", "def _b():\n    pass\ngenerate_launch_description = _b\n", ["error"]),
+    ("add-to-a-new-one", _LD + _ENTRY_DEF + "    return LaunchDescription()." + _ADD[3:], ["error"]),
+    ("by-another-name", _LD.replace("import LaunchDescription", "import LaunchDescription as Description") + _ENTRY_DEF
+     + "    ld = Description()\n    return " + _ADD, ["error"]),
+    ("by-the-module", "import launch\nfrom launch.actions import LogInfo\n\n\n" + _ENTRY_DEF
+     + "    ld = launch.LaunchDescription()\n    return " + _ADD, ["error"]),
+    ("annotated", _LD + _ENTRY_DEF + "    ld: LaunchDescription = LaunchDescription()\n    return " + _ADD, ["error"]),
+    ("nested-return", _MAKE + "    def later(context):\n        return ld\n    pick = lambda: ld\n", ["error"]),
+    ("each-branch-none", _MAKE + "    if flag:\n        return " + _ADD + "    return None if flag else None\n",
+     ["error"]),
+    ("raises-or-none", _MAKE + "    if flag:\n        raise RuntimeError('no robot')\n    " + _ADD, ["error"]),
+    ("in-a-with", "import contextlib\n" + _MAKE + "    with contextlib.nullcontext():\n        " + _ADD, ["error"]),
+    # Some path may give one back, or the file does not tell.
+    ("one-branch", _MAKE + "    if flag:\n        return ld\n", []),
+    ("one-side", _MAKE + "    return ld if flag else None\n", []),
+    ("in-a-loop", _MAKE + "    for _ in [1][:flag]:\n        return ld\n", []),
+    ("in-an-except", _MAKE + "    try:\n        1 / flag\n    except ZeroDivisionError:\n        return ld\n", []),
+    ("a-variable", _MAKE + "    ld = ld if flag else None\n    return ld\n", []),
+    ("a-parameter", _OWN + "ld = LaunchDescription()\n\n\n" + _ENTRY_DEF.replace("()", "(ld=Own())")
+     + "    return " + _ADD, []),
+    ("a-helper", _MAKE + "    return build()\n", []),
+    ("another-class", "from my_pkg.common import LaunchDescription\nfrom launch.actions import LogInfo\n\n\n"
+     + _ENTRY_DEF + "    ld = LaunchDescription()\n    return " + _ADD, []),
+    ("one-of-two-classes", "from launch.actions import LogInfo\ntry:\n    from my_pkg.common import LaunchDescription\n"
+     "except ImportError:\n    from launch import LaunchDescription\n\n\n" + _ENTRY_DEF
+     + "    ld = LaunchDescription()\n    return " + _ADD, []),
+    ("own-class", _LD + "class LaunchDescription(LaunchDescription):\n    def add_action(self, action):\n"
+     "        super().add_action(action)\n        return self\n\n\n" + _ENTRY_DEF
+     + "    ld = LaunchDescription()\n    return " + _ADD, []),
+    ("bound-twice", _OWN + _ENTRY_DEF + "    ld = LaunchDescription()\n    ld = Own()\n    return " + _ADD, []),
+    ("star-of-another-package", _LD.replace("\n\n\n", "\nfrom my_pkg.common import *\n\n\n") + _ENTRY_DEF
+     + "    ld = LaunchDescription()\n    return " + _ADD, []),
+    ("another-method", _MAKE + "    return ld.describe()\n", []),
+    ("decorated", "def supply(make):\n    return lambda: make() or build()\n\n\n@supply\n" + _ENTRY_DEF
+     + "    pass\n", []),
+    # It raises on purpose: launch says why.
+    ("only-raises", _ENTRY_DEF + "    raise RuntimeError('use robot.launch.py')\n", []),
+    ("only-exits", "import sys\n\n\n" + _ENTRY_DEF + "    sys.exit('use robot.launch.py')\n", []),
+    ("raises-in-each-branch", _ENTRY_DEF + "    if flag:\n        raise RuntimeError('a')\n    else:\n"
+     "        raise RuntimeError('b')\n", []),
+    ("raises-in-each-try", _ENTRY_DEF + "    try:\n        raise ValueError\n    except ValueError:\n"
+     "        raise RuntimeError('a')\n", []),
+    # Functions bound on several paths.
+    ("both-none", "if flag:\n    " + _ENTRY_DEF + "        pass\nelse:\n"
+     "    generate_launch_description = lambda: None\n", ["error"]),
+    ("none-or-argument", "if flag:\n    " + _ENTRY_DEF + "        pass\nelse:\n"
+     "    generate_launch_description = lambda robot: build()\n", ["error"]),
+    ("one-gives-it", "if flag:\n    " + _ENTRY_DEF + "        pass\nelse:\n"
+     "    generate_launch_description = lambda: build()\n", ["warning"]),
+    ("a-launch-test", "def generate_test_description():\n    pass\n", []),
 ]
 
 
@@ -1088,8 +1295,8 @@ def _entry_issues(issues):
 
 
 class TestEntryPointMustBeASyncCallable:
-    @pytest.mark.parametrize("label,source,expected", ENTRY_POINT_CASES,
-                             ids=[case[0] for case in ENTRY_POINT_CASES])
+    @pytest.mark.parametrize("label,source,expected", ENTRY_POINT_CASES + RETURN_CASES,
+                             ids=[case[0] for case in ENTRY_POINT_CASES] + [f"gives-{c[0]}" for c in RETURN_CASES])
     def test_entry_point_verdict(self, tmp_path, label, source, expected):
         # A name that is bound to None, a literal, a module or a coroutine
         # function is provably not a callable that returns a LaunchDescription.
@@ -1097,8 +1304,8 @@ class TestEntryPointMustBeASyncCallable:
         assert _entry_issues(validate_file(path)) == expected
         assert run_script(path).returncode == (1 if "error" in expected else 0)
 
-    @pytest.mark.parametrize("label,source,expected", ENTRY_POINT_CASES,
-                             ids=[case[0] for case in ENTRY_POINT_CASES])
+    @pytest.mark.parametrize("label,source,expected", ENTRY_POINT_CASES + RETURN_CASES,
+                             ids=[case[0] for case in ENTRY_POINT_CASES] + [f"gives-{c[0]}" for c in RETURN_CASES])
     def test_stop_hook_reaches_the_same_verdict(self, tmp_path, label, source, expected):
         import skill_stop_hook
         path = write_launch_file(tmp_path, f"{label}.launch.py", source)
@@ -1150,6 +1357,27 @@ def test_many_nodes_of_one_name_are_compared_in_linear_time(tmp_path):
     assert used() < 3
     duplicates = [issue for issue in issues if "Duplicate node name 'worker'" in issue.message]
     assert len(duplicates) == 4999 and all("first defined at line 6" in issue.message for issue in duplicates)
+
+
+@pytest.mark.no_cover
+def test_the_nodes_that_are_never_built_are_joined_with_the_others_once():
+    from launch_validator import _PlaceVisitor
+
+    class Counted(set):
+        joined = 0
+
+        def __ror__(self, other):
+            Counted.joined += 1
+            return set(other) | set(self)
+
+    places = _PlaceVisitor.__new__(_PlaceVisitor)
+    places.nodes, places._placed_by, places._never = [], [], Counted()
+    places._settle_functions = lambda: None
+    call = ast.parse("Node()").body[0].value
+    first = argparse.Namespace(written=[(f"n{index}", call, None, ()) for index in range(50)], node_names=[],
+                               _on_humble={}, pushes=[])
+    places.compare(first)
+    assert Counted.joined == 1
 
 
 # --- launch and launch_ros names resolved through the file's imports -------
@@ -3037,11 +3265,16 @@ class Robots:
     b = Node(package='p', executable='e', name='d', output='screen', namespace='two')
     return LaunchDescription([GroupAction([PUSH(LaunchConfiguration('ns')), GroupAction([PUSH('two'), a]), b])])
 """,
-    "written around a call that may push": """
-def elsewhere():
-    return GroupAction([PUSH('one')], scoped=pick('scoped'))
-
-""" + _ENTRY + "    return LaunchDescription([NODE, elsewhere(), NODE])\n",
+    "a group that is not scoped": _ENTRY + _NODES + """
+    return LaunchDescription([GroupAction([PUSH('one'), a], scoped=False), b])
+""",
+    "a group that forwards nothing": _ENTRY + _NODES + """
+    return LaunchDescription([a, GroupAction([PUSH('one'), GroupAction([b], forwarding=False)])])
+""",
+    "a group that a name keeps from forwarding": _ENTRY + _NODES + """
+    keep = False
+    return LaunchDescription([GroupAction([PUSH('one'), GroupAction([a], forwarding=keep)]), b])
+""",
     "one computed namespace": _ENTRY + _NODES + """
     i = 1
     return LaunchDescription([GroupAction([PUSH(f'robot{i}'), a]), GroupAction([PUSH(f'robot{i}'), b])])
@@ -3731,6 +3964,11 @@ def generate_launch_description():
 
 # A variable holds the nodes, and the check cannot tell in which namespace they start.
 _NOT_SHOWN = {
+    "written around a call that may push": """
+def elsewhere():
+    return GroupAction([PUSH('one')], scoped=pick('scoped'))
+
+""" + _ENTRY + "    return LaunchDescription([NODE, elsewhere(), NODE])\n",
     "tuple": _ENTRY + """
     a, b = NODE, NODE
     return LaunchDescription([GroupAction([PUSH('one'), a]), GroupAction([PUSH('two'), b])])
@@ -3900,12 +4138,6 @@ def setup():
     "a group per item": _ENTRY + _NODES + """
     return LaunchDescription([GroupAction([PUSH(ns), node]) for node, ns in ((a, 'one'), (b, 'two'))])
 """,
-    "a group that is not scoped": _ENTRY + _NODES + """
-    return LaunchDescription([GroupAction([PUSH('one'), a], scoped=False), b])
-""",
-    "a group that forwards nothing": _ENTRY + _NODES + """
-    return LaunchDescription([a, GroupAction([PUSH('one'), GroupAction([b], forwarding=False)])])
-""",
     "a group that forwards the outer namespace": _ENTRY + _NODES + """
     outer = {'ros_namespace': LaunchConfiguration('ros_namespace')}
     inner = GroupAction([b], forwarding=False, launch_configurations=outer)
@@ -3948,9 +4180,6 @@ def setup():
     return LaunchDescription([a, GroupAction([PUSH('two'), b])])
 """,
     "one place of two": _ENTRY + _NODES + "    return LaunchDescription([GroupAction([PUSH('one'), a]), wrap(b)])\n",
-    "one of two": _ENTRY + _NODES + f"""
-    return LaunchDescription([a if pick('front') else b, {_ELSEWHERE}])
-""",
     "a call that may push": _ENTRY + """
     a = wrap(NODE)
     b = NODE
@@ -4047,10 +4276,6 @@ def robot():
         actions.append(PUSH('one'))
     actions.append(a)
     return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one/one'), b])])
-""",
-    "a group that a name keeps from forwarding": _ENTRY + _NODES + """
-    keep = False
-    return LaunchDescription([GroupAction([PUSH('one'), GroupAction([a], forwarding=keep)]), b])
 """,
     "one namespace name for two": _ENTRY + _NODES + """
     ns = 'one'
@@ -4961,6 +5186,13 @@ class TestNodesAreComparedWhereTheyArePlaced:
         assert severity == "warning"
         assert "the check cannot tell whether both are placed in one namespace" in message
 
+    def test_one_of_two_variables_is_a_warning(self, tmp_path, push):
+        source = _ENTRY + _NODES + f"""
+    return LaunchDescription([a if pick('front') else b, {_ELSEWHERE}])
+"""
+        (severity, message), = self._found(tmp_path, source, push)
+        assert severity == "warning" and "only one of them is started" in message
+
     @pytest.mark.parametrize("function", [_ENTRY, "\ndef robot():\n"], ids=["entry point", "helper"])
     @pytest.mark.parametrize("shape", ["LaunchDescription([{}])", "{}"], ids=["description", "group"])
     def test_a_named_node_meets_the_one_written_in_its_group(self, tmp_path, push, function, shape):
@@ -5375,3 +5607,141 @@ def {name}():
         found = self._found(tmp_path, _ENTRY + "    ld = LaunchDescription()\n" + lines + "    return ld\n", push)
         assert used() < 10
         assert [severity for severity, _ in found] == ["warning"] * (4999 if bound == "a" else 0)
+
+
+def _never_to_be_listed(monkeypatch, *folders, error=PermissionError(13, "Permission denied")):
+    """os.scandir() fails for *folders*, as for a user who may not read them; the tests may run as root."""
+    scandir = os.scandir
+
+    def refuse(path="."):
+        if Path(path) in map(Path, folders):
+            raise type(error)(*error.args, str(path))
+        return scandir(path)
+    monkeypatch.setattr(os, "scandir", refuse)
+
+
+def _main(monkeypatch, capsys, *args):
+    """(exit status, stdout, stderr) of the command line."""
+    monkeypatch.setattr(sys, "argv", ["launch_validator.py", *map(str, args)])
+    with pytest.raises(SystemExit) as ended:
+        launch_validator.main()
+    return (ended.value.code, *capsys.readouterr())
+
+
+class TestDirectoriesThatCannotBeRead:
+    MESSAGE = "Cannot list directory: Permission denied; the launch files below it were not checked"
+
+    @pytest.fixture
+    def tree(self, tmp_path):
+        for name in ("open", "locked"):
+            (tmp_path / name).mkdir()
+            write_launch_file(tmp_path / name, "good.launch.py", VALID_LAUNCH)
+        return tmp_path
+
+    def test_nothing_else_to_check(self, tree, monkeypatch, capsys):
+        (tree / "open" / "good.launch.py").unlink()
+        _never_to_be_listed(monkeypatch, tree / "locked")
+        code, out, _ = _main(monkeypatch, capsys, tree)
+        assert code == 1 and f"[ERROR  ] {tree / 'locked'}:0: {self.MESSAGE}" in out
+        assert "Checked 0 launch file(s)" in out and "No *.launch.py" not in out
+
+    def test_beside_a_file_that_is_checked(self, tree, monkeypatch, capsys):
+        _never_to_be_listed(monkeypatch, tree / "locked")
+        code, out, _ = _main(monkeypatch, capsys, "--severity", "error", tree)
+        assert code == 1 and "Checked 1 launch file(s)" in out and out.count(self.MESSAGE) == 1
+
+    def test_the_findings_of_the_other_directories_stay(self, tree, monkeypatch, capsys):
+        write_launch_file(tree / "open", "bad.launch.py", "def generate_launch_description(:\n")
+        _never_to_be_listed(monkeypatch, tree / "locked")
+        code, out, _ = _main(monkeypatch, capsys, tree)
+        assert code == 1 and self.MESSAGE in out and "bad.launch.py:1: Syntax error" in out
+
+    def test_the_directory_that_is_given(self, tree, monkeypatch, capsys):
+        _never_to_be_listed(monkeypatch, tree)
+        code, out, _ = _main(monkeypatch, capsys, tree)
+        assert code == 1 and f"{tree}:0: {self.MESSAGE}" in out
+
+    def test_every_directory_is_named(self, tree, monkeypatch):
+        _never_to_be_listed(monkeypatch, tree / "locked", tree / "open")
+        issues = launch_validator.validate_directory(str(tree)).issues
+        assert [(issue.file, issue.message) for issue in issues] == [
+            (str(tree / name), self.MESSAGE) for name in ("locked", "open")]
+
+    @pytest.mark.parametrize("name", ["build", "install", ".git"])
+    def test_a_directory_that_is_left_out_anyway(self, tree, monkeypatch, capsys, name):
+        (tree / name).mkdir()
+        _never_to_be_listed(monkeypatch, tree / name)
+        code, out, _ = _main(monkeypatch, capsys, tree)
+        assert code == 0 and "Checked 2 launch file(s)" in out and "Cannot list" not in out
+
+    def test_a_directory_that_is_gone_by_now(self, tree, monkeypatch, capsys):
+        _never_to_be_listed(monkeypatch, tree / "locked", error=FileNotFoundError(2, "No such file or directory"))
+        code, out, _ = _main(monkeypatch, capsys, tree)
+        assert code == 0 and "Checked 1 launch file(s)" in out and "Cannot list" not in out
+
+    def test_a_directory_without_launch_files(self, tmp_path, monkeypatch, capsys):
+        code, out, _ = _main(monkeypatch, capsys, tmp_path)
+        assert code == 0 and out == "No *.launch.py or *_launch.py files found.\n"
+
+    def test_a_file_below_it(self, tree, monkeypatch, capsys):
+        path, stat = tree / "locked" / "good.launch.py", os.stat
+
+        def refuse(name, *args, **options):
+            if str(name) == str(path):
+                raise PermissionError(13, "Permission denied", str(name))
+            return stat(name, *args, **options)
+        monkeypatch.setattr(os, "stat", refuse)
+        code, out, err = _main(monkeypatch, capsys, path)
+        assert (code, out) == (1, "") and err == f"Error: Path cannot be read: {path}: Permission denied\n"
+
+    def test_a_path_that_does_not_exist(self, tree, monkeypatch, capsys):
+        for path in (tree / "missing", tree / "open" / "good.launch.py" / "below"):
+            code, out, err = _main(monkeypatch, capsys, path)
+            assert (code, out) == (1, "") and err == f"Error: Path does not exist: {path}\n"
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may read every directory")
+    def test_without_a_stand_in(self, tree):
+        (tree / "locked").chmod(0)
+        try:
+            result = run_script(str(tree))
+        finally:
+            (tree / "locked").chmod(0o755)
+        assert result.returncode == 1 and self.MESSAGE in result.stdout
+
+
+XML_LAUNCH = '<?xml version="1.0"?>\n<launch>\n  <node pkg="demo" exec="driver"/>\n</launch>\n'
+
+
+class TestOtherLaunchFormats:
+    @pytest.mark.parametrize("name, text", [
+        ("robot.launch.xml", XML_LAUNCH), ("robot.xml", XML_LAUNCH), ("ROBOT.LAUNCH.XML", XML_LAUNCH),
+        ("robot.launch.yaml", "launch:\n- node: {pkg: demo, exec: driver}\n"),
+        ("robot.launch.yml", "{launch: []}\n"), ("robot.yaml", "# nothing yet\n"), ("robot.yml", ""),
+        ("robot.launch", "\n" + XML_LAUNCH[22:]), ("robot", "\ufeff" + XML_LAUNCH), ("my robot.launch.xml", XML_LAUNCH),
+    ], ids=["launch.xml", "xml", "capitals", "yaml block", "yaml flow", "yaml comment", "yaml empty", "launch",
+            "no suffix", "space"])
+    def test_a_file_that_is_not_python_is_said_to_be_so(self, tmp_path, monkeypatch, capsys, name, text):
+        path = tmp_path / name
+        path.write_text(text, encoding="utf-8")
+        code, out, err = _main(monkeypatch, capsys, path)
+        assert (code, out) == (1, "")
+        assert err == (f"Error: XML and YAML launch files are not supported: {path}. "
+                       f"Check them with ros2 launch {shlex.quote(str(path))} --show-args\n")
+
+    @pytest.mark.parametrize("name", ["robot.launch.py", "robot.launch", "robot", "robot.txt"])
+    def test_a_python_file_is_checked_whatever_its_name(self, tmp_path, monkeypatch, capsys, name):
+        code, out, err = _main(monkeypatch, capsys, write_launch_file(tmp_path, name, VALID_LAUNCH))
+        assert code == 0 and "Checked 1 launch file(s)" in out and err == ""
+
+    @pytest.mark.parametrize("name, text", [
+        ("robot.launch.py", XML_LAUNCH), ("robot.launch", "def generate_launch_description(:\n")],
+        ids=["XML in a Python file", "Python"])
+    def test_a_syntax_error_of_a_python_file_stays_one(self, tmp_path, monkeypatch, capsys, name, text):
+        code, out, err = _main(monkeypatch, capsys, write_launch_file(tmp_path, name, text))
+        assert code == 1 and ":1: Syntax error: " in out and err == ""
+
+    def test_they_are_left_out_in_a_directory(self, tmp_path, monkeypatch, capsys):
+        write_launch_file(tmp_path, "robot.launch.xml", XML_LAUNCH)
+        write_launch_file(tmp_path, "robot.launch.yaml", "launch: []\n")
+        code, out, _ = _main(monkeypatch, capsys, tmp_path)
+        assert code == 0 and out == "No *.launch.py or *_launch.py files found.\n"

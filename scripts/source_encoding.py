@@ -11,6 +11,7 @@ import it, and none of them may fail to start for want of a package. The YAML
 loader below imports PyYAML when it is called and says so when it is missing.
 """
 
+import ast
 import base64
 import bisect
 import codecs
@@ -20,6 +21,7 @@ import io
 import math
 import re
 import tokenize
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -126,6 +128,61 @@ def reason(exc: BaseException) -> str:
     if encoding in ('utf-8', 'utf8', 'utf-8-sig'):
         return 'not valid UTF-8'
     return 'not valid ' + encoding
+
+
+# --------------------------------------------------------------- compiling
+
+# The compiler writes a `finally` body once for each way out of its `try`, so
+# nested ones double at every level: 18 levels are 3 s of work in 300 bytes.
+_MAX_FINALLY_COPIES = 200_000
+
+
+def _finally_copies(tree: ast.AST) -> int:
+    """How many nodes the compiler reads again because a `finally` body is written more than once."""
+    size: dict = {}   # id(node) -> nodes the compiler reads for it
+    exits: dict = {}  # id(node) -> `return`, `break` and `continue` that may leave it
+    nodes = list(ast.walk(tree))
+    for node in reversed(nodes):  # ast.walk() gives parents first, so this is children first
+        total, leaving = 1, int(isinstance(node, (ast.Return, ast.Break, ast.Continue)))
+        for child in ast.iter_child_nodes(node):
+            total += size[id(child)]
+            leaving += exits[id(child)]
+        final = getattr(node, 'finalbody', None)
+        if final:
+            inside = sum(exits[id(child)] for child in final)
+            copies = 1 + leaving - inside  # beside the one counted: when it fails, and for each exit
+            total += copies * sum(size[id(child)] for child in final)
+            leaving += copies * inside
+        size[id(node)] = total
+        exits[id(node)] = 0 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else leaving
+    return size[id(tree)] - len(nodes)
+
+
+def compile_failure(source: str, tree: ast.Module, filename: str) -> Optional[Exception]:
+    """What compile() raises for *tree*, the parsed *source*; None when it compiles. Nothing is run.
+
+    ast.parse() accepts `await` in a plain def, `break` outside a loop, a
+    repeated argument and more, which the import of the file then rejects. A
+    SyntaxError or ValueError is such a defect. A RecursionError or MemoryError
+    only says that this Python did not finish, or that it was not asked to:
+    whether the file compiles is then not known.
+    """
+    if 'finally' in source and _finally_copies(tree) > _MAX_FINALLY_COPIES:
+        return RecursionError('too many nested finally blocks')
+    failure: Optional[Exception] = None
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # what Python says about the file is not for this output
+        # The tree is there already and takes half the time; up to Python 3.11
+        # the text of a long expression compiles where its tree is too deep.
+        for code in (tree, source):
+            try:
+                compile(code, filename, 'exec', dont_inherit=True)
+                return None
+            except (SyntaxError, ValueError, MemoryError) as exc:
+                return exc
+            except RecursionError as exc:
+                failure = exc
+    return failure
 
 
 # ------------------------------------------------------------------ YAML

@@ -507,7 +507,7 @@ another library with the name of a launch one is not.
 | `remapping` | A launch file remaps a name the node's source never creates. Both names are made fully qualified as rcl does it, with the node's name and namespace, and a rule may carry a node name (`driver:scan`) or `rostopic://` or `rosservice://`. A namespace pushed in a Python launch file of the package or set there with `SetRemap('__ns', ...)`, or set by the node or by a `__ns` rule, is allowed for; without one, a rule that only a pushed namespace would make match is reported with that reason. A rule rcl does not accept, in the name it matches (a wildcard, `service://`) or in the new name, namespace or node name (`my-output`, `/x//y`, a namespace without a leading slash), is reported, also when the topics of the node are not all known, because the node does not start, or, when the program gives `rclpy.init()` arguments of its own, because the rule has no effect. The endpoints rclpy creates for every node and lifecycle node count as created; one the node's constructor turns off is reported with that reason, and a node that `parameter-name` cannot follow is not judged |
 | `lifecycle` | A lifecycle node is launched and nothing in that launch file configures and activates it. The launch file counts as doing so when its code uses `LifecycleNode`, `ChangeState`, `lifecycle_msgs`, a `lifecycle_manager`, `change_state` or `autostart`, by name or in a string, runs `ros2 lifecycle set`, or emits an event other than `Shutdown`; so does the node when its code calls `trigger_configure()` or `trigger_activate()`. For which node that is, is not worked out. An import that nothing uses, the text of a `LogInfo` and the description of a launch argument do not count |
 | `qos-incompatible`, `qos-late-joiner` | A declared publisher and subscription cannot connect under the request/offered rules of DDS (the message says that `rmw_zenoh_cpp` connects them), or a subscription cannot receive the retained sample of a TRANSIENT_LOCAL publisher: it is VOLATILE, or it is TRANSIENT_LOCAL and BEST_EFFORT, which Fast DDS and Cyclone DDS serve no past samples. A late joiner is not reported for a pair that cannot connect, for an endpoint in a test file, or where QoS overrides may change the policy, and it names the publisher |
-| `launch` | An error from `launch_validator.py`; its warnings and information are left out. Nodes of one name that variables hold are compared where the launch description places them. When the validator cannot tell that place in a launch file that pushes a namespace, it gives a warning, which is left out here |
+| `launch` | An error from `launch_validator.py`; its warnings and information are left out. Nodes of one name that variables hold are compared where the launch description places them. When the validator cannot tell that place in a launch file that pushes a namespace, it gives a warning, which is left out here. So is its warning about nodes of one name of which only one can start, such as a fallback in `except ImportError` |
 
 What it cannot see: most of logic. Some checks find plain Python defects that can
 be read off one function or one import, such as `missing-self`, `invariant-loop`
@@ -1006,8 +1006,20 @@ parse, one of these decides: its own text (`<package format="1">` to `"3"`, or a
 `buildtool_depend` or `build_type` that starts with `ament_` or `catkin`), a ROS
 package above it, a `CMakeLists.txt` that calls `ament_package()` or
 `catkin_package()`, or a `setup.py` that installs the ament index marker.
-Otherwise a note says it was not checked. A launch file that does not parse is
-reported at the line of its syntax error.
+Otherwise a note says it was not checked. A launch file that Python does not
+parse or compile is reported at the line of its syntax error.
+
+The Stop check and `launch_validator.py` judge the entry point by one rule: what
+the launch loader finds once it has run the file. It compiles the file, looks up
+`generate_launch_description` and calls it without arguments. A name that is
+missing, not callable, a coroutine function, a generator, or that requires an
+argument is an error, and so is a function that returns `None` on every path
+(no `return`, or `return ld.add_action(...)`); when only some execution paths of
+the file leave the name so, it is a warning. A function that may return
+something else on one of its paths is not reported. Neither tool runs or imports the file. They say nothing about a name
+that a star import from another package, a decorator, `exec()` or `globals()` may
+provide. A file that is too deeply nested to be compiled is named in
+`checks_skipped`.
 
 In the Stop report, `file` is a display string. On POSIX a path that holds a
 backslash or a byte that is not UTF-8 is shown with the backslash doubled and
