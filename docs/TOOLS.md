@@ -127,8 +127,40 @@ keeps workspaces with their own `src/` apart.
   pair, because namespaces and remappings are not resolved. `/scan` and `scan` are never
   paired.
 - **Values it cannot resolve** are reported as unresolved and never guessed. A Python
-  profile that is modified after construction is not judged from its constructor.
-- **`qos_overrides` in YAML files** are listed as candidates and not applied.
+  profile that is modified after construction is not judged from its constructor. A change of a
+  shared `rclpy` profile counts for the whole file in every spelling, `qos_profile_sensor_data`,
+  `QoSPresetProfiles['SENSOR_DATA'].value` or
+  `QoSPresetProfiles.get_from_short_key('sensor_data')`; a computed name stands for all of them. A Python
+  name that several statements bind is unresolved, also when one of them is in another
+  function (`global`, `nonlocal`) that is never seen to be called. The names inside a value
+  are read where the value was made, and a name counts as `rclpy`'s only through an import.
+  What a star import brings is not looked up: it can replace a name above it unseen.
+  A policy counts only under a name that `rclpy` defines: `ReliabilityPolicy.reliable` is
+  unresolved.
+- **Python calls.** `create_lifecycle_publisher` counts as a publisher, active or not. The object
+  that a call is made on is taken for a node. Where the file shows that the call reaches a method
+  written in the same file, as `self.create_publisher` does in a class that defines
+  `create_publisher`, the endpoint is unresolved, unless that method passes message type, topic,
+  and profile on to `super()` as it got them. So is a call whose arguments do not fit those of
+  `rclpy` in any supported distribution, such as one with the profile given twice.
+- **C++** is read without a compiler. Joined lines (a backslash at the end), comments, string
+  literals with their escapes, and integer literals have the meaning they have in C++. Code that
+  a condition with one literal turns off, such as `#if 0`, is left out; the literal is an integer,
+  `true` or `false`. For any other condition, as in `#ifdef DEBUG`, all its groups are read, so
+  the audit can pair two endpoints that are never built together. Macros are not expanded: a
+  `create_publisher` call in a `#define` counts once, where it is defined. A policy is
+  taken only from an enumerator, such as `rclcpp::ReliabilityPolicy::BestEffort` or
+  `RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT`; a variable, a condition, a cast, a namespace alias,
+  or a name from `using enum` is unresolved. So is a call whose end is not found, for example
+  because both groups of an `#ifdef` open the same block. A comma between template arguments
+  does not separate the arguments of a call; `a<b, c>(d)` is taken for a template. `QoS(10)` or
+  `SensorDataQoS()` without `rclcpp::` counts only where the same file has
+  `using rclcpp::SensorDataQoS;`, `using namespace rclcpp;`, or an alias of that name for a class of
+  `rclcpp`, and no function, variable, or type of that name hides it. A `using` in an included
+  header is not seen, so the QoS is unresolved.
+- **`qos_overrides` in YAML files** are listed as candidates and not applied. Nested keys, dotted
+  keys (`qos_overrides./scan.publisher.depth: 5`), and a mix of both give the same candidate. If a
+  file gives one policy two different values, the audit does not choose: `repeated` lists them.
 - **Directories.** It skips `build`, `install`, `log`, `.git`, `__pycache__`, and
   `node_modules`. It has no option to exclude others and ignores `COLCON_IGNORE`. It does not
   descend into symlinked directories, and does not say so: pass the linked directory itself to
@@ -185,10 +217,26 @@ With `--sub`, it exits with 1 when the DDS rules make a recorded publisher incom
 the subscriber. A topic is inconclusive when no mismatch is established and a deciding policy
 is unknown. That gives 1 only with `--strict`, which needs `--sub`.
 
-An input error also exits with 1, with or without `--sub`: a missing file, invalid YAML, a file
-without a list of topics, or an invalid `--sub` profile. The tool then writes the reason to
+An input error also exits with 1, with or without `--sub`: a missing file, an empty path, invalid
+YAML, a file without a list of topics, or an invalid `--sub` profile. An empty `--sub ""`, as from
+a variable that is not set, is an invalid profile too. The tool then writes the reason to
 stderr and prints no JSON. In a script, look for the JSON before you read 1 as a mismatch. An
 empty list of topics is a valid bag and gives 0. Options that do not fit together exit with 2.
+
+A key written twice in one mapping counts as invalid YAML, because rosbag2 and Python would read
+different values of it. If that happens inside the QoS text of one topic, only that topic is
+inconclusive.
+
+A policy counts as rosbag2 reads it: a number, quoted or not, or a lowercase name such as
+`best_effort`. The form of `history` decides the form of the other policies, so a name beside
+`history: 1` is not established. Up to metadata version 8 the profiles are a list inside a string,
+from version 9 on a plain list; rosbag2 after Humble reads no other form, and such a topic is
+inconclusive. Without a version, both forms are read. Two things are read that rosbag2 does not
+know: the name `manual_by_node`, and durations in whole nanoseconds or as `{sec, nanosec}`.
+
+If rosbag2 after Humble cannot read some field of a profile, for example because `depth` is `10.0`
+or `deadline` is missing, a warning names the first one. The verdict stays, because it is about the
+recorded publisher, but the bag may not open.
 
 It judges the publishers as they were recorded. What `ros2 bag play` offers can differ.
 

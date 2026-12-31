@@ -143,14 +143,38 @@ class YamlFailure(str):
 _LOADERS: dict = {}
 
 
+class RepeatedKeys(dict):
+    """A mapping of a parameter file that has a key more than once. As a dict it holds
+    the last value of each key; *earlier* has the values before it, per key."""
+
+    def __init__(self):
+        super().__init__()
+        self.earlier: dict = {}
+
+
+def every_pair(mapping: dict):
+    """The pairs of a mapping that load_yaml() returned, those of a repeated key included."""
+    earlier = getattr(mapping, 'earlier', {})
+    for key, last in mapping.items():
+        for value in earlier.get(key, ()):
+            yield key, value
+        yield key, last
+
+
 def _loader(profile: str):
     """The PyYAML loader class of *profile*, made once per process.
 
     'ros_params' reads a file as rcl_yaml_param_parser does: a mapping key is
     the scalar as written (`on:` is the key 'on', `017:` is '017'), and an
     unquoted date stays a string because rcl has no timestamp type. Values keep
-    the YAML 1.1 bool/int/float/null typing PyYAML gives them. 'generic' is
-    PyYAML's safe loader unchanged, for files read by yaml-cpp or PyYAML.
+    the YAML 1.1 bool/int/float/null typing PyYAML gives them. A mapping with a
+    key written twice is a RepeatedKeys. 'generic' is
+    PyYAML's safe loader for a file that another program reads with yaml-cpp:
+    a key written twice in one mapping is refused, because yaml-cpp returns the
+    first value and PyYAML the last. Like yaml-cpp, it compares the text of the
+    keys, so `on` and `yes` are two keys. A key that overrides a merged one
+    (`<<`) is not written twice. `0_1`, `0b1` and `1:30` are text: they are
+    integers in YAML 1.1 and not for yaml-cpp.
     The shared yaml.SafeLoader is never changed: each class has its own copy
     of the resolvers.
     """
@@ -166,9 +190,33 @@ def _loader(profile: str):
             self.last_node = node
             return super().construct_object(node, deep=deep)
 
+        def compose_mapping_node(self, anchor):
+            # Checked as written: a merge key adds its keys to the node later on.
+            node = super().compose_mapping_node(anchor)
+            seen = set()
+            for key, _value in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    if key.value in seen:
+                        self.key_repeated(node, key)
+                    seen.add(key.value)
+            return node
+
     if profile == 'generic':
-        _LOADERS[profile] = Tracked
-        return Tracked
+        integer = 'tag:yaml.org,2002:int'
+        written = re.compile(r'[-+]?(?:0[0-7]*|[1-9][0-9]*|0x[0-9a-fA-F]+)\Z')
+
+        class Unrepeated(Tracked):
+            yaml_implicit_resolvers = {
+                first: [(tag, written if tag == integer else pattern) for tag, pattern in resolvers]
+                for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+
+            def key_repeated(self, node, key):
+                raise yaml.constructor.ConstructorError(
+                    'while constructing a mapping', node.start_mark,
+                    f'found the key {key.value!r} a second time', key.start_mark)
+
+        _LOADERS[profile] = Unrepeated
+        return Unrepeated
     if profile != 'ros_params':
         raise ValueError('unknown YAML profile: ' + profile)
     timestamp = 'tag:yaml.org,2002:timestamp'
@@ -178,10 +226,14 @@ def _loader(profile: str):
             first: [(tag, pattern) for tag, pattern in resolvers if tag != timestamp]
             for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()}
 
+        def key_repeated(self, node, key):
+            node.written = list(node.value)
+
     def mapping(loader, node):
         # Built the way SafeConstructor builds a map (the empty dict first, so
         # a recursive alias still resolves), with the key as written.
-        data: dict = {}
+        written = getattr(node, 'written', ())
+        data: dict = RepeatedKeys() if written else {}
         yield data
         if not isinstance(node, yaml.MappingNode):
             raise yaml.constructor.ConstructorError(
@@ -193,6 +245,10 @@ def _loader(profile: str):
                     'while constructing a mapping', node.start_mark,
                     'found a key that is not a scalar', key_node.start_mark)
             data[key_node.value] = loader.construct_object(value_node)
+        last = {key_node.value: value_node for key_node, value_node in written}
+        for key_node, value_node in written:
+            if value_node is not last[key_node.value]:
+                data.earlier.setdefault(key_node.value, []).append(loader.construct_object(value_node))
 
     RosParams.add_constructor('tag:yaml.org,2002:map', mapping)
     _LOADERS[profile] = RosParams

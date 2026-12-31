@@ -216,6 +216,18 @@ class TestSourceEncoding:
         assert str(failure) == source_encoding.YAML_VALUE_FAILURE + " (line 1): KeyError"
         assert str(validated.value) == str(evaluated.value) == source_encoding.YAML_VALUE_FAILURE + ": KeyError"
 
+    def test_a_repeated_key_is_refused_for_yaml_cpp_files_only(self):
+        pytest.importorskip("yaml")
+        text = "a:\n  x: 1\n  y: 2\n  x: 3\n"
+        documents, failure = source_encoding.load_yaml(text, "generic")
+        assert documents is None and failure.line == 4 and not failure.syntax
+        assert failure.error.problem == "found the key 'x' a second time"
+        # A parameter file may repeat a key: rcl reads both copies, and callers have their own reader for that.
+        documents, failure = source_encoding.load_yaml(text)
+        assert failure is None and documents == [{"a": {"x": 3, "y": 2}}]
+        assert list(source_encoding.every_pair(documents[0]["a"])) == [("x", 1), ("x", 3), ("y", 2)]
+        assert list(source_encoding.every_pair(documents[0])) == [("a", {"x": 3, "y": 2})]
+
     def test_ros_params_reads_keys_as_written(self):
         pytest.importorskip("yaml")
         assert source_encoding.load_yaml("on:\n  ros__parameters:\n    x: on\n", single=True) == (

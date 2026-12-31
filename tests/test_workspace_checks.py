@@ -3106,6 +3106,7 @@ BEST_EFFORT = "QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)"
 RELIABLE = "QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)"
 LATCHED = "QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)"
 VOLATILE = "QoSProfile(depth=1, durability=DurabilityPolicy.VOLATILE)"
+VOLATILE_BEST_EFFORT = "QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)"
 LATCHED_BEST_EFFORT = ("QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, "
                        "reliability=ReliabilityPolicy.BEST_EFFORT)")
 
@@ -3152,6 +3153,28 @@ class TestQos:
         assert self.workspace(tmp_path, RELIABLE, RELIABLE) == []
         assert self.workspace(tmp_path / "second", RELIABLE, BEST_EFFORT) == []
 
+    @pytest.mark.parametrize("member", ["best_effort", "BESTEFFORT", "BestEffort"])
+    def test_a_policy_that_rclpy_does_not_have_is_no_qos_mismatch(self, tmp_path, member):
+        # The program stops with an AttributeError; that is no pair that does not connect.
+        assert self.workspace(tmp_path, BEST_EFFORT.replace("BEST_EFFORT", member), RELIABLE) == []
+
+    def test_a_preset_that_was_changed_is_no_qos_mismatch(self, tmp_path):
+        source = QOS_PAIR.format(publisher="QoSPresetProfiles.SENSOR_DATA.value", subscription=RELIABLE).replace(
+            "import QoSProfile,", "import QoSPresetProfiles, QoSProfile,")
+        change = "QoSPresetProfiles.get_from_short_key('sensor_data').reliability = ReliabilityPolicy.RELIABLE"
+        after = "        super().__init__('talker')\n"
+        make_package(tmp_path / "given", files={"demo/pair.py": source})
+        make_package(tmp_path / "changed", files={"demo/pair.py": source.replace(after, f"{after}        {change}\n")})
+        assert [issue["check"] for issue in found(tmp_path / "given")] == ["qos-incompatible"]
+        assert found(tmp_path / "changed") == []
+
+    @pytest.mark.parametrize("first,second,subscription,check", [
+        (RELIABLE, BEST_EFFORT, RELIABLE, "qos-incompatible"), (VOLATILE, LATCHED, VOLATILE, "qos-late-joiner")])
+    def test_a_profile_given_twice_is_no_qos_finding(self, tmp_path, first, second, subscription, check):
+        # The call raises a TypeError, so neither profile is the one of the publisher.
+        assert [issue["check"] for issue in self.workspace(tmp_path, second, subscription)] == [check]
+        assert self.workspace(tmp_path / "twice", f"{first}, qos_profile={second}", subscription) == []
+
     def test_volatile_subscription_to_a_latched_publisher(self, tmp_path):
         issue, = self.workspace(tmp_path, LATCHED, VOLATILE)
         assert (issue["check"], issue["severity"]) == ("qos-late-joiner", "info")
@@ -3165,6 +3188,23 @@ class TestQos:
         assert "only to a RELIABLE subscription" in issue["message"]
         assert "never receives that sample" in issue["message"]
 
+    @pytest.mark.parametrize("subscription", [VOLATILE_BEST_EFFORT, LATCHED_BEST_EFFORT])
+    def test_the_late_joiner_note_names_a_best_effort_publisher(self, tmp_path, subscription):
+        # Following "ask for it" alone would end in a pair that does not connect at all.
+        weak = "The publisher is BEST_EFFORT: over Fast DDS and Cyclone DDS it has to offer RELIABLE as well"
+        issue, = self.workspace(tmp_path, LATCHED_BEST_EFFORT, subscription)
+        assert issue["check"] == "qos-late-joiner" and weak in issue["message"]
+        issue, = self.workspace(tmp_path / "reliable", LATCHED, subscription)
+        assert issue["check"] == "qos-late-joiner" and "The publisher is BEST_EFFORT" not in issue["message"]
+
+    def test_the_late_joiner_note_is_silent_on_a_reliability_that_may_be_overridden(self, tmp_path):
+        publisher = (f"{LATCHED_BEST_EFFORT}, qos_overriding_options=QoSOverridingOptions([QoSPolicyKind.RELIABILITY])")
+        source = QOS_PAIR.format(publisher=publisher, subscription=VOLATILE_BEST_EFFORT)
+        source = "from rclpy.qos_overriding_options import QoSOverridingOptions, QoSPolicyKind\n" + source
+        make_package(tmp_path, files={"demo/pair.py": source})
+        issue, = found(tmp_path)
+        assert issue["check"] == "qos-late-joiner" and "The publisher is BEST_EFFORT" not in issue["message"]
+
     def test_best_effort_latched_subscription_without_a_latched_publisher_is_silent(self, tmp_path):
         assert [issue["check"] for issue in self.workspace(tmp_path, RELIABLE, BEST_EFFORT)] == []
         # a VOLATILE publisher cannot serve it at all: that is the incompatibility, said once
@@ -3174,6 +3214,16 @@ class TestQos:
     def test_latched_subscription_to_a_latched_publisher_is_silent(self, tmp_path):
         assert self.workspace(tmp_path, LATCHED, LATCHED) == []
 
+    @pytest.mark.parametrize("publisher,subscription,checks", [
+        (BEST_EFFORT, RELIABLE, ["qos-incompatible"]), (LATCHED, VOLATILE, ["qos-late-joiner"]),
+        (RELIABLE, RELIABLE, [])])
+    def test_a_lifecycle_publisher_is_a_publisher(self, tmp_path, publisher, subscription, checks):
+        source = QOS_PAIR.format(publisher=publisher, subscription=subscription)
+        assert source.count("create_publisher(") == 1
+        source = source.replace("create_publisher(", "create_lifecycle_publisher(")
+        make_package(tmp_path, files={"demo/pair.py": source})
+        assert [issue["check"] for issue in found(tmp_path)] == checks
+
     def test_volatile_publisher_is_silent(self, tmp_path):
         assert self.workspace(tmp_path, VOLATILE, VOLATILE) == []
 
@@ -3181,6 +3231,78 @@ class TestQos:
     def test_profile_that_cannot_be_resolved_is_silent(self, tmp_path, subscription):
         assert self.workspace(tmp_path, BEST_EFFORT, subscription) == []
         assert self.workspace(tmp_path / "second", LATCHED, subscription) == []
+
+    NAMED = """\
+import rclpy
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
+policy = ReliabilityPolicy.{module}
+PROFILE = QoSProfile(depth=10, reliability=policy)
+
+
+def switch():
+    {switch}
+
+
+def talk(node{more}):
+    policy = ReliabilityPolicy.{local}
+    node.create_publisher(String, '/chatter', {used})
+
+
+def listen(node):
+    node.create_subscription(String, '/chatter', print, {reliable})
+"""
+
+    @pytest.mark.parametrize("change,expected", [
+        # The local policy says nothing about the profile of the module.
+        ({}, []),
+        ({"module": "BEST_EFFORT", "local": "RELIABLE"}, ["qos-incompatible"]),
+        # Another function may have replaced the best-effort profile.
+        ({"module": "BEST_EFFORT",
+          "switch": "global PROFILE; PROFILE = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)"}, []),
+        ({"module": "BEST_EFFORT", "switch": "global PROFILE; print(PROFILE.depth)"}, ["qos-incompatible"]),
+        # A parameter called rclpy is not the package.
+        ({"more": ", rclpy", "used": "rclpy.qos.qos_profile_sensor_data"}, []),
+        ({"used": "rclpy.qos.qos_profile_sensor_data"}, ["qos-incompatible"]),
+    ], ids=["local policy", "module policy", "rebound", "only read", "parameter", "package"])
+    def test_a_profile_is_judged_by_the_names_where_it_was_made(self, tmp_path, change, expected):
+        values = {"module": "RELIABLE", "local": "BEST_EFFORT", "switch": "pass", "more": "", "used": "PROFILE",
+                  "reliable": RELIABLE, **change}
+        make_package(tmp_path, files={"demo/pair.py": self.NAMED.format(**values)})
+        assert [issue["check"] for issue in found(tmp_path)] == expected
+
+    CPP_PAIR = """\
+void talk(rclcpp::Node * node) {{
+  node->create_publisher<std_msgs::msg::String>("/chatter", {publisher});
+}}
+void listen(rclcpp::Node * node) {{
+  node->create_subscription<std_msgs::msg::String>({topic}, 10, [](auto) {{ {callback} }}{options});
+}}
+"""
+
+    @pytest.mark.parametrize("change,line", [
+        ({}, 5),
+        ({"callback": 'puts(")"); puts(u8R"(")"); puts("{");'}, 5),
+        ({"topic": '"\\057chat" "ter"'}, 5),
+        ({"topic": '"/chat\\\nter"'}, 5),
+        ({"publisher": "rclcpp::QoS(1).reliability(RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT)"}, 5),
+        ({"publisher": "::rclcpp::QoS{1}.best_effort()", "options": ", rclcpp::SubscriptionOptions{}"}, 5),
+        ({"options": ", options"}, None),
+        # A condition, a variable, code that is not compiled and a call without an end say nothing certain.
+        ({"publisher": "rclcpp::QoS(1).reliability(!fast ? rclcpp::ReliabilityPolicy::Reliable"
+                       " : rclcpp::ReliabilityPolicy::BestEffort)"}, None),
+        ({"publisher": "rclcpp::QoS(1).reliability(best_effort)"}, None),
+        ({"publisher": "rclcpp::QoS(1)\n#if 0\n    .best_effort()\n#endif\n"}, None),
+        ({"topic": '"/chatter\\0"'}, None),
+        ({"callback": "\n#ifdef A\nif (a) {\n#else\nif (b) {\n#endif\n}"}, None),
+    ], ids=["plain", "brackets in strings", "escapes", "joined lines", "constant", "braces", "options", "condition",
+            "variable", "not compiled", "NUL", "no end"])
+    def test_cpp_endpoints_are_read_as_the_compiler_reads_them(self, tmp_path, change, line):
+        values = {"publisher": "rclcpp::QoS(1).best_effort()", "topic": '"/chatter"', "callback": "", "options": "",
+                  **change}
+        make_package(tmp_path, files={"src/pair.cpp": self.CPP_PAIR.format(**values)})
+        issues = [(issue["file"], issue["line"]) for issue in found(tmp_path) if issue["check"].startswith("qos-")]
+        assert issues == ([] if line is None else [("demo/src/pair.cpp", line)])
 
     @pytest.mark.parametrize("path", ["test/test_pair.py", "demo/test_pair.py"])
     def test_endpoints_in_test_code_are_not_paired(self, tmp_path, path):

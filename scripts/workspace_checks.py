@@ -5743,6 +5743,10 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
                 break
         if cited is None:
             continue
+        # The advice to ask for the sample would otherwise lead to a pair that does not connect at all.
+        weak = ("" if cited.qos.reliability != qos_audit.BEST_EFFORT or _overridable(cited, {"RELIABILITY"}) else
+                " The publisher is BEST_EFFORT: over Fast DDS and Cyclone DDS it has to offer RELIABLE as well, "
+                "and has to be changed first or together with this subscription.")
         when = ("If this subscription can start after the publish" if sub.topic_kind == "absolute"
                 else "If both are the same topic at runtime (namespaces and remapping are not resolved) "
                      "and this subscription can start after the publish")
@@ -5751,7 +5755,7 @@ def check_qos(root: Path, packages: Optional[list] = None, deadline: Optional[fl
             "message": f"topic '{sub.topic}': the publisher at {place(cited.location)} keeps its "
                        f"last sample for late joiners (TRANSIENT_LOCAL), but this "
                        f"subscription {why}. {when}, it never receives that sample, even once "
-                       "they connect."})
+                       f"they connect.{weak}"})
     return issues, []
 
 
