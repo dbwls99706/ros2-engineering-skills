@@ -137,6 +137,16 @@ illustration, not an executable or completed experiment:
 }
 ```
 
+A manifest written by `scripts/benchmark_capture.py` has more fields. One of them,
+`prompts`, maps each case id to the SHA-256 of its prompt file at the start of the
+experiment. When it is present, it must name every case of the suite and match the
+files. `harness_version` tells which records need it: version 0.2.0 of that script and
+later always write `prompts`, so a record that names such a version without the field
+is refused. Records of version 0.1.0 and records without `harness_version` stay valid
+without it. This shows that the files are unchanged, not which text a session received.
+In the records that need the field, a prompt must also be text in UTF-8 that is not blank,
+and a trace cannot consist of a byte order mark alone. The hashes are over the exact bytes.
+
 A real manifest needs every case, trial, and both conditions. Verify it with:
 
 ```bash
@@ -144,14 +154,15 @@ python3 scripts/verify_eval_capture.py /path/to/capture.json --suite evals/bench
 ```
 
 The command returns nonzero for missing pairs, absent data, duplicate/reused
-sessions or artifacts, wrong prompt hashes, changed output bytes, invalid dates,
-and escaping paths. Manifest, suite and artifact reads reject non-regular files
+sessions or artifacts (a hard link counts as the same file), wrong prompt hashes,
+changed output bytes, invalid dates, and escaping paths. Manifest, suite and artifact reads reject non-regular files
 and are byte-bounded; artifact hashes and text checks use the same read snapshot.
 These are input checks, not a sandbox against hostile concurrent filesystem edits.
 It does not invoke a model, validate transcript authenticity,
 verify that `skill_loaded` is true in the real client, or grade an answer.
 Hashes protect integrity relative to a declared record; they do not establish
-who produced that record. A reviewer must inspect the traces.
+who produced that record. A reviewer must inspect the traces. The order of the entries in
+`runs` has no meaning: it does not show in which order the sessions ran.
 
 ## Schema 2: preserve failed and unactivated attempts
 

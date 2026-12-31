@@ -64,7 +64,7 @@ USAGE
 while (($#)); do
   case "$1" in
     --target)
-      [[ $# -ge 2 ]] || { echo "error: --target requires a path" >&2; exit 2; }
+      [[ -n "${2:-}" ]] || { echo "error: --target requires a path" >&2; exit 2; }
       TARGET="$2"
       shift 2
       ;;

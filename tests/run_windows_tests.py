@@ -28,6 +28,10 @@ SELECTED = (
     RECORDS + 'TestInitFails',
     RECORDS + 'TestTwoAddRunsAtOnce',
     RECORDS + 'TestAddRunFails',
+    RECORDS + 'TestForceReplacesAtTheEnd',
+    # The lock of the parity history.
+    'tests/test_eval_integrity.py::test_the_windows_lock_is_behind_the_records',
+    'tests/test_eval_integrity.py::test_several_processes_append_whole_lines',
     # Replacing the files of a generated package.
     'tests/test_generator_writes.py',
     # Replacing an installation with install_skill.py.

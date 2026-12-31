@@ -943,8 +943,8 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--version', action='version', version=INSTALLER_VERSION)
     parser.add_argument('--client', choices=tuple(CLIENT_DIRS), default='portable')
-    parser.add_argument('--project', type=Path, help='project root; omitted means user scope')
-    parser.add_argument('--target', type=Path, help='explicit final skill directory')
+    parser.add_argument('--project', help='project root; omitted means user scope')
+    parser.add_argument('--target', help='explicit final skill directory')
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--discard-local-changes', action='store_true',
                         help='with --force: replace an installation that differs from its '
@@ -953,18 +953,29 @@ def main(argv=None):
     parser.add_argument('--verify', action='store_true',
                         help='report whether an installation has a valid provenance manifest '
                              'of this skill and matches it; exit 0 only when clean')
-    parser.add_argument('--check-runtime', type=Path, metavar='PATH',
+    parser.add_argument('--check-runtime', metavar='PATH',
                         help='import every script of the bundle at PATH and start each '
-                             'command-line tool with --help; exit 0 only when all start '
+                             'command-line tool with --help; exit 0 when all start, or when '
+                             'PATH has no scripts/ directory and the check is skipped '
                              '(install.sh and install.ps1 run this on their staged copy)')
-    parser.add_argument('--record-copy', type=Path, metavar='PATH',
+    parser.add_argument('--record-copy', metavar='PATH',
                         help='for install.sh and install.ps1: record in ' + LEGACY_RECORD
                              + ' the files of the copy at PATH')
-    parser.add_argument('--local-files', type=Path, nargs=2, metavar=('PREVIOUS', 'NEW'),
+    parser.add_argument('--local-files', nargs=2, metavar=('PREVIOUS', 'NEW'),
                         help='for install.sh and install.ps1: say in one line which files of the '
                              'installation at PREVIOUS are neither recorded there nor in the copy at '
                              'NEW; exit 0 only when there are none')
     args = parser.parse_args(argv)
+    # Path('') is the current directory; an empty value never means that.
+    for option in ('project', 'target', 'check_runtime', 'record_copy', 'local_files'):
+        value = getattr(args, option)
+        paths = value if isinstance(value, list) else [value]
+        if '' in paths:
+            print(json.dumps({'status': 'error', 'error': '--' + option.replace('_', '-')
+                              + ' needs a path, not an empty value'}))
+            return 1
+        if value is not None:
+            setattr(args, option, [Path(path) for path in paths] if paths is value else Path(value))
     if args.target and args.project:
         parser.error('--target and --project are mutually exclusive')
     if args.discard_local_changes and not args.force:

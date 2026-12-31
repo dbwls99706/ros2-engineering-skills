@@ -499,9 +499,9 @@ def test_the_standalone_command_checks_a_workspace(tmp_path):
 # The scripts whose options are read here: each was read, and its main() makes a parser and calls parse_args()
 # before it does anything else. A script does not come here because a document names it. The two hook scripts
 # skill_stop_hook.py and skill_workspace_hook.py have no options and start their check whatever they are given.
-SHOW_HELP = {'create_package.py', 'install_skill.py', 'launch_validator.py', 'qos_audit.py', 'qos_checker.py',
-             'rosbag2_qos_checker.py', 'skill_validate_hook.py', 'validate_skill.py', 'verify_eval_capture.py',
-             'workspace_checks.py'}
+SHOW_HELP = {'create_package.py', 'eval_runner.py', 'install_skill.py', 'launch_validator.py', 'qos_audit.py',
+             'qos_checker.py', 'rosbag2_qos_checker.py', 'skill_validate_hook.py', 'validate_skill.py',
+             'verify_eval_capture.py', 'workspace_checks.py'}
 
 # What a script refuses after its parser took the options, and arguments that show it.
 REFUSED = [
@@ -514,6 +514,7 @@ REFUSED = [
     ('qos_checker.py', lambda given: given.preset and (given.pub or given.sub), '--preset sensor --sub reliable'),
     ('qos_checker.py', lambda given: not given.preset and not (given.pub and given.sub), '--pub reliable'),
     ('rosbag2_qos_checker.py', lambda given: given.strict and not given.sub, 'metadata.yaml --strict'),
+    ('eval_runner.py', lambda given: (given.history_dir or given.no_history) and not given.parity, '--no-history'),
 ]
 # The options that name something to read. The path of a reader is absolute, or starts with ~, $ or path/to/.
 INPUTS = ('file', 'manifest', 'metadata', 'path', 'root', 'suite')

@@ -452,7 +452,7 @@ def validate(root, installed=False, sources=False, today=None, portable=False,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument('--root', default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument('--installed', action='store_true', help='enforce the installation directory name')
     parser.add_argument('--check-sources', action='store_true', help='check source review dates, not remote contents')
     parser.add_argument('--portable', action='store_true',
@@ -461,8 +461,12 @@ def main(argv=None):
                         help='with --check-sources: how a review past its date is reported; '
                              'structural registry defects are errors in both modes')
     args = parser.parse_args(argv)
-    report = validate(args.root, args.installed, args.check_sources, portable=args.portable,
-                      overdue=args.overdue)
+    if args.root:
+        report = validate(Path(args.root), args.installed, args.check_sources, portable=args.portable,
+                          overdue=args.overdue)
+    else:  # Path('') is the current directory, which nobody asked about
+        report = {'status': 'fail', 'scope': 'static packaging only',
+                  'errors': ['--root needs a path, not an empty value'], 'warnings': [], 'metrics': {}}
     print(json.dumps(report, indent=2))
     return int(report['status'] == 'fail')
 

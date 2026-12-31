@@ -709,6 +709,120 @@ class TestPrefixMatching:
         assert ev['pass_rate'] >= 80.0
 
 
+def _coverage(criterion, text):
+    result = evaluate_criteria(text, [criterion])[0]
+    return len(result['matched_terms']), result['total_terms']
+
+
+class TestNamesInCriteria:
+    """A term that is the name of something must occur as that name."""
+
+    @pytest.mark.parametrize('criterion', [
+        '--ros-args --log-level --params-file',
+        '`reliability` `durability` `liveliness`',
+        '**reliability**, <ros2_control> \u201cvolatile\u201d',
+        '/cmd_vel /odom /scan',
+        '$(find-pkg-share x) ~/param @decorator #include &on_msg',
+        'C++ g++ 100% .member qos<=1',
+        'rclcpp::QoS(10) rclpy.qos.QoSProfile std_msgs/msg/String',
+        '--params-file, /e_stop. (use_sim_time:=true) __init__.py self->node_',
+        'read- timers\u2026 --',
+    ])
+    def test_a_criterion_matches_its_own_text(self, criterion):
+        matched, total = _coverage(criterion, criterion)
+        assert matched == total >= 2
+        matched, total = _coverage(criterion, f'Use {criterion} here.')
+        assert matched == total
+
+    @pytest.mark.parametrize('criterion', ['Explains `tf` tree', 'Uses `-r` remapping', 'Sets **Kp** gain'])
+    def test_a_short_name_in_markup_is_a_term(self, criterion):
+        # Without it the criterion has two terms, too few to pass with any answer.
+        assert _coverage(criterion, criterion) == (3, 3)
+        assert evaluate_criteria(criterion, [criterion])[0]['passed']
+        plain = criterion.replace('`', '').replace('*', '')
+        assert _coverage(criterion, f'It {plain}, take 2') == (3, 3)
+
+    def test_every_bundled_criterion_matches_its_own_text(self):
+        config = load_eval_config(EVALS_DIR)
+        texts = [text for entry in config['evals'] for text in extract_criteria_text(entry['criteria'])]
+        assert len(texts) > 50
+        assert [text for text in texts if evaluate_criteria(text, [text])[0]['coverage'] != 1.0] == []
+
+    @pytest.mark.parametrize('criterion, text', [
+        ('rclpy.node.Node', 'from rclpy.node import Node'),
+        ('rclpy.qos.QoSProfile', 'from rclpy.qos import ReliabilityPolicy, QoSProfile'),
+        ('rclpy.qos.QoSProfile', 'from rclpy.qos import (\n    QoSProfile,\n)'),
+        ('std_msgs/msg/String', 'from std_msgs.msg import String'),
+        ('std_msgs/msg/String', 'create_publisher<std_msgs::msg::String>("x", 10)'),
+        ('geometry_msgs/Twist', 'geometry_msgs/msg/Twist'),
+        ('geometry_msgs/Twist', 'from geometry_msgs.msg import Twist'),
+        ('geometry_msgs/msg/Twist', 'the type geometry_msgs/msg/Twist.'),
+        ('rclcpp::Node', 'std::shared_ptr<rclcpp::Node> node'),
+        ('rclcpp::Node', '::rclcpp::Node::SharedPtr'),
+        ('rclcpp::Node', 'rclcpp::Node\ub97c \uc0c1\uc18d'),  # a Korean particle follows the name
+        ('use_sim_time:=true', 'use_sim_time: true'),
+        ('use_sim_time:=true', "{'use_sim_time': True}"),
+        ('ROS_DOMAIN_ID=42', 'set ROS_DOMAIN_ID to 42'),
+        ('BEST_EFFORT', 'best effort, best-effort'),
+        ('best_effort', 'a best\n    effort subscriber'),
+        ('callback_groups', 'use a separate callback group'),
+        ('action_server', 'two action_servers'),
+        ('on_configure/on_activate', 'on_configure() and on_activate()'),
+        ('--log-level', '`--log-level`=debug'),
+        ('/scan', 'ros2 topic echo /scan, then stop'),
+    ])
+    def test_another_notation_of_the_name_matches(self, criterion, text):
+        assert _coverage(criterion, text) == (1, 1)
+
+    @pytest.mark.parametrize('criterion, text', [
+        ('rclcpp::QoS', 'rclcpp::Rate'),
+        ('rclcpp::QoS', 'rclcpp'),
+        ('rclcpp::QoS', 'rclcpp::QoSInitialization'),
+        ('rclcpp::Node', 'an rclcpp::Rate in a Node'),
+        ('rclpy.node.Node', 'rclpy.time.Time'),
+        ('rclpy.node.Node', 'from rclpy.time import Time'),
+        ('std_msgs/msg/String', 'std_msgs/msg/Bool'),
+        ('create_publisher', 'create a thing'),
+        ('create_publisher', 'create_subscription'),
+        ('setup.py', 'setup.cfg'),
+        ('package.xml', 'the package'),
+        ('ros2_control', 'ros2_controllers'),
+        ('use_sim_time:=true', 'use_sim_time: false'),
+        ('--log', '--log-level'),
+        ('--log-level', '--log'),
+        ('/scan', '/scan/filtered'),
+        ('/cmd_vel', '/robot/cmd_vel'),
+        ('/cmd_vel', '~/cmd_vel'),
+    ])
+    def test_another_name_does_not_match(self, criterion, text):
+        assert _coverage(criterion, text) == (0, 1)
+
+    @pytest.mark.parametrize('criterion, text', [
+        ('read- and write-heavy', 'the read path and the write path'),
+        ('warnings, hardcoded paths', 'a warning about a hardcoded path'),
+        ('multi-robot fail-safe reliability/durability', 'multi robot, fail safe, reliability'),
+        ('launch/ depth 10.5Hz', 'launch files with a depth, at 10.5Hz'),
+    ])
+    def test_words_keep_their_inflections_and_compounds(self, criterion, text):
+        matched, total = _coverage(criterion, text)
+        assert matched == total
+
+    @pytest.mark.parametrize('expected, status', [
+        ('rclcpp::QoS(10), rclcpp::Node::SharedPtr and rclcpp::Publisher<Msg>', 'pass'),
+        ('rclcpp::Rate', 'fail'), ('rclcpp', 'fail')])
+    def test_another_api_fails_a_critical_criterion_in_the_cli(self, tmp_path, expected, status):
+        (tmp_path / 'p.md').write_text('question', encoding='utf-8')
+        (tmp_path / 'e.md').write_text(expected, encoding='utf-8')
+        (tmp_path / 'eval.yaml').write_text(yaml.safe_dump({'skill': 'x', 'version': '1', 'evals': [{
+            'name': 'a', 'prompt': 'p.md', 'expected': 'e.md', 'criteria': [
+                {'id': 'c', 'description': 'rclcpp::QoS rclcpp::Node rclcpp::Publisher', 'critical': True}]}]}),
+            encoding='utf-8')
+        result = subprocess.run([sys.executable, EVAL_RUNNER, '--eval-dir', str(tmp_path), '--json'],
+                                capture_output=True, text=True, timeout=30)
+        assert json.loads(result.stdout)['evals'][0]['status'] == status
+        assert result.returncode == (status == 'fail')
+
+
 class TestWeightActivation:
     """eval.yaml `weight` field was previously dead config. After fix:
     pass rate is weighted, so a single high-weight failure can sink an eval

@@ -367,9 +367,14 @@ These tools are for developing the skill. None of them runs a model.
 Checks the evaluation fixtures, or scores supplied text by its words. It does not judge
 whether an answer is correct. See [EVAL_WORKFLOW.md](EVAL_WORKFLOW.md).
 
-Run parity evaluations in a clone. `--parity` writes a history file under `evals/history/`,
-also when there is no data to score. In an installed copy, that file counts as a local change
-and stops a normal update.
+`--parity` compares captured answers with and without the skill and adds a record to
+`evals/history/`, also when there is no data to score. In an installed copy it writes no
+record, because the new file would count as a local change and stop a normal update.
+`--history-dir PATH` keeps the history elsewhere, and `--no-history` writes none.
+
+```bash
+python3 scripts/eval_runner.py --parity --history-dir ~/skill-eval-history
+```
 
 ### `verify_eval_capture.py`
 
@@ -383,7 +388,9 @@ python3 scripts/verify_eval_capture.py /path/to/capture.json --suite evals/bench
 ### `benchmark_capture.py`
 
 Fills the paired manifest, fixes the run order, builds blinded grading sheets, and
-scores pairs. It grades nothing itself. See [BENCHMARK_RUNBOOK.md](BENCHMARK_RUNBOOK.md).
+scores pairs. It grades nothing itself. Exit code 2 means that the call or the
+experiment was refused, 1 that a file could not be read or written. See
+[BENCHMARK_RUNBOOK.md](BENCHMARK_RUNBOOK.md).
 
 ### `measure_context.py`
 

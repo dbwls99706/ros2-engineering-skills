@@ -1,6 +1,7 @@
 """Synthetic transport fixtures only; these are not model benchmark captures."""
 
 import json
+import os
 from datetime import datetime, timezone
 
 import pytest
@@ -285,3 +286,86 @@ def test_optional_revision_binding_is_an_enum(v2_bundle, value, valid):
     v2_bundle[2]['skill_revision_binding'] = value
     report = check(v2_bundle)
     assert (report['status'] == 'integrity_valid') is valid
+
+
+def link(bundle, target, source):
+    """Make one artifact a hard link to another one, with the hash that belongs to it."""
+    root, runs = bundle[0].parent, bundle[2]['runs']
+    old, new = (root / runs[number][kind]['path'] for number, kind in (target, source))
+    old.unlink()
+    os.link(new, old)
+    runs[target[0]][target[1]]['sha256'] = capture.digest(old)
+
+
+@pytest.mark.parametrize('target,source,message', [
+    ((1, 'trace'), (0, 'trace'), 'own output and trace'), ((1, 'output'), (0, 'output'), 'own output and trace'),
+    ((1, 'trace'), (0, 'output'), 'own output and trace'), ((1, 'output'), (0, 'trace'), 'own output and trace'),
+    ((0, 'trace'), (0, 'output'), 'separate files')])
+def test_a_hard_link_is_the_same_artifact_under_another_name(v2_bundle, target, source, message):
+    link(v2_bundle, target, source)
+    assert message in check(v2_bundle)['errors'][0]
+
+
+def test_a_link_between_two_trials_of_one_condition_is_refused(v2_bundle):
+    v2_bundle[3]['trials'] = 2
+    save(v2_bundle[1], v2_bundle[3])
+    v2_bundle[2]['suite_sha256'] = capture.digest(v2_bundle[1])
+    root, runs = v2_bundle[0].parent, v2_bundle[2]['runs']
+    for number, run in enumerate(json.loads(json.dumps(runs))):
+        run.update(trial=2, session_id='second-%d' % number)
+        for kind in ('output', 'trace'):
+            path = root / ('second-' + run[kind]['path'])
+            path.write_text('Synthetic second ' + kind, encoding='utf-8')
+            run[kind] = {'path': path.name, 'sha256': capture.digest(path)}
+        runs.append(run)
+    assert check(v2_bundle)['status'] == 'integrity_valid'
+    link(v2_bundle, (2, 'output'), (0, 'output'))
+    assert 'own output and trace' in check(v2_bundle)['errors'][0]
+
+
+def test_equal_or_empty_answers_in_separate_files_are_allowed(v2_bundle):
+    for run in v2_bundle[2]['runs']:
+        path = v2_bundle[0].parent / run['output']['path']
+        path.write_bytes(b'')
+        run['output']['sha256'] = capture.digest(path)
+    assert check(v2_bundle)['status'] == 'integrity_valid'
+
+
+def test_without_inodes_the_paths_are_compared(v2_bundle, monkeypatch):
+    real = os.stat
+
+    def no_inode(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        return os.stat_result((info[0], 0, *info[2:10]))
+
+    monkeypatch.setattr(capture.os, 'stat', no_inode)
+    assert check(v2_bundle)['status'] == 'integrity_valid'
+    v2_bundle[2]['runs'][1]['trace'] = v2_bundle[2]['runs'][0]['trace']
+    assert 'own output and trace' in check(v2_bundle)['errors'][0]
+
+
+@pytest.mark.parametrize('suite_change,manifest_change,message', [
+    ({'schema_version': 3, 'trials': 900}, {'client': ' '}, 'Unsupported suite schema'),
+    ({'trials': 900}, {'client': ' '}, 'client must be a string'),
+    ({'trials': 900, 'cases': []}, {'runs': []}, 'Suite trials must be'),
+    ({'cases': []}, {'runs': []}, 'Suite must declare'),
+    ({}, {'runs': [], 'prompts': {}}, 'prompts must name exactly'),
+    ({}, {'runs': []}, 'No captured runs')])
+def test_the_first_of_several_faults_is_the_one_reported(v2_bundle, suite_change, manifest_change, message):
+    v2_bundle[3].update(suite_change)
+    save(v2_bundle[1], v2_bundle[3])
+    v2_bundle[2].update(suite_sha256=capture.digest(v2_bundle[1]), **manifest_change)
+    [error] = check(v2_bundle)['errors']
+    assert message in error
+
+
+@pytest.mark.parametrize('schema', [1, 2])
+def test_recorded_prompt_digests_are_optional_and_checked_when_present(bundle, schema):
+    bundle[2]['schema_version'] = schema
+    for run in bundle[2]['runs']:
+        run['execution_status'] = 'completed'
+    assert check(bundle)['status'] == 'integrity_valid'
+    bundle[2]['prompts'] = {'qos': capture.digest(bundle[0].parent / 'prompt.md')}
+    assert check(bundle)['status'] == 'integrity_valid'
+    bundle[2]['prompts']['qos'] = '0' * 64
+    assert 'Prompt changed since init: qos' in check(bundle)['errors'][0]

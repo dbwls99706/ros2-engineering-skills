@@ -130,7 +130,9 @@ there:
 
 Move notes, backups, and evaluation history that you want to keep out of the skill directory
 first. Git ignores `evals/history/*.jsonl`, but the installer does not: a file that is added or
-changed there after the installation is drift.
+changed there after the installation is drift. Since `eval_runner.py` 1.3.0, `--parity` writes no
+history into a copy that has an install record. To go on with a history from an earlier version,
+move its files out and name their new directory with `--history-dir`.
 
 `install_skill.py --verify` exits 0 only when the installation is `clean`: the
 manifest is a valid schema-1 record of this skill (`schema_version` the integer

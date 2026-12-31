@@ -14,6 +14,7 @@ indicator, not a benchmark.
 
 Usage:
     python eval_runner.py [--eval-dir DIR] [--eval-name NAME] [--json] [--verbose]
+    python eval_runner.py --parity [--history-dir DIR] [--no-history] [--json]
 
 Exit codes:
     0 - No scored failures; exploratory missing-data states are not a pass
@@ -21,10 +22,13 @@ Exit codes:
     2 - Configuration error or lexical deprecation review signal (parity)
 """
 
-__version__ = '1.2.0'
+__version__ = '1.3.0'
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
+from fractions import Fraction
 import hashlib
 import math
 import ntpath
@@ -34,6 +38,11 @@ import re
 import stat
 import sys
 import time
+
+if sys.platform == 'win32':
+    import msvcrt
+else:
+    import fcntl
 
 
 def _import_yaml():
@@ -58,6 +67,13 @@ def _import_yaml():
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 NAME_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 DEVICE_PATTERN = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', re.I)
+# One of these lies in the root of a copy made by an installer of this bundle.
+# A file added to such a copy is a local change and stops its next update.
+INSTALL_RECORDS = ('INSTALL_PROVENANCE.json', 'LEGACY_INSTALL.json')
+HISTORY_LOCK_SECONDS = 10
+# Windows locks bytes and keeps others from reading them, so this one is behind the end of any
+# history file (see MAX_TEXT_BYTES).
+HISTORY_LOCK_BYTE = 1 << 30
 
 
 def _assessment_scope():
@@ -83,6 +99,31 @@ def _finite_number(value):
         return False
 
 
+def _exact(value):
+    """The number as it was written: 0.1 is one tenth, not the nearest binary fraction."""
+    return Fraction(repr(value)) if isinstance(value, float) else Fraction(value)
+
+
+def _shown(value, digits, threshold=None):
+    """*value* rounded for a report; only for reading, no decision may use it.
+
+    It gets more digits while the rounded number would contradict the decision:
+    4.996 against a threshold of 5 is not shown as 5.0.
+    """
+    number = float(value)
+    for places in range(digits, 17):
+        rounded = round(number, places)
+        if threshold is None or (_exact(rounded) >= threshold) == (value >= threshold):
+            return rounded
+    return number
+
+
+def _signed(number, digits):
+    """A delta of a report as text, with at least *digits* decimals and none dropped."""
+    text = f'{number:+.{digits}f}'
+    return text if float(text) == number else f'{number:+}'
+
+
 def _resolve_within(base_dir, rel_path):
     """Resolve a portable relative path, rejecting escapes and absolute paths.
 
@@ -102,14 +143,23 @@ def _resolve_within(base_dir, rel_path):
     return candidate
 
 
-def _read_text(filepath):
-    """Read bounded regular UTF-8 text; never turn an I/O error into a score."""
+def _read_text(filepath, names=None):
+    """Read bounded regular UTF-8 text; never turn an I/O error into a score.
+
+    *names*, a set, receives what identifies the file that was read: its path and
+    its inode, which a hard link or another letter case does not change. Some
+    file systems report no inode.
+    """
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
     fd = os.open(filepath, flags)
     with os.fdopen(fd, 'rb') as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f'Not a regular file: {filepath}')
+        if names is not None:
+            names.add(os.path.normcase(os.path.realpath(filepath)))
+            if info.st_ino:
+                names.add((info.st_dev, info.st_ino))
         if info.st_size > MAX_TEXT_BYTES:
             raise ValueError(f'File exceeds {MAX_TEXT_BYTES} bytes: {filepath}')
         data = handle.read(MAX_TEXT_BYTES + 1)
@@ -179,6 +229,9 @@ def _validate_config_shape(config):
         if not isinstance(entry, dict) or not _valid_name(entry.get('name')):
             raise ValueError('Each eval must have a portable, non-empty name')
         name = entry['name'].casefold()
+        if name == 'readme':  # in any letter case: some file systems do not tell them apart
+            raise ValueError(f'Eval name {entry["name"]!r} is reserved: outputs/README.md and '
+                             'outputs_baseline/README.md are guides and would be scored as captured answers')
         if name in names:
             raise ValueError(f'Duplicate eval name: {entry["name"]}')
         names.add(name)
@@ -238,8 +291,8 @@ def validate_eval_entry(entry, eval_dir):
                 errors.append(f'Criterion {i} must be a non-empty string or dict')
         try:
             pairs = _extract_criteria_with_weights(criteria)
-            total = sum(weight for _, weight in pairs)
-            if not _finite_number(total) or total <= 0:
+            total = sum(_exact(weight) for _, weight in pairs)
+            if not 0 < total <= sys.float_info.max:
                 errors.append('Criteria must have a positive finite total weight')
         except ValueError as exc:
             errors.append(str(exc))
@@ -270,10 +323,41 @@ def extract_criteria_text(criteria):
     return texts
 
 
+# Quotes, brackets and Markdown around a term.
+_WRAPPING = '"\'`*.,;:!?()[]{}<>\u201c\u201d\u2018\u2019\u2026'
+# A lower-case term like this is the name of something (--log-level, /cmd_vel, rclcpp::qos,
+# best_effort, setup.py) and not a word: it has no inflections, and a part of it is another name.
+_NAME_TERM = re.compile(r'^\W|::|_|[^\W\d]\w*\.\w')
+# Only these characters continue a name, so that a particle of another script may follow it.
+_NAME_CHAR = 'a-z0-9_'
+_JOIN = r'(?:::|:=|->|[./=])'
+# What may stand between two parts of a name in another notation: a join, or up to three words when
+# nothing else is joined to the first part ("from rclpy.node import Node", "ROS_DOMAIN_ID to 42").
+# The kind of an interface may be there or not (geometry_msgs/Twist, geometry_msgs/msg/Twist).
+_NAME_GAP = (rf'(?:{_JOIN}(?:msg|srv|action)\b)?'
+             rf'(?:{_JOIN}|(?!{_JOIN}\w)\W+(?:\w+\W+){{0,3}}?)')
+
+
+def _name_matches(name, expected_lower):
+    """Return True if *expected_lower* has *name*, a term of _NAME_TERM, and not just a part of it."""
+    if not re.match(r'\w', name):
+        # An option, a path, a substitution: --log is not --log-level, /scan is not /scan/filtered or ~/scan.
+        return re.search(rf'(?<![{_NAME_CHAR}~-]){re.escape(name)}'
+                         + (rf'(?![{_NAME_CHAR}]|[-/]\w)' if re.match(r'\w', name[-1]) else ''),
+                         expected_lower) is not None
+    parts = re.findall(r'\w+', name)
+    if len(parts[-1]) > 3 and parts[-1].endswith('s') and not parts[-1].endswith('ss'):
+        parts[-1] = parts[-1][:-1]
+    # best_effort is also written best-effort and best effort.
+    pattern = _NAME_GAP.join(re.sub('_+', r'[-_\\s]{1,20}', part) for part in parts)
+    return re.search(rf'(?<![{_NAME_CHAR}]){pattern}s?(?![{_NAME_CHAR}])', expected_lower) is not None
+
+
 def _term_matches(term, expected_lower):
     """Return True if *term* matches any word in *expected_lower*.
 
-    Matching is morphology-tolerant: a 4+ char term matches any word whose
+    A term that is a name must occur with all its parts, see _name_matches. For
+    a word, matching is morphology-tolerant: a 4+ char term matches any word whose
     word boundary shares the first 4 chars AND where either side is a prefix
     of the other. This handles common inflections without a full stemmer:
 
@@ -285,9 +369,13 @@ def _term_matches(term, expected_lower):
     Words under 4 chars fall back to exact word-boundary matching so short
     common tokens (e.g. 'qos', 'tf') do not over-match.
     """
-    if len(term) < 4:
+    if _NAME_TERM.search(term):
+        return _name_matches(term, expected_lower)
+    if len(term) < 4 and re.match(r'\w', term[-1]):
         return re.search(r'\b' + re.escape(term) + r'\b',
                          expected_lower) is not None
+    if re.search(r'\b' + re.escape(term), expected_lower):
+        return True  # also C++, 100% and compounds
     # 4-char prefix anchor: cheap pre-filter so we only run the prefix test
     # on candidate words, not on every word in the file.
     prefix = re.escape(term[:4])
@@ -336,21 +424,22 @@ def evaluate_criteria(expected_content, criteria_texts,
             'be', 'have', 'has', 'not', 'from', 'at', 'by', 'on',
         }
         for word in words:
-            cleaned = word.strip('"\'.,;:!?()[]{}')
-            if cleaned and cleaned not in stop_words and len(cleaned) > 2:
+            cleaned = word.lstrip(_WRAPPING).rstrip(_WRAPPING + '-')
+            # The length counts the markup: `tf` is a term, a plain tf is too short.
+            if cleaned and cleaned not in stop_words and len(word.strip('"\'.,;:!?()[]{}')) > 2:
                 key_terms.append(cleaned)
 
         expected_lower = expected_content.lower()
         matched_terms = [t for t in key_terms
                          if _term_matches(t, expected_lower)]
-        coverage = len(matched_terms) / max(len(key_terms), 1)
+        coverage = Fraction(len(matched_terms), max(len(key_terms), 1))
         passed = (len(key_terms) >= min_terms
-                  and coverage >= coverage_threshold)
+                  and coverage >= _exact(coverage_threshold))
 
         results.append({
             'criterion': criterion_text,
             'passed': passed,
-            'coverage': round(coverage, 2),
+            'coverage': _shown(coverage, 2, _exact(coverage_threshold)),
             'matched_terms': matched_terms,
             'total_terms': len(key_terms),
         })
@@ -371,7 +460,7 @@ def _extract_criteria_with_weights(criteria_entries):
                 raise ValueError('Criterion must have a non-empty description')
             if not _finite_number(weight) or weight < 0:
                 raise ValueError('Criterion weight must be a finite non-negative number')
-            pairs.append((text, float(weight)))
+            pairs.append((text, weight))
         else:
             raise ValueError('Criterion must be a string or dict')
     return pairs
@@ -401,8 +490,12 @@ def _digest(value):
 
 def run_eval(entry, eval_dir, verbose=False,
              coverage_threshold=0.30, pass_rate_threshold=80.0,
-             content_source='expected'):
-    """Score valid text only; missing captures and damaged files are distinct."""
+             content_source='expected', evidence=None):
+    """Score valid text only; missing captures and damaged files are distinct.
+
+    *evidence*, a dict, receives what a comparison needs and a report does not
+    show: the exact 'pass_rate', and 'names' of the capture (see _read_text).
+    """
     start = time.monotonic()
     name = entry.get('name', '<unknown>') if isinstance(entry, dict) else '<unknown>'
 
@@ -443,7 +536,10 @@ def run_eval(entry, eval_dir, verbose=False,
                 result = failure([], 'skipped')
                 result['reason'] = f'No {content_source} captured yet: {content_path}'
                 return result
-            content = _read_text(content_path)
+            names = set()
+            if evidence is not None:
+                evidence['names'] = names  # known also when the text is refused
+            content = _read_text(content_path, names)
         if not content.strip():
             return failure([f'Empty {content_source} file: {content_path}'])
     except (OSError, UnicodeError, ValueError) as exc:
@@ -454,15 +550,21 @@ def run_eval(entry, eval_dir, verbose=False,
                                          coverage_threshold=coverage_threshold)
     critical_failures = []
     for i, (result, (_, weight), criterion) in enumerate(zip(criteria_results, pairs, entry['criteria'])):
-        result['weight'] = weight
+        result['weight'] = float(weight)
         critical = isinstance(criterion, dict) and criterion.get('critical', False)
         result['critical'] = critical
         if critical and not result['passed']:
             critical_failures.append(criterion.get('id', f'criterion_{i}'))
-    total = sum(weight for _, weight in pairs)
-    passed_weight = sum(result['weight'] for result in criteria_results if result['passed'])
-    pass_rate = passed_weight / total * 100
-    lexical_status = 'pass' if pass_rate >= pass_rate_threshold and not critical_failures else 'fail'
+    # Exact numbers up to the decision. In binary fractions 29 of 50 is less than
+    # 58 %, and a rounded rate can be on the other side of the threshold.
+    total = sum(_exact(weight) for _, weight in pairs)
+    passed_weight = sum(_exact(weight) for result, (_, weight) in zip(criteria_results, pairs)
+                        if result['passed'])
+    pass_rate = passed_weight * 100 / total
+    needed = _exact(pass_rate_threshold)
+    if evidence is not None:
+        evidence['pass_rate'] = pass_rate
+    lexical_status = 'pass' if pass_rate >= needed and not critical_failures else 'fail'
     # A matching response still needs an independent review of its meaning.
     # Keep fixture smoke checks usable as CI gates without promoting an
     # unreviewed model response (including a negated rubric) to a passing answer.
@@ -471,10 +573,10 @@ def run_eval(entry, eval_dir, verbose=False,
     result = {
         **_assessment_scope(),
         'name': name, 'status': status, 'lexical_status': lexical_status,
-        'pass_rate': round(pass_rate, 1),
+        'pass_rate': _shown(pass_rate, 1, needed),
         'passed_criteria': sum(result['passed'] for result in criteria_results),
         'total_criteria': len(criteria_results),
-        'weighted_passed': round(passed_weight, 2), 'weighted_total': round(total, 2),
+        'weighted_passed': _shown(passed_weight, 2), 'weighted_total': _shown(total, 2),
         'execution_time_ms': round((time.monotonic() - start) * 1000, 1),
         'token_estimate': (len(prompt_content) + len(content)) // 4,
         'criteria_results': criteria_results, 'critical_failures': critical_failures,
@@ -490,27 +592,32 @@ def run_eval(entry, eval_dir, verbose=False,
 
 def run_all_evals(config, eval_dir, eval_name=None, verbose=False,
                   coverage_threshold=0.30, pass_rate_threshold=80.0,
-                  content_source='expected'):
+                  content_source='expected', evidence=None):
     """Run all evals (or a specific one) and return aggregate results.
+
+    *evidence*, a dict, receives that of run_eval() for each eval name.
 
     Returns:
         dict: Aggregate results including per-eval and summary data.
     """
     _validate_config_shape(config)
     evals = config['evals']
-    if eval_name:
+    if eval_name is not None:
         evals = [e for e in evals if e.get('name') == eval_name]
         if not evals:
             print(f'Error: eval "{eval_name}" not found', file=sys.stderr)
             sys.exit(2)
 
+    if evidence is None:
+        evidence = {}
     results = []
     for entry in evals:
         result = run_eval(
             entry, eval_dir, verbose=verbose,
             coverage_threshold=coverage_threshold,
             pass_rate_threshold=pass_rate_threshold,
-            content_source=content_source)
+            content_source=content_source,
+            evidence=evidence.setdefault(entry['name'], {}))
         results.append(result)
 
     total_evals = len(results)
@@ -521,7 +628,7 @@ def run_all_evals(config, eval_dir, eval_name=None, verbose=False,
     skipped_evals = sum(1 for r in results if r['status'] == 'skipped')
     scored_count = passed_evals + failed_evals
     avg_pass_rate = (
-        sum(r['pass_rate'] for r in results
+        sum(evidence[r['name']]['pass_rate'] for r in results
             if r['status'] in ('pass', 'fail', 'needs_review')) / scored_count
         if scored_count > 0 else 0.0
     )
@@ -552,7 +659,7 @@ def run_all_evals(config, eval_dir, eval_name=None, verbose=False,
             'errors': error_evals,
             'skipped': skipped_evals,
             'needs_review': review_evals,
-            'average_pass_rate': round(avg_pass_rate, 1),
+            'average_pass_rate': _shown(avg_pass_rate, 1),
             'total_execution_time_ms': round(total_time, 1),
             'overall_status': overall,
         },
@@ -561,32 +668,161 @@ def run_all_evals(config, eval_dir, eval_name=None, verbose=False,
     }
 
 
+def _installed_root(place):
+    """The installed copy of this bundle that *place*, a real path, lies in, or None."""
+    while True:
+        if any(os.path.lexists(os.path.join(place, record)) for record in INSTALL_RECORDS):
+            return place
+        parent = os.path.dirname(place)
+        if parent == place:
+            return None
+        place = parent
+
+
+def _try_history_lock(fd, exclusive):
+    """Lock an open history file, or raise OSError. The system frees the lock with the file."""
+    if sys.platform == 'win32':
+        os.lseek(fd, HISTORY_LOCK_BYTE, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+
+
+@contextmanager
+def _open_history(path, flags, exclusive):
+    """Open a history file so that no other run changes it at the same time.
+
+    Yields the descriptor and whether it is locked; not every file system has locks.
+    """
+    # O_NONBLOCK avoids hanging on an accidentally supplied FIFO.
+    fd = os.open(path, flags | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f'Not a regular file: {path}')
+        deadline = time.monotonic() + HISTORY_LOCK_SECONDS
+        locked = False
+        while not locked:
+            try:
+                _try_history_lock(fd, exclusive)
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                    break
+            if time.monotonic() >= deadline:
+                raise ValueError(f'Another run is using the history: {path}')
+            time.sleep(0.02)
+        yield fd, locked
+    finally:
+        os.close(fd)
+
+
+def _append_history(history_dir, record):
+    """Add *record* as a line of its own to the file of this month and return its path."""
+    os.makedirs(history_dir, exist_ok=True)
+    path = _resolve_within(history_dir, time.strftime('%Y-%m', time.gmtime()) + '.jsonl')
+    if path is None:
+        raise ValueError('History file escapes history directory')
+    data = json.dumps(record, allow_nan=False).encode('utf-8') + b'\n'
+    with _open_history(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, exclusive=True) as (fd, locked):
+        size = os.fstat(fd).st_size
+        if size:
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) != b'\n':
+                data = b'\n' + data  # the last record is complete without it, but not a line of its own
+        if size + len(data) > MAX_TEXT_BYTES:
+            raise ValueError(f'History file would exceed {MAX_TEXT_BYTES} bytes, which no run reads back; '
+                             f'keep it and rename it, or use --history-dir: {path}')
+        try:
+            written = os.write(fd, data)
+            if written != len(data):
+                raise OSError(errno.ENOSPC, 'Record was not written completely', path)
+        except BaseException:
+            if locked:  # Half a record would make the file unreadable for every later run.
+                os.ftruncate(fd, size)
+            raise
+    return path
+
+
+def _read_history(path):
+    """Yield (line number, record) for each record of a history file; a damaged line raises ValueError."""
+    with _open_history(path, os.O_RDONLY, exclusive=False):
+        text = _read_text(path)
+    # Not splitlines(): a JSON string may hold other line separators.
+    for number, line in enumerate(text.split('\n'), 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f'line {number}: {exc}') from exc
+        if not isinstance(entry, dict):
+            raise ValueError(f'line {number}: not a JSON object')
+        yield number, entry
+
+
+def _is_sound_record(entry, threshold):
+    """Whether a record of the current scope has everything that a run of this version writes."""
+    try:
+        if _recorded_at(entry).tzinfo is None:
+            return False
+    except (KeyError, AttributeError, ValueError):
+        return False
+    return (isinstance(entry.get('capture_sha256'), str)
+            and re.fullmatch(r'[0-9a-f]{64}', entry['capture_sha256']) is not None
+            and _finite_number(entry.get('avg_delta'))
+            and type(entry.get('threshold_met')) is bool
+            and _finite_number(entry.get('threshold')) and entry['threshold'] == threshold
+            and type(entry.get('scored_evals')) is int
+            and entry['scored_evals'] > 0
+            and entry['scored_evals'] == entry.get('total_evals')
+            and entry.get('skipped_evals') == 0 and entry.get('error_evals') == 0)
+
+
 def run_parity_test(config, eval_dir, verbose=False,
-                    coverage_threshold=0.30, pass_rate_threshold=80.0):
-    """Compare valid ON/OFF pairs, retaining absent and invalid evidence."""
+                    coverage_threshold=0.30, pass_rate_threshold=80.0,
+                    history_dir=None, record_history=True):
+    """Compare valid ON/OFF pairs, retaining absent and invalid evidence.
+
+    The history is read from *history_dir*, by default history/ in *eval_dir*,
+    and this run is added to it. Without *record_history*, and for the default
+    place in an installed copy of the bundle, nothing is written; the review
+    signal is the same, because this run counts as the newest one either way.
+    """
     _validate_config_shape(config)
     parity_cfg = config.get('parity_test') or {}
     threshold = float(parity_cfg.get('threshold', 5.0))
+    needed = _exact(parity_cfg.get('threshold', 5.0))
     consec = parity_cfg.get('consecutive_failures_for_deprecation', 3)
+    evidence = {'output': {}, 'baseline': {}}
     reports = [run_all_evals(config, eval_dir, verbose=verbose,
                              coverage_threshold=coverage_threshold,
-                             pass_rate_threshold=pass_rate_threshold, content_source=source)
+                             pass_rate_threshold=pass_rate_threshold, content_source=source,
+                             evidence=evidence[source])
                for source in ('output', 'baseline')]
+    # One file cannot be the answer with the skill and the answer without it,
+    # whichever two evals it was captured for. Equal text in two files can.
+    same_file = [(on, off) for on, output in evidence['output'].items()
+                 for off, baseline in evidence['baseline'].items()
+                 if output.get('names', set()) & baseline.get('names', set())]
     deltas, per_eval, captures, fixtures = [], [], [], []
     for on, off in zip(reports[0]['evals'], reports[1]['evals']):
         item = {'name': on['name']}
-        if 'error' in (on['status'], off['status']):
-            item.update(status='error', errors=on.get('errors', []) + off.get('errors', []))
+        shared = [f'outputs/{a}.md and outputs_baseline/{b}.md are the same file'
+                  for a, b in same_file if on['name'] in (a, b)]
+        if 'error' in (on['status'], off['status']) or shared:
+            item.update(status='error', errors=on.get('errors', []) + off.get('errors', []) + shared)
         elif 'skipped' in (on['status'], off['status']):
             item.update(status='skipped', reason=on.get('reason') or off.get('reason'))
         elif (on['prompt_sha256'], on['fixture_sha256']) != (off['prompt_sha256'], off['fixture_sha256']):
             item.update(status='error', errors=['Fixtures changed between ON and OFF scoring'])
         else:
-            delta = on['pass_rate'] - off['pass_rate']
+            delta = (evidence['output'][on['name']]['pass_rate']
+                     - evidence['baseline'][on['name']]['pass_rate'])
             deltas.append(delta)
             item.update(status='scored', skill_on_pass_rate=on['pass_rate'],
-                        skill_off_pass_rate=off['pass_rate'], delta=round(delta, 2),
-                        meets_threshold=delta >= threshold)
+                        skill_off_pass_rate=off['pass_rate'], delta=_shown(delta, 2, needed),
+                        meets_threshold=delta >= needed)
             captures.append([on['name'], on['content_sha256'], off['content_sha256']])
             fixtures.append([on['name'], on['prompt_sha256'], on['fixture_sha256']])
         per_eval.append(item)
@@ -595,7 +831,7 @@ def run_parity_test(config, eval_dir, verbose=False,
     data_status = ('error' if errors else 'no_data' if not deltas
                    else 'partial' if skipped else 'complete')
     average = sum(deltas) / len(deltas) if deltas else None
-    threshold_met = average is not None and average >= threshold
+    threshold_met = average is not None and average >= needed
     manifest = {key: value for key, value in config.items() if not key.startswith('_')}
     # Do not incorporate cached paths from older callers into the experiment ID.
     manifest['evals'] = [{key: value for key, value in entry.items() if not key.startswith('_')}
@@ -607,83 +843,81 @@ def run_parity_test(config, eval_dir, verbose=False,
         **_assessment_scope(),
         'history_schema': 2, 'timestamp_utc': datetime.now(timezone.utc).isoformat(),
         'scope_sha256': scope, 'capture_sha256': capture_id, 'data_status': data_status,
-        'avg_delta': round(average, 2) if average is not None else None,
+        'avg_delta': _shown(average, 2, needed) if average is not None else None,
         'threshold': threshold, 'threshold_met': threshold_met,
         'scored_evals': len(deltas), 'skipped_evals': skipped, 'error_evals': errors,
         'total_evals': len(per_eval), 'per_eval': per_eval,
     }
-    history_path = None
-    history_error = None
+    history_path = history_error = history_note = None
     deprecation = False
+    if not record_history:
+        history_note = '--no-history'
     try:
-        history_dir = _resolve_within(eval_dir, 'history')
         if history_dir is None:
-            raise ValueError('History directory escapes eval directory')
-        os.makedirs(history_dir, exist_ok=True)
-        history_path = _resolve_within(history_dir, time.strftime('%Y-%m', time.gmtime()) + '.jsonl')
-        if history_path is None:
-            raise ValueError('History file escapes history directory')
-        # O_NONBLOCK avoids hanging on an accidentally supplied FIFO.
-        fd = os.open(history_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NONBLOCK', 0), 0o600)
-        with os.fdopen(fd, 'a', encoding='utf-8') as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise ValueError('History destination is not a regular file')
-            handle.write(json.dumps(record, allow_nan=False) + '\n')
+            history_dir = _resolve_within(eval_dir, 'history')
+            if history_dir is None:
+                raise ValueError('History directory escapes eval directory')
+            installed = _installed_root(history_dir) if record_history else None
+            if installed is not None:
+                history_note = (f'{installed} is an installed copy, and a history file in it would stop its '
+                                'next update; use --history-dir to keep a history')
+        if os.path.lexists(history_dir) and not os.path.isdir(history_dir):
+            raise ValueError(f'History location is not a directory: {history_dir}')
+        if history_note is None:
+            history_path = _append_history(history_dir, record)
         if data_status == 'complete':
-            deprecation = _check_deprecation_streak(history_dir, threshold, consec, scope)
+            deprecation = _check_deprecation_streak(history_dir, threshold, consec, scope, record)
     except (OSError, UnicodeError, ValueError) as exc:
         history_error = str(exc)
     result = {**record, 'skill': config.get('skill', '<unknown>'),
               'version': config.get('version', '<unknown>'), 'mode': 'parity',
               'consecutive_failures_for_deprecation': consec,
               'deprecation_candidate': deprecation, 'history_file': history_path}
+    if history_note:
+        result['history_not_written'] = history_note
     if history_error:
         result['history_error'] = history_error
     return result
 
 
-def _check_deprecation_streak(history_dir, threshold, consec_required, scope=None):
-    """Require complete, distinct, same-scope captures. Legacy rows are not evidence."""
+def _check_deprecation_streak(history_dir, threshold, consec_required, scope=None, current=None):
+    """Require complete, distinct, same-scope captures. Legacy rows are not evidence.
+
+    *current* is the record of this run, which need not be in the files. A
+    history that cannot be trusted raises ValueError: it is not known to hold no
+    newer success and no further failure, which is not the same as no streak.
+    """
     if scope is None or type(consec_required) is not int or consec_required <= 0:
         return False
-    try:
-        entries = []
-        for name in sorted(os.listdir(history_dir)):
-            if not name.endswith('.jsonl'):
-                continue
-            path = _resolve_within(history_dir, name)
-            if path is None:
-                return False
-            for line in _read_text(path).splitlines():
-                if not line.strip():
-                    continue
-                entry = json.loads(line)
-                if not isinstance(entry, dict):
-                    continue
+    entries = [] if current is None else [current]
+    # Without a history yet, *current* is all there is.
+    for name in sorted(os.listdir(history_dir)) if os.path.lexists(history_dir) else ():
+        if not name.endswith('.jsonl'):
+            continue
+        path = _resolve_within(history_dir, name)
+        if path is None:
+            raise ValueError(f'History file escapes history directory: {name}')
+        try:
+            for number, entry in _read_history(path):
                 if entry.get('history_schema') != 2 or entry.get('scope_sha256') != scope:
                     continue
-                if entry.get('data_status') != 'complete':
+                if entry.get('data_status') in ('partial', 'no_data', 'error'):
                     continue
-                if (not isinstance(entry.get('timestamp_utc'), str)
-                        or not isinstance(entry.get('capture_sha256'), str)
-                        or not re.fullmatch(r'[0-9a-f]{64}', entry['capture_sha256'])
-                        or not _finite_number(entry.get('avg_delta'))
-                        or entry.get('threshold') != threshold
-                        or type(entry.get('scored_evals')) is not int
-                        or entry['scored_evals'] <= 0
-                        or entry['scored_evals'] != entry.get('total_evals')
-                        or entry.get('skipped_evals') != 0 or entry.get('error_evals') != 0):
-                    return False
+                if entry.get('data_status') != 'complete' or not _is_sound_record(entry, threshold):
+                    raise ValueError(f'line {number}: a record of this comparison with missing or wrong fields')
                 entries.append(entry)
-    except (OSError, UnicodeError, ValueError):
-        return False
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'History cannot be read: {name}: {exc}') from exc
     # Re-scoring old files must not move them ahead of a newer successful trial.
     first_seen = {}
-    for entry in sorted(entries, key=lambda item: item['timestamp_utc']):
+    for entry in sorted(entries, key=_recorded_at):
         first_seen.setdefault(entry['capture_sha256'], entry)
-    recent = sorted(first_seen.values(), key=lambda item: item['timestamp_utc'],
-                    reverse=True)[:consec_required]
-    return len(recent) == consec_required and all(entry['avg_delta'] < threshold for entry in recent)
+    recent = sorted(first_seen.values(), key=_recorded_at, reverse=True)[:consec_required]
+    return len(recent) == consec_required and all(not entry['threshold_met'] for entry in recent)
+
+
+def _recorded_at(entry):
+    return datetime.fromisoformat(entry['timestamp_utc'].replace('Z', '+00:00'))
 
 
 def print_report(report):
@@ -766,7 +1000,7 @@ def _print_parity_report(report):
     print('  Deltas compare keyword coverage, not measured model improvement.')
     print()
     threshold_icon = 'MET' if report['threshold_met'] else 'MISS'
-    delta_text = f'{report["avg_delta"]:+.2f}%' if report['avg_delta'] is not None else 'NODATA'
+    delta_text = f'{_signed(report["avg_delta"], 2)}%' if report['avg_delta'] is not None else 'NODATA'
     print(f'  Average delta:        {delta_text}  [{threshold_icon}]')
     print(f'  Data status:          {report.get("data_status", "complete")}')
     if report.get('history_error'):
@@ -777,7 +1011,10 @@ def _print_parity_report(report):
         print(f'  *** DEPRECATION CANDIDATE: most recent '
               f'{report["consecutive_failures_for_deprecation"]} runs all '
               f'below threshold ***')
-    print(f'  History file:         {report["history_file"]}')
+    if report.get('history_not_written'):
+        print(f'  History file:         not written ({report["history_not_written"]})')
+    else:
+        print(f'  History file:         {report["history_file"]}')
     print()
     print('-' * 70)
     for ev in report['per_eval']:
@@ -790,7 +1027,7 @@ def _print_parity_report(report):
             print(f'  [{icon}]    {ev["name"]:40s}  '
                   f'on={ev["skill_on_pass_rate"]:5.1f}%  '
                   f'off={ev["skill_off_pass_rate"]:5.1f}%  '
-                  f'delta={ev["delta"]:+.1f}%')
+                  f'delta={_signed(ev["delta"], 1)}%')
     print('=' * 70)
 
 
@@ -831,9 +1068,18 @@ def main():
     parser.add_argument(
         '--parity', action='store_true', default=False,
         help=('Run parity test: score skill ON (evals/outputs/) vs OFF '
-              '(evals/outputs_baseline/), append delta to evals/history/, '
+              '(evals/outputs_baseline/), append delta to evals/history/ '
+              '(not in an installed copy of this skill), '
               'and flag deprecation candidacy if recent runs miss threshold. '
               'Mutually exclusive with --mode.'))
+    parser.add_argument(
+        '--history-dir', default=None, metavar='PATH',
+        help=('With --parity: directory of the history that is read and appended to, '
+              'instead of evals/history/'))
+    parser.add_argument(
+        '--no-history', action='store_true',
+        help=('With --parity: write no history file; earlier runs in the history '
+              'directory still count'))
     parser.add_argument(
         '--require-complete', action='store_true',
         help='Fail judge/parity mode if any selected capture is missing')
@@ -842,6 +1088,13 @@ def main():
         version=f'%(prog)s {__version__}')
 
     args = parser.parse_args()
+    # An empty value is a variable that was not set, not an option left out.
+    if args.eval_dir == '' or args.history_dir == '':
+        parser.error('--eval-dir and --history-dir need a path, not an empty value')
+    if args.eval_name is not None and not args.eval_name.strip():
+        parser.error('--eval-name needs a name, not an empty value')
+    if (args.history_dir is not None or args.no_history) and not args.parity:
+        parser.error('--history-dir and --no-history require --parity')
     if not 0.0 <= args.min_coverage <= 1.0:
         print(
             f'Error: --min-coverage must be in [0.0, 1.0], '
@@ -854,7 +1107,7 @@ def main():
         sys.exit(2)
 
     # Determine eval directory
-    if args.eval_dir:
+    if args.eval_dir is not None:
         eval_dir = args.eval_dir
     else:
         skill_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -867,14 +1120,15 @@ def main():
             print('Error: --parity and --mode are mutually exclusive; '
                   'parity is its own scoring mode.', file=sys.stderr)
             sys.exit(2)
-        if args.eval_name:
+        if args.eval_name is not None:
             print('Error: --parity does not support --eval-name; runs all '
                   'evals to compute aggregate delta.', file=sys.stderr)
             sys.exit(2)
         report = run_parity_test(
             config, eval_dir, verbose=args.verbose,
             coverage_threshold=args.min_coverage,
-            pass_rate_threshold=args.min_pass_rate)
+            pass_rate_threshold=args.min_pass_rate,
+            history_dir=args.history_dir, record_history=not args.no_history)
         if args.json_output:
             print(json.dumps(report, indent=2))
         else:
