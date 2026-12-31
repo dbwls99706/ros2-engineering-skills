@@ -3048,6 +3048,8 @@ YAML qos_overrides are listed as candidates and never applied.
                         help="also fail on potential, unresolved, indeterminate, or incomplete-scan results")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # a name in the workspace may hold what the terminal cannot show
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     if not args.path:  # Path("") would be the current directory
         print("Error: the path is empty", file=sys.stderr)

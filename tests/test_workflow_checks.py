@@ -436,12 +436,13 @@ def test_a_weaker_matrix_of_the_unit_jobs_is_found(tmp_path, job, edit, problems
     (_without(TESTS), ['order', 'shards']),
     # A shard without a job, a job without a shard, two jobs for one, and a split that no longer fits the matrix.
     (_shards(1), ['shards']),
-    (_shards(1, 2, 3), ['shards']),
-    (_shards(1, 1), ['one name for two results', 'shards']),
+    (_shards(1, 2, 3, 4), ['shards']),
+    (_shards(1, 2), ['shards']),
+    (_shards(1, 2, 2), ['one name for two results', 'shards']),
     (_versions(*PYTHONS, exclude=[{'python-version': '3.12', 'shard': 2}]), ['versions']),
-    (_in_step(TESTS, '--shard ${{ matrix.shard }}/2 ', ''), ['shards']),
-    (_in_step(TESTS, '${{ matrix.shard }}/2', '1/2'), ['shards']),
-    (_in_step(TESTS, '/2', '/3'), ['shards']),
+    (_in_step(TESTS, '--shard ${{ matrix.shard }}/3 ', ''), ['shards']),
+    (_in_step(TESTS, '${{ matrix.shard }}/3', '1/3'), ['shards']),
+    (_in_step(TESTS, '/3', '/4'), ['shards']),
     (_with(UPLOAD, name='unit-evidence-${{ matrix.python-version }}-x'), ['one name for two results']),
     (_with(UPLOAD, name='unit-evidence-${{ matrix.shard }}'), ['not fetched', 'one name for two results']),
     (_with(UPLOAD, name='evidence-${{ matrix.python-version }}-${{ matrix.shard }}'), ['not fetched']),
@@ -449,7 +450,7 @@ def test_a_weaker_matrix_of_the_unit_jobs_is_found(tmp_path, job, edit, problems
     (_in_step(TESTS, ' -ra ', ' -ram "not slow" '), ['selection']),
     (_in_step(TESTS, ' -ra ', ' -ra --deselect tests/test_hook_protocol.py::test_x '), ['selection']),
     # The same with one more shard.
-    (lambda job: (_shards(1, 2, 3)(job), _in_step(TESTS, '/2', '/3')(job)), []),
+    (lambda job: (_shards(1, 2, 3, 4)(job), _in_step(TESTS, '/3', '/4')(job)), []),
 ])
 def test_a_shard_that_is_lost_is_found(tmp_path, edit, problems):
     workflow = deepcopy(_workflow())

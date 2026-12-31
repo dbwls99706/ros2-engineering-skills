@@ -9113,6 +9113,8 @@ def main(argv: Optional[list] = None) -> int:
                              "still not read")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # a name in the workspace may hold what the terminal cannot show
+        sys.stdout.reconfigure(errors="backslashreplace")
     if not os.path.isdir(args.path):
         print(f"not a directory: {args.path}", file=sys.stderr)
         return 2

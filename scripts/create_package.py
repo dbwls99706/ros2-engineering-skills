@@ -3228,6 +3228,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                              "package directory; stops without writing if files from other "
                              "options would remain (it never deletes files)")
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # a path may hold what the terminal cannot show
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     # Reject flag combinations that would otherwise be silently ignored
     problem = _option_problem(args.type, args.component, args.lifecycle, args.robots, args.sros2)
