@@ -2517,14 +2517,19 @@ def _write_new_package(sink: _Sink, pkg: Path) -> None:
         print(f"Note: '{staging}' could not be removed; delete it.", file=sys.stderr)
 
 
-def _plan_update(sink: _Sink, pkg: Path) -> Tuple[List[str], List[str], List[str]]:
-    """(files that change, new files, new directories); refuses what cannot be written.
+# The files that change with their content from before, new files, new directories.
+_Plan = Tuple[Dict[str, bytes], List[str], List[str]]
+
+
+def _plan_update(sink: _Sink, pkg: Path) -> _Plan:
+    """What an update changes; refuses what cannot be written.
 
     Nothing is written here, so a read-only file stops the run before any change.
     So does another hard link of a file that cannot be replaced by a rename.
     """
     closed = None if os.access(pkg, os.W_OK | os.X_OK) else pkg  # no place for the files to rename
-    changed, new_files, problems = [], [], []
+    changed: Dict[str, bytes] = {}
+    new_files, problems = [], []
     new_dirs = [rel for rel in sorted(sink.dirs) if not os.path.lexists(pkg / rel)]
     for rel, text in sink.files.items():
         target = pkg / rel
@@ -2534,15 +2539,17 @@ def _plan_update(sink: _Sink, pkg: Path) -> Tuple[List[str], List[str], List[str
             in_place = closed or (None if os.access(target.parent, os.W_OK | os.X_OK) else target.parent)
             if not stat.S_ISREG(mode):
                 problems.append((rel, "not a regular file"))
-            elif target.read_bytes() == _file_bytes(text):
                 continue
-            elif not mode & 0o222 or not os.access(target, os.W_OK):  # for root as well
+            content = target.read_bytes()
+            if content == _file_bytes(text):
+                continue
+            if not mode & 0o222 or not os.access(target, os.W_OK):  # for root as well
                 problems.append((rel, "read-only"))
             elif in_place and info.st_nlink > 1:
                 problems.append((rel, f"has another hard link, which would change too in the read-only "
                                       f"directory '{in_place}'"))
             else:
-                changed.append(rel)
+                changed[rel] = content
         except FileNotFoundError:
             new_files.append(rel)
         except OSError as exc:  # what cannot be read cannot be backed up
@@ -2635,6 +2642,8 @@ def _open_backup(pkg: Path) -> Tuple[Path, Optional[int]]:
 def _place(source: Path, target: Path) -> None:
     """Give a file a name that is free, and never replace a file that appears there."""
     try:
+        if source.is_symlink():
+            raise OSError(errno.EPERM, "a hard link may lead to the file behind it", str(source))
         os.link(source, target)
     except FileExistsError:
         raise
@@ -2656,7 +2665,7 @@ def _replace_file(pkg: Path, backup: Path, rel: str) -> None:
             _take_metadata(target, new)
             held.parent.mkdir(parents=True, exist_ok=True)
             os.rename(target, held)  # the old file itself, with its owner and other names
-            if held.read_bytes() != old:
+            if held.is_symlink() or held.read_bytes() != old:
                 _place(held, target)
                 raise _NotWritten(errno.EBUSY, _CHANGED, str(target))
             _place(new, target)
@@ -2736,8 +2745,7 @@ def _update_package(sink: _Sink, pkg: Path) -> None:
             os.close(lock)
 
 
-def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: Tuple[List[str], List[str], List[str]],
-                    failed: str) -> None:
+def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: _Plan, failed: str) -> None:
     """The changes of a plan, or their undoing, and the removal of the backup."""
     changed, new_files, new_dirs = plan
     data = {rel: _file_bytes(sink.files[rel]) for rel in (*changed, *new_files)}
@@ -2746,10 +2754,12 @@ def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: Tuple[List[str],
     touched: List[str] = []  # the files that may have another content, or no name, because of this run
     unfinished: _Unfinished = {}
     try:
-        if _plan_update(sink, pkg) != plan:  # another run ended before the backup was ours
+        if _plan_update(sink, pkg) != plan:  # also when another run ended before the backup was ours
             raise OSError(errno.EBUSY, "the package changed during this run", str(pkg))
         for rel in changed:
             _copy_file(pkg / rel, backup / "before" / rel)
+            if (backup / "before" / rel).read_bytes() != changed[rel]:
+                raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
             _mkdir((backup / "new" / rel).parent)
             _write(backup / "new" / rel, sink.files[rel])
         for rel in new_dirs:
@@ -2780,17 +2790,20 @@ def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: Tuple[List[str],
             if held.exists() and not _same_content(held, backup / "before" / rel):
                 raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
     except BaseException as exc:
-        state = _undo_package(pkg, backup, data, touched, unfinished, made, written)
+        state = _undo_package(pkg, backup, changed, data, touched, unfinished, made, written)
         raise _write_failure(exc, f"{failed}: {_reason(exc)}. {state}") from exc
     if not _remove_tree(backup):
         print(f"Note: the package is complete, but '{backup}' with the earlier files could not be "
               "removed; delete it.", file=sys.stderr)
 
 
-def _undo_package(pkg: Path, backup: Path, data: Dict[str, bytes], touched: List[str],
+def _undo_package(pkg: Path, backup: Path, start: Dict[str, bytes], data: Dict[str, bytes], touched: List[str],
                   unfinished: _Unfinished, made: List[Path],
                   written: Dict[Path, Tuple[bytes, Optional[_Identity]]]) -> str:
-    """Undo what this run wrote, and nothing else; returns what the package looks like now."""
+    """Undo what this run wrote, and nothing else; returns what the package looks like now.
+
+    *start* is the content that the files had at the start: a copy in the backup can be incomplete.
+    """
     returned: Set[str] = set()
     unread: List[str] = []
 
@@ -2799,9 +2812,8 @@ def _undo_package(pkg: Path, backup: Path, data: Dict[str, bytes], touched: List
             returned.add(rel)
 
     def differs(rel: str) -> bool:
-        before = backup / "before" / rel
         try:
-            return before.exists() and not _same_content(pkg / rel, before)
+            return (pkg / rel).is_symlink() or not (pkg / rel).is_file() or (pkg / rel).read_bytes() != start[rel]
         except BaseException:  # also a second Ctrl+C: the message is needed now
             unread.append(rel)
             return False
@@ -2820,9 +2832,9 @@ def _undo_package(pkg: Path, backup: Path, data: Dict[str, bytes], touched: List
                                  lambda: restore(rel)))
     left = _remove_made(made, written)
     # What someone else has changed, in files that this run did not write or has given back.
-    others = sorted({rel for rel in data if rel not in lost and differs(rel)}
-                    | {path.relative_to(pkg).as_posix() for path in written
-                       if os.path.lexists(path) and str(path) not in left})
+    others = sorted({rel for rel in start if rel not in lost and differs(rel)}
+                    | {rel for rel in data if rel not in start and os.path.lexists(pkg / rel)
+                       and str(pkg / rel) not in left})
     state = f"Changed by another program, and left as it is: {', '.join(others)}. " if others else ""
     if unread:
         state += f"Could not be read again: {', '.join(sorted(unread))}. "
@@ -2831,8 +2843,9 @@ def _undo_package(pkg: Path, backup: Path, data: Dict[str, bytes], touched: List
                   f"is in '{backup / 'before'}': copy it back, then delete '{backup}'.")
         edited = [rel for rel in lost if has_an_edit(rel)]
         if edited:
-            state += (f" Compare before you copy: another program has saved {', '.join(edited)} during this run. "
-                      f"'{backup / 'held'}' has the files that were replaced.")
+            state += (f" Compare before you copy: another program has saved {', '.join(edited)} during this run.")
+            if any((backup / "held" / rel).exists() for rel in edited):
+                state += f" '{backup / 'held'}' has the files that were replaced."
     else:
         state += f"Every {'other ' if others or unread else ''}file is as it was before."
         if not _remove_tree(backup):

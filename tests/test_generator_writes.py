@@ -927,6 +927,69 @@ def test_what_is_saved_between_the_last_check_and_the_write_is_kept(tmp_path, va
 
 
 @posix_only
+@pytest.mark.parametrize('value, how', [(0o555, 'in place'), (0o755, 'in place'), (0o755, 'as a new file')])
+@pytest.mark.parametrize('function, when', [
+    ('g._plan_update', 'True'), ('g._open_backup', 'True'),
+    ('g._copy_file', 'os.path.basename(args[0]) == "demo_node.py"')])  # the copy of setup.py comes later
+def test_what_is_saved_before_the_file_is_copied_is_kept(tmp_path, function, when, value, how):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    old = contents(ws / 'demo')
+    with mode(ws / 'demo', value):
+        code, text = ended(read_only_run(tmp_path, saves_after(function, when, saves(tmp_path, 'setup.py', how))))
+    assert code == 1 and 'changed during this run' in text
+    assert contents(ws / 'demo') == {**old, 'setup.py': EDIT}
+    assert 'left as it is: setup.py. Every other file is as it was before.' in text
+    assert backups(tmp_path) == []
+
+
+@posix_only
+@pytest.mark.parametrize('function', ['g._plan_update', 'g._open_backup', 'g._copy_file'])
+def test_a_new_file_that_another_program_makes_first_is_kept_and_named(tmp_path, function):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    (ws / 'demo' / 'setup.py').unlink()
+    old = contents(ws / 'demo')
+    code, text = ended(read_only_run(tmp_path, saves_after(function, 'True', saves(tmp_path, 'setup.py'))))
+    assert code == 1 and contents(ws / 'demo') == {**old, 'setup.py': EDIT} and backups(tmp_path) == []
+    assert 'left as it is: setup.py. Every other file is as it was before.' in text
+
+
+@pytest.mark.parametrize('error', [OSError(errno.ENOSPC, 'No space left on device'), KeyboardInterrupt()])
+@pytest.mark.parametrize('name', ['package.xml', 'setup.py'])
+def test_an_incomplete_copy_is_not_taken_for_an_edit(tmp_path, monkeypatch, error, name):
+    generate(tmp_path, 'python', 'Alice')
+    before, copy = tree(tmp_path), generator._copy_file
+
+    def half(source, target):
+        if source.name != name:
+            return copy(source, target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes()[:20])
+        raise error
+
+    monkeypatch.setattr(generator, '_copy_file', half)
+    with pytest.raises(type(error)) as caught:
+        generate(tmp_path, 'python', 'Bob')
+    assert 'another program' not in str(caught.value)
+    assert 'Every file is as it was before.' in str(caught.value)
+    assert tree(tmp_path) == before
+
+
+@posix_only
+def test_a_link_that_another_program_puts_in_the_place_of_a_file_is_kept(tmp_path):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    (ws / 'demo' / 'other.py').write_bytes(EDIT)
+    path = str(ws / 'demo' / 'setup.py')
+    child = f'import os; os.unlink({path!r}); os.symlink("other.py", {path!r})'
+    code, text = ended(read_only_run(tmp_path, saves_after(
+        'g._same_content', COMPARED, f'subprocess.run([sys.executable, "-c", {child!r}], check=True)')))
+    assert code == 1 and 'left as it is: setup.py. Every other file is as it was before.' in text
+    assert os.readlink(path) == 'other.py' and Path(path).read_bytes() == EDIT and backups(tmp_path) == []
+
+
+@posix_only
 @pytest.mark.parametrize('function, when', [
     ('os.rename', 'os.path.basename(args[1]) == "setup.py"'),  # directly after the old file was taken away
     ('g._replace_file', 'args[2] == "setup.py"'), ('g._replace_file', 'args[2] == "test/test_pep257.py"')])
@@ -972,6 +1035,7 @@ def test_what_is_saved_over_a_new_content_is_kept_when_the_run_fails(tmp_path, v
     backup, = backups(tmp_path)
     assert code == 1 and f"'{backup / 'before'}'" in text and 'Every file is as it was' not in text
     assert 'put back: setup.py. ' in text and 'Compare' in text
+    assert (f"'{backup / 'held'}'" in text) == (backup / 'held').is_dir() == (value == 0o755)
     assert (backup / 'before' / 'setup.py').read_bytes() == old['setup.py']
     shutil.rmtree(backup)
     assert contents(ws / 'demo') == {**old, 'setup.py': EDIT}
