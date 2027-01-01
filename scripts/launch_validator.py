@@ -3334,15 +3334,18 @@ class _InRunOrder:
         self.every = every     # False: only the lists that _PlaceVisitor does not follow, such as _unusual() ones
         self._steps = 0
         self.swaps: dict = {}  # id(name) -> the expression that comes in its place
-        gone: set = set()      # id(statement) that is not needed any more
+        self._gone: set = set()  # id(statement) that is not needed any more
         for scope in [one for one in ast.walk(tree) if isinstance(one, (ast.Module, ast.FunctionDef))]:
-            self._read(scope, gone)
+            self._read(scope, self._gone)
+
+    def write(self, tree: ast.Module) -> None:
+        """Change the tree that was read; until then it stays as it is."""
         waiting: list = [tree] if self.swaps else []
         while waiting:
             node = waiting.pop()
             for attribute, value in ast.iter_fields(node):
                 if isinstance(value, list):
-                    value[:] = [self._swapped(one) for one in value if id(one) not in gone]
+                    value[:] = [self._swapped(one) for one in value if id(one) not in self._gone]
                 elif id(value) in self.swaps:
                     setattr(node, attribute, self._swapped(value))
             waiting += ast.iter_child_nodes(node)
@@ -3569,11 +3572,36 @@ def _in_run_order(source: str, tree: ast.Module, names: ImportNames) -> ast.Modu
     """The tree to read the actions from: that of the file, or a copy with its lists written out (see _InRunOrder)."""
     if not _PUSHES_OR_SETS.search(source) or not any(map(_changes_namespace, ast.walk(tree))):
         return tree  # the order does not matter
-    for every in (True,) if _sets_namespace(tree) else (False, True):  # when one list needs it, all are written out
-        ordered = ast.parse(source)
-        if not _InRunOrder(ordered, import_names(ordered), every).swaps:
-            return tree
-    return ordered
+    sets = re.search("ros_namespace|ResetLaunch", source) and _sets_namespace(tree)
+    if not sets and not (any(map(_needs_order, _statements(tree))) and _InRunOrder(tree, names, False).swaps):
+        return tree
+    ordered = ast.parse(source)  # when one list needs it, all are written out
+    written = _InRunOrder(ordered, import_names(ordered), True)
+    written.write(ordered)
+    return ordered if written.swaps else tree
+
+
+def _statements(tree: ast.AST) -> Iterator[ast.AST]:
+    """All statements below *tree*, without a look at their expressions."""
+    waiting = [tree]
+    while waiting:
+        node = waiting.pop()
+        yield node
+        for name in ("body", "orelse", "finalbody", "handlers", "cases"):
+            below = getattr(node, name, None)
+            waiting += below if isinstance(below, list) else ()
+
+
+def _needs_order(node: ast.AST) -> bool:
+    """A statement as _InRunOrder looks for it without *every*; a quick look, which may say yes too often."""
+    value: Any = getattr(node, "value", None)
+    if isinstance(node, ast.Expr):
+        return isinstance(value, ast.Call) and getattr(value.func, "attr", "") == "insert"
+    if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return False
+    given = [value, *value.args, *(kw.value for kw in value.keywords)] if isinstance(value, ast.Call) else [value]
+    return isinstance(value, ast.BinOp) or any(
+        _changes_namespace(one) for part in given if isinstance(part, (ast.List, ast.Tuple)) for one in part.elts)
 
 
 def _sets_namespace(tree: ast.Module) -> bool:

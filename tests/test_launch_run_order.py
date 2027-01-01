@@ -8,6 +8,7 @@ it back. An error is right when two nodes get one name in every launch, a warnin
 they do in some of them.
 """
 
+import ast
 import itertools
 import json
 import re
@@ -207,6 +208,18 @@ def test_an_import_alone_changes_nothing(tmp_path, add):
     text = body(f"front = {node('/robot')}", f"actions = [{node('/robot')}]", add, 'return LaunchDescription(actions)')
     for more in ('', 'from launch_ros.actions import PushRosNamespace\n'):
         assert severity(tmp_path, more + launch_file(text)) == 'error'
+
+
+@pytest.mark.parametrize('lines, count', [
+    (['ld = LaunchDescription()', "ld.add_action(GroupAction([PushRosNamespace('a'), NODE]))", 'return ld'], 1),
+    (['actions = [NODE]', "actions.insert(0, PushRosNamespace('a'))", 'return LaunchDescription(actions)'], 2)])
+def test_a_file_is_parsed_again_only_for_a_list_that_needs_it(tmp_path, monkeypatch, lines, count):
+    text = launch_file(body(*lines).replace('NODE', node('')))
+    parsed, parse = [], ast.parse
+    monkeypatch.setattr(launch_validator.ast, 'parse', lambda source, *args, **more: (
+        parsed.append(source), parse(source, *args, **more))[1])
+    assert severity(tmp_path, text) is None
+    assert parsed.count(text) == count
 
 
 @pytest.mark.no_cover
