@@ -34,3 +34,15 @@ def test_seconds_are_those_of_the_usual_machine(machine, before, code, after, co
 @pytest.mark.no_cover
 def test_the_work_is_measured():
     assert 0 < timing._work() < 2
+
+
+def test_calls_are_counted_the_same_every_time():
+    def linear(size):
+        return [len(str(number)) for number in range(size)]
+
+    assert timing.calls(lambda: linear(100)) == timing.calls(lambda: linear(100)) >= 100
+    timing.assert_linear(linear, 10)
+    with pytest.raises(AssertionError):
+        timing.assert_linear(linear, 1)
+    with pytest.raises(AssertionError):
+        timing.assert_linear(lambda size: [linear(number) for number in range(size)], 10 ** 6)
