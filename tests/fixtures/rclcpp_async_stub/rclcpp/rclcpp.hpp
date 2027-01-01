@@ -44,6 +44,13 @@ inline std::atomic<bool> & server_ready()
 }
 }  // namespace stub
 
+namespace stub
+{
+// Whether the n-th Executor::cancel() of the process cannot trigger its guard condition.
+inline std::function<bool(int)> cancel_fails;
+inline int cancel_calls{0};
+}  // namespace stub
+
 inline bool ok() {return stub::ok_flag().load();}
 inline void init(int, char **) {}
 inline bool shutdown() {return stub::ok_flag().exchange(false);}
@@ -381,6 +388,9 @@ public:
   void cancel()
   {
     spinning_ = false;
+    if (stub::cancel_fails && stub::cancel_fails(++stub::cancel_calls)) {
+      throw std::runtime_error("Failed to trigger guard condition in cancel: stub");  // like executor.cpp
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     triggered_ = true;
     wake_.notify_all();

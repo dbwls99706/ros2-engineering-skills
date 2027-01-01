@@ -18,9 +18,9 @@
 
 using namespace std::chrono_literals;
 
-// The executor of the example, with an event where the RT thread enters it and one
-// after cancel().
+// The executor of the example, with an event where the RT thread enters it.
 static std::function<void()> on_enter;  // set before the RT thread starts
+static bool cancel_fails = false;  // as when the guard condition cannot be triggered
 
 namespace rclcpp
 {
@@ -42,17 +42,34 @@ public:
   void cancel()
   {
     SingleThreadedExecutor::cancel();
-    events::signal("canceled");
+    if (cancel_fails) {throw std::runtime_error("Failed to trigger guard condition in cancel");}
   }
 };
 }  // namespace executors
 }  // namespace rclcpp
 
+namespace std  // only so that the example finds the class below
+{
+// A thread with an event where another one starts to wait for its end: the stop is requested by then.
+class observed_thread : public thread
+{
+public:
+  using thread::thread;
+  void join()
+  {
+    events::signal("stopping");
+    thread::join();
+  }
+};
+}  // namespace std
+
 #define SingleThreadedExecutor ObservedExecutor
+#define thread observed_thread
 #define pthread_setschedparam fake::setschedparam
 #define pthread_setaffinity_np fake::setaffinity
 #include "fence.inc"
 #undef SingleThreadedExecutor
+#undef thread
 #undef pthread_setschedparam
 #undef pthread_setaffinity_np
 
@@ -144,12 +161,12 @@ static void stop_before_run()
   expect(!fake::setup_done, "no thread was started");
 }
 
-// cancel() comes while the thread still sets its priority.
+// The stop comes while the thread still sets its priority.
 static void stop_during_setup()
 {
   fake::during_setup = []() {
       events::signal("in setup");
-      events::wait("canceled");
+      events::wait("stopping");
     };
   auto node = make_node();
   {
@@ -160,12 +177,12 @@ static void stop_during_setup()
   expect(node->calls == 0, "no callback runs after the stop");
 }
 
-// cancel() comes after the last look at any flag and before spinning is set.
+// The stop comes after the last look at any flag and before spinning is set.
 static void stop_just_before_spinning()
 {
   on_enter = []() {
       events::signal("entering");
-      events::wait("canceled");
+      events::wait("stopping");
     };
   auto node = make_node();
   RTExecutor executor;
@@ -178,7 +195,7 @@ static void stop_during_a_callback()
   std::atomic<bool> finished{false};
   auto node = make_node([&finished]() {
         events::signal("in callback");
-        events::wait("canceled");
+        events::wait("stopping");
         finished = true;
       });
   {
@@ -188,6 +205,73 @@ static void stop_during_a_callback()
   }
   expect(finished, "the stop waits for the callback that is running");
   expect(node->calls == 1, "no other callback runs after the stop");
+}
+
+static void stop_more_than_once()
+{
+  auto node = make_node();
+  RTExecutor executor;
+  executor.run(node, node->group, 70, 2);
+  events::wait("five calls");
+  std::thread other([&executor]() {stop(executor);});
+  stop(executor);
+  const int calls = node->calls;
+  stop(executor);
+  other.join();
+  expect(!error_of(executor), "a stop is not an error");
+  expect(node->calls == calls, "no callback runs after the first stop");
+}
+
+// cancel() cannot wake the thread: the stop and the destructor have to get to the join without it.
+static void stop_when_cancel_fails()
+{
+  cancel_fails = true;
+  auto node = make_node();
+  {
+    RTExecutor executor;
+    executor.run(node, node->group, 70, 2);
+    events::wait("five calls");
+    stop(executor);
+  }
+  const int calls = node->calls;
+  std::this_thread::sleep_for(20ms);
+  expect(node->calls == calls, "no callback runs after the stop");
+}
+
+static void stop_against_run()
+{
+  for (int i = 0; i < 50; ++i) {
+    auto node = make_node();
+    RTExecutor executor;
+    std::thread other([&executor]() {stop(executor);});
+    try {
+      executor.run(node, node->group, 70, 2);
+    } catch (const std::logic_error &) {
+    }
+    other.join();
+    const int calls = node->calls;
+    std::this_thread::sleep_for(3ms);
+    expect(node->calls == calls, "the thread ends whichever comes first");
+  }
+}
+
+static void destroyed_by_an_exception()
+{
+  cancel_fails = true;
+  auto node = make_node();
+  std::string what;
+  try {
+    RTExecutor executor;
+    executor.run(node, node->group, 70, 2);
+    events::wait("five calls");
+    throw std::runtime_error("of the main thread");
+  } catch (const std::runtime_error & error) {
+    what = error.what();
+  }
+  expect(what == "of the main thread", "the first exception is the one that arrives");
+  const int calls = node->calls;
+  std::this_thread::sleep_for(20ms);
+  expect(node->calls == calls, "the thread has ended");
 }
 
 static void start_and_stop_many_times()
@@ -236,6 +320,21 @@ static void callback_throws()
     what = error.what();
   }
   expect(what == "bad state", "error() gives the exception of the callback");
+}
+
+static void callback_throws_no_exception_class()
+{
+  auto node = make_node([]() {throw 42;});
+  RTExecutor executor;
+  executor.run(node, node->group, 70, 2);
+  wait_for_error(executor);
+  int thrown = 0;
+  try {
+    if (error_of(executor)) {std::rethrow_exception(error_of(executor));}
+  } catch (int value) {
+    thrown = value;
+  }
+  expect(thrown == 42, "error() gives what the callback has thrown");
 }
 
 static void refused(int code)
@@ -303,6 +402,11 @@ int main(int argc, char ** argv)
       {"stop_during_setup", stop_during_setup},
       {"stop_just_before_spinning", stop_just_before_spinning},
       {"stop_during_a_callback", stop_during_a_callback},
+      {"stop_more_than_once", stop_more_than_once},
+      {"stop_when_cancel_fails", stop_when_cancel_fails},
+      {"stop_against_run", stop_against_run},
+      {"destroyed_by_an_exception", destroyed_by_an_exception},
+      {"callback_throws_no_exception_class", callback_throws_no_exception_class},
       {"start_and_stop_many_times", start_and_stop_many_times},
       {"second_run", second_run},
       {"callback_throws", callback_throws},

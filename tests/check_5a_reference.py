@@ -382,7 +382,9 @@ CLIENT_SCENARIOS = {'service_answered', 'service_unanswered', 'action_ends', 'ac
                     'action_silent_server', 'action_canceled', 'action_forgotten', 'local_client_hears_nothing'}
 RT_SCENARIOS = {'normal', 'stop_before_run', 'stop_during_setup', 'stop_just_before_spinning',
                 'stop_during_a_callback', 'start_and_stop_many_times', 'second_run', 'callback_throws',
-                'priority_refused', 'cpu_refused', 'owner_drops_the_node', 'context_shutdown'}
+                'priority_refused', 'cpu_refused', 'owner_drops_the_node', 'context_shutdown', 'stop_more_than_once',
+                'stop_when_cancel_fails', 'stop_against_run', 'destroyed_by_an_exception',
+                'callback_throws_no_exception_class'}
 
 
 def check_p05(report, ws):

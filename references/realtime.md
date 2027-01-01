@@ -438,7 +438,7 @@ public:
       try {
         pin_thread_to_cpu(cpu_id);
         set_thread_rt_priority(rt_priority);
-        // stop_ ends the loop. spin() with cancel() alone can miss the end.
+        // stop_ ends the loop: spin_once() returns after 100 ms at the latest.
         while (!stop_ && rclcpp::ok()) {
           executor_->spin_once(std::chrono::milliseconds(100));
         }
@@ -449,15 +449,13 @@ public:
     });
   }
 
-  // Before, during or after run(). Waits for the callback that is running, so
-  // never call it from a callback of the RT group.
+  // Before, during or after run(), and as often as you like. Waits for the
+  // callback that is running and then up to 100 ms, so never call it from a
+  // callback of the RT group. No cancel() here: it can throw.
   void stop()
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stop_ = true;
-    if (executor_) {
-      executor_->cancel();  // only wakes the thread up earlier
-    }
     if (thread_.joinable()) {
       thread_.join();
     }
@@ -481,12 +479,16 @@ private:
 };
 ```
 
-The flag matters when the end comes early. `spin()` and `spin_once()` set the
-`spinning` flag of the executor when they start, and `cancel()` clears it. A
-`cancel()` that comes before `spin()` is therefore lost, and `join()` waits as long
-as the ROS context lives (rclcpp 16 to 33.0, that is Humble to Lyrical and early
-Rolling; rclcpp 33.1 and later keep an early `cancel()` for the next `spin()`). Do
-not call `rclcpp::shutdown()` to get out of it: that ends every node of the process.
+The flag alone ends the thread. `Executor::cancel()` would only wake it up earlier,
+and it throws `std::runtime_error` when the guard condition cannot be triggered. In
+`stop()` that would skip the `join()`, and in the destructor it would end the process
+with `std::terminate`. `spin()` with `cancel()` is no replacement for the loop either:
+`spin()` and `spin_once()` set the `spinning` flag of the executor when they start, and
+`cancel()` clears it. A `cancel()` that comes before `spin()` is therefore lost, and
+`join()` waits as long as the ROS context lives (rclcpp 16 to 33.0, that is Humble to
+Lyrical and early Rolling; rclcpp 33.1 and later keep an early `cancel()` for the next
+`spin()`). Do not call `rclcpp::shutdown()` to get out of it: that ends every node of
+the process.
 
 `main()` puts the parts together and owns the process: the memory lock, both
 executors and what happens when the RT thread ends.
@@ -524,6 +526,9 @@ int main(int argc, char ** argv)
     }
   } catch (const std::exception & error) {
     RCLCPP_FATAL(rclcpp::get_logger("rt_control"), "Control stopped: %s", error.what());
+    exit_code = EXIT_FAILURE;
+  } catch (...) {  // the RT thread hands on whatever a callback throws
+    RCLCPP_FATAL(rclcpp::get_logger("rt_control"), "Control stopped: unknown exception");
     exit_code = EXIT_FAILURE;
   }
   rclcpp::shutdown();

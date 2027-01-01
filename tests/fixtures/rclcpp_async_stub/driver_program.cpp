@@ -30,13 +30,19 @@ static int fake_mlockall(int flags)
 
 using check::expect;
 
-static bool control_throws = false;
+enum class Thrown {Nothing, Error, Number};
+static Thrown thrown = Thrown::Nothing;
+static std::atomic<int> control_steps{0};
 static std::thread::id control_thread;
 void RTControlNode::update_control(const JointState & state)
 {
   control_thread = std::this_thread::get_id();
-  if (control_throws) {
+  ++control_steps;
+  if (thrown == Thrown::Error) {
     throw std::runtime_error("bad joint state");
+  }
+  if (thrown == Thrown::Number) {
+    throw 42;
   }
   expect(state.position.size() == 2, "the control step gets the joint state");
 }
@@ -95,11 +101,32 @@ static void priority_fails()
 
 static void control_fails()
 {
-  control_throws = true;
+  thrown = Thrown::Error;
   auto source = joint_state_source();
   expect(run_program() == 1, "exit code 1 after an exception in the control callback");
   source.join();
+  expect(control_steps == 1, "no control step after the exception");
 }
+
+static void control_throws_no_exception_class()
+{
+  thrown = Thrown::Number;
+  auto source = joint_state_source();
+  expect(run_program() == 1, "exit code 1 whatever the control callback throws");
+  source.join();
+}
+
+// *end* of the program while the calls of cancel() that *fails* names cannot wake the executor.
+static std::function<void()> with_cancel(std::function<bool(int)> fails, void (*end)())
+{
+  return [fails, end]() {
+           rclcpp::stub::cancel_fails = fails;
+           end();
+         };
+}
+static bool first(int call) {return call == 1;}
+static bool second(int call) {return call == 2;}
+static bool always(int) {return true;}
 
 int main(int argc, char ** argv)
 {
@@ -108,5 +135,12 @@ int main(int argc, char ** argv)
       {"lock_fails", lock_fails},
       {"priority_fails", priority_fails},
       {"control_fails", control_fails},
+      {"control_throws_no_exception_class", control_throws_no_exception_class},
+      {"normal_first_cancel_fails", with_cancel(first, normal)},
+      {"normal_second_cancel_fails", with_cancel(second, normal)},
+      {"normal_every_cancel_fails", with_cancel(always, normal)},
+      {"control_fails_first_cancel_fails", with_cancel(first, control_fails)},
+      {"control_fails_second_cancel_fails", with_cancel(second, control_fails)},
+      {"control_fails_every_cancel_fails", with_cancel(always, control_fails)},
     });
 }
