@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -44,9 +45,9 @@ def fake_git(monkeypatch):
     monkeypatch.setattr(bench, 'git_is_dirty', lambda repo: False)
 
 
-def start(argv, hook=''):
-    return subprocess.Popen([sys.executable, '-B', '-c', DRIVER.replace('HOOK', hook), str(ROOT), *map(str, argv)],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def start(argv, hook='', prefix=()):
+    command = [*prefix, sys.executable, '-B', '-c', DRIVER.replace('HOOK', hook), str(ROOT), *map(str, argv)]
+    return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
 def finish(process):
@@ -491,6 +492,7 @@ class TestAddRunFails:
 
     # How far an add-run gets before the process ends without any cleanup.
     KILL = '''
+import shutil
 import signal
 replace, count = os.replace, []
 def kill(source, destination):
@@ -1070,6 +1072,15 @@ class TestOrderOfTheRecordedRuns:
         assert 'order' in refused(['status', str(exp)], capsys)
 
 
+def unprivileged():
+    """Command prefix that makes file modes count, also for root."""
+    if os.geteuid() != 0:
+        return ()
+    if shutil.which('setpriv') is None:
+        pytest.skip('root ignores file modes, and setpriv is not installed')
+    return ('setpriv', '--bounding-set=-dac_override,-dac_read_search,-fowner,-chown')
+
+
 class TestForceReplacesAtTheEnd:
     """grade-sheet --force: the grades that a person entered survive every way to fail."""
 
@@ -1247,6 +1258,165 @@ os.replace = killed''' % step)
         message = refused(argv, capsys)
         assert 'The new files are complete' in message and 'move them back' not in message
         assert str(next(out.glob('.grade-sheet-*'))) in message
+
+    def recover(self, exp, out, capsys, before, message):
+        """Follow the steps of *message* and check that everything is as before the run."""
+        work = next(out.glob('.grade-sheet-*'))
+        assert str(work / 'old') in message and 'Only then delete ' + str(work) in message
+        assert 'complete' not in message and 'delete that directory' not in message
+        for path in (work / 'old').iterdir():
+            os.replace(path, out / path.name)
+        for name in self.NAMES:
+            if name not in before:
+                assert (name in message.split('and delete ')[-1]) == (out / name).exists(), message
+                (out / name).unlink(missing_ok=True)
+        shutil.rmtree(work)
+        assert files(out) == before
+        if {'grades.json', 'key.json'} <= set(before):
+            assert self.score(exp, out, capsys) == 0
+
+    @pytest.mark.parametrize('deleted', [[], ['sheet-b.md'], ['sheet-a.md', 'key.json']], ids=len)
+    @pytest.mark.parametrize('error', [OSError(13, 'Permission denied'), KeyboardInterrupt()], ids=['refused', 'again'])
+    def test_an_interrupt_at_the_last_file_and_then_a_rollback_that_stops_anywhere(
+            self, graded, capsys, monkeypatch, error, deleted):
+        # All new files are in place, as after a complete run, but they are being taken away again.
+        exp, out, argv = graded
+        for name in deleted:
+            (out / name).unlink()
+        before, replace, unlink = files(out), os.replace, Path.unlink
+        for stop in range(len(before) - 1 + len(deleted)):  # without notes.txt
+            undone = None
+
+            def step(action, *args, **options):
+                nonlocal undone
+                if undone is not None:
+                    if undone == stop:
+                        raise error
+                    undone += 1
+                action(*args, **options)
+                if undone is None and args[-1] == out / 'key.json' and args[0].parent.name == 'new':
+                    undone = 0
+                    raise KeyboardInterrupt
+
+            monkeypatch.setattr(bench.os, 'replace', lambda *args: step(replace, *args))
+            monkeypatch.setattr(Path, 'unlink', lambda *args, **options: step(unlink, *args, **options))
+            message = refused(argv, capsys, code=1)
+            monkeypatch.setattr(bench.os, 'replace', replace)
+            monkeypatch.setattr(Path, 'unlink', unlink)
+            assert 'could not be put back either' in message
+            old = next(out.glob('.grade-sheet-*/old'))
+            assert {path.name for path in old.iterdir()}, stop
+            left = files(out)
+            for again in (argv, argv[:-1]):
+                told = refused(again, capsys)
+                assert 'nothing proves that the files' in told and str(old) in told
+            assert files(out) == left
+            self.recover(exp, out, capsys, before, told)
+        assert bench.main(argv) == 0 and self.score(exp, out, capsys) == 6
+
+    def test_score_says_that_the_grades_can_be_elsewhere(self, graded, capsys, monkeypatch):
+        exp, out, argv = graded
+        replace = os.replace
+
+        def fails(source, destination):
+            if Path(source).parent.name == 'old':
+                raise OSError(5, 'I/O error')
+            replace(source, destination)
+            if Path(destination) == out / 'key.json':
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(bench.os, 'replace', fails)
+        refused(argv, capsys, code=1)
+        monkeypatch.setattr(bench.os, 'replace', replace)
+        assert bench.main(['score', str(exp), '--grades', str(out / 'grades.json')]) == 0
+        result = capsys.readouterr()
+        assert json.loads(result.out)['summary']['ungraded_cells'] == 6
+        assert result.err.startswith('warning: ') and str(next(out.glob('.grade-sheet-*/old'))) in result.err
+
+    @pytest.mark.parametrize('when', ['before', 'after'])
+    @pytest.mark.parametrize('error', [OSError(5, 'I/O error'), KeyboardInterrupt()], ids=['error', 'interrupt'])
+    def test_the_mark_of_a_complete_replacement_can_fail(self, graded, capsys, monkeypatch, error, when):
+        exp, out, argv = graded
+        before, rename = files(out), os.rename
+
+        def fails(source, destination):
+            if when == 'after':
+                rename(source, destination)
+            raise error
+
+        monkeypatch.setattr(bench.os, 'rename', fails)
+        with pytest.raises(KeyboardInterrupt) if isinstance(error, KeyboardInterrupt) else nullcontext():
+            assert bench.main(argv) == 1
+        monkeypatch.setattr(bench.os, 'rename', rename)
+        assert not list(out.glob('.*'))
+        if when == 'before':
+            assert files(out) == before and self.score(exp, out, capsys) == 0
+        else:  # all of it was done
+            assert 'all new files were in place' in capsys.readouterr().err
+            assert sorted(files(out)) == sorted([*self.NAMES, 'notes.txt']) and self.score(exp, out, capsys) == 6
+
+    def test_grades_entered_after_a_complete_replacement_are_not_given_up(self, graded, capsys, monkeypatch):
+        exp, out, argv = graded
+        rmtree = shutil.rmtree
+
+        def interrupted(path, **options):
+            (path / 'old' / 'sheet-a.md').unlink()
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(bench.shutil, 'rmtree', interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            bench.main(argv)
+        monkeypatch.setattr(bench.shutil, 'rmtree', rmtree)
+        new = (out / 'grades.json').read_text(encoding='utf-8').replace('ungraded', 'fail')
+        (out / 'grades.json').write_text(new, encoding='utf-8')
+        for again in (argv, argv[:-1]):
+            message = refused(again, capsys)
+            assert 'The new files are complete' in message and 'ove them back' not in message
+        assert bench.main(['score', str(exp), '--grades', str(out / 'grades.json')]) == 0
+        assert capsys.readouterr().err == ''
+        shutil.rmtree(next(out.glob('.grade-sheet-*')))
+        assert (out / 'grades.json').read_text(encoding='utf-8') == new
+
+    def test_a_work_directory_of_an_earlier_version_proves_nothing(self, graded, capsys):
+        # It has no list of the earlier files, and it looks the same after a complete and a failed run.
+        exp, out, argv = graded
+        before = files(out)
+        work = out / '.grade-sheet-abcd1234'
+        (work / 'new').mkdir(parents=True)
+        (work / 'old').mkdir()
+        os.replace(out / 'grades.json', work / 'old' / 'grades.json')
+        (out / 'grades.json').write_text('{}', encoding='utf-8')
+        for again in (argv, argv[:-1]):
+            message = refused(again, capsys)
+            assert 'nothing proves' in message and 'Keep a copy of' in message
+            assert 'check whether a generated file is there that the earlier run did not have' in message
+        self.recover(exp, out, capsys, before, message)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='file modes and signals of POSIX')
+    @pytest.mark.parametrize('deleted', [[], ['sheet-b.md']], ids=len)
+    def test_a_real_interrupt_and_a_directory_that_cannot_be_written(self, graded, capsys, deleted):
+        exp, out, argv = graded
+        for name in deleted:
+            (out / name).unlink()
+        before = files(out)
+        process = start(argv, '''
+from pathlib import Path
+replace = os.replace
+def interrupted(source, destination):
+    replace(source, destination)
+    if [Path(source).parent.name, Path(destination).name] == ['new', 'key.json'] and not (
+            Path(destination).parent.name == 'new'):
+        os.chmod(os.path.join(os.path.dirname(os.path.dirname(source)), 'old'), 0o555)
+        os.kill(os.getpid(), 2)
+os.replace = interrupted''', unprivileged())
+        code, _, message = finish(process)
+        next(out.glob('.grade-sheet-*/old')).chmod(0o755)
+        assert code == 1 and 'could not be put back either' in message and 'Permission denied' in message
+        assert self.score(exp, out, capsys) == 6  # the empty template
+        for again in (argv, argv[:-1]):
+            told = refused(again, capsys)
+        self.recover(exp, out, capsys, before, told)
+        assert bench.main(argv) == 0
 
     def test_force_without_a_failure_writes_new_files(self, graded, capsys):
         exp, out, argv = graded

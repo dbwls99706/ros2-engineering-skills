@@ -70,6 +70,7 @@ GENERATED_OUTPUTS = ('sheet-*.md', 'grades.json', 'key.json')
 # The place in the output directory where grade-sheet prepares them and keeps the old ones until
 # all new ones are in place.
 SHEET_WORK = '.grade-sheet-'
+SHEET_DONE = SHEET_WORK + 'done-'  # mkdtemp() puts no '-' into a name
 # Version of the payload behind grading_sha256 in grades.json and key.json. 2 added the prompts.
 BINDING_SCHEMA = 2
 CRITERION_LABEL = re.compile(r'C([1-9][0-9]*)\Z')
@@ -838,8 +839,9 @@ def shown_answer(body):
     return [fence + 'text', body.removesuffix('\n'), fence]
 
 
-def put_back(out, new, old, names, reason):
+def put_back(out, work, names, reason):
     """Undo a replacement that stopped in the middle; the place of every file shows how far it came."""
+    new, old = work / 'new', work / 'old'
     try:
         for name in names:
             if not (new / name).exists() and not (old / name).exists():
@@ -847,22 +849,47 @@ def put_back(out, new, old, names, reason):
         for path in sorted(old.iterdir()) if old.is_dir() else ():
             os.replace(path, out / path.name)
     except BaseException as exc:
-        raise OSError('%s; the files that were replaced could not be put back either (%s). They are in %s: '
-                      'move them back to %s' % (reason, exc, old, out)) from exc
+        steps = recovery(out, work)
+        if steps:
+            raise OSError('%s; the files that were replaced could not be put back either (%s). %s'
+                          % (reason, exc or type(exc).__name__, steps)) from exc
+
+
+def recovery(out, work):
+    """How a person gets the earlier files back from *work*, or '' when all of them are in *out* again."""
+    old = work / 'old'
+    try:
+        found = sorted(path.name for path in old.iterdir()) if old.is_dir() else []
+    except OSError as exc:
+        found = ['not readable: %s' % exc]
+    try:
+        before = set(json.loads((work / 'before.json').read_text(encoding='utf-8')))
+        added = [path.name for path in generated_outputs(out) if path.name not in before]
+        rest = 'delete %s, which the earlier run did not have' % ', '.join(added) if added else ''
+    except (OSError, ValueError, TypeError, UsageError):  # made by an earlier version, or damaged
+        rest = 'check whether a generated file is there that the earlier run did not have' if found else ''
+    if not found:
+        return 'The earlier files are back in %s: %s' % (out, rest) if rest else ''
+    return ('The earlier files, with the grades in them, are in %s (%s). Keep a copy of %s, then move them back to it '
+            'over what is there%s. Only then delete %s' % (old, ', '.join(found), out, ', and ' + rest if rest else '',
+                                                           work))
 
 
 def write_outputs(out, sheets, documents, stale):
     """Write the generated files into *out* in place of those in *stale*, or leave *out* as it was.
 
-    All files are finished before the first old one is moved. This covers errors and interrupts.
-    After a kill the old files can be in the work directory, where interrupted_outputs() finds them.
+    All files are finished before the first old one is moved, and the work directory gets another name when the last
+    new one is in place. Only that name says that the replacement is complete: a rollback that fails can leave the
+    directories as they are then. This covers errors and interrupts. After a kill the old files can be in the work
+    directory, where interrupted_outputs() finds them.
     """
     existed = out.is_dir()
     out.mkdir(parents=True, exist_ok=True)
-    work, names = None, []
+    work, done, names = None, None, []
     try:
         # Inside *out*, so that every move is a rename in one file system.
         work = Path(tempfile.mkdtemp(dir=out, prefix=SHEET_WORK))
+        done = out / (SHEET_DONE + work.name[len(SHEET_WORK):])
         new, old = work / 'new', work / 'old'
         new.mkdir()
         old.mkdir()
@@ -870,35 +897,46 @@ def write_outputs(out, sheets, documents, stale):
             (new / name).write_text(text, encoding='utf-8')
         for name, document in documents.items():
             save_json(new / name, document)
+        save_json(work / 'before.json', [path.name for path in stale])
         names = [*sheets, *documents]
         for path in stale:
             os.replace(path, old / path.name)
         for name in names:
             os.replace(new / name, out / name)
+        os.rename(work, done)
     except BaseException as exc:
+        if done is not None and done.is_dir():  # interrupted behind the last step: there is nothing to undo
+            remove_work(done)
+            print('note: all new files were in place before the interrupt', file=sys.stderr)
+            raise
         if work is not None:
-            put_back(out, work / 'new', work / 'old', names, exc)
+            put_back(out, work, names, exc)
             shutil.rmtree(work, ignore_errors=True)
         if not existed:
             remove_created([out])
         raise
-    shutil.rmtree(work, ignore_errors=True)
-    if work.exists():
-        print('note: the old files could not be deleted: ' + str(work), file=sys.stderr)
+    remove_work(done)
+
+
+def remove_work(done):
+    """Delete the old files of a complete replacement; the name of the directory stays until all are gone."""
+    shutil.rmtree(done, ignore_errors=True)
+    if done.exists():
+        print('note: the old files could not be deleted: ' + str(done), file=sys.stderr)
 
 
 def interrupted_outputs(out):
-    """Refuse to go on while a killed grade-sheet --force still holds the files that it was replacing."""
+    """(complete, message) for each work directory of an earlier grade-sheet --force that holds files it replaced."""
     for old in sorted(out.glob(SHEET_WORK + '*/old')):
-        found = sorted(path.name for path in old.iterdir())
-        new = old.parent / 'new'
-        if found and not (new.is_dir() and any(new.iterdir())):
-            fail('An earlier grade-sheet was interrupted while it deleted the old files. The new files are '
-                 'complete. Some old ones are left in %s: delete that directory' % old.parent)
-        if found:
-            fail('An earlier grade-sheet was interrupted while it replaced files. The old ones are in %s '
-                 '(%s): move them back to %s, or delete that directory if you do not need them'
-                 % (old, ', '.join(found), out))
+        work = old.parent
+        if not any(old.iterdir()):
+            continue
+        if work.name.startswith(SHEET_DONE):
+            yield True, ('An earlier grade-sheet was interrupted while it deleted the old files. The new files are '
+                         'complete. Some old ones are left in %s: delete that directory' % work)
+        else:
+            yield False, ('An earlier grade-sheet --force did not finish, and nothing proves that the files in %s '
+                          'belong together. %s' % (out, recovery(out, work)))
 
 
 def cmd_grade_sheet(args):
@@ -914,7 +952,8 @@ def cmd_grade_sheet(args):
                     ['grades.json', 'key.json', *('sheet-' + case['id'] + '.md' for case in suite['cases'])])
     stale = []
     if out.is_dir() and any(out.iterdir()):
-        interrupted_outputs(out)
+        for _, message in interrupted_outputs(out):
+            fail(message)
         if not args.force:
             fail('Output directory is not empty: %s. Re-running would overwrite the sheets and any '
                  'grades already recorded in grades.json; pass --force to replace them' % out)
@@ -1032,6 +1071,9 @@ def cmd_score(args):
     if grades.get('schema_version') != 1:
         fail('grades.json schema_version must be 1')
     key_path = grades_path.with_name('key.json') if args.key is None else Path(args.key)
+    for complete, message in interrupted_outputs(grades_path.parent):
+        if not complete:  # the grades that count can be the ones in there
+            print('warning: ' + message, file=sys.stderr)
     key_document = vec.parse_object(vec.read_regular_bytes(key_path))
     key = key_document.get('assignments')
     # The key is never trusted: it must equal the assignments re-derived from

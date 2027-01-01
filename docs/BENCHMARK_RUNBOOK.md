@@ -296,10 +296,19 @@ followed.
 `--force` first finishes all new files in a directory `.grade-sheet-<id>` inside the
 output directory and then replaces the old ones. When a write or a rename fails, or you
 interrupt it, the old files are put back with the grades in them. A process that is
-killed cannot do that: the old files are then in `.grade-sheet-<id>/old`, and the next
-`grade-sheet` refuses and names them until you move them back or delete that directory.
-If all new files were already in place, it says so: then only delete the directory.
-A power loss is not covered.
+killed cannot do that, and putting them back can fail too: the old files are then in
+`.grade-sheet-<id>/old`. The next `grade-sheet` refuses and names them, and `score` warns
+that the grades it reads can be the wrong ones. Recover in this order:
+
+1. Keep a copy of the output directory.
+2. Move the files from `old` back over those in the output directory, and delete the
+   generated files that the message names as new.
+3. Run `score`. It has to show the grades you entered.
+4. Only then delete `.grade-sheet-<id>`.
+
+When all new files were in place, the directory is named `.grade-sheet-done-<id>`. Only then
+does the message say that the new files are complete: delete the directory, and do not move
+anything back. A power loss is not covered.
 
 `grades.json` and `key.json` carry `grading_sha256`, a digest of the suite
 (its criteria), the exact bytes of every prompt, and the exact blinded answer
