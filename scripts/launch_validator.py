@@ -3311,6 +3311,300 @@ def _as_written(conds: tuple) -> tuple:
     return tuple((kind.replace(_MAY_CHANGE, ""), value) for kind, value in conds)
 
 
+class _InRunOrder:
+    """Reads a list of actions that is filled statement by statement as the list literal that it comes to.
+
+    launch runs the actions in the order of the list, and some of them set the
+    namespace of those behind them. So `actions = [a]; actions.append(b);
+    return LaunchDescription(actions)` has to be read like
+    `return LaunchDescription([a, b])`, which the tree then holds. This is done
+    only where it says the same: the list, or the description, is bound once
+    in its function, every use but the last one is a statement of the same
+    block that adds to it, and nothing that the moved expressions read is bound
+    or changed between the two places. An action in a variable is moved into
+    the list in the same way when nothing else uses it. Everything else stays
+    as it is, and the other readings decide it with care.
+    """
+
+    ADDS = {"append": 1, "extend": 1, "insert": 2, "add_action": 1, "add_entity": 1}
+
+    def __init__(self, tree: ast.Module, names: ImportNames, sets: bool):
+        self.names = names
+        self.sets = sets       # False: _PlaceVisitor follows a push through all but the lists of _unusual()
+        self.swaps: dict = {}  # id(name) -> the expression that comes in its place
+        gone: set = set()      # id(statement) that is not needed any more
+        for scope in [one for one in ast.walk(tree) if isinstance(one, (ast.Module, ast.FunctionDef))]:
+            self._read(scope, gone)
+        waiting: list = [tree] if self.swaps else []
+        while waiting:
+            node = waiting.pop()
+            for attribute, value in ast.iter_fields(node):
+                if isinstance(value, list):
+                    value[:] = [self._swapped(one) for one in value if id(one) not in gone]
+                elif id(value) in self.swaps:
+                    setattr(node, attribute, self._swapped(value))
+            waiting += ast.iter_child_nodes(node)
+
+    def _swapped(self, node: Any) -> Any:
+        while id(node) in self.swaps:
+            node = self.swaps[id(node)]
+        return node
+
+    def _read(self, scope: Any, gone: set) -> None:
+        self._uses: dict = {}       # name -> [name node that reads it]
+        self._bindings: dict = {}   # name -> [name node that binds it]
+        self._foreign: set = set()  # names that another scope sees
+        self._parent: dict = {}
+        blocks: list = []
+        waiting: list = [(scope, False)]
+        while waiting:
+            node, inner = waiting.pop()
+            if not inner:
+                blocks += [value for _, value in ast.iter_fields(node)
+                           if isinstance(value, list) and len(value) > 1 and isinstance(value[0], ast.stmt)]
+            for child in ast.iter_child_nodes(node):
+                self._parent[id(child)] = node
+                if isinstance(child, ast.Name):
+                    found = self._uses if isinstance(child.ctx, ast.Load) else self._bindings
+                    found.setdefault(child.id, []).append(child)
+                    self._foreign.update({child.id} if inner else ())
+                elif isinstance(child, ast.arg):
+                    self._foreign.add(child.arg)
+                elif isinstance(child, (ast.Global, ast.Nonlocal)):
+                    self._foreign.update(child.names)
+                waiting.append((child, inner or isinstance(child, _NEW_SCOPES)))
+        for block in blocks:
+            self._at = {id(statement): index for index, statement in enumerate(block)}
+            self._touched: dict = {}  # name -> [index of a statement that binds it or may change its value]
+            for index, statement in enumerate(block):
+                for name in self._changes(statement):
+                    self._touched.setdefault(name, []).append(index)
+            assigned = [(statement, *self._assigned(statement)) for statement in block]
+            for statement, name, value in assigned:
+                if self.sets and self._is_action(value) and self._moves_alone(statement, name, value):
+                    gone.add(id(statement))
+            for statement, name, value in assigned:
+                gone.update(self._filled(block, statement, name, value))
+
+    def _assigned(self, statement: ast.stmt) -> tuple:
+        """(name, value) of a statement that binds one plain name, ("", None) for any other one."""
+        target = statement.targets[0] if isinstance(statement, ast.Assign) and len(statement.targets) == 1 else (
+            statement.target if isinstance(statement, ast.AnnAssign) else None)
+        if not isinstance(target, ast.Name) or target.id in self._foreign:
+            return "", None
+        return target.id, statement.value  # type: ignore[attr-defined]
+
+    def _is_action(self, value: Any) -> bool:
+        return isinstance(value, ast.Call) and self.names.known(value) and self.names.role(value) != "LaunchDescription"
+
+    def _moves_alone(self, statement: ast.stmt, name: str, value: ast.Call) -> bool:
+        """Move an action that only its variable holds into the list that takes it."""
+        uses = self._uses.get(name, ())
+        if len(uses) != 1 or len(self._bindings[name]) != 1:
+            return False
+        around = self._parent[id(uses[0])]
+        taken = isinstance(around, (ast.List, ast.Tuple)) or (
+            isinstance(around, ast.Call) and getattr(around.func, "attr", "") in self.ADDS and uses[0] in around.args)
+        return taken and self._move([(self._at[id(statement)], value)], uses[0], value)
+
+    def _filled(self, block: list, statement: ast.stmt, name: str, value: Any) -> set:
+        """Move a list or a description to its last use, with all that is added to it; the statements that go."""
+        described = isinstance(value, ast.Call) and self.names.role(value) == "LaunchDescription"
+        if not (described or isinstance(value, ast.List)):
+            return set()
+        elements = self._initial(value) if described else list(value.elts)
+        if elements is None:
+            return set()
+        home = self._at[id(statement)]
+        moved = [(home, one) for one in elements]
+        named = [*self._uses.get(name, ()), *self._bindings[name]]
+        places = sorted({self._place(one) for one in named})
+        if not places or places[0] != home or len(places) < 3 and described:
+            return set()
+        if not self.sets and not any(self._unusual(block[index]) for index in places[1:-1]):
+            return set()
+        for index in places[1:-1]:
+            added = self._added(block[index], name, described, elements)
+            if added is None:
+                return set()
+            more, count = added
+            moved += [(index, one) for one in more]
+            named = named[count:]  # only how many are left is asked
+        uses = [one for one in self._uses.get(name, ()) if self._place(one) == places[-1]]
+        if len(named) != 2 or len(uses) != 1:  # the first binding, and the last use
+            return set()
+        new: Any = ast.copy_location(ast.List(elements, ast.Load()), value)
+        self._parent.update((id(one), new) for one in elements)
+        if described:
+            new = ast.copy_location(ast.Call(value.func, [new], []), value)
+            self._parent[id(new.args[0])] = new
+        return {id(block[index]) for index in places[:-1]} if self._move(moved, uses[0], new) else set()
+
+    @staticmethod
+    def _unusual(statement: Any) -> bool:
+        """`actions.insert(0, a)` or `actions = actions + [a]`."""
+        return isinstance(statement, ast.Assign) or getattr(getattr(statement, "value", None), "func", None) is not (
+            None) and getattr(statement.value.func, "attr", "") == "insert"
+
+    def _place(self, node: Any) -> int:
+        """Which statement of the block it stands in; -1 for none, or when that is not shown to run it once."""
+        while id(node) not in self._at:
+            node = self._parent.get(id(node))
+            if node is None or isinstance(node, (*_NEW_SCOPES, *_BLOCKS)):
+                return -1
+        return self._at[id(node)] if isinstance(
+            node, (ast.Return, ast.Assign, ast.AnnAssign, ast.Expr, ast.AugAssign)) else -1
+
+    @staticmethod
+    def _initial(call: ast.Call) -> Optional[list]:
+        """The elements of LaunchDescription([...]), None when they are not all that it is given."""
+        given = [*call.args, *(kw.value for kw in call.keywords if kw.arg == "initial_entities")]
+        if len(given) != len(call.args) + len(call.keywords) or len(given) > 1:
+            return None
+        return [] if not given or isinstance(given[0], ast.Constant) and given[0].value is None else _spread(given[0])
+
+    def _added(self, statement: Any, name: str, described: bool, elements: list) -> Optional[tuple]:
+        """Add to *elements* what a statement adds to the list; (that, how often the statement has its name)."""
+        def is_it(node: Any) -> bool:
+            return isinstance(node, ast.Name) and node.id == name
+
+        value = statement.value
+        grown = isinstance(statement, ast.AugAssign) and isinstance(statement.op, ast.Add)
+        again = (isinstance(statement, ast.Assign) and isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)
+                 and is_it(value.left))
+        if grown or again:
+            target = statement.target if grown else statement.targets[0]
+            more = _spread(value if grown else value.right)
+            if described or not is_it(target) or again and len(statement.targets) != 1:
+                return None
+            elements += more
+            return more, 1 + again
+        if not (isinstance(statement, ast.Expr) and isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute) and is_it(value.func.value)):
+            return None
+        method, given = value.func.attr, value.args
+        if (value.keywords or len(given) != self.ADDS.get(method) or described != method.startswith("add_")
+                or any(isinstance(one, ast.Starred) for one in given)):
+            return None
+        if method == "insert":
+            place = getattr(given[0], "value", None)
+            if type(place) is not int or place and any(isinstance(one, ast.Starred) for one in elements):
+                return None
+            elements.insert(place, given[1])
+            return [given[1]], 1
+        more = _spread(given[0]) if method == "extend" else [given[0]]
+        elements += more
+        return more, 1
+
+    def _move(self, moved: list, use: ast.Name, new: ast.expr) -> bool:
+        """Put *new* in place of *use*, when the (place, expression) pairs of *moved* mean the same there."""
+        end = self._place(use)
+        for start, expression in moved:
+            waiting = [expression]
+            while waiting:
+                one = self._swapped(waiting.pop())
+                if isinstance(one, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+                    return False
+                if isinstance(one, ast.Name):
+                    touched = self._touched.get(one.id, [])
+                    after = bisect.bisect_right(touched, start)
+                    if after < len(touched) and touched[after] < end:
+                        return False
+                waiting += ast.iter_child_nodes(one)
+            if start >= end:
+                return False
+        self._parent[id(new)] = self._parent[id(use)]
+        self.swaps[id(use)] = new
+        return end >= 0
+
+    @staticmethod
+    def _changes(statement: ast.stmt) -> set:
+        """The names that a statement binds, or of which it may change the value."""
+        found = set()
+        for one in ast.walk(statement):
+            target: Any = None
+            if isinstance(one, ast.Name) and not isinstance(one.ctx, ast.Load):
+                found.add(one.id)
+            elif isinstance(one, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                found.add(one.name)
+            elif isinstance(one, ast.alias):
+                found.add((one.asname or one.name).partition(".")[0])
+            elif isinstance(one, ast.Call) and isinstance(one.func, ast.Attribute) and one.func.attr in (
+                    *_CHANGES, *_ADDS):
+                target = one.func.value
+            elif isinstance(one, (ast.Attribute, ast.Subscript)) and not isinstance(one.ctx, ast.Load):
+                target = one.value
+            while isinstance(target, (ast.Attribute, ast.Subscript)):
+                target = target.value
+            found.update({target.id} if isinstance(target, ast.Name) else ())
+        return found
+
+
+def _spread(node: Any) -> list:
+    """What a list gets that is extended by *node*."""
+    return list(node.elts) if isinstance(node, (ast.List, ast.Tuple)) else [
+        ast.copy_location(ast.Starred(node, ast.Load()), node)]
+
+
+_PUSHES_OR_SETS = re.compile(r"Push(Ros|ROS)Namespace|ros_namespace|ResetLaunchConfigurations")
+
+
+def _in_run_order(source: str, tree: ast.Module, names: ImportNames) -> ast.Module:
+    """The tree to read the actions from: that of the file, or a copy with its lists written out (see _InRunOrder)."""
+    if not _PUSHES_OR_SETS.search(source):  # then the order does not matter
+        return tree
+    ordered = ast.parse(source)
+    return ordered if _InRunOrder(ordered, import_names(ordered), _sets_namespace(tree)).swaps else tree
+
+
+def _sets_namespace(tree: ast.Module) -> bool:
+    """An action of the file gives the launch configuration ros_namespace another value, and is no push."""
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call):
+            name = (_dotted(call.func) or [""])[-1]
+            given = [*call.args[:1], *(kw.value for kw in call.keywords if kw.arg == "name")] if name in _WRITERS else [
+                kw.value for kw in call.keywords if kw.arg == "launch_configurations"]
+            if name == "ResetLaunchConfigurations" or any(
+                    _literal(one) == "ros_namespace" for value in given for one in ast.walk(value)):
+                return True
+    return False
+
+
+def _beside_setters(visitor: LaunchFileVisitor, tree: ast.Module) -> None:
+    """Warn of a name that two nodes may share because an action of an unread list sets the namespace of the later one.
+
+    _InRunOrder writes out the lists of which it knows the order. In the others such an action stays in a call like
+    `actions.append(...)`, and nothing shows which nodes it is for.
+    """
+    setters = []  # (line, the namespace it sets or None)
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or getattr(call.func, "attr", "") not in _InRunOrder.ADDS:
+            continue
+        for one in [one for given in call.args for one in getattr(given, "elts", [given])]:
+            if isinstance(one, ast.Call) and (_dotted(one.func) or [""])[-1] == "SetLaunchConfiguration":
+                name, value = (_literal(one.args[at] if at < len(one.args) else visitor._get_keyword_value(one, key))
+                               for at, key in enumerate(("name", "value")))
+                setters += [(one.lineno, value)] if name == "ros_namespace" else []
+    if not setters:
+        return
+    reported = {issue.line for issue in visitor.issues if issue.message.startswith("Duplicate node name")}
+    by_name: dict = {}
+    for index, (name, call, written, conds) in enumerate(visitor.written):
+        namespace = visitor._get_keyword_value(call, "namespace")
+        own = "" if namespace is None else _literal(namespace)
+        absolute = own is not None and own.startswith("/")
+        places = {own} | ({None if None in (own, value) else f"{value}/{own}" for line, value in setters
+                           if line <= call.lineno} if not absolute else set())
+        places |= {written} if written else set()  # with what is pushed around it
+        places = {None if place is None else "/".join(filter(None, place.split("/"))) for place in places}
+        for earlier, others, its_conds, its_own in by_name.get(name, ()):
+            if its_own != own and (None in places | others or places & others) and call.lineno not in reported and not (
+                    visitor._conditions_mutually_exclusive(its_conds, conds)):
+                visitor._add_duplicate(name, own or "", index, earlier, "warning", _APART)
+                reported.add(call.lineno)
+        by_name.setdefault(name, []).append((index, places, conds, own))
+
+
 def _compare_by_place(visitor: LaunchFileVisitor, tree: ast.Module) -> None:
     """Decide the duplicates among nodes in variables and functions; check_duplicates() decides the rest."""
     written = {name for name, *_ in visitor.written}
@@ -5303,10 +5597,15 @@ def validate_file(filepath: str) -> list[Issue]:
     try:
         names = import_names(tree)
         symbols = _module_symbols(tree.body, ChainMap({_MODULE: [tree]}))
-        visitor = LaunchFileVisitor(filepath, source, names, _reach_markers(tree, names, symbols), tree)
-        visitor.visit(tree)
-        _compare_by_place(visitor, tree)
+        ordered = _in_run_order(source, tree, names)
+        actions, order = names if ordered is tree else import_names(ordered), symbols if ordered is tree else (
+            _module_symbols(ordered.body, ChainMap({_MODULE: [ordered]})))
+        visitor = LaunchFileVisitor(filepath, source, actions, _reach_markers(ordered, actions, order), ordered)
+        visitor.visit(ordered)
+        _compare_by_place(visitor, ordered)
         visitor.check_duplicates()
+        if "ros_namespace" in source:
+            _beside_setters(visitor, ordered)
     except RecursionError:
         # Python reads it; this check's walk of the tree is not that deep.
         return [Issue(filepath, 0, "info",

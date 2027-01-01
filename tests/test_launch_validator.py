@@ -3960,6 +3960,16 @@ def generate_launch_description():
     ld.add_action(GroupAction([PUSH('one'), NODE]))
     return ld
 """,
+    "a namespace set by its launch configuration": _ENTRY + _NODES + """
+    from launch.actions import SetLaunchConfiguration
+    return LaunchDescription([
+        SetLaunchConfiguration('ros_namespace', '/one'), a, GroupAction([PUSH('/one'), b])])
+""",
+    "a push inserted in front": _ENTRY + _NODES + """
+    actions = [a]
+    actions.insert(0, PUSH('one'))
+    return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one'), b])])
+""",
 }
 
 # A variable holds the nodes, and the check cannot tell in which namespace they start.
@@ -4161,11 +4171,6 @@ def setup():
         ld.add_action(wrap(ns, node))
     return ld
 """,
-    "a namespace set by its launch configuration": _ENTRY + _NODES + """
-    from launch.actions import SetLaunchConfiguration
-    return LaunchDescription([
-        SetLaunchConfiguration('ros_namespace', '/one'), a, GroupAction([PUSH('/one'), b])])
-""",
     "a global name bound twice": """
 a = NODE
 
@@ -4264,11 +4269,6 @@ def robot():
     "one push of two": _ENTRY + _NODES + """
     push = PUSH('one') if pick('front') else PUSH('two')
     return LaunchDescription([GroupAction([push, a]), GroupAction([PUSH('one'), b])])
-""",
-    "a push inserted in front": _ENTRY + _NODES + """
-    actions = [a]
-    actions.insert(0, PUSH('one'))
-    return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one'), b])])
 """,
     "a push that a loop repeats": _ENTRY + _NODES + """
     actions = []

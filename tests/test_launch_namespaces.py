@@ -351,8 +351,7 @@ def expected(case):
 UNCLEAR = {  # what a function pushes, and what is popped, is not followed
     "function that pushes": "warning", "lambda that pushes": "warning", "push from a call": "warning",
     "pushes from a call": "warning", "push and pop": None}
-MISSED = ("configuration of a group", "configuration of an unscoped group and the absolute name", "set, relative",
-          "push in an event handler")  # when variables hold the nodes
+MISSED = ("push in an event handler",)  # when variables hold the nodes
 SURE = ("timer with a condition",)  # a condition around the variable of one node does not weaken the error
 
 
