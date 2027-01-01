@@ -481,6 +481,43 @@ def test_an_interrupted_swap_is_undone_to_the_end(tmp_path, sent, again, output)
     assert _tree(target) == mine and _backups(target) == []
 
 
+# Sourced by bash before install.sh. After the first signal, or the first failure, it sends the signal again just before
+# the command with the given number, wherever that is, so that no timing decides where the second one arrives.
+SECOND_SIGNAL = """
+set -T; COUNT=0
+again() {
+  [[ -e "$FIRST" && ! -e "$FIRST.sent" && "$BASHPID" == "$$" ]] || return 0
+  COUNT=$((COUNT + 1))
+  if [[ "$COUNT" -eq "$NUMBER" ]]; then
+    : >"$FIRST.sent"
+    kill -s "$SENT" "$$"
+  fi
+}
+trap again DEBUG
+"""
+
+
+@pytest.mark.parametrize('number', range(1, 9))
+@pytest.mark.parametrize('failure', [False, True], ids=['after-a-signal', 'after-a-failure'])
+@pytest.mark.parametrize('sent', ['INT', 'TERM', 'HUP'])
+def test_a_signal_cannot_stop_the_cleanup(tmp_path, sent, failure, number):
+    """A closed terminal sends SIGHUP twice, and so does bash when it hits a command substitution."""
+    source = _checkout(tmp_path)
+    target = _installed(tmp_path, 'sh', source)
+    mine = _edit(target)
+    first, startup = tmp_path / 'first', tmp_path / 'startup.bash'
+    startup.write_text(SECOND_SIGNAL, encoding='utf-8')
+    env = _shim_env(tmp_path, 'mv', FIRST_OPERAND + 'case "$src" in */.skill-install-*)\n'
+                    f': >"{first}"; {":" if failure else f"kill -s {sent} $PPID"}; exit 1;;\nesac')
+    env.update(BASH_ENV=str(startup), FIRST=str(first), SENT=sent, NUMBER=str(number))
+    code, output = _start(_command('sh', source, target, '--force'), env=env)
+    assert (tmp_path / 'first.sent').exists(), output
+    assert code == 128 + getattr(signal, 'SIG' + sent), output
+    assert _tree(target) == mine and _backups(target) == [], output
+    restored = output.count('the previous installation was restored')
+    assert restored == 1 or failure and restored == 0, output  # the signal can come just before the message
+
+
 @pytest.mark.parametrize('installer,sent', [
     ('sh', signal.SIGINT), ('sh', signal.SIGTERM), ('sh', signal.SIGHUP),
     # PowerShell runs no finally block when it is terminated, so that only Ctrl-C can be tested.

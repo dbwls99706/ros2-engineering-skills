@@ -1013,7 +1013,10 @@ Installers and skill validation:
   both places.
 - When the terminal was closed, a second signal came, or its messages could not
   be written, an interrupted `install.sh` could stop before it had put the
-  previous installation back or removed its lock. It now finishes both.
+  previous installation back or removed its lock. The same could happen when a
+  signal came while it undid a failed move. It now finishes both. Bash itself
+  can send the second signal: a hangup that hits a command substitution goes to
+  the whole process group again.
 - `install_skill.py` could leave no installation and no message when it was
   interrupted (Ctrl-C) between moving the old one aside and the new one into
   place. It now restores the old one, or names where it is.
