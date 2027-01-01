@@ -778,8 +778,8 @@ class HealthMonitor(Node):
             self.create_subscription(
                 JointState, '/joint_states',
                 lambda _: self._update('/joint_states'), 10),
-            # Sensor drivers usually publish BEST_EFFORT; a RELIABLE
-            # subscription would never match them.
+            # Sensor drivers usually publish BEST_EFFORT; with a DDS-based
+            # RMW a RELIABLE subscription would never match them.
             self.create_subscription(
                 LaserScan, '/scan',
                 lambda _: self._update('/scan'), qos_profile_sensor_data),

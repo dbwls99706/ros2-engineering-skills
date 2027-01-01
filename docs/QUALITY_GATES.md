@@ -17,7 +17,7 @@ score or interpret an untested cell as a pass.
 | Source freshness | Reviewed source registry; overdue dates fail the weekly Source review and the Release gate, and are reported on pull requests | Automatic verification of linked web contents |
 
 CI runs lint and type checks, Markdown lint, the unit tests on Python 3.10 to 3.14, the
-installer tests on Windows, the checks of the preregistered suites, and the container
+installer and file replacement tests on Windows, the checks of the preregistered suites, and the container
 suites on five ROS 2 distributions ([ROS CI](ROS_CI.md)). None of these jobs proves
 actuator safety, timing guarantees, or field behavior.
 

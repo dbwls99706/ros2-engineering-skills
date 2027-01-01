@@ -59,6 +59,28 @@ def test_an_incompatible_pair_is_described_for_dds():
     assert sum(count for _found, count in results.values()), 'no document describes such a pair any more'
 
 
+def pairs_without_a_middleware(text):
+    """The paragraphs and table rows on two policies that do not connect which name no middleware.
+
+    The second value counts all such paragraphs and rows.
+    """
+    pairs = [unit for unit in paragraphs(re.sub(r'\n(?=\|)', '\n\n', text))  # each row of a table for itself
+             if re.search(r'BEST_EFFORT|VOLATILE|DEADLINE|\bdeadline', unit) and all(
+                 re.search(pattern, unit, re.I)
+                 for pattern in (OFFERED + r'|\bpub\b', REQUESTED + r'|display|\bsub\b', CONFLICT))]
+    return [unit for unit in pairs if not re.search(r'\bDDS\b|zenoh', unit)], len(pairs)
+
+
+def test_a_reference_that_names_two_policies_names_the_middleware():
+    """A table row or a paragraph is read alone: a rule for DDS explains no failure with rmw_zenoh_cpp."""
+    results = {path.name: pairs_without_a_middleware(path.read_text(encoding='utf-8'))
+               for path in sorted((ROOT / 'references').glob('*.md'))}
+    assert {name: found for name, (found, _count) in results.items() if found} == {}
+    # communication.md has the rules of both; the others apply them to a symptom.
+    described = {name for name, (_found, count) in results.items() if count}
+    assert {'communication.md', 'debugging.md', 'micro-ros.md', 'safety-estop.md'} <= described
+
+
 def test_dds_somewhere_else_is_not_enough():
     text = re.sub(r'\bDDS\b', 'ROS 2', '\n'.join(read(name) for name in DOCUMENTS))
     assert without_dds(text)[0]

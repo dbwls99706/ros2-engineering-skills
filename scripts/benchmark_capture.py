@@ -23,7 +23,9 @@ the recorded ``harness_revision``.
 """
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import fnmatch
 import hashlib
 import json
@@ -32,17 +34,31 @@ import os
 import platform
 import random
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+import time
+import unicodedata
+from pathlib import Path, PurePosixPath
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_eval_capture as vec  # noqa: E402  (sibling script, no package)
 
-__version__ = "0.1.0"
+if sys.platform == 'win32':
+    import msvcrt
+
+    def try_lock(fd):
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+else:
+    import fcntl
+
+    def try_lock(fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+__version__ = "0.2.0"
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SUITE = ROOT / 'evals' / 'benchmark_suite.json'
@@ -51,8 +67,12 @@ STATUSES = ('completed', 'failed', 'timed_out')
 GRADES = ('pass', 'fail', 'abstain')
 # Files grade-sheet writes into its output directory; --force replaces only these.
 GENERATED_OUTPUTS = ('sheet-*.md', 'grades.json', 'key.json')
-# Version of the payload behind grading_sha256 in grades.json and key.json.
-BINDING_SCHEMA = 1
+# The place in the output directory where grade-sheet prepares them and keeps the old ones until
+# all new ones are in place.
+SHEET_WORK = '.grade-sheet-'
+SHEET_DONE = SHEET_WORK + 'done-'  # mkdtemp() puts no '-' into a name
+# Version of the payload behind grading_sha256 in grades.json and key.json. 2 added the prompts.
+BINDING_SCHEMA = 2
 CRITERION_LABEL = re.compile(r'C([1-9][0-9]*)\Z')
 ORDER_ALGORITHM = ('Shuffle the (case, trial) blocks with the seed; inside each block '
                    'assign on-first or off-first from a seeded, balanced list so the '
@@ -62,6 +82,18 @@ SCORE_NOTE = ('plugin ON/OFF paired benchmark; blinded human grading; single exp
 BINDINGS = ('verified_checkout', 'asserted')
 PLUGIN_NAME = 'ros2-engineering'
 MARKETPLACE_NAME = 'ros2-engineering-skills'
+LOCK_NAME = 'capture.lock'
+LOCK_WAIT_SECONDS = 10
+# What the system reports while another process holds the lock.
+LOCK_HELD = (errno.EAGAIN, errno.EACCES, errno.EDEADLK)
+# Names that Windows keeps for devices, with any extension.
+WINDOWS_DEVICE = re.compile(r'(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *\.', re.IGNORECASE)
+MAX_NAME = 255
+# Git prefers these variables, which a hook can set for its own repository, to the directory it is
+# called for. Settings such as GIT_CONFIG_COUNT stay.
+GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+                'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_SHALLOW_FILE',
+                'GIT_GRAFT_FILE')
 
 
 class UsageError(ValueError):
@@ -84,12 +116,14 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def git_output(repo, *args):
-    result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True,
-                            check=False, timeout=30)
-    if result.returncode != 0:
-        fail('git ' + ' '.join(args) + ' failed in ' + str(repo) + ': ' + result.stderr.strip())
-    return result.stdout
+def git_output(repo, *args, stdin=b'', accepted=(0,)):
+    environment = {name: value for name, value in os.environ.items() if name.upper() not in GIT_LOCATION}
+    result = subprocess.run(['git', '-C', str(repo), *args], input=stdin, capture_output=True,
+                            check=False, timeout=30, env=environment)
+    if result.returncode not in accepted:
+        fail('git ' + ' '.join(args) + ' failed in ' + str(repo) + ': '
+             + result.stderr.decode('utf-8', 'replace').strip())
+    return result.stdout.decode('utf-8', 'replace')
 
 
 def git_head(repo):
@@ -97,22 +131,105 @@ def git_head(repo):
 
 
 def git_is_dirty(repo):
-    return bool(git_output(repo, 'status', '--porcelain').strip())
+    """Whether the files differ from HEAD, whatever the settings of the user say.
+
+    Only the .gitignore files of the checkout decide which other files do not count:
+    status.showUntrackedFiles, core.excludesFile and .git/info/exclude are personal.
+    """
+    # Not empty in a copy that lies inside the work tree of another repository. Its own changes
+    # would not count there, for example when that repository ignores the directory.
+    if git_output(repo, 'rev-parse', '--show-cdup').strip():
+        fail('%s is not the root of a Git checkout' % repo)
+    return bool(git_output(repo, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=none')
+                or git_output(repo, 'ls-files', '--others', '--exclude-per-directory=.gitignore'))
 
 
-def load_suite(path):
+def refuse_dirtying(checkout, kind, directory, names):
+    """Refuse a *directory* where the files called *names* would make the *checkout* dirty.
+
+    The command itself would succeed, and every later one would refuse the checkout.
+    """
+    checkout, directory = Path(checkout).resolve(), Path(directory).resolve()
+    if not directory.is_relative_to(checkout):
+        return
+    inside = directory.relative_to(checkout)
+    if inside.parts[:1] == ('.git',):
+        return
+    paths = b''.join(os.fsencode((inside / name).as_posix()) + b'\0' for name in names)
+    # Four fields for each path that a pattern matches: file, line, pattern, path. As in
+    # git_is_dirty() only a .gitignore counts. Exit code 1 means that nothing matches.
+    fields = git_output(checkout, '-c', 'core.excludesFile=/dev/null', 'check-ignore', '--verbose', '-z', '--stdin',
+                        stdin=paths, accepted=(0, 1)).split('\0')
+    ignored = sum(PurePosixPath(source).name == '.gitignore' and not pattern.startswith('!')
+                  for source, pattern in zip(fields[0::4], fields[2::4]))
+    # verify_skill_checkout() does not accept skills/ although .gitignore names it.
+    if ignored < len(names) or (kind == 'skill' and inside.parts[:1] == ('skills',)):
+        fail('%s is inside the %s checkout %s and its files would make that checkout dirty, so that a later '
+             'command refuses it; use a directory outside the checkout' % (directory, kind, checkout))
+
+
+def checked(check, *args):
+    """Run a check of the final verifier; what it refuses is a mistake of the caller here."""
+    try:
+        return check(*args)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def file_name_problem(case_id, trials, windows=os.name == 'nt'):
+    """Say why add-run could not use *case_id* in the name of a file, or return None.
+
+    Everything else is allowed: spaces and letters of any script work.
+    """
+    if any(char in case_id for char in '/\\:'):
+        return 'has a character that cannot be part of a file name (/, \\ or :)'
+    if any(unicodedata.category(char) == 'Cc' for char in case_id):
+        return 'has a control character'
+    if windows and (any(char in case_id for char in '<>"|?*') or WINDOWS_DEVICE.match(case_id)):
+        return 'cannot be part of a file name on Windows'
+    longest = artifact_names(case_id, trials, 'off')[1]
+    length = len(longest.encode('utf-16-le')) // 2 if windows else len(os.fsencode(longest))
+    if length > MAX_NAME:
+        return 'is too long for a file name'
+    return None
+
+
+def load_suite(path, recorded_sha=None):
+    """Read a suite and refuse one that the final verifier or a later command would refuse."""
     data = vec.read_regular_bytes(path)
+    if recorded_sha is not None and sha256_bytes(data) != recorded_sha:
+        fail('Suite file changed since init: ' + str(path))
     suite = vec.parse_object(data)
-    if suite.get('schema_version') != 1:
-        fail('Unsupported suite schema')
-    trials = suite.get('trials')
-    cases = suite.get('cases')
-    if type(trials) is not int or trials < 1 or not isinstance(cases, list) or not cases:
-        fail('Suite must declare trials and cases')
-    ids = [case.get('id') for case in cases]
-    if len(set(ids)) != len(ids) or not all(isinstance(i, str) and i for i in ids):
-        fail('Suite case ids must be unique non-empty strings')
+    checked(vec.check_suite_schema, suite)
+    checked(vec.check_suite_size, suite)
+    known, names = set(), {}
+    for case in suite['cases']:
+        checked(vec.check_case, case, known)
+        case_id = case['id']
+        known.add(case_id)
+        try:
+            ''.join([case_id, *case['criteria']]).encode('utf-8')
+        except UnicodeEncodeError:
+            fail('The id or a criterion of case %r is not valid Unicode text' % case_id)
+        problem = file_name_problem(case_id, suite['trials'])
+        if problem:
+            fail('Case id %r %s' % (case_id, problem))
+        # Some file systems take these for one name, so that two cases would share their files.
+        same = names.setdefault(unicodedata.normalize('NFC', case_id).lower(), case_id)
+        if same != case_id:
+            fail('Case ids %r and %r differ only in letter case or in Unicode form' % (same, case_id))
     return suite, data
+
+
+def prompt_digests(suite, suite_path):
+    """Return the SHA-256 of each prompt file as it is now, by case id."""
+    digests = {}
+    for case in suite['cases']:
+        try:
+            digests[case['id']] = vec.prompt_digest(suite_path.parent, case)
+        except (OSError, ValueError) as exc:
+            fail('Prompt of case %s cannot be used: %s' % (case['id'], exc))
+    return digests
 
 
 def critical_labels(case):
@@ -121,12 +238,14 @@ def critical_labels(case):
         fail('Case %s has no preregistered critical_criteria field' % case['id'])
     labels = case['critical_criteria']
     count = len(case['criteria'])
-    if not isinstance(labels, list) or len(set(labels)) != len(labels):
-        fail('critical_criteria must be a list without duplicates: ' + case['id'])
+    if not isinstance(labels, list):
+        fail('critical_criteria must be a list: ' + case['id'])
     for label in labels:
         match = CRITERION_LABEL.fullmatch(label) if isinstance(label, str) else None
         if not match or int(match.group(1)) > count:
             fail('critical_criteria label out of range for %s: %r' % (case['id'], label))
+    if len(set(labels)) != len(labels):
+        fail('critical_criteria must be a list without duplicates: ' + case['id'])
     return list(labels)
 
 
@@ -155,8 +274,53 @@ def manifest_path(exp_dir):
 def load_manifest(exp_dir):
     path = manifest_path(exp_dir)
     if not path.is_file():
-        fail('No capture.json in ' + str(exp_dir) + '; run init first')
+        fail('No capture.json in %s; run init first. If an init was interrupted there and runs/ is '
+             'empty, remove what it left before that' % exp_dir)
     return vec.parse_object(vec.read_regular_bytes(path))
+
+
+@contextmanager
+def experiment_lock(exp_dir):
+    """Let one add-run at a time read, check and replace capture.json.
+
+    The system frees the lock when the process ends, also after a kill, so the
+    file itself means nothing and stays: to delete it would let two processes
+    lock two different files.
+    """
+    path = Path(exp_dir) / LOCK_NAME
+    if path.is_symlink():
+        fail('Lock file must not be a symbolic link: ' + str(path))
+    flags = (os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+             | getattr(os, 'O_BINARY', 0))
+    fd = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            fail('Lock file must be a regular file: ' + str(path))
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                try_lock(fd)
+                break
+            except OSError as exc:
+                if exc.errno not in LOCK_HELD:
+                    fail('Cannot lock %s (%s); keep the experiment on a file system with file locks'
+                         % (path, exc))
+            if time.monotonic() >= deadline:
+                fail('Another add-run is using this experiment; nothing was recorded, try again: '
+                     + str(exp_dir))
+            time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def remove_created(paths):
+    """Undo a failed write: remove what this call made, the last one first."""
+    for path in reversed(paths):
+        try:
+            path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+        except OSError:
+            pass
 
 
 def save_json(path, data):
@@ -169,10 +333,13 @@ def save_json(path, data):
     Windows (os.fchmod exists there only from Python 3.13).
     """
     path = Path(path)
+    text = json.dumps(data, indent=2, sort_keys=False) + '\n'
+    if len(text) > vec.MAX_FILE_BYTES:
+        fail('%s would be larger than 20 MiB, which no command reads back' % path.name)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + '.', suffix='.tmp')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            handle.write(json.dumps(data, indent=2, sort_keys=False) + '\n')
+            handle.write(text)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -183,16 +350,40 @@ def save_json(path, data):
 
 
 def suite_for(manifest):
+    """Return the suite, its path and its prompt digests, unchanged since init."""
+    for field in ('suite_file', 'suite_sha256'):
+        checked(vec.nonempty, manifest.get(field), field)
     suite_path = Path(manifest['suite_file'])
-    suite, data = load_suite(suite_path)
-    if sha256_bytes(data) != manifest['suite_sha256']:
-        fail('Suite file changed since init: ' + str(suite_path))
-    return suite, suite_path
+    suite, _ = load_suite(suite_path, manifest['suite_sha256'])
+    # verify_harness() has shown that this very revision wrote the manifest, so a
+    # manifest without the digests is not an older one.
+    if 'prompts' not in manifest:
+        fail('capture.json has no prompts field, which init always records; the file was edited')
+    digests = prompt_digests(suite, suite_path)
+    try:
+        vec.check_prompts(manifest, digests)
+    except ValueError as exc:
+        fail('%s. If a prompt file in %s was changed, restore it; a session that ran with another '
+             'prompt keeps its slot with --contaminated' % (exc, suite_path.parent))
+    return suite, suite_path, digests
 
 
-def expected_slots(suite):
-    return [(case['id'], trial, condition) for case in suite['cases']
-            for trial in range(1, suite['trials'] + 1) for condition in CONDITIONS]
+def load_experiment(exp_dir):
+    """Read an experiment and check what the final verifier checks, apart from the artifacts."""
+    manifest = load_manifest(exp_dir)
+    verify_harness(manifest)
+    if manifest.get('schema_version') != 2:
+        fail('capture.json must have schema_version 2')
+    checked(vec.check_identity, manifest)
+    suite, suite_path, digests = suite_for(manifest)
+    runs = manifest.get('runs')
+    if not isinstance(runs, list):
+        fail('capture.json runs must be a list')
+    expected, observed, sessions = vec.slots(suite), set(), set()
+    for run in runs:
+        checked(vec.check_run, run, 2, expected, digests, observed, sessions)
+    order = load_order(exp_dir, manifest, suite)
+    return manifest, suite, suite_path, digests, order
 
 
 def slot_key(run):
@@ -213,6 +404,8 @@ def verify_harness(manifest):
 def load_order(exp_dir, manifest, suite):
     """Re-derive the order from the seed and refuse an edited order.json."""
     path = Path(exp_dir) / 'order.json'
+    if type(manifest.get('order_seed')) is not int:
+        fail('capture.json order_seed must be an integer')
     if not path.is_file():
         fail('No order.json in ' + str(exp_dir))
     recorded = vec.parse_object(vec.read_regular_bytes(path))
@@ -237,8 +430,13 @@ def verify_skill_checkout(path, expected_revision=None):
     checkout = Path(path).resolve()
     if git_is_dirty(checkout):
         fail('Skill checkout is dirty; restore it before recording its revision: ' + str(checkout))
+    # .gitignore names skills/, but a client loads it, and then not the SKILL.md of the root.
+    if (os.path.lexists(checkout / 'skills')
+            and git_output(checkout, 'ls-files', '--others', '--directory', '--', 'skills')):
+        fail('Skill checkout has files under skills/ that are not in its revision; a client would load '
+             'them: ' + str(checkout / 'skills'))
     head = git_head(checkout)
-    if expected_revision and expected_revision != head:
+    if expected_revision is not None and expected_revision != head:
         fail('--skill-revision %s does not match the checkout HEAD %s' % (expected_revision, head))
     marketplace = vec.parse_object(vec.read_regular_bytes(checkout / '.claude-plugin' / 'marketplace.json'))
     plugin = vec.parse_object(vec.read_regular_bytes(checkout / '.claude-plugin' / 'plugin.json'))
@@ -252,44 +450,46 @@ def verify_skill_checkout(path, expected_revision=None):
     return head
 
 
-def clean_reason(value, option):
-    if value is None:
-        return None
-    reason = value.strip()
-    if not reason:
-        fail(option + ' needs a non-empty reason')
-    return reason
-
-
 # --------------------------------------------------------------------------- init
+
+def refuse_used_directory(exp_dir):
+    if exp_dir.exists():
+        found = sorted(path.name for path in exp_dir.iterdir())
+        if found:
+            interrupted = 'runs' in found and 'capture.json' not in found
+            fail('Experiment directory must be empty or absent: %s has %s%s%s'
+                 % (exp_dir, ', '.join(found[:5]), ' and more' if len(found) > 5 else '',
+                    '. If they are left from an interrupted init and runs/ is empty, remove them and '
+                    'try again' if interrupted else ''))
+
 
 def cmd_init(args):
     exp_dir = Path(args.exp_dir)
-    if exp_dir.exists() and any(exp_dir.iterdir()):
-        fail('Experiment directory must be empty or absent: ' + str(exp_dir))
+    refuse_used_directory(exp_dir)
     suite_path = Path(args.suite).resolve()
     suite, suite_bytes = load_suite(suite_path)
     for case in suite['cases']:
         critical_labels(case)
-        vec.local_file(suite_path.parent, case.get('prompt'))
+    prompts = prompt_digests(suite, suite_path)
     if git_is_dirty(ROOT):
         fail('Harness checkout is dirty (untracked files count); commit or stash before starting '
              'an experiment: ' + str(ROOT))
+    names = ['capture.json', 'order.json', 'README.md', LOCK_NAME]
+    names += ['runs/' + name for slot in sorted(vec.slots(suite)) for name in artifact_names(*slot)]
+    refuse_dirtying(ROOT, 'harness', exp_dir, names)
     harness_revision = git_head(ROOT)
-    if args.skill_revision and not vec.REVISION.fullmatch(args.skill_revision):
+    if args.skill_revision is not None and not vec.REVISION.fullmatch(args.skill_revision):
         fail('skill_revision must be a full 40-character commit SHA')
-    if args.skill_checkout:
+    if args.skill_checkout is not None:
         skill_revision = verify_skill_checkout(args.skill_checkout, args.skill_revision)
+        refuse_dirtying(args.skill_checkout, 'skill', exp_dir, names)
         binding = 'verified_checkout'
     else:
-        skill_revision = args.skill_revision or harness_revision
+        skill_revision = harness_revision if args.skill_revision is None else args.skill_revision
         binding = 'asserted'
     environment = {'os': args.os, 'ros_distro': args.ros_distro, 'rmw': args.rmw,
                    'workspace_revision': args.workspace_revision,
                    'tool_permissions': args.tool_permissions}
-    for field, value in environment.items():
-        if not value or not value.strip():
-            fail('environment.' + field + ' must be non-empty')
     manifest = {
         'schema_version': 2,
         'skill_revision': skill_revision,
@@ -298,6 +498,7 @@ def cmd_init(args):
         'harness_version': __version__,
         'suite_file': str(suite_path),
         'suite_sha256': sha256_bytes(suite_bytes),
+        'prompts': prompts,
         'client': args.client,
         'client_version': args.client_version,
         'model': args.model,
@@ -307,13 +508,10 @@ def cmd_init(args):
         'created_at': iso_utc(utc_now()),
         'runs': [],
     }
-    exp_dir.mkdir(parents=True, exist_ok=True)
-    (exp_dir / 'runs').mkdir()
-    save_json(manifest_path(exp_dir), manifest)
+    checked(vec.check_identity, manifest)
     order = {'seed': args.seed, 'algorithm': ORDER_ALGORITHM,
              'sequence': build_order(suite, args.seed)}
-    save_json(exp_dir / 'order.json', order)
-    (exp_dir / 'README.md').write_text(
+    readme = (
         '# Benchmark experiment (in progress)\n\n'
         'This directory is an incomplete plugin ON/OFF capture. It holds no results until\n'
         'every slot in `order.json` is filled and `verify_eval_capture.py` reports\n'
@@ -323,8 +521,26 @@ def cmd_init(args):
         + ('\n' if binding == 'verified_checkout' else
            ' (not bound to an installed checkout; not for an exact-revision comparison claim)\n')
         + '- harness_revision (benchmark tooling): ' + harness_revision + '\n'
-        '- suite_sha256: ' + manifest['suite_sha256'] + '\n', encoding='utf-8')
-    print(json.dumps({'experiment': str(exp_dir), 'slots': len(expected_slots(suite)),
+        '- suite_sha256: ' + manifest['suite_sha256'] + '\n')
+    created = [] if exp_dir.exists() else [exp_dir]
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            (exp_dir / 'runs').mkdir()
+        except FileExistsError:
+            # Another init made it after the check above.
+            refuse_used_directory(exp_dir)
+            raise
+        # capture.json comes last: an experiment that has it is complete.
+        created += [exp_dir / 'runs', exp_dir / 'order.json', exp_dir / 'README.md']
+        save_json(exp_dir / 'order.json', order)
+        (exp_dir / 'README.md').write_text(readme, encoding='utf-8')
+        save_json(manifest_path(exp_dir), manifest)
+    except BaseException:
+        if not manifest_path(exp_dir).exists():
+            remove_created(created)
+        raise
+    print(json.dumps({'experiment': str(exp_dir), 'slots': len(vec.slots(suite)),
                       'skill_revision': skill_revision, 'skill_revision_binding': binding,
                       'harness_revision': harness_revision,
                       'suite_sha256': manifest['suite_sha256']}, indent=2))
@@ -337,29 +553,86 @@ def parse_loaded(value):
     return {'true': True, 'false': False, 'unknown': None}[value]
 
 
+def artifact_names(case_id, trial, condition):
+    """Return the names of the trace and the output of a slot."""
+    stem = '%s-t%d-%s' % (case_id, trial, condition)
+    return stem + '.trace.txt', stem + '.output.md'
+
+
 def prepare_artifact(exp_dir, source, destination, allow_empty):
     """Read and validate an artifact without writing anything.
 
     Returns (destination, data, manifest_entry). Every input check for a run
-    happens through this function before any file is copied, so a validation
-    refusal leaves runs/ and the manifest unchanged.
+    happens before any file is copied, so a validation refusal leaves runs/ and
+    the manifest unchanged.
     """
+    if destination.parent != exp_dir / 'runs':
+        fail('Artifact would be written outside runs/: ' + str(destination))
     data = vec.read_regular_bytes(Path(source))
     text = data.decode('utf-8')
-    if not allow_empty and not text.strip():
+    if not allow_empty and vec.is_blank(text):
         fail('Artifact must not be blank: ' + str(source))
-    if destination.exists():
-        fail('Artifact already recorded: ' + str(destination))
     entry = {'path': destination.relative_to(exp_dir).as_posix(), 'sha256': sha256_bytes(data)}
     return destination, data, entry
 
 
+def left_behind(pending, slot_files):
+    """Whether the files of this unrecorded slot are in runs/ already, exactly as they would be written.
+
+    An add-run that was killed leaves them. Other files under these names can be
+    the only copy of a session, so they are never replaced, completed or removed.
+    """
+    found = [path for path in slot_files if os.path.lexists(path)]
+    if not found:
+        return False
+    if (found == [destination for destination, _, _ in pending]
+            and all(not path.is_symlink() and path.is_file() and path.stat().st_size == len(data)
+                    and vec.read_regular_bytes(path) == data for path, data, _ in pending)):
+        return True
+    fail('capture.json does not refer to %s, and the files of this run are not the same. They can be '
+         'left from an interrupted add-run: compare them with your files, move them out of runs/, '
+         'then run add-run again' % ', '.join(str(path) for path in found))
+
+
+def write_run(exp_dir, manifest, run, pending, slot_files):
+    """Write the artifacts of *run* and then the manifest that refers to them, or leave both as they were."""
+    created = []
+    try:
+        if not left_behind(pending, slot_files):
+            moves = []
+            for destination, data, _ in pending:
+                # A short name of its own: one made from the destination could be too long.
+                temporary = destination.with_name('.' + uuid.uuid4().hex + '.tmp')
+                created.append(temporary)
+                with open(temporary, 'xb') as handle:
+                    handle.write(data)
+                moves.append((temporary, destination))
+            for temporary, destination in moves:
+                created.append(destination)
+                os.replace(temporary, destination)
+        save_json(manifest_path(exp_dir), dict(manifest, runs=[*manifest['runs'], run]))
+    except BaseException:
+        # An interrupt can also arrive just after the manifest was replaced. The files stay too
+        # when the manifest cannot be read back.
+        try:
+            unrecorded = run not in load_manifest(exp_dir)['runs']
+        except (OSError, ValueError, KeyError):
+            unrecorded = False
+        if unrecorded:
+            remove_created(created)
+        raise
+
+
 def cmd_add_run(args):
     exp_dir = Path(args.exp_dir).resolve()
-    manifest = load_manifest(exp_dir)
-    verify_harness(manifest)
-    suite, suite_path = suite_for(manifest)
-    order = load_order(exp_dir, manifest, suite)
+    if not manifest_path(exp_dir).is_file():
+        load_manifest(exp_dir)
+    with experiment_lock(exp_dir):
+        return add_run(args, exp_dir)
+
+
+def add_run(args, exp_dir):
+    manifest, suite, _, digests, order = load_experiment(exp_dir)
     case = next((c for c in suite['cases'] if c['id'] == args.case), None)
     if case is None:
         fail('Unknown case id: ' + args.case)
@@ -374,18 +647,18 @@ def cmd_add_run(args):
     if args.status == 'completed':
         if args.output is None:
             fail('--output is required for a completed run')
-        if args.error:
+        if args.error is not None:
             fail('--error is only for failed or timed_out runs')
     else:
-        if not args.error or not args.error.strip():
+        if args.error is None:
             fail('--error is required for a failed or timed_out run')
     if args.duration is not None and not (math.isfinite(args.duration) and args.duration >= 0):
         fail('--duration must be a finite nonnegative number')
-    session_id = args.session_id or str(uuid.uuid4())
+    session_id = str(uuid.uuid4()) if args.session_id is None else args.session_id
     if any(run['session_id'] == session_id for run in manifest['runs']):
         fail('session_id already used; each run needs a fresh session')
-    out_of_order = clean_reason(args.out_of_order, '--out-of-order')
-    contaminated = clean_reason(args.contaminated, '--contaminated')
+    out_of_order = None if args.out_of_order is None else args.out_of_order.strip()
+    contaminated = None if args.contaminated is None else args.contaminated.strip()
     expected = next_pending(order, manifest)
     expected_key = (expected['case_id'], expected['trial'], expected['condition']) if expected else None
     if expected_key != key and out_of_order is None:
@@ -394,21 +667,25 @@ def cmd_add_run(args):
              % (expected_key, key))
     if expected_key == key and out_of_order is not None:
         fail('--out-of-order given but %s is the next slot in order' % (key,))
-    stem = '%s-t%d-%s' % (args.case, args.trial, args.condition)
     runs_dir = exp_dir / 'runs'
-    pending = [prepare_artifact(exp_dir, args.trace, runs_dir / (stem + '.trace.txt'), allow_empty=False)]
+    if not runs_dir.is_dir() or runs_dir.resolve() != runs_dir:
+        fail('runs/ must be a directory of the experiment: ' + str(runs_dir))
+    trace_name, output_name = artifact_names(*key)
+    slot_files = [runs_dir / trace_name, runs_dir / output_name]
+    pending = [prepare_artifact(exp_dir, args.trace, slot_files[0], allow_empty=False)]
     if args.output is not None:
-        pending.append(prepare_artifact(exp_dir, args.output, runs_dir / (stem + '.output.md'),
-                                        allow_empty=True))
-    for destination, data, _ in pending:
-        destination.write_bytes(data)
+        pending.append(prepare_artifact(exp_dir, args.output, slot_files[1], allow_empty=True))
+        # The copies in runs/ are two files in any case, so nothing after this can notice it.
+        if vec.file_identity(Path(args.trace).resolve()) == vec.file_identity(Path(args.output).resolve()):
+            fail('--trace and --output are the same file; the output goes on the blinded sheet, so save '
+                 'the final answer in a file of its own')
     trace = pending[0][2]
     output = pending[1][2] if len(pending) == 2 else None
     run = {
         'case_id': args.case, 'trial': args.trial, 'condition': args.condition,
         'session_id': session_id, 'skill_loaded': loaded,
         'execution_status': args.status, 'captured_at': iso_utc(utc_now()),
-        'prompt_sha256': vec.digest(vec.local_file(suite_path.parent, case['prompt'])),
+        'prompt_sha256': digests[args.case],
         'output': output, 'trace': trace,
     }
     if args.status != 'completed':
@@ -422,9 +699,14 @@ def cmd_add_run(args):
         reasons.append(contaminated)
     if reasons:
         run['protocol_contamination'] = '; '.join(reasons)
-    manifest['runs'].append(run)
-    save_json(manifest_path(exp_dir), manifest)
-    remaining = len(expected_slots(suite)) - len(manifest['runs'])
+    checked(vec.check_run, run, 2, vec.slots(suite), digests, set(), set())
+    write_run(exp_dir, manifest, run, pending, slot_files)
+    if output is not None:
+        traces = [recorded.get('trace') for recorded in [*manifest['runs'], run]]
+        if any(isinstance(entry, dict) and entry.get('sha256') == output['sha256'] for entry in traces):
+            print('note: the run is recorded, but its output is equal to a recorded trace; check that %s is '
+                  'the final answer and not a transcript' % args.output, file=sys.stderr)
+    remaining = len(vec.slots(suite)) - len(manifest['runs']) - 1
     print(json.dumps({'recorded': list(key), 'session_id': session_id,
                       'execution_status': args.status, 'skill_loaded': loaded,
                       'protocol_contamination': run.get('protocol_contamination'),
@@ -434,12 +716,18 @@ def cmd_add_run(args):
 
 # ------------------------------------------------------------------------- status
 
+def unreferenced_files(exp_dir, manifest):
+    """List the files that no run refers to: the rest of an interrupted add-run, or of one still running."""
+    known = {run[kind]['path'] for run in manifest['runs'] for kind in ('trace', 'output')
+             if isinstance(run.get(kind), dict)}
+    found = ['runs/' + path.name for path in (exp_dir / 'runs').glob('*')]
+    found += [path.name for path in exp_dir.glob('capture.json.*.tmp')]
+    return sorted(set(found) - known)
+
+
 def status_report(exp_dir):
     exp_dir = Path(exp_dir).resolve()
-    manifest = load_manifest(exp_dir)
-    verify_harness(manifest)
-    suite, _ = suite_for(manifest)
-    order = load_order(exp_dir, manifest, suite)
+    manifest, suite, _, _, order = load_experiment(exp_dir)
     done = {slot_key(run) for run in manifest['runs']}
     pending = [entry for entry in order
                if (entry['case_id'], entry['trial'], entry['condition']) not in done]
@@ -448,9 +736,10 @@ def status_report(exp_dir):
     for run in manifest['runs']:
         outcomes[run['execution_status']] += 1
         contaminated += int('protocol_contamination' in run)
-    return {'recorded': len(done), 'total': len(expected_slots(suite)),
+    return {'recorded': len(done), 'total': len(vec.slots(suite)),
             'remaining': len(pending), 'execution_outcomes': outcomes,
             'contaminated_runs': contaminated, 'next': pending[:5],
+            'unreferenced_files': unreferenced_files(exp_dir, manifest),
             'note': 'Integrity and quality are checked separately; see verify_eval_capture.py.'}
 
 
@@ -507,15 +796,16 @@ def grading_entries(key):
 
 
 def grading_digest(manifest, key):
-    """Digest binding a grades file to one suite and one exact blinded answer set.
+    """Digest binding a grades file to the questions and one exact blinded answer set.
 
-    The payload names the suite (criteria) and every answer's bytes, so grades
-    recorded against another experiment, another suite revision, or a run that
-    reused session ids never match. One SHA-256 reveals nothing about which arm
-    produced an answer.
+    The payload has the suite (criteria), the bytes of every prompt, the
+    assignments with their session ids and the bytes of every answer, so grades
+    given for another question, criterion or answer never match. Model, client
+    and skill revision are not in it: they do not change what was graded. One
+    SHA-256 reveals nothing about which arm produced an answer.
     """
     payload = {'binding_schema': BINDING_SCHEMA, 'suite_sha256': manifest['suite_sha256'],
-               'assignments': grading_entries(key)}
+               'prompts': manifest['prompts'], 'assignments': grading_entries(key)}
     return sha256_bytes(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8'))
 
 
@@ -537,28 +827,141 @@ def generated_outputs(out):
     return found
 
 
+def shown_answer(body):
+    """Return the lines of a sheet that show *body* as it is, whatever Markdown it has.
+
+    In a code block no fence, comment or heading of one answer can change how the next one looks.
+    The fence is longer than every run of backticks in the answer, so nothing in it closes the block.
+    """
+    if not body.strip():
+        return ['(blank answer)' if body else '(empty answer)']
+    fence = '`' * max(3, 1 + max(map(len, re.findall('`+', body)), default=0))
+    return [fence + 'text', body.removesuffix('\n'), fence]
+
+
+def put_back(out, work, names, reason):
+    """Undo a replacement that stopped in the middle; the place of every file shows how far it came."""
+    new, old = work / 'new', work / 'old'
+    try:
+        for name in names:
+            if not (new / name).exists() and not (old / name).exists():
+                (out / name).unlink(missing_ok=True)
+        for path in sorted(old.iterdir()) if old.is_dir() else ():
+            os.replace(path, out / path.name)
+    except BaseException as exc:
+        steps = recovery(out, work)
+        if steps:
+            raise OSError('%s; the files that were replaced could not be put back either (%s). %s'
+                          % (reason, exc or type(exc).__name__, steps)) from exc
+
+
+def recovery(out, work):
+    """How a person gets the earlier files back from *work*, or '' when all of them are in *out* again."""
+    old = work / 'old'
+    try:
+        found = sorted(path.name for path in old.iterdir()) if old.is_dir() else []
+    except OSError as exc:
+        found = ['not readable: %s' % exc]
+    try:
+        before = set(json.loads((work / 'before.json').read_text(encoding='utf-8')))
+        added = [path.name for path in generated_outputs(out) if path.name not in before]
+        rest = 'delete %s, which the earlier run did not have' % ', '.join(added) if added else ''
+    except (OSError, ValueError, TypeError, UsageError):  # made by an earlier version, or damaged
+        rest = 'check whether a generated file is there that the earlier run did not have' if found else ''
+    if not found:
+        return 'The earlier files are back in %s: %s' % (out, rest) if rest else ''
+    return ('The earlier files, with the grades in them, are in %s (%s). Keep a copy of %s, then move them back to it '
+            'over what is there%s. Only then delete %s' % (old, ', '.join(found), out, ', and ' + rest if rest else '',
+                                                           work))
+
+
+def write_outputs(out, sheets, documents, stale):
+    """Write the generated files into *out* in place of those in *stale*, or leave *out* as it was.
+
+    All files are finished before the first old one is moved, and the work directory gets another name when the last
+    new one is in place. Only that name says that the replacement is complete: a rollback that fails can leave the
+    directories as they are then. This covers errors and interrupts. After a kill the old files can be in the work
+    directory, where interrupted_outputs() finds them.
+    """
+    existed = out.is_dir()
+    out.mkdir(parents=True, exist_ok=True)
+    work, done, names = None, None, []
+    try:
+        # Inside *out*, so that every move is a rename in one file system.
+        work = Path(tempfile.mkdtemp(dir=out, prefix=SHEET_WORK))
+        done = out / (SHEET_DONE + work.name[len(SHEET_WORK):])
+        new, old = work / 'new', work / 'old'
+        new.mkdir()
+        old.mkdir()
+        for name, text in sheets.items():
+            (new / name).write_text(text, encoding='utf-8')
+        for name, document in documents.items():
+            save_json(new / name, document)
+        save_json(work / 'before.json', [path.name for path in stale])
+        names = [*sheets, *documents]
+        for path in stale:
+            os.replace(path, old / path.name)
+        for name in names:
+            os.replace(new / name, out / name)
+        os.rename(work, done)
+    except BaseException as exc:
+        if done is not None and done.is_dir():  # interrupted behind the last step: there is nothing to undo
+            remove_work(done)
+            print('note: all new files were in place before the interrupt', file=sys.stderr)
+            raise
+        if work is not None:
+            put_back(out, work, names, exc)
+            shutil.rmtree(work, ignore_errors=True)
+        if not existed:
+            remove_created([out])
+        raise
+    remove_work(done)
+
+
+def remove_work(done):
+    """Delete the old files of a complete replacement; the name of the directory stays until all are gone."""
+    shutil.rmtree(done, ignore_errors=True)
+    if done.exists():
+        print('note: the old files could not be deleted: ' + str(done), file=sys.stderr)
+
+
+def interrupted_outputs(out):
+    """(complete, message) for each work directory of an earlier grade-sheet --force that holds files it replaced."""
+    for old in sorted(out.glob(SHEET_WORK + '*/old')):
+        work = old.parent
+        if not any(old.iterdir()):
+            continue
+        if work.name.startswith(SHEET_DONE):
+            yield True, ('An earlier grade-sheet was interrupted while it deleted the old files. The new files are '
+                         'complete. Some old ones are left in %s: delete that directory' % work)
+        else:
+            yield False, ('An earlier grade-sheet --force did not finish, and nothing proves that the files in %s '
+                          'belong together. %s' % (out, recovery(out, work)))
+
+
 def cmd_grade_sheet(args):
     exp_dir = Path(args.exp_dir).resolve()
-    manifest = load_manifest(exp_dir)
-    verify_harness(manifest)
-    suite, suite_path = suite_for(manifest)
-    load_order(exp_dir, manifest, suite)
+    manifest, suite, suite_path, _, _ = load_experiment(exp_dir)
     verified_capture(exp_dir, suite_path)
     out = Path(args.out)
     if out.is_symlink():
         fail('Output directory must not be a symbolic link: ' + str(out))
     if out.exists() and not out.is_dir():
         fail('Output path must be a directory: ' + str(out))
+    refuse_dirtying(ROOT, 'harness', out,
+                    ['grades.json', 'key.json', *('sheet-' + case['id'] + '.md' for case in suite['cases'])])
+    stale = []
     if out.is_dir() and any(out.iterdir()):
+        for _, message in interrupted_outputs(out):
+            fail(message)
         if not args.force:
             fail('Output directory is not empty: %s. Re-running would overwrite the sheets and any '
                  'grades already recorded in grades.json; pass --force to replace them' % out)
-        # Every generated path is checked before any is removed; unrelated files stay.
-        for stale in generated_outputs(out):
-            stale.unlink()
-    out.mkdir(parents=True, exist_ok=True)
+        # Every generated path is checked before any is replaced; unrelated files stay.
+        stale = generated_outputs(out)
     key = blind_assignments(manifest, suite)
     binding = grading_digest(manifest, key)
+    sheets = {}
     grades = {'schema_version': 1, 'grading_sha256': binding, 'values': list(GRADES), 'cases': {}}
     for case in suite['cases']:
         ids = [rid for rid, run in key.items() if run['case_id'] == case['id']]
@@ -572,14 +975,13 @@ def cmd_grade_sheet(args):
         for rid in ids:
             # Re-verify path containment and the recorded hash at read time.
             body = vec.artifact(exp_dir, key[rid]['output'], allow_empty=True).read_text(encoding='utf-8')
-            lines += ['### ' + rid, '', body.rstrip('\n') or '(empty answer)', '', '---', '']
-        (out / ('sheet-' + case['id'] + '.md')).write_text('\n'.join(lines), encoding='utf-8')
+            lines += ['### ' + rid, '', *shown_answer(body), '', '---', '']
+        sheets['sheet-' + case['id'] + '.md'] = '\n'.join(lines)
         grades['cases'][case['id']] = {rid: {label: None for label in labels} for rid in ids}
-    save_json(out / 'grades.json', grades)
-    save_json(out / 'key.json', {
+    write_outputs(out, sheets, {'grades.json': grades, 'key.json': {
         'warning': 'Do not give this file to graders; it unblinds the sheets.',
         'grading_sha256': binding,
-        'assignments': key_entries(key)})
+        'assignments': key_entries(key)}}, stale)
     excluded = [slot_key(run) for run in manifest['runs'] if not gradable(run)]
     print(json.dumps({'sheets': len(suite['cases']), 'gradable_runs': len(key),
                       'excluded_runs': [list(k) for k in excluded],
@@ -601,13 +1003,13 @@ def criterion_outcome(on_grade, off_grade):
 
 
 def critical_failure(grade_row, critical):
-    """True/False when decidable, None when any critical grade is missing or abstain."""
+    """True after one recorded fail, which no missing grade can undo; else None while a grade is missing or abstain."""
     if grade_row is None:
         return None
     verdicts = [grade_row.get(label) for label in critical]
-    if any(v not in ('pass', 'fail') for v in verdicts):
-        return None
-    return any(v == 'fail' for v in verdicts)
+    if 'fail' in verdicts:
+        return True
+    return None if any(v != 'pass' for v in verdicts) else False
 
 
 def set_mismatch(kind, found, expected):
@@ -662,16 +1064,16 @@ def validate_grades(grades, suite, derived):
 
 def cmd_score(args):
     exp_dir = Path(args.exp_dir).resolve()
-    manifest = load_manifest(exp_dir)
-    verify_harness(manifest)
-    suite, suite_path = suite_for(manifest)
-    load_order(exp_dir, manifest, suite)
+    manifest, suite, suite_path, _, _ = load_experiment(exp_dir)
     verified_capture(exp_dir, suite_path)
     grades_path = Path(args.grades)
     grades = vec.parse_object(vec.read_regular_bytes(grades_path))
     if grades.get('schema_version') != 1:
         fail('grades.json schema_version must be 1')
-    key_path = Path(args.key) if args.key else grades_path.with_name('key.json')
+    key_path = grades_path.with_name('key.json') if args.key is None else Path(args.key)
+    for complete, message in interrupted_outputs(grades_path.parent):
+        if not complete:  # the grades that count can be the ones in there
+            print('warning: ' + message, file=sys.stderr)
     key_document = vec.parse_object(vec.read_regular_bytes(key_path))
     key = key_document.get('assignments')
     # The key is never trusted: it must equal the assignments re-derived from
@@ -681,8 +1083,8 @@ def cmd_score(args):
     if key != key_entries(derived):
         fail('key.json does not match the blinded assignments derived from this experiment; '
              'regenerate it with grade-sheet or pass the original with --key')
-    # The grades are bound to the suite and the exact answers the grader saw, so
-    # a grades file from another experiment is refused even with a valid key.
+    # The grades are bound to the suite, its prompts and the exact answers the grader saw,
+    # so grades for another question or answer are refused even with a valid key.
     expected = grading_digest(manifest, derived)
     if grades.get('grading_sha256') != expected:
         fail("grades.json does not belong to this experiment: its grading_sha256 "
@@ -817,14 +1219,22 @@ def build_parser():
     return parser
 
 
+def refuse_blank_values(args):
+    """An unset shell variable gives an empty value; it must not count as an option that was left out."""
+    for name, value in vars(args).items():
+        if isinstance(value, str) and not value.strip():
+            fail('%s must not be empty' % (name if name == 'exp_dir' else '--' + name.replace('_', '-')))
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        refuse_blank_values(args)
         return args.func(args)
     except UsageError as exc:
         print('error: ' + str(exc), file=sys.stderr)
         return 2
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
         print('error: ' + str(exc), file=sys.stderr)
         return 1
 

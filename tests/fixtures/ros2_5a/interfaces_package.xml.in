@@ -2,7 +2,7 @@
 <package format="3">
   <name>my_robot_interfaces</name>
   <version>0.0.0</version>
-  <description>MoveToPosition action from references/communication.md (reference gate)</description>
+  <description>MoveToPosition action and SetMode service from references/communication.md (reference gate)</description>
   <maintainer email="gate@example.invalid">gate</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>

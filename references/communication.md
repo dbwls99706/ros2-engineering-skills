@@ -107,23 +107,79 @@ auto srv = create_service<my_robot_interfaces::srv::SetMode>(
 ### Client — async (preferred)
 
 ```cpp
-auto client = create_client<SetMode>("set_mode");
+#include <chrono>
+#include <cinttypes>
+#include <memory>
+#include <string>
+#include <vector>
 
-// Wait for service with timeout
-if (!client->wait_for_service(std::chrono::seconds(5))) {
-  RCLCPP_ERROR(get_logger(), "Service not available");
-  return;
-}
+#include <rclcpp/rclcpp.hpp>
+#include <my_robot_interfaces/srv/set_mode.hpp>
 
-auto request = std::make_shared<SetMode::Request>();
-request->mode = "active";
+using SetMode = my_robot_interfaces::srv::SetMode;
 
-auto future = client->async_send_request(request,
-  [this](rclcpp::Client<SetMode>::SharedFuture result) {
-    auto response = result.get();
-    RCLCPP_INFO(get_logger(), "Result: %s", response->message.c_str());
-  });
+class SetModeClient : public rclcpp::Node
+{
+public:
+  SetModeClient()
+  : Node("set_mode_client")
+  {
+    client_ = create_client<SetMode>("set_mode");
+    timeout_timer_ = create_wall_timer(
+      std::chrono::milliseconds(200), [this]() {drop_late_requests();});
+  }
+
+  // Sends the request and returns at once; the answer comes in the callback.
+  // False: nothing was sent, so a later attempt is safe.
+  bool request_mode(const std::string & mode)
+  {
+    if (!client_->service_is_ready()) {
+      RCLCPP_WARN(get_logger(), "Service not available, nothing was sent");
+      return false;
+    }
+    auto request = std::make_shared<SetMode::Request>();
+    request->mode = mode;
+    client_->async_send_request(request,
+      [this, mode](rclcpp::Client<SetMode>::SharedFuture result) {
+        const auto response = result.get();
+        if (response->success) {
+          RCLCPP_INFO(get_logger(), "Mode %s: %s", mode.c_str(), response->message.c_str());
+        } else {
+          RCLCPP_ERROR(get_logger(), "Mode %s refused: %s", mode.c_str(), response->message.c_str());
+        }
+      });
+    return true;
+  }
+
+private:
+  // An answer that never comes calls no callback, and rclcpp keeps the request
+  // until it is removed. The age is measured with the system clock.
+  void drop_late_requests()
+  {
+    std::vector<int64_t> dropped;
+    client_->prune_requests_older_than(std::chrono::system_clock::now() - kTimeout, &dropped);
+    for (const int64_t id : dropped) {
+      RCLCPP_ERROR(get_logger(), "Request %" PRId64 ": no answer, the mode is unknown", id);
+    }
+  }
+
+  static constexpr std::chrono::seconds kTimeout{2};
+  rclcpp::Client<SetMode>::SharedPtr client_;
+  rclcpp::TimerBase::SharedPtr timeout_timer_;
+};
 ```
+
+- **Keep the client in a member.** The callback group and the executor hold a client
+  only through weak pointers. A client in a local variable is gone when the function
+  returns, and its callback never runs.
+- **No answer does not mean "not done".** The server may have changed the mode and
+  only the answer was lost. Read the state back before you decide, and send the
+  request again only if the server may safely do it twice.
+- **The callbacks use `this`.** The node owns the client, so no callback is left when
+  the node is gone. Do not destroy the node while another thread spins it: stop that
+  executor or remove the node from it first.
+- `wait_for_service(timeout)` blocks. Use it before the node is spinning, not in a
+  callback.
 
 **Prefer an asynchronous request and return from the callback.** Waiting inside a
 mutually exclusive callback group can prevent the response callback from running,
@@ -393,37 +449,167 @@ the example is meant to be exercised against a mock or simulation.
 
 ### Client (C++)
 
+The client follows one goal at a time and says `Unknown` when it cannot know how the
+goal ended.
+
 ```cpp
-auto client = rclcpp_action::create_client<MoveToPosition>(this, "move_to_position");
+#include <chrono>
+#include <memory>
 
-auto goal = MoveToPosition::Goal();
-goal.target_position.x = 1.0;
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <my_robot_interfaces/action/move_to_position.hpp>
 
-auto send_goal_options = rclcpp_action::Client<MoveToPosition>::SendGoalOptions();
-send_goal_options.feedback_callback =
-  [this](auto, const auto & feedback) {
-    RCLCPP_INFO(get_logger(), "Progress: %.1f%%", feedback->progress);
-  };
-send_goal_options.result_callback =
-  [this](const auto & result) {
+using MoveToPosition = my_robot_interfaces::action::MoveToPosition;
+
+// All callbacks are in the default MutuallyExclusive group of the node and never
+// run at the same time. Call the public functions from this group as well, or
+// before the node is spinning.
+class MoveToPositionClient : public rclcpp::Node
+{
+public:
+  using GoalHandle = rclcpp_action::ClientGoalHandle<MoveToPosition>;
+  enum class State { Idle, Sent, Accepted, Rejected, Succeeded, Aborted, Canceled, Unknown };
+
+  MoveToPositionClient()
+  : Node("move_to_position_client")
+  {
+    client_ = rclcpp_action::create_client<MoveToPosition>(this, "move_to_position");
+    deadline_timer_ = create_wall_timer(
+      std::chrono::milliseconds(200), [this]() {check_deadline();});
+  }
+
+  State state() const {return state_;}
+
+  // False: nothing was sent.
+  bool send_goal(const MoveToPosition::Goal & goal)
+  {
+    if (state_ == State::Sent || state_ == State::Accepted || state_ == State::Unknown) {
+      RCLCPP_WARN(get_logger(), "The last goal may still run, nothing was sent");
+      return false;
+    }
+    if (!client_->action_server_is_ready()) {
+      RCLCPP_WARN(get_logger(), "Action server not available, nothing was sent");
+      return false;
+    }
+    auto options = rclcpp_action::Client<MoveToPosition>::SendGoalOptions();
+    options.goal_response_callback =
+      [this](const GoalHandle::SharedPtr & handle) {on_goal_response(handle);};
+    options.feedback_callback =
+      [this](auto, const auto & feedback) {
+        RCLCPP_INFO(get_logger(), "Progress: %.1f%%", feedback->progress);
+      };
+    options.result_callback =
+      [this](const GoalHandle::WrappedResult & result) {on_result(result);};
+    cancel_wanted_ = false;
+    client_->async_send_goal(goal, options);
+    follow(State::Sent, kResponseTimeout);
+    return true;
+  }
+
+  // Asks the server to cancel the goal, now or as soon as it accepts the goal.
+  // This is a request: the goal has ended when state() says so, not before.
+  void cancel_goal()
+  {
+    cancel_wanted_ = true;
+    if (handle_) {
+      client_->async_cancel_goal(handle_);
+    }
+  }
+
+  // Ends Unknown. Call it only after you have made sure that the robot does not
+  // follow the old goal any more. The new client gets no answer to that goal.
+  void forget_unknown_goal()
+  {
+    if (state_ == State::Unknown) {
+      handle_.reset();
+      client_ = rclcpp_action::create_client<MoveToPosition>(this, "move_to_position");
+      state_ = State::Idle;
+    }
+  }
+
+private:
+  // A rejected goal has no handle, and result_callback is never called for it.
+  // Do not call send_goal() here: on Humble and Jazzy rclcpp holds a lock during
+  // this callback, and sending a goal waits for the same lock forever.
+  void on_goal_response(const GoalHandle::SharedPtr & handle)
+  {
+    if (!handle) {
+      RCLCPP_ERROR(get_logger(), "Goal rejected");
+      state_ = State::Rejected;
+      return;
+    }
+    RCLCPP_INFO(get_logger(), "Goal accepted");
+    handle_ = handle;
+    follow(State::Accepted, kGoalTimeout);
+    if (cancel_wanted_) {
+      cancel_goal();
+    }
+  }
+
+  void on_result(const GoalHandle::WrappedResult & result)
+  {
+    handle_.reset();  // ended
     switch (result.code) {
       case rclcpp_action::ResultCode::SUCCEEDED:
         RCLCPP_INFO(get_logger(), "Reached target");
+        state_ = State::Succeeded;
         break;
       case rclcpp_action::ResultCode::ABORTED:
         RCLCPP_ERROR(get_logger(), "Goal aborted");
+        state_ = State::Aborted;
         break;
       case rclcpp_action::ResultCode::CANCELED:
         RCLCPP_WARN(get_logger(), "Goal canceled");
+        state_ = State::Canceled;
         break;
-      default:
-        RCLCPP_ERROR(get_logger(), "Unknown result code");
+      default:  // the server does not know the goal, for example after its restart
+        RCLCPP_ERROR(get_logger(), "The server cannot tell how the goal ended");
+        state_ = State::Unknown;
         break;
     }
-  };
+  }
 
-client->async_send_goal(goal, send_goal_options);
+  void follow(State state, std::chrono::seconds timeout)
+  {
+    state_ = state;
+    deadline_ = std::chrono::steady_clock::now() + timeout;
+  }
+
+  // The robot may still follow the goal, so it is canceled, also when it is accepted
+  // later. An answer that comes later still ends Unknown.
+  void check_deadline()
+  {
+    if ((state_ == State::Sent || state_ == State::Accepted) &&
+      std::chrono::steady_clock::now() > deadline_)
+    {
+      RCLCPP_ERROR(get_logger(), "No answer from the action server, the goal may still run");
+      state_ = State::Unknown;
+      cancel_goal();
+    }
+  }
+
+  static constexpr std::chrono::seconds kResponseTimeout{2};
+  static constexpr std::chrono::seconds kGoalTimeout{60};  // longer than the longest motion
+  State state_{State::Idle};
+  std::chrono::steady_clock::time_point deadline_{};
+  bool cancel_wanted_{false};
+  GoalHandle::SharedPtr handle_;  // of the goal that runs
+  rclcpp_action::Client<MoveToPosition>::SharedPtr client_;
+  rclcpp::TimerBase::SharedPtr deadline_timer_;
+};
 ```
+
+- The client is a member for the same reason as in section 3. With a local variable
+  the robot still gets the goal, but neither the acceptance nor the result arrives.
+- `Rejected` means that the server does not run this goal. `Aborted` and `Canceled`
+  say how the goal ended, not where the robot is. No result code is a proof that
+  the robot stands still.
+- **Do not send an `Unknown` goal again on your own.** The first one may still run.
+  The class has asked for a cancel by then, but a server that does not answer may not
+  have received it. Check the motion itself, then decide.
+- Right after the start `send_goal()` returns `false` until the server is discovered.
+  Call it again from a timer instead of waiting in the constructor.
 
 ## 5. Custom interfaces
 
@@ -491,73 +677,75 @@ conversion boilerplate and enables zero-copy intra-process transfer of custom ty
 ### TypeAdapter specialization
 
 ```cpp
-#include <rclcpp/type_adapter.hpp>
+#include <stdexcept>
 
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp/type_adapter.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
+#include <cv_bridge/cv_bridge.hpp>
+#else
+#include <cv_bridge/cv_bridge.h>  // Humble (cv_bridge 3.2) has only the .h header
+#endif
+
+// CvImage keeps the stamp, the frame and the encoding beside the pixels; a bare
+// cv::Mat has none of them, so its adapter could only make them up.
 template<>
-struct rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>
+struct rclcpp::TypeAdapter<cv_bridge::CvImage, sensor_msgs::msg::Image>
 {
   using is_specialized = std::true_type;
-  using custom_type = cv::Mat;
+  using custom_type = cv_bridge::CvImage;
   using ros_message_type = sensor_msgs::msg::Image;
 
-  static void convert_to_ros_message(
-    const custom_type & source,
-    ros_message_type & destination)
+  static void convert_to_ros_message(const custom_type & source, ros_message_type & destination)
   {
-    // Convert cv::Mat to sensor_msgs::msg::Image
-    destination.header.stamp = rclcpp::Clock().now();
-    destination.height = source.rows;
-    destination.width = source.cols;
-    destination.encoding = "bgr8";
-    destination.is_bigendian = false;
-    destination.step = static_cast<uint32_t>(source.step);
-    destination.data.assign(source.data,
-                            source.data + source.total() * source.elemSize());
+    if (source.image.type() != cv_bridge::getCvType(source.encoding)) {
+      throw std::invalid_argument("cv::Mat type does not match encoding " + source.encoding);
+    }
+    source.toImageMsg(destination);  // also packs the rows of a crop or a padded cv::Mat
   }
-
-  static void convert_to_custom(
-    const ros_message_type & source,
-    custom_type & destination)
+  static void convert_to_custom(const ros_message_type & source, custom_type & destination)
   {
-    // Convert sensor_msgs::msg::Image to cv::Mat
-    int cv_type = CV_8UC3;  // Assumes bgr8 encoding
-    destination = cv::Mat(source.height, source.width, cv_type,
-                          const_cast<uint8_t *>(source.data.data()),
-                          source.step).clone();
+    // Checks step and data size, and converts rgb8 and other color encodings
+    destination = *cv_bridge::toCvCopy(source, "bgr8");
   }
 };
 
-RCLCPP_USING_CUSTOM_TYPE_AS_ROS_MESSAGE_TYPE(cv::Mat, sensor_msgs::msg::Image);
+// Define a convenient alias for the adapted type
+using AdaptedImage = rclcpp::TypeAdapter<cv_bridge::CvImage, sensor_msgs::msg::Image>;
 ```
+
+Two things to keep in mind:
+
+- `convert_to_custom()` runs before your callback. What it throws (here for a `16UC1`
+  depth image or a wrong `step`) leaves `spin()`, and no `try` in the callback catches it.
+- `RCLCPP_USING_CUSTOM_TYPE_AS_ROS_MESSAGE_TYPE(cv_bridge::CvImage, sensor_msgs::msg::Image);`
+  after the adapter only adds a shorter spelling: `create_publisher<cv_bridge::CvImage>`.
 
 ### Using the adapted type in a node
 
 ```cpp
-// The macro defines AdaptedType that can be used directly with create_publisher
-// and create_subscription. On the wire, sensor_msgs::msg::Image is sent.
-// In callbacks, you receive cv::Mat directly.
-
-using AdaptedImageType = rclcpp::TypeAdapter<cv::Mat, sensor_msgs::msg::Image>;
-
+// On the wire this node receives and sends sensor_msgs::msg::Image.
 class ImageProcessingNode : public rclcpp::Node
 {
 public:
   ImageProcessingNode() : Node("image_processor")
   {
-    pub_ = create_publisher<AdaptedImageType>("output_image", 10);
-    sub_ = create_subscription<AdaptedImageType>(
-      "input_image", 10,
-      [this](const cv::Mat & mat) {
-        // Receive cv::Mat directly -- no cv_bridge needed
-        cv::Mat processed;
-        cv::GaussianBlur(mat, processed, cv::Size(5, 5), 0);
-        pub_->publish(processed);
+    pub_ = create_publisher<AdaptedImage>("output_image", 10);
+    // Best effort connects to best-effort and to reliable cameras
+    sub_ = create_subscription<AdaptedImage>(
+      "input_image", rclcpp::SensorDataQoS(),
+      [this](const cv_bridge::CvImage & input) {
+        // The result belongs to the time and the frame of its input image
+        cv_bridge::CvImage output(input.header, input.encoding);
+        cv::GaussianBlur(input.image, output.image, cv::Size(5, 5), 0);
+        pub_->publish(output);
       });
   }
 
 private:
-  rclcpp::Publisher<AdaptedImageType>::SharedPtr pub_;
-  rclcpp::Subscription<AdaptedImageType>::SharedPtr sub_;
+  rclcpp::Publisher<AdaptedImage>::SharedPtr pub_;
+  rclcpp::Subscription<AdaptedImage>::SharedPtr sub_;
 };
 ```
 
@@ -1375,7 +1563,7 @@ For high-bandwidth data (images, point clouds):
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Publisher sends, subscriber receives nothing | QoS mismatch | Check with `ros2 topic info -v`, align reliability/durability |
+| Publisher sends, subscriber receives nothing | With a DDS-based RMW often a QoS mismatch (`rmw_zenoh_cpp` has none, see section 9) | Check with `ros2 topic info -v`, align reliability/durability |
 | Subscriber gets messages but with huge delay | Large message + RELIABLE + small buffer | Increase depth or switch to BEST_EFFORT for sensor data |
 | Service call hangs forever | A wait blocks the response callback group or all workers | Prefer async request + callback return; verify group separation and available workers |
 | Action feedback not arriving | Client not spinning | Ensure client node is being spun (e.g., in MultiThreadedExecutor) |

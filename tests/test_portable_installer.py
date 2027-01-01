@@ -1,9 +1,11 @@
 """Portable installs never register hooks or replace unrelated files."""
 
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -12,8 +14,8 @@ from unittest.mock import Mock
 import pytest
 
 from scripts import install_skill as installer
-from tests.test_installers import (CLOSED_REPOSITORIES, MOUNTED_REPOSITORIES, _add_worktree, _git, _mounted,
-                                   _move_repository, _start_closed, _tree)
+from tests.test_installers import (CLOSED_REPOSITORIES, GIT_ENV, MOUNTED_REPOSITORIES, _add_worktree, _git,
+                                   _mounted, _move_repository, _start_closed, _tree)
 from tests.test_skill_contract import bundle as contract_bundle  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +49,103 @@ def test_copy_is_knowledge_only(source):
 def test_dry_run_changes_nothing(source):
     assert installer.install(source, target(source), dry_run=True)['status'] == 'dry-run'
     assert not target(source).parent.exists()
+
+
+def _rewrite(name, old, new):
+    def edit(source):
+        path = source / name
+        text = path.read_text(encoding='utf-8')
+        assert old in text
+        path.write_text(text.replace(old, new), encoding='utf-8')
+    return edit
+
+
+def _link_to(name):
+    def edit(source):
+        (source / name).parent.mkdir(exist_ok=True)
+        (source / name).exists() or (source / name).write_text('{}', encoding='utf-8')
+        _rewrite('SKILL.md', 'Read `', f'[See]({name}). Read `')(source)
+    return edit
+
+
+@pytest.mark.parametrize('edit,reason', [
+    (lambda source: None, None),
+    (_link_to('docs/sources.json'), None),
+    (_rewrite('SKILL.md', 'metadata:\n  version: "1.3.0"\n', ''), 'version'),
+    (_rewrite('SKILL.md', '"1.3.0"', '" "'), 'version'),
+    (_rewrite('SKILL.md', 'license: Apache-2.0', 'license: 3'), 'license must be a nonempty string'),
+    (_rewrite('SKILL.md', 'license: Apache-2.0', 'license: !!timestamp x'), 'YAML value that cannot be read'),
+    # The checkout may have any name, the installation only the one of this skill.
+    (_rewrite('SKILL.md', 'name: ros2-engineering-skills', 'name: other-skill'), 'Installed directory name must match'),
+    (_rewrite('agents/openai.yaml', 'engineering-skills for', 'engineering-skills-old for'), 'Codex default_prompt'),
+    (lambda source: (source / 'references/test.md').unlink(), 'Missing or escaping bundle file: references/test.md'),
+    (lambda source: (source / 'scripts/validate_skill.py').unlink(), 'validate_skill.py'),
+    # In the repository, but no installer of this layout copies them.
+    (_link_to('hooks/hooks.json'), 'Missing or escaping bundle file: hooks/hooks.json'),
+    (_link_to('tests/run_unit_tests.py'), 'Missing or escaping bundle file: tests/run_unit_tests.py'),
+    (_link_to('references/draft.md~'), 'Missing or escaping bundle file: references/draft.md~')])
+def test_a_dry_run_judges_the_source_as_the_installation_does(source, edit, reason):
+    edit(source)
+    before = _tree(source)
+    for dry_run in (True, False):
+        if reason is None:
+            report = installer.install(source, target(source), dry_run=dry_run)
+            assert report['status'] == ('dry-run' if dry_run else 'installed')
+            assert not dry_run or report['metadata_checked'] is True
+        else:
+            with pytest.raises(ValueError, match=re.escape(reason)):
+                installer.install(source, target(source), dry_run=dry_run)
+        assert target(source).exists() is (reason is None and not dry_run)
+        assert not dry_run or not target(source).parent.exists()
+    assert _tree(source) == before
+
+
+def test_a_dry_run_leaves_no_copy_behind_and_no_trace_in_git(source, git, tmp_path_factory, monkeypatch):
+    temporary = tmp_path_factory.mktemp('temporary')
+    monkeypatch.setattr(installer.tempfile, 'tempdir', str(temporary))
+    git(source, 'init', '--quiet', '--template=')
+    git(source, 'add', '.')
+    git(source, 'commit', '--quiet', '-m', 'only commit')
+    os.utime(source / 'SKILL.md')  # Git would like to look at the file again and to note that in its index
+    before = _tree(source)
+    installer.install(source, target(source), dry_run=True)
+    (source / 'references/test.md').unlink()
+    with pytest.raises(ValueError):
+        installer.install(source, target(source), dry_run=True)
+    after = {name: entry for name, entry in _tree(source).items() if name != 'references/test.md'}
+    assert after == {name: entry for name, entry in before.items() if name != 'references/test.md'}
+    assert list(temporary.iterdir()) == []
+
+
+@pytest.mark.parametrize('module', [
+    'raise ImportError("a library is missing")\n', '', None], ids=['cannot-start', 'empty', 'plain-directory'])
+def test_a_dry_run_without_pyyaml_says_what_it_did_not_check(source, module):
+    # Absent, broken, or only a directory of that name, which Python imports as well.
+    modules = source.parent / 'modules'
+    (modules / 'yaml').mkdir(parents=True)
+    if module is not None:
+        (modules / 'yaml/__init__.py').write_text(module, encoding='utf-8')
+    shutil.copy2(ROOT / 'scripts/install_skill.py', source / 'scripts/install_skill.py')
+    # -S: without the installed packages, where a real PyYAML would come first.
+    command = [sys.executable, '-B', *(['-S'] if module is None else []), str(source / 'scripts/install_skill.py'),
+               '--target', str(target(source))]
+    env = {**os.environ, 'PYTHONPATH': str(modules)}
+    done = subprocess.run([*command, '--dry-run'], capture_output=True, text=True, timeout=60, env=env)
+    assert done.returncode == 0 and done.stderr == '', done.stdout + done.stderr
+    assert json.loads(done.stdout)['metadata_checked'] is False
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60, env=env)
+    assert done.returncode == 1 and done.stderr == ''
+    assert 'PyYAML is required' in json.loads(done.stdout)['error']
+    assert not target(source).exists()
+
+
+def test_a_dry_run_does_not_start_the_scripts(source):
+    # docs/CLIENT_COMPATIBILITY.md says so: only an installation runs them.
+    (source / 'scripts/broken.py').write_text('def broken(:\n', encoding='utf-8')
+    assert installer.install(source, target(source), dry_run=True)['metadata_checked'] is True
+    with pytest.raises(ValueError, match='runtime check: scripts/broken.py'):
+        installer.install(source, target(source))
+    assert not target(source).exists()
 
 
 def test_existing_install_needs_force(source):
@@ -83,6 +182,26 @@ def test_validation_failure_preserves_previous_install(source):
     with pytest.raises(ValueError, match='failed validation'):
         installer.install(source, dst, force=True)
     assert (dst / 'SKILL.md').read_text() == previous
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_a_full_disk_leaves_the_previous_install(source, monkeypatch, dry_run):
+    dst = target(source)
+    installer.install(source, dst)
+    (dst / 'mine.txt').write_text('mine')
+    before = _tree(dst.parent)
+    copy = shutil.copy2
+
+    def fails_later(entry, to, **options):
+        if Path(entry).name == 'CHANGELOG.md':  # after the directories
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return copy(entry, to, **options)
+
+    monkeypatch.setattr(shutil, 'copy2', fails_later)
+    with pytest.raises(OSError, match='No space left on device'):
+        installer.install(source, dst, force=True, discard_local_changes=True, dry_run=dry_run)
+    after = _tree(dst.parent)
+    assert after == before
 
 
 def test_rename_failure_restores_previous_install(source, monkeypatch):
@@ -180,7 +299,7 @@ def test_cli_reports_failure(monkeypatch, capsys, exc):
 
 def test_zero_exit_without_valid_report_is_not_installed(source, monkeypatch):
     monkeypatch.setattr(installer.subprocess, 'run',
-                        Mock(return_value=Mock(returncode=0, stdout='{}', stderr='')))
+                        lambda *_, **options: Mock(returncode=0, stdout='{}' if options.get('text') else b'{}'))
     with pytest.raises(ValueError, match='unrecognized report'):
         installer.install(source, target(source))
     assert not target(source).exists()
@@ -224,6 +343,36 @@ def test_backup_rename_failure_leaves_original(source, monkeypatch):
         installer.install(source, dst, force=True, discard_local_changes=True)
     assert (dst / 'keep.txt').read_text() == 'original'
     assert not list(dst.parent.glob('.skill-backup-*'))
+
+
+@pytest.mark.parametrize('moment', ['before-aside', 'after-aside', 'before-swap', 'after-swap'])
+def test_an_interruption_of_the_swap_loses_nothing(source, monkeypatch, capsys, moment):
+    dst = target(source)
+    installer.install(source, dst)
+    (dst / 'keep.txt').write_text('mine')
+    before = _tree(dst)
+    rename = Path.rename
+
+    def interrupted(path, to):
+        step = 'aside' if path == dst else 'swap' if '.skill-install-' in str(path) else 'restore'
+        if moment == 'before-' + step:
+            raise KeyboardInterrupt
+        result = rename(path, to)
+        if moment == 'after-' + step:
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, 'rename', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        installer.install(source, dst, force=True, discard_local_changes=True)
+    backups = list(dst.parent.glob('.skill-backup-*/previous'))
+    if moment == 'after-swap':
+        assert len(backups) == 1 and _tree(backups[0]) == before
+        assert str(backups[0]) in capsys.readouterr().err and not (dst / 'keep.txt').exists()
+    else:
+        assert _tree(dst) == before and not list(dst.parent.glob('.skill-backup-*'))
+    assert not list(dst.parent.glob('.skill-install-*'))
+    assert not (dst.parent / ('.' + installer.NAME + '.install-lock')).exists()
 
 
 def test_backup_cleanup_failure_is_reported_without_rollback(source, monkeypatch):
@@ -285,21 +434,13 @@ def verify(dst, capsys):
 
 
 @pytest.fixture
-def fake_git(monkeypatch):
-    """Answer git calls from state; every other subprocess runs for real."""
-    state = {'head': 'a' * 40, 'porcelain': '', 'returncode': 0, 'calls': []}
-    real_run = installer.subprocess.run
-
-    def run(argv, **kwargs):
-        if argv[0] != 'git':
-            return real_run(argv, **kwargs)
-        state['calls'].append(list(argv))
-        if argv[3] == 'rev-parse':
-            return Mock(returncode=state['returncode'], stdout=state['head'] + '\n', stderr='')
-        return Mock(returncode=0, stdout=state['porcelain'], stderr='')
-
-    monkeypatch.setattr(installer.subprocess, 'run', run)
-    return state
+def git(monkeypatch):
+    """Git without the settings of this computer; returns the function that runs it."""
+    for name in [name for name in os.environ if name.startswith('GIT_')]:
+        monkeypatch.delenv(name)
+    for name, value in GIT_ENV.items():
+        monkeypatch.setenv(name, value)
+    return _git
 
 
 def test_manifest_records_every_installed_file(source):
@@ -324,6 +465,27 @@ def test_manifest_records_every_installed_file(source):
         assert installer.sha256_file(dst / relative) == digest
 
 
+@pytest.mark.parametrize('version', ['"1.3.0"', "'1.3.0'", '1.3.0', '"1.3.0"   # released', "\n    '1.3.0'"])
+def test_the_hooks_of_an_installed_copy_name_the_version_of_its_record(source, version):
+    skill = source / 'SKILL.md'
+    text = skill.read_text(encoding='utf-8')
+    assert 'version: "1.3.0"' in text
+    skill.write_text(text.replace('version: "1.3.0"', 'version: ' + version), encoding='utf-8')
+    for path in (ROOT / 'scripts').glob('*.py'):
+        shutil.copy2(path, source / 'scripts')
+    dst = target(source)
+    recorded = installer.install(source, dst)['source_version']
+    # The copy has no plugin.json to fall back on. What stands on a line of its own the hooks do not read.
+    expected = None if '\n' in version else recorded
+    env = dict(os.environ, SKILL_WORKSPACE=str(source.parent / 'ws'))
+    (source.parent / 'ws').mkdir()
+    for script, payload in (('skill_validate_hook.py', {'tool_name': 'Write', 'tool_input': {
+            'file_path': 'a.py', 'content': ''}}), ('skill_stop_hook.py', {}), ('skill_workspace_hook.py', {})):
+        done = subprocess.run([sys.executable, '-B', str(dst / 'scripts' / script)], input=json.dumps(payload),
+                              capture_output=True, text=True, env=env, timeout=30)
+        assert (recorded, json.loads(done.stdout)['bundle_version']) == ('1.3.0', expected), script
+
+
 def test_manifest_excludes_bytecode(source):
     (source / 'scripts/__pycache__').mkdir()
     (source / 'scripts/__pycache__/temp.pyc').write_bytes(b'test')
@@ -344,32 +506,229 @@ def test_source_commit_is_unknown_outside_a_checkout(source):
     assert manifest['source_commit'] is None and manifest['source_dirty'] is None
 
 
-def test_source_commit_records_head_and_bundle_scoped_dirty(source, fake_git):
-    fake_git['porcelain'] = ' M references/test.md\n'
+def head_of(checkout):
+    return subprocess.run(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], env=GIT_ENV,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def committed(checkout):
+    """Make the bundle a checkout whose installed paths are as in its one commit."""
+    repository(checkout)
+
+
+def write(root, *names):
+    for name in names:
+        path = Path(os.fsdecode(os.fsencode(root) + b'/' + os.fsencode(name)))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('new\n', encoding='utf-8')
+
+
+def test_the_commit_and_the_state_of_the_source_are_recorded(source, git):
+    committed(source)
     installer.install(source, target(source))
     manifest = manifest_of(target(source))
-    assert manifest['source_commit'] == 'a' * 40 and manifest['source_dirty'] is True
-    status = next(call for call in fake_git['calls'] if call[3] == 'status')
-    assert status[4:7] == ['--porcelain', '--ignored=matching', '--']
-    assert tuple(status[7:]) == installer.BUNDLE
+    assert (manifest['source_commit'], manifest['source_dirty']) == (head_of(source), False)
+    write(source, 'references/test.md')
+    installer.install(source, target(source), force=True)
+    assert manifest_of(target(source))['source_dirty'] is True
 
 
-def test_clean_checkout_is_not_dirty(source, fake_git):
-    assert installer.source_commit(source) == ('a' * 40, False)
+# What is done to a clean checkout, and whether the copied files then differ from its commit.
+CHANGES = {
+    'nothing': (lambda root: None, False),
+    'touched': (lambda root: os.utime(root / 'README.md', (1, 1)), False),
+    'modified': (lambda root: write(root, 'README.md'), True),
+    'untracked': (lambda root: write(root, 'references/local-note.md'), True),
+    'ignored-by-git-but-copied': (lambda root: write(root, 'evals/history/2026-10.jsonl'), True),
+    'outside-the-bundle': (lambda root: write(root, 'tests/test_new.py', 'notes.md'), False),
+    'generated': (lambda root: write(root, 'scripts/__pycache__/a.pyc', 'references/test.md.swp', 'docs/notes.md~',
+                                     'scripts/coverage.xml', 'docs/htmlcov/index.html'), False),
+    'deleted': (lambda root: (root / 'references/test.md').unlink(), True),
+    'git-rm': (lambda root: _git(root, 'rm', '--quiet', 'references/test.md'), True),
+    'no-longer-tracked': (lambda root: _git(root, 'rm', '--quiet', '--cached', 'references/test.md'), True),
+    'renamed': (lambda root: _git(root, 'mv', 'references/test.md', 'references/other.md'), True),
+    'moved': (lambda root: (root / 'references/test.md').rename(root / 'references/other.md'), True),
+    'renamed-to-a-backup': (lambda root: _git(root, 'mv', 'references/test.md', 'references/test.md~'), True),
+    'renamed-into-a-generated-directory': (lambda root: (
+        (root / 'references/htmlcov').mkdir(),
+        _git(root, 'mv', 'references/test.md', 'references/htmlcov/test.md')), True),
+    'renamed-from-a-backup': (lambda root: (
+        write(root, 'docs/a~'), _git(root, 'add', '-f', 'docs/a~'), _git(root, 'commit', '--quiet', '-m', 'backup'),
+        _git(root, 'mv', 'docs/a~', 'docs/a.md')), True),
+    'arrow-and-a-generated-name': (lambda root: write(root, 'docs/x -> htmlcov/note.md'), True),
+    'arrow-in-a-file-name': (lambda root: write(root, 'docs/a -> b.swp.md'), True),
+    'arrow-in-a-backup-name': (lambda root: write(root, 'docs/a -> b.swp'), False),
+    'quotes-spaces-and-hangul': (lambda root: write(root, 'docs/"a"  \ubcf4\uace0\uc11c.md'), True),
+    'the-same-as-a-backup': (lambda root: write(root, 'docs/"a"  \ubcf4\uace0\uc11c.md~'), False),
+    'staged-and-reverted': (lambda root: (
+        write(root, 'README.md'), _git(root, 'add', 'README.md'),
+        (root / 'README.md').write_text('# Test fixture\n')), False),
+    'intent-to-add': (lambda root: (
+        write(root, 'docs/new.md'), _git(root, 'add', '-N', 'docs/new.md')), True),
+    'a-repository-below-with-only-a-backup': (lambda root: (
+        write(root, 'docs/sub/x~'), _git(root / 'docs/sub', 'init', '--quiet')), True),
+}
+# Personal settings that change what `git status` or `git diff` prints, or whether they work at all.
+GIT_SETTINGS = (
+    '', '[status]\nshowUntrackedFiles = no\n', '[status]\nshowUntrackedFiles = all\n',
+    '[diff]\norderFile = /no/such/file\n',
+    '[core]\nquotePath = false\n[diff]\nrenames = copies\nautoRefreshIndex = false\nrelative = false\n')
 
 
-@pytest.mark.parametrize('porcelain,dirty', [
-    ('!! evals/history/2026-10.jsonl\n', True),      # ignored by git but copied
-    ('?? references/local-note.md\n', True),          # untracked and copied
-    (' M README.md\n', True),
-    ('!! scripts/__pycache__/\n', False),            # never copied
-    ('!! references/test.md.swp\n', False),          # editor backup, never copied
-    ('!! docs/notes.md~\n', False),
-    ('!! scripts/coverage.xml\n', False),            # generated, never copied
-])
-def test_dirty_follows_the_bytes_that_get_copied(source, fake_git, porcelain, dirty):
-    fake_git['porcelain'] = porcelain
-    assert installer.source_commit(source) == ('a' * 40, dirty)
+def states(source, monkeypatch):
+    """What source_commit() says about source under each of GIT_SETTINGS."""
+    found = []
+    settings = source.parent / 'gitconfig'
+    for text in GIT_SETTINGS:
+        settings.write_text(text, encoding='utf-8')
+        with monkeypatch.context() as patch:
+            patch.setenv('GIT_CONFIG_GLOBAL', str(settings))
+            found.append(installer.source_commit(source))
+    return found
+
+
+@pytest.mark.parametrize('change', CHANGES)
+def test_the_state_of_the_source_follows_the_files_that_get_copied(source, git, monkeypatch, change):
+    committed(source)
+    write(source, '.git/info/exclude')
+    (source / '.git/info/exclude').write_text('*.jsonl\n', encoding='utf-8')
+    act, dirty = CHANGES[change]
+    act(source)
+    assert states(source, monkeypatch) == [(head_of(source), dirty)] * len(GIT_SETTINGS)
+
+
+@pytest.mark.parametrize('ignored', [False, True], ids=['new', 'ignored-as-a-whole'])
+def test_a_new_directory_without_a_file_to_copy_is_no_change(source, git, monkeypatch, ignored):
+    committed(source)
+    if ignored:
+        write(source, '.git/info/exclude')
+        (source / '.git/info/exclude').write_text('/docs/new/\n', encoding='utf-8')
+    write(source, 'docs/new/x~', 'docs/new/__pycache__/x.pyc')
+    assert states(source, monkeypatch) == [(head_of(source), False)] * len(GIT_SETTINGS)
+    write(source, 'docs/new/x.md')
+    assert states(source, monkeypatch) == [(head_of(source), True)] * len(GIT_SETTINGS)
+
+
+def test_line_endings_count_only_where_git_does_not_convert_them(source, git):
+    committed(source)
+    text = (source / 'README.md').read_bytes()
+    (source / 'README.md').write_bytes(text.replace(b'\n', b'\r\n'))
+    assert installer.source_commit(source) == (head_of(source), True)
+    _git(source, 'config', 'core.autocrlf', 'true')
+    assert installer.source_commit(source) == (head_of(source), False)
+
+
+def test_a_merge_conflict_is_a_change(source, git):
+    committed(source)
+    for where in (('-b', 'side'), ('-',)):
+        _git(source, 'checkout', '--quiet', *where)
+        (source / 'README.md').write_text(where[0], encoding='utf-8')
+        _git(source, 'commit', '--quiet', '-a', '-m', 'edit')
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(source, 'merge', '--quiet', 'side')
+    assert installer.source_commit(source) == (head_of(source), True)
+
+
+@pytest.mark.parametrize('place', ['htmlcov/bundle', 'old~/bundle', 'vendor/bundle', 'x -> htmlcov/bundle'])
+def test_a_name_above_the_bundle_does_not_hide_a_change(source, git, place):
+    outer = source.parent / 'outer'
+    nested = outer / place
+    nested.parent.mkdir(parents=True)
+    source.rename(nested)
+    for folder in ('evals', 'examples'):
+        write(nested, folder + '/note.md')
+    _git(outer, 'init', '--quiet', '--template=')
+    _git(outer, 'add', '-f', '.')
+    _git(outer, 'commit', '--quiet', '-m', 'vendored')
+    assert installer.source_commit(nested) == (head_of(outer), False)
+    write(nested, 'README.md')
+    assert installer.source_commit(nested) == (head_of(outer), True)
+
+
+# Python's UTF-8 decoder refuses both; Latin-1 names come from old archives.
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='the file system refuses a name that is not UTF-8')
+@pytest.mark.parametrize('name,dirty', [(b'references/caf\xe9.md', True), (b'references/caf\xe9~', False)])
+def test_a_name_that_cannot_be_decoded_does_not_stop_the_installation(source, git, name, dirty):
+    committed(source)
+    _git(source, 'config', 'core.quotePath', 'false')
+    write(source, os.fsdecode(name))
+    installer.install(source, target(source))
+    manifest = manifest_of(target(source))
+    assert (manifest['source_commit'], manifest['source_dirty']) == (head_of(source), dirty)
+    assert installer.drift_report(target(source))['status'] == 'clean'
+
+
+def test_a_locale_that_cannot_show_a_name_does_not_stop_the_installation(source, git):
+    # A name of a Korean user where Python decodes with the locale, as with a Windows code page.
+    committed(source)
+    _git(source, 'config', 'core.quotePath', 'false')
+    write(source, 'references/\ubcf4\uace0\uc11c.md')
+    run = subprocess.run(
+        [sys.executable, '-B', '-c', 'import json, sys; sys.path.insert(0, sys.argv[1]); import install_skill as i; '
+         'print(json.dumps(i.source_commit(sys.argv[2])))', str(ROOT / 'scripts'), str(source)],
+        capture_output=True, text=True, env={**GIT_ENV, 'LC_ALL': 'C', 'PYTHONUTF8': '0', 'PYTHONCOERCECLOCALE': '0'})
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == [head_of(source), True]
+
+
+def test_the_git_directory_of_another_repository_is_not_read(source, git, monkeypatch):
+    # A hook that Git runs in a linked worktree, for example, has GIT_DIR set.
+    committed(source)
+    other = source.parent / 'other'
+    write(other, 'README.md')
+    _git(other, 'init', '--quiet')
+    _git(other, 'add', '.')
+    _git(other, 'commit', '--quiet', '-m', 'other')
+    expected = (head_of(source), False)
+    assert expected[0] != head_of(other)
+    plain = source.parent / 'plain'
+    plain.mkdir()
+    for variables in ({'GIT_DIR': str(other / '.git')}, {'GIT_INDEX_FILE': str(other / 'missing')},
+                      {'GIT_DIR': str(other / '.git'), 'GIT_WORK_TREE': str(other)},
+                      {'GIT_COMMON_DIR': str(other / '.git')}, {'GIT_OBJECT_DIRECTORY': str(other / '.git/objects')},
+                      {'GIT_DIR': str(other / '.git'), 'GIT_PREFIX': 'docs/'}):
+        with monkeypatch.context() as patch:
+            for name, value in variables.items():
+                patch.setenv(name, value)
+            assert installer.source_commit(source) == expected, variables
+            assert installer.source_commit(plain) == (None, None), variables
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() != 0, reason='needs a source of another user')
+def test_a_setting_from_the_environment_still_counts(source, git, monkeypatch):
+    # Git reads the repository of another user only when safe.directory names it.
+    committed(source)
+    commit = head_of(source)
+    for folder, _directories, files in os.walk(source):
+        for path in (folder, *(os.path.join(folder, name) for name in files)):
+            os.chown(path, 12345, 12345)
+    assert installer.source_commit(source) == (None, None)
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '1')
+    monkeypatch.setenv('GIT_CONFIG_KEY_0', 'safe.directory')
+    monkeypatch.setenv('GIT_CONFIG_VALUE_0', str(source))
+    assert installer.source_commit(source) == (commit, False)
+
+
+@pytest.mark.parametrize('failure', [
+    subprocess.TimeoutExpired('git', 20), OSError('no memory'), Mock(returncode=128, stdout=b'', stderr=b'fatal')],
+    ids=['timeout', 'error', 'exit-code'])
+@pytest.mark.parametrize('query', ['diff', 'ls-files'])
+def test_changes_that_cannot_be_read_leave_the_commit(source, git, monkeypatch, capsys, query, failure):
+    committed(source)
+    real_run = subprocess.run
+
+    def run(argv, **kwargs):
+        if argv[0] == 'git' and query in argv:
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(installer.subprocess, 'run', run)
+    installer.install(source, target(source))
+    code, report = verify(target(source), capsys)
+    assert code == 0 and report['status'] == 'clean'
+    assert (report['source_commit'], report['source_dirty']) == (head_of(source), None)
 
 
 def test_editor_backups_are_not_installed(source):
@@ -391,9 +750,11 @@ def test_symlink_under_an_ignored_name_is_still_drift(source, capsys):
     assert code == 1 and report['symlinks'] == ['.mypy_cache']
 
 
-@pytest.mark.parametrize('head,returncode', [('a' * 40, 1), ('short', 0)])
-def test_source_commit_rejects_unusable_git_output(source, fake_git, head, returncode):
-    fake_git.update(head=head, returncode=returncode)
+@pytest.mark.parametrize('head,returncode', [(b'a' * 40, 1), (b'short', 0), (b'\xff' * 40, 0)],
+                         ids=['failed', 'too-short', 'not-a-commit'])
+def test_source_commit_rejects_unusable_git_output(source, monkeypatch, head, returncode):
+    monkeypatch.setattr(installer.subprocess, 'run',
+                        Mock(return_value=Mock(returncode=returncode, stdout=head + b'\n', stderr=b'')))
     assert installer.source_commit(source) == (None, None)
 
 

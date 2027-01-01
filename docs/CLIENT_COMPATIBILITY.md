@@ -26,7 +26,7 @@ python3 -c "import yaml"
 Run the next commands in this clone, and only when you trust its contents. They use Codex as
 the example. For another client, replace `codex` with `cursor`, `gemini`, or `claude`.
 
-To see where the skill would go, without writing anything:
+To see where the skill would go and whether its files are complete, without writing anything there:
 
 ```bash
 python3 scripts/install_skill.py --client codex --dry-run
@@ -85,6 +85,12 @@ skill moves: the staged copy must pass the portable validator, import every bund
 script, and start each command-line tool with `--help`. Nested symlinks and replacing
 arbitrary non-skill directories are deliberately refused.
 
+`--dry-run` makes the same checks of the source and the target, and runs the validator on a copy in
+the temporary directory of the system, which it deletes again. An error in the metadata or a file
+that `SKILL.md` names and the installation would not have therefore ends it with exit 1, as it ends
+an installation. It does not start the scripts, take the installer lock, or test whether the target
+can be written, so a successful dry run does not show that the installation will succeed.
+
 Each installation carries `INSTALL_PROVENANCE.json` (schema 1): the source
 version, what Git reported about the source, the installer version, and a SHA-256
 digest per installed file.
@@ -95,10 +101,11 @@ The Git fields are hints, not proof of origin:
   unpacked archive or a vendored copy inside another repository, that is a commit of the other
   repository. Outside Git, both fields are `null`.
 - `source_dirty` is `true` when Git reports a change in the files that the installer copies.
-  Modified, untracked, and ignored files count, so a regenerated `evals/history/*.jsonl` marks
-  the source dirty and is installed. `false` does not prove that the installed files equal that
-  commit: a tracked file that was renamed with `git mv` to an excluded name, such as `notes.md~`,
-  is missed.
+  Modified, deleted, renamed, untracked, and ignored files count, so a regenerated
+  `evals/history/*.jsonl` marks the source dirty and is installed. It is `null` when Git named the
+  commit but not the changes. `false` does not prove that the installed files equal that commit: a
+  file marked `skip-worktree` or `assume-unchanged` is missed, and so is a difference that Git's own
+  conversion makes, such as line endings with `core.autocrlf`.
 - `--verify` compares the installation with its own manifest and with nothing else. `clean`
   confirms neither field, nor that the files are an official release.
 
@@ -123,7 +130,9 @@ there:
 
 Move notes, backups, and evaluation history that you want to keep out of the skill directory
 first. Git ignores `evals/history/*.jsonl`, but the installer does not: a file that is added or
-changed there after the installation is drift.
+changed there after the installation is drift. Since `eval_runner.py` 1.3.0, `--parity` writes no
+history into a copy that has an install record. To go on with a history from an earlier version,
+move its files out and name their new directory with `--history-dir`.
 
 `install_skill.py --verify` exits 0 only when the installation is `clean`: the
 manifest is a valid schema-1 record of this skill (`schema_version` the integer
@@ -154,12 +163,12 @@ purpose, because the manifest and the files can be edited together. The installe
 locations; name a non-default directory with `--target`.
 
 The legacy `install.sh` and `install.ps1` remain full-checkout copy/link tools. They write
-no manifest and refuse to replace a target that is a symbolic link or reparse point, so a
-link shared by several clients is never replaced by a copy; re-run with the resolved path as
+no provenance manifest and refuse to replace a target that is a symbolic link or reparse point,
+so a link shared by several clients is never replaced by a copy; re-run with the resolved path as
 the target instead, unless the link leads to a checkout, which `git pull` updates. Their
-`--force` (`-Force`) does not look for local changes: files that you changed or added are
-deleted without a warning, so back them up first. It only replaces a directory that is a
-previous installation of this skill: `SKILL.md` naming `ros2-engineering-skills`, a
+`--force` (`-Force`) replaces an installation also when it holds local changes, and then keeps
+the previous one; see [local changes](#local-changes-and-the-legacy-installers). It only replaces
+a directory that is a previous installation of this skill: `SKILL.md` naming `ros2-engineering-skills`, a
 `references/` directory, and, when an `INSTALL_PROVENANCE.json` is present, a manifest that
 passes the same identity rule (`schema_version` the integer 1, `skill_name` exactly
 `ros2-engineering-skills`) that `install_skill.py --verify` applies first; `--verify`
@@ -213,9 +222,42 @@ another letter case is not recognised there. To replace an installation,
 `-samefile`. A target path with a newline in it is refused. No installer
 recognises these three cases: a target below a mount of a directory inside the
 checkout, such as `references/` mounted elsewhere; an old installation below
-which such a directory is mounted, where replacing the installation deletes the
-files of that directory; and a network share of the same Windows computer
+which such a directory is mounted, where deleting the installation deletes the
+files of that directory (`install.sh` and `install.ps1` take them for added files
+and keep the installation, unless `--discard-local-changes` is given); and a network share of the same Windows computer
 (`\\localhost\...`).
+
+#### Local changes and the legacy installers
+
+`install.sh --force` and `install.ps1 -Force` end with exit code 0 also when the installation they
+replaced held local changes, so scripts that update with them go on working. What happens to the
+previous installation is decided after the new one is in place:
+
+- **Every file in it is accounted for:** it is deleted. The installers write what they copied to
+  `LEGACY_INSTALL.json` in the copy (since 1.14.0). A file counts as accounted for when it is still as
+  recorded there, or in the `INSTALL_PROVENANCE.json` of a copy from `install_skill.py`, or when the new
+  copy has the same file.
+- **A file, link, or special file was changed or added,** editor backups and swap files (`*~`,
+  `*.swp`, `*.swo`) included: the whole previous installation is kept, and a warning names its path and
+  the first of these files.
+- **It cannot be told:** it is kept too. This is so when a file cannot be read, when no Python 3.10 or
+  later runs, and once for each copy that 1.13.1 or earlier made, because it has no record.
+
+`--discard-local-changes` (`-DiscardLocalChanges`), only together with `--force`, deletes it in each case.
+`--dry-run` prints what would happen in its `previous=` line and changes nothing. Caches and coverage
+output from the list above are not looked at, nor are empty directories and file permissions; a file
+that you deleted leaves nothing to keep.
+
+The backup is a directory `.ros2-engineering-skills-backup-*` above the `skills/` directory of the
+target, such as in `~/.claude`, so that clients do not find a second copy of the skill. It is moved
+there only by renaming. When that is not possible, for example because `skills/` is a mounted volume or
+the directory above it is not writable, it stays next to the target as `.skill-backup-*/previous`, and
+a second warning says so. Take over what you need, then delete the backup: no installer does that.
+
+A copy from `install_skill.py` has no hooks, but a legacy copy is the whole checkout with
+`.claude-plugin/` and `hooks/`. Both installers warn when they replace the first by the second. A copy
+that is put into a `.claude/skills` directory gets the note that a client may register its hooks, as a
+link does.
 
 A `--link` install points the client at the whole checkout, including
 `.claude-plugin/plugin.json` and `hooks/hooks.json`. A client that scans the
@@ -236,11 +278,16 @@ configuration they read at start-up; restart them. Use
 ### Recovery
 
 Portable installs are serialized with a sibling `.ros2-engineering-skills.install-lock`
-directory. After an interrupted process, remove that lock only after confirming
-no installer is still running. If replacement and rollback both fail, the error
-identifies a `.skill-backup-*/previous` directory containing the old installation;
-it is deliberately not automatically deleted. A `backup_retained` field on a
-successful result means old-backup cleanup failed, not that installation failed.
+directory. After an interrupted process, remove that lock only after confirming no
+installer is still running. If replacement and rollback both fail, the error identifies
+a `.skill-backup-*/previous` directory containing the old installation; it is
+deliberately not automatically deleted. The same holds for a run of `install.sh` or
+`install.ps1` that is interrupted before it has decided about the previous installation:
+the message names where it is. A process that was killed says nothing, and neither does
+PowerShell when it is terminated; look for such a directory, and for
+`.ros2-engineering-skills-backup-*` next to the `skills` directory, before you remove
+the lock. A `backup_retained` field on a successful result means old-backup cleanup
+failed, not that installation failed.
 
 If an installation is too damaged to replace, for example without its `SKILL.md`, look at
 what is in the directory and back up what you need. Then move it out of the installation
@@ -257,9 +304,10 @@ Up to three Python interpreters can be involved, and each needs its own PyYAML:
 | Claude Code plugin hooks | The `python3` on the `PATH` that Claude Code was started with | Parameter files, Nav2 YAML files, and some service requests are not checked, and the report says so |
 | Validators that your agent runs, in any client | The `python3` that the agent's shell finds | The workspace check skips parameter files and says so |
 
-The installer's `--verify` and `--dry-run` work without PyYAML, so a successful dry run does not
-show that the installation will succeed. `rosbag2_qos_checker.py` and `validate_skill.py` stop
-with an error and exit with 1.
+The installer's `--verify` and `--dry-run` work without PyYAML. The dry run then cannot read the
+metadata of the skill: it reports `"metadata_checked": false` and leaves out the validator.
+[Replacing an installation](#replacing-an-installation) says what no dry run checks.
+`rosbag2_qos_checker.py` and `validate_skill.py` stop with an error and exit with 1.
 
 The service requests are the ones whose content decides whether a call can move hardware:
 `SetParameters`, `SetParametersAtomically`, `ChangeState`, and
@@ -510,7 +558,10 @@ running session does not see a later change.
 
 Turning off only `SessionStart` leaves the check at Stop on. Without the record from the start, it
 cannot tell old findings from new ones and hands each of them to the agent once. The same happens
-in a resumed, compacted, or forked session that has no record; one that has a record keeps it. To
+in a resumed, compacted, or forked session that has no record; one that has a record keeps it.
+When you resume a session with another exclusion or ignore marker, or after an update of the
+plugin, the findings it did not see at the start are not called new. They are shown to you, and
+only those in packages that the session changed are handed to the agent. To
 see the findings without handing them to the agent, use `ROS2_SKILL_WORKSPACE=advise`. To end the
 checks at Stop, turn off `Stop`; `all` turns off every hook of this plugin.
 
@@ -598,8 +649,7 @@ command that can move hardware is surfaced by the plugin hook: `advise`
 (default), `ask`, or `off`. The [manual check](TOOLS.md#skill_validate_hookpy) honors `off` too,
 but only the plugin asks. The detection rules and their limits are in the
 [skill contract](SKILL_CONTRACT.md#commands-that-can-move-hardware). `ask` does not cover every
-command that can move hardware: a controller spawner started with `ros2 run`, for example, passes
-without a question.
+command that can move hardware: `ros2 launch`, for example, passes without a question.
 
 `ask` is an experimental option. What the Claude Code hooks reference states
 (reviewed 2026-12-30) and what has been observed are different things:

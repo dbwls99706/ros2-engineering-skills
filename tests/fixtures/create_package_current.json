@@ -1,0 +1,227 @@
+{
+ "description": "sha256 of each file that scripts/create_package.py writes now. Recorded with: python tests/test_create_package.py",
+ "golden": {
+  "cpp": {
+   "argv": [
+    "--type",
+    "cpp"
+   ],
+   "files": {
+    "CMakeLists.txt": "00c50f90913edb26d4b2b22aa7f4e50402f20151024a3db65af3e5eaabb66b8c",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "08b6fc5bd6ee7e8befed028023afd504fb571674d8a5eb813502c0edae49b550",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "452f338d184dac277068293788453f1e39256dbf918183e808848cef96e94e4d",
+    "package.xml": "f88fc78e8defe0f90f38f18184f217b25bf5c30a4650d8958a7a38781c0e17fd",
+    "src/demo_node.cpp": "a6787f52c1c08022049523698d49c8dbcd5fbcbd7e2492b8d03d3f4a03df4b14",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   }
+  },
+  "cpp_component": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--component"
+   ],
+   "files": {
+    "CMakeLists.txt": "b77cca6bed4dfccc3975976644871d1af25df3cc4cbffcfa4b5d174ea2135a18",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "08b6fc5bd6ee7e8befed028023afd504fb571674d8a5eb813502c0edae49b550",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "452f338d184dac277068293788453f1e39256dbf918183e808848cef96e94e4d",
+    "package.xml": "b94231b5964dcf7fcadc4a3378269fe2c22703a1af767c37be0a6247ce90fa73",
+    "src/demo_node.cpp": "a2382422e30e719b77068601fee1f89cf54ed45a17edc0aa63ea14fd97c1de23",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   }
+  },
+  "cpp_component_robots2": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--component",
+    "--robots",
+    "2"
+   ],
+   "files": {
+    "CMakeLists.txt": "b77cca6bed4dfccc3975976644871d1af25df3cc4cbffcfa4b5d174ea2135a18",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "22496066fc04768c212dc05c2a9adff87653313f3d149098e975269d30f4da04",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "452f338d184dac277068293788453f1e39256dbf918183e808848cef96e94e4d",
+    "launch/fleet.launch.py": "2b7728997ca19e0e248acb8a510855d462a4209980a4680316ec28b8ce85318e",
+    "package.xml": "b94231b5964dcf7fcadc4a3378269fe2c22703a1af767c37be0a6247ce90fa73",
+    "src/demo_node.cpp": "a2382422e30e719b77068601fee1f89cf54ed45a17edc0aa63ea14fd97c1de23",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   }
+  },
+  "cpp_maintainer": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--maintainer-name",
+    "Jane Doe",
+    "--maintainer-email",
+    "jane@example.com"
+   ],
+   "files": {
+    "CMakeLists.txt": "00c50f90913edb26d4b2b22aa7f4e50402f20151024a3db65af3e5eaabb66b8c",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "08b6fc5bd6ee7e8befed028023afd504fb571674d8a5eb813502c0edae49b550",
+    "include/demo/demo_node.hpp": "4bd4c7c725da05ccbe846244b063f0d50a90761df1c4e1e8ee3c18710acb91c2",
+    "launch/bringup.launch.py": "8cf778bcbdd1432c80ad2d8f5823b8aa2eddf713fe1bdfdca6aaad9cc4500699",
+    "package.xml": "0bda559e00a6e2c0d2078073fc8d60985f4538bd275e421b4fd1a94fcd7f8b3d",
+    "src/demo_node.cpp": "ce963c38132cde53c2c7ba51ac5706d7ede111dbcf43e4ae44e1aa4133c428fd",
+    "src/main.cpp": "989c0a77d500226b39bb314c039a97d3cda5e8c1a4835faf7eba2fa6abdfe1cb",
+    "test/test_demo.cpp": "6f8a3f883b96b90d5bc98f5a1e1a54c5e8553a638f6680ba3cc3574d528dd186"
+   }
+  },
+  "cpp_robots2": {
+   "argv": [
+    "--type",
+    "cpp",
+    "--robots",
+    "2"
+   ],
+   "files": {
+    "CMakeLists.txt": "00c50f90913edb26d4b2b22aa7f4e50402f20151024a3db65af3e5eaabb66b8c",
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "22496066fc04768c212dc05c2a9adff87653313f3d149098e975269d30f4da04",
+    "include/demo/demo_node.hpp": "85314dc4c635f16fc65818b29cfb9bc5c5b9f722a88e4cd04ac9f803d3d88710",
+    "launch/bringup.launch.py": "452f338d184dac277068293788453f1e39256dbf918183e808848cef96e94e4d",
+    "launch/fleet.launch.py": "2b7728997ca19e0e248acb8a510855d462a4209980a4680316ec28b8ce85318e",
+    "package.xml": "f88fc78e8defe0f90f38f18184f217b25bf5c30a4650d8958a7a38781c0e17fd",
+    "src/demo_node.cpp": "a6787f52c1c08022049523698d49c8dbcd5fbcbd7e2492b8d03d3f4a03df4b14",
+    "src/main.cpp": "f53fe3f3b183ed2e18d953d1f9d8130a0c676bdd2521f9c06439a050076dee85",
+    "test/test_demo.cpp": "5688002418884041d99a1e1fa6ff38442de9c368395c5bae3819e35ccdef14bc"
+   }
+  },
+  "hardware_interface": {
+   "argv": [
+    "--type",
+    "hardware_interface"
+   ],
+   "files": {
+    "CMakeLists.txt": "7eddbdc20aeed78a91028b62520dd9af0ccc7e458d1f213b3ed702ed2d8f077f",
+    "README.md": "0dfcc9fadaf0989562dd00f6627b08593c523292a88a3c9c8a87b135f5dce4bb",
+    "cmake/hw_api_probe/CMakeLists.txt": "8d9fd44031960b14ca6dfb6e6d42e9fa81d9c0ca167c7b2f1b1b2024bbb0da93",
+    "cmake/hw_api_probe/main.cpp": "bcacb8fd271ccebab9ab3cb4bf4ff10382bf7e1848f0610bd79e79ea5986f762",
+    "config/controllers.yaml": "4c519a082350cea1ee92ad720e958cd2656a8860b97d6e90444eefcd0649478b",
+    "config/demo.ros2_control.xacro": "95a70fa5a24fae097052ee8ec099579096ef72cf40e53b6b9e4635eb89638a9f",
+    "demo_plugin.xml": "1d2bf4b3a567f08de612331169982222d3967bfcb2b2b4609540ab735f9783dd",
+    "include/demo/demo_hardware.hpp": "2530e1dacb78d4933bb65c347a00720ad046c89e28b9d3791b3f6b1d27415fe3",
+    "package.xml": "c552d8f2a895f60926fc9eb12edd2a00d0d1744fcdc79571a9da54da86ae4486",
+    "src/demo_hardware.cpp": "95f7447fa5fe65019cce3593ec8ed71fb8502a6d9feba9fca3f63710095e54e8",
+    "test/test_demo.cpp": "b74de21f213b233777222f740b430dcec7a06803d5506329395b826eabd9e58d"
+   }
+  },
+  "interfaces": {
+   "argv": [
+    "--type",
+    "interfaces"
+   ],
+   "files": {
+    "CMakeLists.txt": "1a0853c4156ce698fc3559981a6e8a0c111173e9fa3684d728c6af24af9d6e78",
+    "README.md": "2fd76f6665d14c8e5f6bdd0dd426b9bde45e39aefeb86bc6101cab9a4a83e8f9",
+    "msg/Status.msg": "0fab8f0958d8887403481e8cf0b5c97323e087f73490e9defb1a7c89bfe590d0",
+    "package.xml": "9b2b60260886b3bacbee1022bd7db7b6365bfc86a5aaf5d11d8a6f0f608c3ad8",
+    "srv/SetMode.srv": "6d38e586ab69ab78e712bc2e8f372ea377f929eca6064615ef578239936dd67e"
+   }
+  },
+  "python": {
+   "argv": [
+    "--type",
+    "python"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "1156ce7343fb6668b328dc726e8bb34b186408c27773aab9036945919685d8b6",
+    "demo/__init__.py": "6c438577d7c37c512b5357d493917ce3afc136efa08ed1d1ae5a82193f92080a",
+    "demo/demo_node.py": "0b925ac6eb0a8dafa94e24d4af2ceb19aaa389318e73b059d6bcf527227daffe",
+    "launch/bringup.launch.py": "5bd431a0cf9946f210ff99da70dd0863c9bfb86224e5d020f6e8cc6d78cdc9cc",
+    "package.xml": "915cedaec945dcafa430fa3a245789b6bb25cf9658f881bfab3e236878574c85",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "a0b62d9030272fab2ac805e36029bfd20c0e3e72a628a72cf289961e6ae09095",
+    "test/test_copyright.py": "1d27aca269b75b9dabc7ec220c22dcc4009a79d0b7ff0615d2e8a4c78dfb0c57",
+    "test/test_demo.py": "97c2ffa068734faa3ce08a7c59cb8c9170cf7bd1ae53bc5a13e12a74d0fe5d7b",
+    "test/test_flake8.py": "5e057d127e7b1a3fcc2cef1eb004ea9b3a3c4f6dec879ab89df825d561bc084c",
+    "test/test_pep257.py": "6f1d9c154062984638e1a5c8e53edf1999bcba38bd0683e24f12924cbc0575f7"
+   }
+  },
+  "python_lifecycle": {
+   "argv": [
+    "--type",
+    "python",
+    "--lifecycle"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "1156ce7343fb6668b328dc726e8bb34b186408c27773aab9036945919685d8b6",
+    "demo/__init__.py": "6c438577d7c37c512b5357d493917ce3afc136efa08ed1d1ae5a82193f92080a",
+    "demo/demo_node.py": "02643378d0efdb429020695abef42317424a821f8f7adcb29f7f321230130d4f",
+    "launch/bringup.launch.py": "452f338d184dac277068293788453f1e39256dbf918183e808848cef96e94e4d",
+    "package.xml": "17ee1096d068110626b4c6a864a8c45c758af91fafcb194d822164f6b82ff0bd",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "a0b62d9030272fab2ac805e36029bfd20c0e3e72a628a72cf289961e6ae09095",
+    "test/test_copyright.py": "1d27aca269b75b9dabc7ec220c22dcc4009a79d0b7ff0615d2e8a4c78dfb0c57",
+    "test/test_demo.py": "d5009869a762ae8b377920d7a5f3299ee49c1ec9c48adfcec586928a0cc70d5a",
+    "test/test_flake8.py": "5e057d127e7b1a3fcc2cef1eb004ea9b3a3c4f6dec879ab89df825d561bc084c",
+    "test/test_pep257.py": "6f1d9c154062984638e1a5c8e53edf1999bcba38bd0683e24f12924cbc0575f7"
+   }
+  },
+  "python_lifecycle_robots3": {
+   "argv": [
+    "--type",
+    "python",
+    "--lifecycle",
+    "--robots",
+    "3"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "54c8a7ba7283094d10554c43ca98bcc73d030495bc1cde059d4f67ed0b953684",
+    "demo/__init__.py": "6c438577d7c37c512b5357d493917ce3afc136efa08ed1d1ae5a82193f92080a",
+    "demo/demo_node.py": "02643378d0efdb429020695abef42317424a821f8f7adcb29f7f321230130d4f",
+    "launch/bringup.launch.py": "452f338d184dac277068293788453f1e39256dbf918183e808848cef96e94e4d",
+    "launch/fleet.launch.py": "cf2ff444a33f463e6e83f5011a048d146a2e9c9fc5bc90809c7fe70d6277908c",
+    "package.xml": "17ee1096d068110626b4c6a864a8c45c758af91fafcb194d822164f6b82ff0bd",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "a0b62d9030272fab2ac805e36029bfd20c0e3e72a628a72cf289961e6ae09095",
+    "test/test_copyright.py": "1d27aca269b75b9dabc7ec220c22dcc4009a79d0b7ff0615d2e8a4c78dfb0c57",
+    "test/test_demo.py": "d5009869a762ae8b377920d7a5f3299ee49c1ec9c48adfcec586928a0cc70d5a",
+    "test/test_flake8.py": "5e057d127e7b1a3fcc2cef1eb004ea9b3a3c4f6dec879ab89df825d561bc084c",
+    "test/test_pep257.py": "6f1d9c154062984638e1a5c8e53edf1999bcba38bd0683e24f12924cbc0575f7"
+   }
+  },
+  "python_robots3": {
+   "argv": [
+    "--type",
+    "python",
+    "--robots",
+    "3"
+   ],
+   "files": {
+    "README.md": "403dee495c6b74bebe5968918738fe08d56c527f0cab3bb0681eea03f45ff278",
+    "config/params.yaml": "54c8a7ba7283094d10554c43ca98bcc73d030495bc1cde059d4f67ed0b953684",
+    "demo/__init__.py": "6c438577d7c37c512b5357d493917ce3afc136efa08ed1d1ae5a82193f92080a",
+    "demo/demo_node.py": "0b925ac6eb0a8dafa94e24d4af2ceb19aaa389318e73b059d6bcf527227daffe",
+    "launch/bringup.launch.py": "5bd431a0cf9946f210ff99da70dd0863c9bfb86224e5d020f6e8cc6d78cdc9cc",
+    "launch/fleet.launch.py": "3812592cb702ea2f0a0f384a1587c5595263b6b9faea733625a8a507dc106c55",
+    "package.xml": "915cedaec945dcafa430fa3a245789b6bb25cf9658f881bfab3e236878574c85",
+    "resource/demo": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "setup.cfg": "536d7bb6a0acb221e458e6707de55186d9624f9f91780bdd07b461e052d4d09f",
+    "setup.py": "a0b62d9030272fab2ac805e36029bfd20c0e3e72a628a72cf289961e6ae09095",
+    "test/test_copyright.py": "1d27aca269b75b9dabc7ec220c22dcc4009a79d0b7ff0615d2e8a4c78dfb0c57",
+    "test/test_demo.py": "97c2ffa068734faa3ce08a7c59cb8c9170cf7bd1ae53bc5a13e12a74d0fe5d7b",
+    "test/test_flake8.py": "5e057d127e7b1a3fcc2cef1eb004ea9b3a3c4f6dec879ab89df825d561bc084c",
+    "test/test_pep257.py": "6f1d9c154062984638e1a5c8e53edf1999bcba38bd0683e24f12924cbc0575f7"
+   }
+  }
+ },
+ "package_name": "demo"
+}

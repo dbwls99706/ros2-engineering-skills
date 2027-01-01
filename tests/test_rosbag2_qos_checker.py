@@ -117,10 +117,15 @@ class TestParseYamlQoS:
         assert qos["history"].value == History.KEEP_ALL
         assert qos["reliability"].recorded == "reliable (1)"
 
-    def test_names_are_read_whatever_their_case(self):
-        qos = _parse_yaml_qos({"reliability": " Best_Effort ", "durability": "VOLATILE"})
-        assert qos["reliability"].value == Reliability.BEST_EFFORT
-        assert qos["durability"].value == Durability.VOLATILE
+    @pytest.mark.parametrize("change", [str.upper, str.title, " {} ".format, "{} ".format])
+    def test_a_name_counts_only_as_rmw_writes_it(self, change):
+        names = {"reliability": "best_effort", "durability": "volatile", "history": "keep_all",
+                 "liveliness": "manual_by_topic"}
+        exact = _parse_yaml_qos(names)
+        other = _parse_yaml_qos({name: change(value) for name, value in names.items()})
+        for name in names:
+            assert exact[name].established
+            assert not other[name].established and other[name].why == f"is not a {name} value"
 
     def test_nothing_is_filled_in_for_a_policy_that_is_not_recorded(self):
         qos = _parse_yaml_qos({})
@@ -201,7 +206,7 @@ class TestDurations:
         (500_000_000, 500_000_000, "500 ms"),
         (100, 100, "100 ns"),
         (1_000_001, 1_000_001, "1000001 ns"),
-        (5_000_000.0, 5_000_000, "5 ms"),
+        ({"sec": "1", "nsec": "0x10"}, 1_000_000_016, "1000000016 ns"),
     ])
     def test_finite(self, raw, nanoseconds, spelled):
         read = self.read(raw)
@@ -212,7 +217,8 @@ class TestDurations:
         read = self.read(raw)
         assert read.established and read.value == 0 and read.recorded == "unspecified"
 
-    @pytest.mark.parametrize("raw", [INFINITE, 9_223_372_036_854_775_807])
+    @pytest.mark.parametrize("raw", [INFINITE, 9_223_372_036_854_775_807, {"sec": 2147483647, "nsec": 4294967295},
+                                     {"sec": 2147483647, "nsec": 2147483647}])
     def test_infinite(self, raw):
         read = self.read(raw)
         assert read.established and read.value == math.inf and read.recorded == "infinite"
@@ -224,7 +230,7 @@ class TestDurations:
 
     @pytest.mark.parametrize("raw", [
         "invalid", None, True, -1, 1.5, [1, 2], {}, {"sec": 1}, {"nsec": 5},
-        {"sec": -1, "nsec": 0}, {"sec": 1, "nsec": -5}, {"sec": "1", "nsec": 0},
+        {"sec": -1, "nsec": 0}, {"sec": 1, "nsec": -5}, {"sec": 1.0, "nsec": 0}, 5e6,
         {"sec": True, "nsec": 0}, {"sec": 9223372036, "nsec": 854775808},
     ])
     def test_damaged(self, raw):
@@ -241,10 +247,15 @@ class TestDurations:
         assert qos["lifespan"].value == 2_000_000_000
         assert qos["liveliness_lease_duration"].value == math.inf
 
-    @pytest.mark.parametrize("raw, good", [(10, True), (0, True), (-1, False), ("10", False),
-                                           (True, False), (1.5, False)])
+    @pytest.mark.parametrize("raw, good", [(10, True), (0, True), (-1, False), ("10", True),
+                                           ("0x10", True), ("08", False),
+                                           (True, False), (1.5, False), (10.0, False)])
     def test_depth(self, raw, good):
         assert _parse_yaml_qos({"depth": raw})["depth"].established is good
+
+    @pytest.mark.parametrize("raw, value", [("10", 10), ("010", 8), ("0x10", 16), ("+7 ", 7), ("0", 0)])
+    def test_a_number_in_quotes_is_read_like_one_without(self, raw, value):
+        assert _parse_yaml_qos({"depth": raw})["depth"].value == value
 
 
 class TestParseMetadata:
@@ -465,8 +476,8 @@ class TestEdgeCases:
         assert not result["reliability"].established
         assert result["reliability"].recorded == "invalid_value"
 
-    def test_parse_metadata_dict_qos_profile(self, tmp_path):
-        """Cover branch: offered_qos_profiles is a dict (not string/list)."""
+    def test_one_profile_that_is_in_no_list(self, tmp_path):
+        """rosbag2 refuses it: "bad conversion"."""
         content = """\
 rosbag2_bagfile_information:
   version: 8
@@ -483,9 +494,8 @@ rosbag2_bagfile_information:
       message_count: 10
 """
         path = _write_yaml(tmp_path, "metadata.yaml", content)
-        topics = parse_metadata(path)
-        assert len(topics) == 1
-        assert len(topics[0]["qos_profiles"]) == 1
+        topic, = parse_metadata(path)
+        assert topic["qos_profiles"] == [] and "is one mapping" in topic["qos_error"]
 
     def test_parse_metadata_alternative_format(self, tmp_path):
         """Cover branch: no rosbag2_bagfile_information key."""
@@ -503,8 +513,7 @@ topics_with_message_count:
         assert len(topics) == 1
         assert topics[0]["topic"] == "/alt"
 
-    def test_parse_yaml_qos_single_dict_from_string(self, tmp_path):
-        """Cover branch: YAML string parses to a single dict (not list)."""
+    def test_a_string_with_one_profile_that_is_in_no_list(self, tmp_path):
         content = """\
 rosbag2_bagfile_information:
   version: 8
@@ -521,8 +530,8 @@ rosbag2_bagfile_information:
       message_count: 10
 """
         path = _write_yaml(tmp_path, "metadata.yaml", content)
-        topics = parse_metadata(path)
-        assert len(topics[0]["qos_profiles"]) == 1
+        topic, = parse_metadata(path)
+        assert topic["qos_profiles"] == [] and "is one mapping" in topic["qos_error"]
 
 
 class TestCLI:
@@ -879,7 +888,7 @@ class TestWhatIsSaidBesidesTheVerdict:
         KEEP_LAST depth-0 publisher."""
         humble = {"history": 3, "depth": 0, "reliability": 1, "durability": 2,
                   "deadline": INFINITE, "lifespan": INFINITE, "liveliness": 1,
-                  "liveliness_lease_duration": INFINITE}
+                  "liveliness_lease_duration": INFINITE, "avoid_ros_namespace_conventions": False}
         topic = _verdict("reliable,volatile,keep_last,10", humble)
         assert topic["verdict"] == "compatible" and topic["warnings"] == []
         known = _verdict("reliable,volatile,keep_last,10", {**humble, "history": 1})
@@ -892,6 +901,13 @@ class TestWhatIsSaidBesidesTheVerdict:
                    for text in topic["warnings"])
         assert any("Subscriber depth is 1" in text for text in topic["warnings"])
         assert not any("TRANSIENT_LOCAL" in text for text in topic["warnings"])
+
+    @pytest.mark.parametrize("reliability", ["reliable", "best_effort", "system_default", "unknown"])
+    def test_the_note_on_the_last_sample_does_not_send_the_user_to_a_pair_without_data(self, reliability):
+        profile = {"reliability": reliability, "durability": "transient_local"}
+        topic = _verdict("best_effort,transient_local,keep_last,1", profile)
+        note, = [text for text in topic["warnings"] if "does not receive the last sample" in text]
+        assert "the publisher has to offer RELIABLE and the subscriber has to request it" in note
 
     def test_profiles_that_differ_are_said_to_leave_the_player_its_default(self):
         topic = _verdict(WEAKEST, {"reliability": "reliable", "durability": "volatile"},
@@ -964,7 +980,7 @@ class TestParseMetadataKeepsTheReason:
                 "      message_count: 1\n")
         return parse_metadata(_write_yaml(tmp_path, "metadata.yaml", text))[0]
 
-    @pytest.mark.parametrize("version", ["4", "8", "9", "true", "'3'", "3.0", "~", "[3]"])
+    @pytest.mark.parametrize("version", ["4", "8", "9", "true", "'4'", "3.0", "~", "[3]"])
     def test_an_entry_left_out_is_not_an_empty_recording(self, tmp_path, version):
         topic = self.without_the_entry(tmp_path, f"  version: {version}\n")
         assert topic["qos_profiles"] == []
@@ -975,7 +991,7 @@ class TestParseMetadataKeepsTheReason:
         topic = self.without_the_entry(tmp_path, "")
         assert "has no offered_qos_profiles entry" in topic["qos_error"]
 
-    @pytest.mark.parametrize("version", ["1", "3", "0"])
+    @pytest.mark.parametrize("version", ["1", "3", "0", "'3'"])
     def test_metadata_older_than_recorded_qos_has_no_entry_to_read(self, tmp_path, version):
         topic = self.without_the_entry(tmp_path, f"  version: {version}\n")
         assert topic["qos_profiles"] == [] and topic["qos_error"] == ""
@@ -1069,6 +1085,15 @@ class TestExitAndOutput:
         result = _run(tmp_path, [{"reliability": "reliable"}], "--strict")
         assert result.returncode == 2 and "--strict requires --sub" in result.stderr
 
+    @pytest.mark.parametrize("extra", [[], ["--json"], ["--strict"], ["--strict", "--json"]])
+    @pytest.mark.parametrize("sub", [["--sub", ""], ["--sub="], ["--sub", " "], ["--sub", ","]])
+    def test_an_empty_subscriber_is_an_invalid_profile(self, tmp_path, sub, extra):
+        # An empty shell variable must not turn a comparison into a listing with exit 0.
+        result = _run(tmp_path, [{"reliability": "best_effort"}], *sub, *extra)
+        assert result.returncode == 1 and result.stdout == ""
+        assert "Got: " + repr(sub[-1].replace("--sub=", "")) in result.stderr
+        assert "Traceback" not in result.stderr
+
     def test_main_strict_in_process(self, tmp_path, monkeypatch, capsys):
         from rosbag2_qos_checker import main
         path = _write_yaml(tmp_path, "metadata.yaml", METADATA_NO_QOS)
@@ -1097,7 +1122,15 @@ HEAD = "rosbag2_bagfile_information:\n  version: 9\n  topics_with_message_count:
 FULL = {"history": "keep_last", "depth": 10, "reliability": "reliable",
         "durability": "transient_local", "deadline": 1_000_000, "lifespan": 0,
         "liveliness": "manual_by_topic", "liveliness_lease_duration": 1_000_000}
+FULL_NUMBERS = {**FULL, "history": 1, "reliability": 1, "durability": 1, "liveliness": 3}
 EVERYTHING = "reliable,transient_local,keep_last,10,1,0,manual_by_topic,1"
+
+
+def _full(**change):
+    """The complete profile in the form, numbers or names, that the changed policy has."""
+    enums = [value for name, value in change.items() if name in ("reliability", "durability", "liveliness")]
+    numbers = any(str(value).strip().lower().removeprefix("0x").isdigit() for value in enums)
+    return {**(FULL_NUMBERS if numbers else FULL), **change}
 
 
 def _entry(name, *profiles, kind="x/msg/Y"):
@@ -1368,6 +1401,15 @@ class TestMetadataThatCannotBeRead:
             assert code == 1 and out == "" and err.startswith("Error: File not found")
 
     @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"]])
+    def test_an_empty_path_is_not_the_current_directory(self, tmp_path, monkeypatch, capsys, extra):
+        _bag(tmp_path, HEAD + _entry("/t", "{reliability: reliable}"))
+        monkeypatch.chdir(tmp_path)
+        code, out, err = _main(monkeypatch, capsys, "", *extra)
+        assert code == 1 and out == "" and err == "Error: the path of the metadata is empty\n"
+        code, out, err = _main(monkeypatch, capsys, ".", *extra)
+        assert code == 0 and "/t" in out and err == ""
+
+    @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"]])
     def test_a_file_that_cannot_be_opened(self, tmp_path, monkeypatch, capsys, extra):
         from pathlib import Path
         path = _bag(tmp_path, HEAD + _entry("/t", "{reliability: reliable}"))
@@ -1441,6 +1483,76 @@ class TestAQoSStringThatCannotBeRead:
             assert any("INCOMPATIBLE RELIABILITY" in text for text in data["topics"][1]["issues"])
 
 
+class TestARepeatedKey:
+    """rosbag2 reads the metadata through yaml-cpp, which returns the first of
+    two equal keys; PyYAML keeps the last. rosbag2 never writes a key twice, so
+    the file was edited and neither value is taken for the recorded one."""
+
+    BOTH = ["{reliability: best_effort, reliability: reliable}",
+            "{reliability: reliable, reliability: best_effort}",
+            "{reliability: reliable, 'reliability': reliable}"]
+
+    @pytest.mark.parametrize("extra", [[], ["--json"], ["--sub", "reliable", "--json"],
+                                       ["--sub", "best_effort", "--strict"]])
+    @pytest.mark.parametrize("text, key, line", [
+        *((HEAD + _entry("/t", both), "reliability", 8) for both in BOTH),
+        (HEAD + _entry("/t", "{reliability: reliable}") + "  topics_with_message_count: []\n",
+         "topics_with_message_count", 10),
+        (HEAD + _entry("/t", "{reliability: reliable}") + "rosbag2_bagfile_information: {}\n",
+         "rosbag2_bagfile_information", 10),
+        # A place that the tool does not read still makes the file one that rosbag2 did not write.
+        ("version: 9\ntopics_with_message_count: []\nversion: 3\n", "version", 3),
+        ("topics_with_message_count: []\nduration: {nanoseconds: 1, nanoseconds: 2}\n", "nanoseconds", 2),
+        # Two merge keys: the second one is a repeated key like any other.
+        ("a: &a {x: 1}\nb: &b {y: 1}\nc:\n  <<: *a\n  <<: *b\ntopics_with_message_count: []\n", "<<", 5),
+    ])
+    def test_in_the_file_it_is_an_input_error(self, tmp_path, monkeypatch, capsys, text, key, line,
+                                              extra):
+        code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text), *extra)
+        assert code == 1 and out == "" and "Traceback" not in err
+        assert "is not valid YAML" in err and f"found the key {key!r} a second time" in err
+        assert f"line {line}, column" in [said for said in err.splitlines() if ", column " in said][-1]
+
+    @pytest.mark.parametrize("both", BOTH)
+    def test_in_a_qos_string_the_topic_is_inconclusive(self, tmp_path, monkeypatch, capsys, both):
+        path = _bag_of(tmp_path, damaged="- " + both, sound=[dict(FULL)])
+        for sub in ("reliable", "best_effort"):
+            code, out, err = _main(monkeypatch, capsys, path, "--sub", sub, "--json")
+            damaged, sound = json.loads(out)["topics"]
+            assert code == 0 and err == ""
+            assert (damaged["verdict"], sound["verdict"]) == ("inconclusive", "compatible")
+            assert damaged["inconclusive"][0]["reason"].endswith("found the key 'reliability' a second time")
+            assert _main(monkeypatch, capsys, path, "--sub", sub, "--strict")[0] == 1
+
+    def test_keys_that_only_the_typing_makes_equal_are_not_repeated(self, tmp_path, monkeypatch, capsys):
+        # yaml-cpp compares the text; a custom_data map may hold any of these beside each other.
+        text = ("custom_data: {on: a, yes: b, 1: c, 0x1: d}\n"
+                "topics_with_message_count: []\n")
+        code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text), "--json")
+        assert code == 0 and err == "" and json.loads(out)["total_topics"] == 0
+
+    @pytest.mark.parametrize("profile, sub, code", [
+        ("*base", "reliable", 0),
+        ("{<<: *base, depth: 3}", "reliable", 0),
+        ("{<<: *base, reliability: best_effort}", "reliable", 1),
+        ("{<<: [*base, *extra]}", "reliable", 0),
+    ])
+    def test_aliases_and_merge_keys_are_read_as_before(self, tmp_path, monkeypatch, capsys,
+                                                       profile, sub, code):
+        # `other` overrides a key that it merges, and it is read again through another merge.
+        text = ("defaults:\n  base: &base {reliability: reliable, depth: 1}\n  extra: &extra {history: keep_all}\n"
+                "  nested: {other: &other {<<: *base, reliability: best_effort}}\n"
+                "again: {<<: *other}\n" + HEAD + _entry("/t", profile))
+        got, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text), "--sub", sub, "--json")
+        assert got == code and err == "" and json.loads(out)["compared"] is True
+
+    def test_other_keys_keep_their_own_error(self, tmp_path, monkeypatch, capsys):
+        for text, reason in (("? [1, 2]\n: 1\n? [1, 2]\n: 2\n", "found unhashable key"),
+                             ("a: &a {self: *a}\ntopics_with_message_count: []\n", "")):
+            code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text), "--json")
+            assert (code == 1 and out == "" and reason in err) if reason else (code == 0 and err == "")
+
+
 class TestARecordingWrittenAsEmpty:
     """Only what is written as empty is a recording without a profile, and
     only of that is it said that the player uses its default QoS."""
@@ -1483,23 +1595,23 @@ class TestProfilesComparedAsRecorded:
         assert "ros2 topic info -v" in said
 
     @pytest.mark.parametrize("first, second", [(1, 2), ("automatic", "manual_by_node"),
-                                               ("AUTOMATIC", 2), (2, 3)])
+                                               ("automatic", 2), (2, 3)])
     def test_manual_by_node_is_not_automatic_to_the_player(self, first, second):
-        topic = _verdict(WEAKEST, {**FULL, "liveliness": first}, {**FULL, "liveliness": second})
+        topic = _verdict(WEAKEST, _full(liveliness=first), _full(liveliness=second))
         (said,) = _said(topic, "different QoS")
         assert "(liveliness)" in said and _said(topic, "cannot be told") == []
         # For a subscriber the two are one answer.
         assert topic["verdict"] == "compatible"
 
     @pytest.mark.parametrize("policy, first, second", [
-        ("reliability", 1, "reliable"), ("reliability", "RELIABLE", " reliable "),
+        ("reliability", 1, "reliable"), ("reliability", "1", "0x1 "),
         ("durability", 2, "volatile"), ("liveliness", 3, "manual_by_topic"),
         ("deadline", 1_000_000, {"sec": 0, "nsec": 1_000_000}),
         ("deadline", INFINITE, 9_223_372_036_854_775_807),
         ("liveliness_lease_duration", 0, {"sec": 0, "nanosec": 0}),
     ])
     def test_two_spellings_of_one_value_are_one_value(self, policy, first, second):
-        topic = _verdict(WEAKEST, {**FULL, policy: first}, {**FULL, policy: second})
+        topic = _verdict(WEAKEST, _full(**{policy: first}), _full(**{policy: second}))
         assert _said(topic, "different QoS") == [] and _said(topic, "cannot be told") == []
 
     def test_a_difference_between_complete_profiles(self):
@@ -1525,7 +1637,7 @@ class TestProfilesComparedAsRecorded:
     @pytest.mark.parametrize("first, second", [
         ("unknown", 3), ("unknown", "unknown"), ("system_default", 0), ("bogus", "bogus")])
     def test_profiles_that_record_the_same_unsettled_value_say_nothing(self, first, second):
-        topic = _verdict(WEAKEST, {**FULL, "reliability": first}, {**FULL, "reliability": second})
+        topic = _verdict(WEAKEST, _full(reliability=first), _full(reliability=second))
         assert _said(topic, "different QoS") == [] and _said(topic, "cannot be told") == []
 
     @pytest.mark.parametrize("first, second", [
@@ -1628,3 +1740,159 @@ class TestExitStatusThatChanged:
         code, out, err = _main(monkeypatch, capsys, _bag(tmp_path, text),
                                "--sub", "reliable", "--json", *extra)
         assert code == 1 and out == "" and "is not rosbag2 metadata" in err
+
+
+RECORDED = {"history": "1", "depth": "10", "reliability": "1", "durability": "2", "deadline": "{sec: 0, nsec: 0}",
+            "lifespan": "{sec: 0, nsec: 0}", "liveliness": "1", "liveliness_lease_duration": "{sec: 0, nsec: 0}",
+            "avoid_ros_namespace_conventions": "false"}
+RECORDED_NAMES = {**RECORDED, "history": "keep_last", "reliability": "reliable", "durability": "volatile",
+                  "liveliness": "automatic"}
+# What MetadataIo::read_metadata() of rosbag2_storage 0.26.11 (Jazzy), 0.32.0 (Kilted), 0.33.3 (Lyrical) and
+# 0.34.0 (Rolling) makes of each change to a profile, as YAML text: the reliability, or None for "bad conversion"
+# and other exceptions. The second value is the field that is refused.
+READ_BY_ROSBAG2 = [
+    (RECORDED, {}, "reliable", ""), (RECORDED_NAMES, {}, "reliable", ""),
+    (RECORDED, {"reliability": "2"}, "best_effort", ""), (RECORDED, {"reliability": '"2"'}, "best_effort", ""),
+    (RECORDED, {"reliability": "!!str 2"}, "best_effort", ""), (RECORDED, {"history": '"1"'}, "reliable", ""),
+    (RECORDED, {name: f'"{value}"' for name, value in RECORDED.items() if value.isdigit()}, "reliable", ""),
+    (RECORDED, {"reliability": "0x1"}, "reliable", ""), (RECORDED, {"reliability": "01"}, "reliable", ""),
+    (RECORDED, {"reliability": "+1"}, "reliable", ""), (RECORDED, {"reliability": '"1 "'}, "reliable", ""),
+    (RECORDED, {"reliability": '" 1"'}, None, "reliability"), (RECORDED, {"reliability": "1.0"}, None, "reliability"),
+    (RECORDED, {"reliability": "0_1"}, None, "reliability"), (RECORDED, {"reliability": "0b1"}, None, "reliability"),
+    (RECORDED, {"reliability": "0o1"}, None, "reliability"), (RECORDED, {"reliability": "~"}, None, "reliability"),
+    (RECORDED, {"reliability": "4294967297"}, None, "reliability"),
+    (RECORDED, {"reliability": "reliable"}, None, "reliability"),
+    (RECORDED, {"durability": "volatile"}, None, "durability"),
+    (RECORDED, {"liveliness": "automatic"}, None, "liveliness"),
+    (RECORDED, {"history": "7"}, "unknown", ""), (RECORDED, {"history": "keep_last"}, "unknown", ""),
+    (RECORDED_NAMES, {"history": "7"}, "reliable", ""), (RECORDED_NAMES, {"history": "1"}, None, "reliability"),
+    (RECORDED_NAMES, {"reliability": "best_effort"}, "best_effort", ""),
+    (RECORDED_NAMES, {"reliability": '"reliable"'}, "reliable", ""),
+    (RECORDED_NAMES, {"reliability": "RELIABLE"}, "unknown", ""),
+    (RECORDED_NAMES, {"reliability": "Reliable"}, "unknown", ""),
+    (RECORDED_NAMES, {"reliability": '" reliable "'}, "unknown", ""),
+    (RECORDED_NAMES, {"reliability": "2"}, "unknown", ""), (RECORDED_NAMES, {"reliability": '"1"'}, "unknown", ""),
+    (RECORDED_NAMES, {"reliability": "~"}, "unknown", ""), (RECORDED_NAMES, {"reliability": "yes"}, "unknown", ""),
+    (RECORDED, {"depth": '"10"'}, "reliable", ""), (RECORDED, {"depth": "0xA"}, "reliable", ""),
+    (RECORDED, {"depth": "-1"}, "reliable", ""), (RECORDED, {"depth": "10.0"}, None, "depth"),
+    (RECORDED, {"depth": "1e1"}, None, "depth"), (RECORDED, {"depth": "1_0"}, None, "depth"),
+    (RECORDED, {"depth": "1:30"}, None, "depth"), (RECORDED, {"depth": "3000000000"}, None, "depth"),
+    (RECORDED_NAMES, {"depth": "10.0"}, None, "depth"), (RECORDED_NAMES, {"depth": None}, None, "depth"),
+    (RECORDED, {"depth": None}, None, "depth"), (RECORDED, {"depth": None, "history": "2"}, "reliable", ""),
+    (RECORDED_NAMES, {"depth": None, "history": "keep_all"}, "reliable", ""),
+    (RECORDED, {"history": None}, None, "history"), (RECORDED, {"deadline": None}, None, "deadline"),
+    (RECORDED, {"lifespan": None}, None, "lifespan"), (RECORDED, {"lifespan": "0"}, None, "lifespan"),
+    (RECORDED, {"deadline": "{sec: 0, nanosec: 5}"}, None, "deadline"),
+    (RECORDED, {"deadline": "{sec: -1, nsec: 0}"}, None, "deadline"),
+    (RECORDED, {"deadline": "{sec: 0.0, nsec: 0}"}, None, "deadline"),
+    (RECORDED, {"deadline": '{sec: "0", nsec: "1000000"}'}, "reliable", ""),
+    (RECORDED, {"avoid_ros_namespace_conventions": None}, None, "avoid_ros_namespace_conventions"),
+    (RECORDED, {"avoid_ros_namespace_conventions": "maybe"}, None, "avoid_ros_namespace_conventions"),
+]
+WEAK, STRONG = "best_effort", "reliable,volatile,keep_last,10"
+
+
+class TestReadAsRosbag2Reads:
+    def bag(self, tmp_path, version, *profiles, inside=None):
+        """Metadata with a topic for each profile, in the form of its version or *inside* a string or not."""
+        lines = [f"rosbag2_bagfile_information:\n  version: {version}\n  topics_with_message_count:"]
+        inside = str(version).strip('"') < "9" if inside is None else inside
+        for number, profile in enumerate(profiles):
+            given = [f"{name}: {value}" for name, value in profile.items() if value is not None]
+            text = "\n            ".join(("- " if n == 0 else "  ") + line for n, line in enumerate(given))
+            lines.append(f"    - topic_metadata:\n        name: /t{number}\n        type: x/msg/Y\n"
+                         f"        offered_qos_profiles:{' |-' if inside else ''}\n            {text}\n"
+                         "      message_count: 1")
+        return _bag(tmp_path, "\n".join(lines) + "\n")
+
+    @pytest.mark.parametrize("version", [8, 9])
+    @pytest.mark.parametrize("base, change, reliability, refused", READ_BY_ROSBAG2)
+    def test_what_the_library_reads(self, tmp_path, version, base, change, reliability, refused):
+        topics = parse_metadata(self.bag(tmp_path, version, {**base, **change}))
+        assert topics[0]["qos_error"] == ""
+        topic, = check_playback_compatibility(topics, parse_qos_string(STRONG, "sub"))["topics"]
+        said = [text for text in topic["warnings"] if "cannot read profile" in text]
+        assert [f"cannot read profile #0: {refused} " in text for text in said] == ([True] if refused else [])
+        if reliability is not None:
+            expected = {"reliable": "compatible", "best_effort": "incompatible", "unknown": "inconclusive"}
+            assert topic["verdict"] == expected[reliability]
+        elif refused == "reliability":  # a reliable subscriber depends on it
+            assert topic["verdict"] == "inconclusive"
+        else:  # the reliability itself is there
+            assert topic["verdict"] == "compatible"
+
+    @pytest.mark.parametrize("version, profile, exits", [
+        (8, {**RECORDED, "reliability": '"2"'}, (1, 1)), (9, {**RECORDED, "reliability": '"2"'}, (1, 1)),
+        (8, {**RECORDED, "reliability": '"1"'}, (0, 0)), (9, RECORDED_NAMES, (0, 0)),
+        (9, {**RECORDED_NAMES, "reliability": "RELIABLE"}, (0, 1)), (9, {**RECORDED, "history": "7"}, (0, 1)),
+        (8, {**RECORDED, "history": "keep_last"}, (0, 1)), (9, {**RECORDED_NAMES, "history": "1"}, (0, 1))])
+    def test_the_exit_status(self, tmp_path, monkeypatch, capsys, version, profile, exits):
+        path = self.bag(tmp_path, version, profile)
+        for strict, status in zip(([], ["--strict"]), exits):
+            assert _main(monkeypatch, capsys, path, "--sub", "reliable", *strict)[0] == status
+
+    @pytest.mark.parametrize("version", ["4", "8", "9", "10", '"8"', '"9"', "0x9"])
+    @pytest.mark.parametrize("inside", [True, False])
+    def test_the_form_of_the_version(self, tmp_path, version, inside):
+        topic, = parse_metadata(self.bag(tmp_path, version, RECORDED, inside=inside))
+        if inside == (version.strip('"') in ("4", "8")):
+            assert topic["qos_error"] == "" and len(topic["qos_profiles"]) == 1
+        else:
+            assert topic["qos_profiles"] == []
+            assert topic["qos_error"] == (
+                f"offered_qos_profiles is {'a string' if inside else 'a list'}, and rosbag2 after Humble does not "
+                f"read this form in metadata of version {int(version.strip(chr(34)), 0)}")
+
+    @pytest.mark.parametrize("version", ["", "  version: 8.0\n", "  version: ~\n"])
+    @pytest.mark.parametrize("given", ['"[{reliability: 1}]"', "[{reliability: 1}]"])
+    def test_without_a_version_both_forms_are_read(self, tmp_path, version, given):
+        text = (f"rosbag2_bagfile_information:\n{version}  topics_with_message_count:\n    - topic_metadata:\n"
+                f"        name: /t\n        type: x/msg/Y\n        offered_qos_profiles: {given}\n")
+        topic, = parse_metadata(_bag(tmp_path, text))
+        assert topic["qos_error"] == "" and topic["qos_profiles"] == [{"reliability": 1}]
+
+    @pytest.mark.parametrize("version, given, error", [
+        ("8", "''", ""), ("9", "[]", ""), ("9", "''", "is a string"), ("8", "[]", "is a list")])
+    def test_an_empty_recording(self, tmp_path, version, given, error):
+        text = (f"rosbag2_bagfile_information:\n  version: {version}\n  topics_with_message_count:\n"
+                f"    - topic_metadata:\n        name: /t\n        type: x/msg/Y\n"
+                f"        offered_qos_profiles: {given}\n")
+        topic, = parse_metadata(_bag(tmp_path, text))
+        assert topic["qos_profiles"] == [] and error in topic["qos_error"] and bool(error) == bool(topic["qos_error"])
+
+    @pytest.mark.parametrize("version, liveliness", [(8, "2"), (9, "manual_by_node")])
+    def test_manual_by_node_is_what_the_publisher_offered(self, tmp_path, monkeypatch, capsys, version, liveliness):
+        """The rosbags writer 0.11.11 records the name. rosbag2 has none for it; the publisher is known all the same."""
+        profile = {**(RECORDED if version == 8 else RECORDED_NAMES), "liveliness": liveliness}
+        wants_topic = "reliable,volatile,keep_last,10,0,0,manual_by_topic,0"
+        assert _main(monkeypatch, capsys, self.bag(tmp_path, version, profile), "--sub", wants_topic)[0] == 1
+        assert _main(monkeypatch, capsys, self.bag(tmp_path, version, profile), "--sub", STRONG, "--strict")[0] == 0
+
+    @pytest.mark.parametrize("change, part", [
+        ({"history": "7", "reliability": "1"}, "beside that history number"),
+        ({"history": "keep_last", "reliability": "1"}, "is a number beside a history that is a name"),
+        ({"history": "1", "reliability": "reliable"}, "is a name beside a history that is a number")])
+    def test_the_reason_names_the_history(self, tmp_path, change, part):
+        topics = parse_metadata(self.bag(tmp_path, 9, {**RECORDED, **change}))
+        entry, = check_playback_compatibility(topics, parse_qos_string(STRONG, "sub"))["topics"][0]["inconclusive"]
+        assert part in entry["reason"]
+
+    def test_a_policy_without_a_history_is_read_alone(self):
+        for value in (1, "reliable"):
+            assert _parse_yaml_qos({"reliability": value})["reliability"].value == Reliability.RELIABLE
+
+    def test_the_warning_is_on_the_topic_that_has_the_field(self, tmp_path, monkeypatch, capsys):
+        path = self.bag(tmp_path, 9, RECORDED, {**RECORDED, "depth": "10.0", "lifespan": "0"}, RECORDED_NAMES)
+        for arguments in ((), ("--sub", WEAK)):
+            status, out, _err = _main(monkeypatch, capsys, path, "--json", *arguments)
+            said = [[text for text in topic["warnings"] if "cannot read" in text]
+                    for topic in json.loads(out)["topics"]]
+            assert status == 0 and said[0] == said[2] == []
+            assert said[1] == [
+                "rosbag2 after Humble cannot read profile #0: depth `10.0` is not an integer of 32 bits. "
+                "It does not open the bag then, or drops the recorded QoS of the topic."]
+        assert "[WARN]  rosbag2 after Humble cannot read" in _main(monkeypatch, capsys, path)[1]
+
+    def test_a_long_text_is_no_number(self):
+        assert not _parse_yaml_qos({"depth": "1" * 5000})["depth"].established
+        assert not _parse_yaml_qos({"reliability": "0" * 5000 + "1"})["reliability"].established

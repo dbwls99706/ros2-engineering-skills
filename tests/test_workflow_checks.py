@@ -1,6 +1,6 @@
 """The CI steps that judge a client's output and the coverage of the unit tests fail when they should."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from fnmatch import fnmatch
 import json
@@ -219,6 +219,7 @@ OWN_FLOOR = {'benchmark_capture', 'claude_hook', 'install_skill', 'measure_conte
 TOTAL_ONLY = {'create_package', 'eval_runner', 'hook_contract', 'launch_supervisor', 'launch_validator',
               'qos_audit', 'qos_checker', 'rosbag2_qos_checker'}
 PYTHONS = ['3.10', '3.11', '3.12', '3.13', '3.14']
+OWN, TOTAL, TESTS, EVIDENCE = 'for module in', '--show-missing', 'run_unit_tests.py', 'check_unit_evidence.py'
 REPORT = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
 REPORT.add_argument('--fail-under', type=float, default=0)
 REPORT.add_argument('--include')
@@ -236,19 +237,64 @@ def _calls(shell, directory, failing=0):
     return result.returncode, [line.rstrip('\t').split('\t') for line in log.read_text().splitlines()]
 
 
+def _run_of(step, **matrix):
+    """The step as the runner starts it for these matrix values."""
+    return {**step, 'run': re.sub(r'\$\{\{ *matrix\.([\w-]+) *\}\}', lambda name: str(matrix[name[1]]), step['run'])}
+
+
+def _artifact(job, action, key, **matrix):
+    """The names that the steps of *job* with this action use for these matrix values."""
+    return [_run_of({'run': step['with'].get(key, '')}, **matrix)['run'] for step in job['steps']
+            if step.get('uses', '').startswith(action + '@')]
+
+
+def shard_problems(tests, coverage):
+    """What keeps the shards from running every test file, and their results from reaching the right coverage job."""
+    problems = set()
+    shards = tests['strategy']['matrix']['shard']
+    patterns, kept = [], defaultdict(list)  # kept: the versions of each artifact
+    for version in PYTHONS:
+        fetched = _artifact(coverage, 'actions/download-artifact', 'pattern', **{'python-version': version})
+        for shard in shards:
+            matrix = {'python-version': version, 'shard': shard}
+            commands = [_run_of(step, **matrix)['run'] for step in tests['steps'] if TESTS in step.get('run', '')]
+            if [re.findall(r'--shard (\S+)', command) for command in commands] != [[f'{shard}/{len(shards)}']]:
+                problems.add('shards')
+            name, = _artifact(tests, 'actions/upload-artifact', 'name', **matrix)
+            kept[name].append(version)
+            if len(fetched) != 1 or not fnmatch(name, fetched[0]):
+                problems.add('not fetched')
+        patterns += [(pattern, version) for pattern in fetched]
+    if any(fnmatch(name, pattern) and set(versions) != {version}
+           for name, versions in kept.items() for pattern, version in patterns):
+        problems.add('mixed versions')
+    if any(len(versions) > 1 for versions in kept.values()):
+        problems.add('one name for two results')
+    if sorted(shards) != list(range(1, len(shards) + 1)):
+        problems.add('shards')
+    return sorted(problems)
+
+
+# Options of pytest that leave out tests.
+SELECTION = re.compile(r'-[a-zA-Z]*[km]|--(?:deselect|ignore|last-failed|lf$|stepwise|sw|co$|collect-only)')
+
+
 def unit_job_problems(workflow, tmp_path):
-    """What keeps the unit test job from testing every Python version with both coverage floors."""
-    job = workflow['jobs']['unit-tests']
-    matrix = job['strategy']['matrix']
-    problems = []
-    if sorted(matrix['python-version'], key=str) != PYTHONS or 'exclude' in matrix:
-        problems.append('versions')
-    setup = [step.get('with', {}).get('python-version', '') for step in job['steps']
-             if step.get('uses', '').startswith('actions/setup-python@')]
-    if [''.join(version.split()) for version in setup] != ['${{matrix.python-version}}']:
-        problems.append('setup')
-    if 'unit-tests' not in workflow['jobs']['ci-gate']['needs']:
-        problems.append('not required')
+    """What keeps the unit test jobs from testing every Python version with both coverage floors."""
+    jobs = [workflow['jobs']['unit-tests'], workflow['jobs']['unit-coverage']]
+    problems = shard_problems(*jobs)
+    for name, job in zip(('unit-tests', 'unit-coverage'), jobs):
+        matrix = job['strategy']['matrix']
+        if sorted(matrix['python-version'], key=str) != PYTHONS or 'exclude' in matrix:
+            problems.append('versions')
+        setup = [step.get('with', {}).get('python-version', '') for step in job['steps']
+                 if step.get('uses', '').startswith('actions/setup-python@')]
+        if [''.join(version.split()) for version in setup] != ['${{matrix.python-version}}']:
+            problems.append('setup')
+        if name not in workflow['jobs']['ci-gate']['needs']:
+            problems.append('not required')
+    if jobs[1].get('needs') not in ('unit-tests', ['unit-tests']):
+        problems.append('order')
 
     _program(tmp_path / 'bin', 'python', '''printf '%s\\t' "$@" >> "$LOG"; echo >> "$LOG"
 count=0; while read -r _; do count=$((count + 1)); done < "$LOG"
@@ -257,14 +303,14 @@ count=0; while read -r _; do count=$((count + 1)); done < "$LOG"
     for name in ('bash', 'timeout', 'tee'):
         if not (tmp_path / 'bin' / name).exists():
             (tmp_path / 'bin' / name).symlink_to(shutil.which(name))
-    steps = [step for step in job['steps']
-             if any(command in step.get('run', '') for command in ('run_unit_tests.py', '-m coverage'))]
+    steps = [(job, _run_of(step, **{'python-version': '3.12', 'shard': 1})) for job in jobs for step in job['steps']
+             if any(command in step.get('run', '') for command in (TESTS, EVIDENCE, '-m coverage'))]
     commands = []
-    if not _enforced(job, *steps):
+    if not _enforced(*jobs, *(step for _job, step in steps)):
         problems.append('not enforced')
-    if {_shell(step, job, workflow) for step in steps} - set(SHELLS):
-        return [*problems, 'shell']  # nothing is known about when such a step fails
-    for step in steps:
+    if {_shell(step, job, workflow) for job, step in steps} - set(SHELLS):
+        return sorted({*problems, 'shell'})  # nothing is known about when such a step fails
+    for job, step in steps:
         shell = _bash(step, job, workflow)
         status, calls = _calls(shell, tmp_path)
         if status or any(_calls(shell, tmp_path, number)[0] == 0 for number in range(1, len(calls) + 1)):
@@ -275,7 +321,11 @@ count=0; while read -r _; do count=$((count + 1)); done < "$LOG"
     total, own = False, set()
     order = []
     for command in commands:
-        order.append('test' if command[0] == 'tests/run_unit_tests.py' else ' '.join(command[1:3]))
+        order.append({'tests/' + TESTS: 'test', 'tests/' + EVIDENCE: 'evidence'}.get(
+            command[0], ' '.join(command[1:3])))
+        # The evidence is about files: a test left out by its name or mark would not show in it.
+        if order[-1] == 'test' and any(map(SELECTION.match, command[1:])):
+            problems.append('selection')
         if order[-1] != 'coverage report':
             continue
         options, others = REPORT.parse_known_args(command[3:])
@@ -288,10 +338,9 @@ count=0; while read -r _; do count=$((count + 1)); done < "$LOG"
                        if any(fnmatch(name, pattern) for pattern in options.include.split(',')
                               for name in (str(path), path.relative_to(ROOT).as_posix()))]
             own.update(matched if len(matched) == 1 else ())
-    counted = Counter(order)
-    if (counted['test'], counted['coverage combine']) != (1, 1) \
-            or [name for name in order if name in ('test', 'coverage combine', 'coverage report')][:2] \
-            != ['test', 'coverage combine']:
+    first = ['test', 'evidence', 'coverage combine']
+    if any(Counter(order)[name] != 1 for name in first) \
+            or [name for name in order if name in (*first, 'coverage report')][:3] != first:
         problems.append('order')
     if not total:
         problems.append('total')
@@ -331,7 +380,17 @@ def _in_step(command, old, new):
 
 
 def _versions(*versions, **more):
-    return _job(strategy={'matrix': {'python-version': list(versions), **more}})
+    return lambda job: job.update(strategy={'matrix': {**job['strategy']['matrix'], 'python-version': list(versions),
+                                                       **more}})
+
+
+def _shards(*shards):
+    return lambda job: job['strategy']['matrix'].update(shard=list(shards))
+
+
+def _with(action, **keys):
+    return lambda job: next(step for step in job['steps']
+                            if step.get('uses', '').startswith(action + '@'))['with'].update(keys)
 
 
 def _without(command):
@@ -341,20 +400,73 @@ def _without(command):
 def _swap_reports(job):
     where = [number for number, step in enumerate(job['steps']) if 'coverage report' in step.get('run', '')]
     first, second = (job['steps'][number] for number in where)
-    combine = 'python -m coverage combine\n'
+    combine = 'python -m coverage combine unit-evidence/*/\n'
+    assert combine in first['run']
     first['run'], second['run'] = combine + second['run'], first['run'].replace(combine, '')
 
 
-OWN, TOTAL, TESTS = 'for module in', '--show-missing', 'run_unit_tests.py'
+UPLOAD, DOWNLOAD = 'actions/upload-artifact', 'actions/download-artifact'
+BOTH = 'unit-tests', 'unit-coverage'
 
 
 @posix_checkout
+@pytest.mark.parametrize('job', BOTH)
 @pytest.mark.parametrize('edit,problems', [
     (_versions('3.10', '3.11', '3.13', '3.14'), ['versions']),
     (_versions('3.12'), ['versions']),
     (_versions(3.1, '3.11', '3.12', '3.13', '3.14'), ['versions']),
     (_versions(*PYTHONS, exclude=[{'python-version': '3.12'}]), ['versions']),
     (lambda job: job['steps'][1]['with'].update({'python-version': '3.12'}), ['setup']),
+    (_job(**{'continue-on-error': '${{ true }}'}), ['not enforced']),
+    (_job(**{'if': "github.event_name == 'push'"}), ['not enforced']),
+    (_versions('3.14', '3.13', '3.12', '3.11', '3.10'), []),
+    (_job(defaults={'run': {'shell': 'bash'}}), []),
+])
+def test_a_weaker_matrix_of_the_unit_jobs_is_found(tmp_path, job, edit, problems):
+    workflow = deepcopy(_workflow())
+    edit(workflow['jobs'][job])
+    assert unit_job_problems(workflow, tmp_path) == problems
+
+
+@posix_checkout
+@pytest.mark.parametrize('edit,problems', [
+    (_in_step(TESTS, 'set -o pipefail\n', ''), ['exit status']),
+    (_in_step(TESTS, 'pytest-output.log', 'pytest-output.log || true'), ['exit status']),
+    (_on_step(TESTS, **{'if': False}), ['not enforced']),
+    (_without(TESTS), ['order', 'shards']),
+    # A shard without a job, a job without a shard, two jobs for one, and a split that no longer fits the matrix.
+    (_shards(1), ['shards']),
+    (_shards(1, 2, 3, 4), ['shards']),
+    (_shards(1, 2), ['shards']),
+    (_shards(1, 2, 2), ['one name for two results', 'shards']),
+    (_versions(*PYTHONS, exclude=[{'python-version': '3.12', 'shard': 2}]), ['versions']),
+    (_in_step(TESTS, '--shard ${{ matrix.shard }}/3 ', ''), ['shards']),
+    (_in_step(TESTS, '${{ matrix.shard }}/3', '1/3'), ['shards']),
+    (_in_step(TESTS, '/3', '/4'), ['shards']),
+    (_with(UPLOAD, name='unit-evidence-${{ matrix.python-version }}-x'), ['one name for two results']),
+    (_with(UPLOAD, name='unit-evidence-${{ matrix.shard }}'), ['not fetched', 'one name for two results']),
+    (_with(UPLOAD, name='evidence-${{ matrix.python-version }}-${{ matrix.shard }}'), ['not fetched']),
+    (_in_step(TESTS, ' -ra ', ' -ra -k "not slow" '), ['selection']),
+    (_in_step(TESTS, ' -ra ', ' -ram "not slow" '), ['selection']),
+    (_in_step(TESTS, ' -ra ', ' -ra --deselect tests/test_hook_protocol.py::test_x '), ['selection']),
+    # The same with one more shard.
+    (lambda job: (_shards(1, 2, 3, 4)(job), _in_step(TESTS, '/3', '/4')(job)), []),
+])
+def test_a_shard_that_is_lost_is_found(tmp_path, edit, problems):
+    workflow = deepcopy(_workflow())
+    edit(workflow['jobs']['unit-tests'])
+    assert unit_job_problems(workflow, tmp_path) == problems
+
+
+@posix_checkout
+@pytest.mark.parametrize('edit,problems', [
+    (_with(DOWNLOAD, pattern='unit-evidence-*'), ['mixed versions']),
+    (_with(DOWNLOAD, pattern='unit-evidence-3.1*'), ['mixed versions']),
+    (_with(DOWNLOAD, pattern='unit-evidence-${{ matrix.python-version }}-1'), ['not fetched']),
+    (_job(needs=[]), ['order']),
+    (_without(EVIDENCE), ['order']),
+    (_on_step(EVIDENCE, **{'continue-on-error': True}), ['not enforced']),
+    (_in_step(EVIDENCE, 'unit-evidence', 'unit-evidence || true'), ['exit status']),
     (_in_step(OWN, 'python -m coverage report --include="*/${module}.py" --fail-under=90', 'true'), ['own floor']),
     (_in_step(OWN, 'claude_hook ', ''), ['own floor']),
     (_in_step(OWN, 'claude_hook ', 'claude_hooks '), ['own floor']),
@@ -369,20 +481,14 @@ OWN, TOTAL, TESTS = 'for module in', '--show-missing', 'run_unit_tests.py'
     (_in_step(TOTAL, '=90', '=90 --omit="*/qos_audit.py"'), ['total']),
     (_in_step(TOTAL, 'python -m coverage report', 'echo python -m coverage report'), ['total']),
     (_in_step(TOTAL, '=90', '=90 | tee report.txt'), ['exit status']),
-    (_in_step(TESTS, 'set -o pipefail\n', ''), ['exit status']),
-    (_in_step(TESTS, 'pytest-output.log', 'pytest-output.log || true'), ['exit status']),
-    (_in_step(TOTAL, 'python -m coverage combine\n', ''), ['order']),
+    (_in_step(TOTAL, 'python -m coverage combine unit-evidence/*/\n', ''), ['order']),
     (_on_step(OWN, **{'continue-on-error': True}), ['not enforced']),
-    (_on_step(TESTS, **{'if': False}), ['not enforced']),
     (_on_step(TOTAL, **{'if': "matrix.python-version == '3.12'"}), ['not enforced']),
-    (_job(**{'continue-on-error': '${{ true }}'}), ['not enforced']),
     (_job(defaults={'run': {'shell': 'bash {0}'}}), ['shell']),  # without -e only the last module counts
     # The same checks in another form.
-    (_versions('3.14', '3.13', '3.12', '3.11', '3.10'), []),
     (_in_step(OWN, 'skill_validate_hook skill_stop_hook', 'skill_stop_hook \\\n  skill_validate_hook'), []),
     (_in_step(OWN, '--include="*/${module}.py" --fail-under=90',
               '--fail-under 90 --include "scripts/$module.py"'), []),
-    (_job(defaults={'run': {'shell': 'bash'}}), []),
     (_on_step(OWN, **{'if': '${{ !cancelled() }}'}), []),
     (_in_step(TOTAL, 'python -m coverage xml', 'python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"\n'
               'python -m coverage xml'), []),
@@ -390,7 +496,7 @@ OWN, TOTAL, TESTS = 'for module in', '--show-missing', 'run_unit_tests.py'
     (_on_step(OWN, shell='bash', name='Coverage of each module', **{'continue-on-error': False}), []),
     (_swap_reports, []),
 ])
-def test_a_weaker_unit_job_is_found(tmp_path, edit, problems):
+def test_a_weaker_coverage_job_is_found(tmp_path, edit, problems):
     workflow = deepcopy(_workflow())
-    edit(workflow['jobs']['unit-tests'])
+    edit(workflow['jobs']['unit-coverage'])
     assert unit_job_problems(workflow, tmp_path) == problems

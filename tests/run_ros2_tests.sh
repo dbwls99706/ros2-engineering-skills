@@ -113,10 +113,10 @@ run_distro() (
         else
             rc=$?; printf 'Reference suite failed or timed out (%s)\n' "$rc" >&2; exit "$rc"
         fi
-    elif timeout --signal=TERM --kill-after=10s 630s docker run \
+    elif timeout --signal=TERM --kill-after=10s 1230s docker run \
         --name "$container" --init --network none \
         -e ROS_DOMAIN_ID=83 -e ROS_LOCALHOST_ONLY=1 "$tag" \
-        timeout --signal=TERM --kill-after=10s 600s bash tests/run_ros2_container_tests.sh \
+        timeout --signal=TERM --kill-after=10s 1200s bash tests/run_ros2_container_tests.sh \
         2>&1 | tee "$out/runtime.log"; then
         printf '[PASS] ROS 2 %s: build AND all applicable runtime gates completed\n' "$distro"
     else

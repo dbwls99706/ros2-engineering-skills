@@ -8,8 +8,8 @@ when you want to run a tool by hand. By default, the plugin adds no files to you
 
 Python 3.10 or later is needed, and PyYAML for the checks that read YAML; see
 [Python environments](CLIENT_COMPATIBILITY.md#python-environments). Only building and
-running packages needs ROS 2. Every tool prints its options with `--help`, except the
-two hook scripts named below, which start their check.
+running packages needs ROS 2. Every tool prints its options with `--help`. The two hook
+scripts named below take no other argument: `SKILL_WORKSPACE` names the directory they check.
 
 ## Common commands
 
@@ -91,13 +91,15 @@ and YAML launch files are not analyzed.
 
 Install rules are checked for whole directories. A `config/` directory that the launch file
 needs and no rule mentions is reported. When a rule installs only `config/other.yaml`, a
-missing `config/params.yaml` is not. After a build, look for the files in the install space.
+missing `config/params.yaml` is not. A directory is not judged either when a rule may install
+it without naming it, such as `install(DIRECTORY ./ ...)` or `glob('*/*.yaml')`. After a build,
+look for the files in the install space.
 
 Before it reports a misspelled endpoint name, the check looks for that name in quotes in the
-other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.h`), YAML,
-XML, and JSON. A match, even in a comment, can hide the warning, because the tool cannot tell
-how the name is used there. Other files, such as `.xacro` or a source outside every package,
-are not searched.
+other files of the packages it scanned: Python, C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`,
+`.h`), YAML, XML, and JSON. A match can hide the warning, because the tool cannot tell how the name is used
+there. Comments in Python and C++ do not count; those in YAML and XML do. Other files, such as
+`.xacro` or a source outside every package, are not searched.
 
 Some checks use rules common to the supported ROS 2 distributions: a callback signature or
 an `rclpy` keyword is reported only when it fails on all of them. Import and interface
@@ -127,8 +129,47 @@ keeps workspaces with their own `src/` apart.
   pair, because namespaces and remappings are not resolved. `/scan` and `scan` are never
   paired.
 - **Values it cannot resolve** are reported as unresolved and never guessed. A Python
-  profile that is modified after construction is not judged from its constructor.
-- **`qos_overrides` in YAML files** are listed as candidates and not applied.
+  profile that is modified after construction is not judged from its constructor. A change of a
+  shared `rclpy` profile counts for the whole file in every spelling, `qos_profile_sensor_data`,
+  `QoSPresetProfiles['SENSOR_DATA'].value` or
+  `QoSPresetProfiles.get_from_short_key('sensor_data')`; a computed name stands for all of them. A Python
+  name that several statements bind is unresolved, also when one of them is in another
+  function (`global`, `nonlocal`) that is never seen to be called. The names inside a value
+  are read where the value was made, and a name counts as `rclpy`'s only through an import.
+  What a star import brings is not looked up: it can replace a name above it unseen.
+  A policy counts only under a name that `rclpy` defines: `ReliabilityPolicy.reliable` is
+  unresolved.
+- **Python calls.** `create_lifecycle_publisher` counts as a publisher, active or not. The object
+  that a call is made on is taken for a node. Where the file shows that the call reaches a method
+  written in the same file, as `self.create_publisher` does in a class that defines
+  `create_publisher`, the endpoint is unresolved, unless that method passes message type, topic,
+  and profile on to `super()` as it got them. So is a call whose arguments do not fit those of
+  `rclpy` in any supported distribution, such as one with the profile given twice. A
+  `publisher_class` is right for `create_publisher`, but `create_lifecycle_publisher` raises
+  `TypeError` for every class. That endpoint is unresolved unless the value is certainly `None`,
+  which Kilted and later accept and Humble and Jazzy refuse.
+- **C++** is read without a compiler. Joined lines (a backslash at the end), comments, string
+  literals with their escapes, and integer literals have the meaning they have in C++. Code that a
+  condition with one literal turns off, such as `#if 0`, is left out; the literal is an integer,
+  `true` or `false`. For any other condition, as in `#ifdef DEBUG`, all its groups are read, so the
+  audit can pair two endpoints that are never built together. Macros are not expanded: a
+  `create_publisher` call in a `#define` counts once, where it is defined. A policy is taken only
+  from an enumerator, such as `rclcpp::ReliabilityPolicy::BestEffort` or
+  `RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT`; a variable, a condition, a cast, a namespace alias, or
+  a name from `using enum` is unresolved. An rmw profile, an `RMW_QOS_POLICY_*` constant, and a
+  policy type such as `ReliabilityPolicy` count without `::` or `rclcpp::` too, unless the file
+  declares something else of that name in reach: a local variable, a parameter, a class member, a
+  type, an enumerator, an alias, or a macro. Then the QoS is unresolved, and
+  `::rmw_qos_profile_default` still means the one of rmw. A call is also unresolved when its end is
+  not found, for example because both groups of an `#ifdef` open the same block. A comma between
+  template arguments does not separate the arguments of a call; `a<b, c>(d)` is taken for a
+  template. `QoS(10)` or `SensorDataQoS()` without `rclcpp::` counts only where the same file has
+  `using rclcpp::SensorDataQoS;`, `using namespace rclcpp;`, or an alias of that name for a class
+  of `rclcpp`, and no function, variable, or type of that name hides it. A `using` in an included
+  header is not seen, so the QoS is unresolved.
+- **`qos_overrides` in YAML files** are listed as candidates and not applied. Nested keys, dotted
+  keys (`qos_overrides./scan.publisher.depth: 5`), and a mix of both give the same candidate. If a
+  file gives one policy two different values, the audit does not choose: `repeated` lists them.
 - **Directories.** It skips `build`, `install`, `log`, `.git`, `__pycache__`, and
   `node_modules`. It has no option to exclude others and ignores `COLCON_IGNORE`. It does not
   descend into symlinked directories, and does not say so: pass the linked directory itself to
@@ -185,10 +226,26 @@ With `--sub`, it exits with 1 when the DDS rules make a recorded publisher incom
 the subscriber. A topic is inconclusive when no mismatch is established and a deciding policy
 is unknown. That gives 1 only with `--strict`, which needs `--sub`.
 
-An input error also exits with 1, with or without `--sub`: a missing file, invalid YAML, a file
-without a list of topics, or an invalid `--sub` profile. The tool then writes the reason to
+An input error also exits with 1, with or without `--sub`: a missing file, an empty path, invalid
+YAML, a file without a list of topics, or an invalid `--sub` profile. An empty `--sub ""`, as from
+a variable that is not set, is an invalid profile too. The tool then writes the reason to
 stderr and prints no JSON. In a script, look for the JSON before you read 1 as a mismatch. An
 empty list of topics is a valid bag and gives 0. Options that do not fit together exit with 2.
+
+A key written twice in one mapping counts as invalid YAML, because rosbag2 and Python would read
+different values of it. If that happens inside the QoS text of one topic, only that topic is
+inconclusive.
+
+A policy counts as rosbag2 reads it: a number, quoted or not, or a lowercase name such as
+`best_effort`. The form of `history` decides the form of the other policies, so a name beside
+`history: 1` is not established. Up to metadata version 8 the profiles are a list inside a string,
+from version 9 on a plain list; rosbag2 after Humble reads no other form, and such a topic is
+inconclusive. Without a version, both forms are read. Two things are read that rosbag2 does not
+know: the name `manual_by_node`, and durations in whole nanoseconds or as `{sec, nanosec}`.
+
+If rosbag2 after Humble cannot read some field of a profile, for example because `depth` is `10.0`
+or `deadline` is missing, a warning names the first one. The verdict stays, because it is about the
+recorded publisher, but the bag may not open.
 
 It judges the publishers as they were recorded. What `ros2 bag play` offers can differ.
 
@@ -197,16 +254,86 @@ It judges the publishers as they were recorded. What `ros2 bag play` offers can 
 Finds selected defects in Python launch files, such as duplicate node names. It does not start
 the launch file.
 
+It reports a file that Python cannot compile, and a `generate_launch_description` that the launch
+loader cannot use. The loader calls it without arguments and expects a launch description, so a
+required parameter, `async def` or `yield` is an error. So is a function that returns `None` on
+every path: without `return ld` at its end, or with `return ld.add_action(...)`, launch gets no
+description. A function that may return something else on one path is not reported. When the name may come from
+`from my_package.common import *`, the tool reports nothing about it: it does not read the other
+module.
+
+Two nodes with the same name, namespace and conditions are an error when one of them never starts
+without the other. That includes an entry point that calls the same function twice when the
+function returns one node.
+The tool follows the paths of a function for this: `if` expressions, `match`, `try` with every
+statement that may fail, `except*`, `finally`, and loops. Two nodes of which only one can start,
+such as a fallback in `except ImportError`, are a warning, and so are two that each may start
+without the other. It says nothing about several nodes that one place in a loop creates.
+A function of another module, a method, or a function that sets a condition or a namespace may
+place each node elsewhere, so two nodes that go through different calls of this kind are a warning.
+
+Two conditions count as the same, or an `IfCondition` and an `UnlessCondition` as opposite, only
+when their text is the same and has one value. A variable, a dict item or an attribute that changes
+between the nodes makes the finding a warning, and so does an action that sets the launch
+configuration there, such as `SetLaunchConfiguration` or `launch_configurations=` of a group. The
+tool does not count `launch_arguments` of an included file, a dict that is changed through a second
+variable, or the turns of a loop: an `IfCondition` and an `UnlessCondition` in one turn are opposite.
+
+It works out the namespace of a node as `launch` does. It counts what `PushRosNamespace`, a group
+with `scoped=False` or `forwarding=False`, and a launch configuration named `ros_namespace` do to
+the nodes behind them, and leaves out what a fixed condition such as `IfCondition('false')` turns
+off. The order in which the actions run decides, not how the list is written: a list literal,
+`append()`, `extend()`, `+=`, and `add_action()` give the same result. When the tool cannot work out
+that order, for example for a list that another function fills or that is used through `reversed()`
+or a slice, the finding is a warning. When a launch argument decides the namespace that is pushed,
+nodes behind the push are reported only when they certainly share it. A namespace that depends on a
+condition is an error only when the names are equal for each outcome, otherwise a warning. An event
+handler starts its nodes outside of the group around it; on Humble a `TimerAction` does so too. A
+node without a namespace counts as one in `/`. A component container counts as a node; the names of
+components are not compared. A second copy of a node that `OnProcessExit` starts after the first one
+has ended is at most a warning. The tool does not open included files: `launch` keeps a namespace
+that an included file pushes outside of a group for everything behind the include, and the tool does
+not see this.
+
+It reports arguments that make a constructor of `launch` or `launch_ros` raise `TypeError` in
+every supported distribution: a required argument that is missing, a positional argument too
+many, a parameter that gets two values, and `cmd` for a `Node`, which sets it itself. It decides
+this only from what the call shows. A dict that is written behind `**` counts; a dict in a
+variable, a list written behind `*`, and a misspelled keyword are not reported. For `IfCondition`
+and `UnlessCondition` it also reports a value that is neither text nor a substitution, such as
+`True` or `not use_sim`, a bare word such as `'use_sim'`, and the wrong name `predicate`. A fixed
+text such as `'true'` is a warning that says whether the action runs. For `DeclareLaunchArgument`
+it reports empty `choices`, a text `default_value` that is not one of them, and a default that is a
+number or a bool; `launch` refuses all three. Choices that are computed or held in a variable are
+not judged.
+
+It looks at the path of `IncludeLaunchDescription` when the call writes it out as text. An
+absolute path that does not exist, that cannot be read, or that is not a file is a warning. A
+relative path is always a warning, because `launch` opens it from the directory in which
+`ros2 launch` was started. A file that includes itself, also through a link, is an error when the
+file builds that include each time it is loaded; a `condition=` does not prevent the loop. When
+Python code can leave the include out, or the condition stands in an `OpaqueFunction`, it is a
+warning. The tool does not read a path that is made from `__file__`, `ThisLaunchFileDir()` or
+another substitution, or a source that a variable holds.
+
+A comment `# noqa` or `# launch-validator: disable` silences the findings on its line. `# noqa`
+with a code of another tool, such as `# noqa: E501`, does the same, so check such lines for launch
+errors as well. For a call over several lines, the comment belongs on the line where the finding
+is, which is usually the first line of the call. The same words in a string silence nothing. This
+also applies to the errors that the workspace check takes from this tool.
+
 A directory scan checks every `*.launch.py` file, and a `*_launch.py` file when it looks like
 launch code. It skips `build`, `install`, `log`, `node_modules`, `__pycache__`, and hidden
 directories, but not those with `COLCON_IGNORE`.
 
 It does not descend into symlinked directories either: pass the linked directory itself to check
-its contents. A symlink to a single launch file is checked. A directory that it cannot open is
-skipped without a message, so an exit status of 0 covers only the number of files it reports.
+its contents. A symlink to a single launch file is checked. A directory that it cannot list is an
+error that names it, and the exit status is 1. The number of files in the report counts only
+those that were checked.
 
 Only Python launch files are supported. A scan skips XML and YAML launch files. If you pass one
-directly, it is read as Python and the errors are misleading.
+directly, the tool says so and exits with 1. `ros2 launch <file> --show-args` loads such a file
+without starting it.
 
 ### `skill_validate_hook.py`
 
@@ -230,8 +357,9 @@ mode, the plugin asks for a high-confidence finding and for any part that was no
 beside a low-confidence finding. A low-confidence finding alone is only reported.
 
 The analysis works from names, so `none` is no permission to run a command. It misses, among
-others, the spawners of `controller_manager` started with `ros2 run`, a GPIO or PID controller
-whose name does not end in `controller`, and topics of your own application. See the
+others, `ros2 launch`, a program started by its path, and topics of your own application. It also
+reports commands that only might move hardware: every `ros2 run controller_manager spawner`, also
+for `joint_state_broadcaster` and with `--inactive`. See the
 [known gaps](SKILL_CONTRACT.md#commands-that-can-move-hardware).
 
 The manual check also honors `ROS2_SKILL_ACTUATION=off`. `ask` changes nothing here: only the
@@ -246,11 +374,47 @@ the target distribution.
 
 - A C++ package gets a `LifecycleNode`. A Python package gets a plain `Node` unless you add
   `--lifecycle`. Both get a launch file, parameters, and node tests, but no launch test.
-- It rejects names that it can show will not build or import. It prints a note when a
-  name check depends on the host and cannot decide.
+  `colcon test` runs them all.
+- A hardware interface package is a simulation template for `ros2_control`. It ignores commands
+  that are not finite or that come while the hardware is not active, starts at the
+  `initial_value` of the URDF, and has no launch file. It adapts to the installed `ros2_control`,
+  so a package that includes its header has to link its CMake target.
+- It rejects names that it can show will not build or import, such as a C++ package named
+  `main`, or a Python package named `flake8`, which its own lint tests import. When a C++
+  compiler is installed, it also rejects names that the system headers declare, such as
+  `signal` or `index`. It does not check names of the ROS C libraries, such as `rcl_init`,
+  or of Python modules that only some distributions import, such as `typeguard`. A name that ends
+  with an underscore is refused for Python packages, and for C++ packages with `--robots`. For other
+  C++ and hardware packages, a note says that their own `xmllint` test fails with such a name. A note
+  also appears when a name check depends on the host and cannot decide.
+- `--maintainer-email` takes only an address that the ROS build tools accept in `package.xml`:
+  `name@domain.tld` in ASCII. They cannot read a package with `dev@localhost`.
 - `--force` overwrites every file that the selected options generate, including your edits,
   and does not warn about them. Commit or back up your changes first. Other files are kept.
-- `--force` never deletes files. When it finds the files of an earlier generation that the
+- When `--force` fails, or you press Ctrl+C, it puts back the files that it changed and exits with 1
+  or 130. A read-only file, or a directory that is too full for a copy of the files that change,
+  stops it before the first change. If a file cannot be put back, or the run was killed, the
+  old files are in `.create_package-backup/before` in the package. The error names that
+  directory, and the next `--force` stops there until you delete it. For a package directory that
+  is read-only itself, the backup is a directory `create_package-backup-*` in the temporary
+  directory of the system. The next `--force` finds it there if `TMPDIR` is the same.
+- Do not edit the package while `--force` runs. If another program saves a file in that time,
+  `--force` stops and leaves the file as it is when it sees the change: in a file that it has not
+  written yet, in one that it has replaced, and in a new one. The error names these files. The check
+  and the write are two steps, so a change between them can be lost, most likely in a read-only
+  directory, where the file is overwritten in place. So can a change to a new file while
+  `--force` writes it. A file is missing for a moment while it is replaced.
+- On one computer, only one `--force` at a time can write to a package. A second one stops before
+  its first change, also when it uses another path or temporary directory. On Windows, and on a file
+  system without `flock()`, `--force` refuses a package directory that is read-only.
+- `--force` keeps the mode and owner of a file. If the file has another hard link, that link
+  keeps the old content. Where the file could only be overwritten in place, as in a read-only
+  directory, `--force` refuses to change a file that has another hard link. `--force` also refuses
+  a package that contains a symbolic link or a Windows junction.
+- A new package appears only when it is complete.
+- A new version of the generator changes no existing package. The README of a new hardware
+  interface package lists what to take over by hand into one from version 0.2.0 or older.
+- `--force` never deletes your files. When it finds the files of an earlier generation that the
   selected options no longer create, such as after dropping `--robots`, it writes nothing
   and lists them. Adding an option does not stop it.
 - `--sros2` adds one SROS2 enclave per launched process, for C++ and Python packages.
@@ -258,7 +422,8 @@ the target distribution.
 ### `launch_supervisor.py`
 
 Runs an authorized launch file and handles SIGINT itself. It needs POSIX and a sourced
-ROS 2 environment. It starts real processes, and it is not a hardware stop.
+ROS 2 environment. It starts real processes, and it is not a hardware stop. Code that calls its
+`run_service()` gets back its own SIGINT handler and wakeup file descriptor.
 
 ## Claude Code hooks
 
@@ -290,9 +455,14 @@ changes during the session.
 
 Combines the cross-file checks of `workspace_checks.py` with the errors of
 `launch_validator.py`. It is a report, not a gate: it exits with 0 also when its `status` is
-`fail`. Its size and time are limited, and a partial run says so. It has no `--help`.
+`fail`. Its size and time are limited, and a partial run says so. An argument other than
+`--help` is refused with 1, and nothing is checked.
 
 `ROS2_SKILL_WORKSPACE_EXCLUDE` leaves directories out of this check only.
+
+`SKILL_WORKSPACE` must name an existing directory that can be listed. Otherwise this check and
+`skill_stop_hook.py` check nothing, still exit with 0, and name the path in `checks_skipped`.
+A `~` is expanded by the shell, not by them.
 
 ### `skill_stop_hook.py`
 
@@ -301,10 +471,12 @@ submodules and repositories inside the workspace. In a clean repository there is
 to check.
 
 Files that belong to no repository are candidates whether they changed or not, and so are all
-files when Git is missing or cannot answer. Depth, time, and skipped directories such as
-`build/` limit the search, and a run that ends early says so.
+files when Git is missing or cannot answer. Depth limits that search, but not the files Git
+lists. Time and skipped directories such as `build/` limit both, and a run that ends early
+says so. A file or directory that cannot be read is named in `checks_skipped`.
 
-It is advisory and does not replace a build. It has no `--help`.
+It is advisory and does not replace a build. It exits with 1 when there are errors, and also
+for an argument other than `--help`, with which it checks nothing.
 
 Automatic runs skip launch files and package manifests that do not belong to ROS. Setting
 `SKILL_WORKSPACE` turns this filter off, so unrelated files such as `deploy.launch.py` or a
@@ -312,9 +484,10 @@ PEAR `package.xml` can then produce findings.
 
 `SKILL_RUNS_LOG` makes it append to a log. Leave it unset or blank for read-only work:
 
+- `0`, `false`, `no`, or `off`, in any letter case, writes no log.
 - `1`, `true`, or `yes`, in any letter case, writes `.skill-runs.log` in the root of the workspace.
 - Any other value is a file path. An absolute path is used as it is, and a relative one starts at
-  that root. `0`, `false`, and `off` do not turn the log off: each creates a file of that name.
+  that root. Write `./off` for a file with one of the names above.
 
 A log that cannot be written is not reported. It does not change the result of the check.
 
@@ -325,14 +498,22 @@ A log that cannot be written is not reported. It does not change the result of t
 Installs and verifies the portable skill. It changes no client settings and registers no
 hooks. Unlike `create_package.py --force`, its `--force` replaces the whole directory and
 stops when it detects local changes; see
-[replacing an installation](CLIENT_COMPATIBILITY.md#replacing-an-installation).
+[replacing an installation](CLIENT_COMPATIBILITY.md#replacing-an-installation). The options
+`--check-runtime`, `--record-copy`, and `--local-files` are for `install.sh` and `install.ps1`,
+which run them on the copies they make and replace.
 
 ### `validate_skill.py`
 
 Checks the metadata, local paths, and packaging of this repository or of an installed copy.
-It does not show that a client activates the skill. With `--check-sources` it also checks
-the recorded review dates of the sources. A date in the past means that the planned review
-is due, not that the content is wrong or a link is broken.
+It does not show that a client activates the skill. The version of the skill is required,
+and without `--portable` the two plugin files must have the same one. With
+`--check-sources` it also checks the recorded review dates of the sources. A date in the
+past means that the planned review is due, not that the content is wrong or a link is
+broken.
+
+It compares the version of `SKILL.md` with those of `plugin.json` and `marketplace.json`. The
+versions in the README, the changelog and the evaluation files are not read by this tool; the test
+suite compares them.
 
 For this repository:
 
@@ -358,9 +539,14 @@ These tools are for developing the skill. None of them runs a model.
 Checks the evaluation fixtures, or scores supplied text by its words. It does not judge
 whether an answer is correct. See [EVAL_WORKFLOW.md](EVAL_WORKFLOW.md).
 
-Run parity evaluations in a clone. `--parity` writes a history file under `evals/history/`,
-also when there is no data to score. In an installed copy, that file counts as a local change
-and stops a normal update.
+`--parity` compares captured answers with and without the skill and adds a record to
+`evals/history/`, also when there is no data to score. In an installed copy it writes no
+record, because the new file would count as a local change and stop a normal update.
+`--history-dir PATH` keeps the history elsewhere, and `--no-history` writes none.
+
+```bash
+python3 scripts/eval_runner.py --parity --history-dir ~/skill-eval-history
+```
 
 ### `verify_eval_capture.py`
 
@@ -374,7 +560,9 @@ python3 scripts/verify_eval_capture.py /path/to/capture.json --suite evals/bench
 ### `benchmark_capture.py`
 
 Fills the paired manifest, fixes the run order, builds blinded grading sheets, and
-scores pairs. It grades nothing itself. See [BENCHMARK_RUNBOOK.md](BENCHMARK_RUNBOOK.md).
+scores pairs. It grades nothing itself. Exit code 2 means that the call or the
+experiment was refused, 1 that a file could not be read or written. See
+[BENCHMARK_RUNBOOK.md](BENCHMARK_RUNBOOK.md).
 
 ### `measure_context.py`
 

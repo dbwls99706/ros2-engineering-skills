@@ -16,6 +16,7 @@ MINIMUM_PYTHON="3.10"
 TARGET="${HOME}/.agents/skills/ros2-engineering-skills"
 MODE="copy"
 FORCE=0
+DISCARD=0
 DRY_RUN=0
 
 usage() {
@@ -27,7 +28,10 @@ Install this checkout as an Agent Skill.
 Options:
   --target PATH  Installation path
   --link         Create a symbolic link instead of copying files
-  --force        Replace an existing target
+  --force        Replace an existing target; files that were changed or added
+                 there are kept in a backup, whose path is printed
+  --discard-local-changes
+                 With --force: delete those files too
   --dry-run      Print the planned operation without changing files
   -h, --help     Show this help
 
@@ -42,6 +46,13 @@ configuration directories such as ~/.claude or a skills/ parent are never
 removed, and neither is a target with a .git entry: update such a checkout
 with git pull instead.
 
+The previous installation is deleted only when the record it carries
+(LEGACY_INSTALL.json, or INSTALL_PROVENANCE.json) or the new copy accounts for
+every file in it, except caches and other generated files. Otherwise, or when
+that cannot be told, as for a copy without a record, it is moved to a
+.ros2-engineering-skills-backup-XXXXXX directory above the skills/ directory,
+or stays next to the target when that is not possible.
+
 The new copy or link is built and checked next to the target and replaces
 it only after it passes, so a failed run keeps the previous installation.
 Installers writing to the same parent directory take turns through a
@@ -53,7 +64,7 @@ USAGE
 while (($#)); do
   case "$1" in
     --target)
-      [[ $# -ge 2 ]] || { echo "error: --target requires a path" >&2; exit 2; }
+      [[ -n "${2:-}" ]] || { echo "error: --target requires a path" >&2; exit 2; }
       TARGET="$2"
       shift 2
       ;;
@@ -63,6 +74,10 @@ while (($#)); do
       ;;
     --force)
       FORCE=1
+      shift
+      ;;
+    --discard-local-changes)
+      DISCARD=1
       shift
       ;;
     --dry-run)
@@ -80,6 +95,11 @@ while (($#)); do
       ;;
   esac
 done
+
+if [[ "$DISCARD" -eq 1 && "$FORCE" -ne 1 ]]; then
+  echo "error: --discard-local-changes requires --force" >&2
+  exit 2
+fi
 
 # Refused only once it is absolute: the newline can come from the current
 # directory. The command substitutions here and below would drop it at the end
@@ -213,9 +233,13 @@ PY
   # copied: a manifest that is a symlink (even a dangling one), not a regular
   # file, unreadable, not schema 1 by exact type, or that names another skill
   # never authorises replacing the directory. A check that cannot run refuses.
+  # Both modules must be in this checkout: -I leaves out PYTHONPATH and the
+  # current directory, but not a module of that name in the installed Python.
   manifest="$TARGET/INSTALL_PROVENANCE.json"
   if [[ -e "$manifest" || -L "$manifest" ]]; then
-    problem="$(python3 -B - "$manifest" "$ROOT_DIR/scripts" <<'PROVENANCE'
+    problem="the manifest could not be checked"
+    [[ ! -f "$ROOT_DIR/scripts/install_skill.py" || ! -f "$ROOT_DIR/scripts/validate_skill.py" ]] ||
+      problem="$(python3 -I -B - "$manifest" "$ROOT_DIR/scripts" <<'PROVENANCE'
 import sys
 sys.path.insert(0, sys.argv[2])
 from install_skill import identity_errors, read_manifest
@@ -270,6 +294,32 @@ PROVENANCE
   fi
 }
 
+# One line about the files of the installation $1 that neither its own record
+# nor the new copy $2 has. Only the answer NO_LOCAL_FILES of a check that ran
+# allows deleting it.
+NO_LOCAL_FILES="no local files"
+local_files() {
+  local answer=""
+  answer="$(python3 -B -E "$ROOT_DIR/scripts/install_skill.py" --local-files "$1" "$2" 2>/dev/null | tail -n 1)" || true
+  printf '%s\n' "${answer:-its files could not be compared with what was installed}"
+}
+
+warn_about_hooks() {
+  # The layout that scripts/install_skill.py records; claude_hook.py reads it too.
+  # -I: a json.py in the current directory is not Python's.
+  if python3 -I - "$1/INSTALL_PROVENANCE.json" 2>/dev/null <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding='utf-8') as handle:
+    sys.exit(json.load(handle).get('layout') != 'knowledge-only')
+PY
+  then
+    echo "warning: the previous installation is a hook-free copy from scripts/install_skill.py. This one" \
+      "holds the whole checkout with .claude-plugin/ and hooks/, which a client may register;" \
+      "to stay without hooks, update with scripts/install_skill.py instead." >&2
+  fi
+}
+
 check_target
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -277,42 +327,76 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "source=$ROOT_DIR"
   echo "target=$TARGET"
   echo "force=$FORCE"
+  if [[ -e "$TARGET" ]]; then
+    answer="$(local_files "$TARGET" "$ROOT_DIR")"
+    if [[ "$answer" == "$NO_LOCAL_FILES" ]]; then
+      echo "previous=deleted ($answer)"
+    elif [[ "$DISCARD" -eq 1 ]]; then
+      echo "previous=deleted, local files included ($answer)"
+    else
+      echo "previous=kept in a backup ($answer)"
+    fi
+    warn_about_hooks "$TARGET"
+  fi
   exit 0
 fi
 
 # The replacement is a transaction, as in scripts/install_skill.py: build the
 # new copy or link in a staging directory next to the target, check it, move
 # the previous installation aside, move the new one into place, and only then
-# delete the previous one. Every move stays inside one parent directory, so it
-# is a rename(2). The exception is a previous installation in a lower layer of
-# an overlayfs, such as one a container image came with: the kernel refuses to
-# rename that directory (EXDEV), and mv copies it instead.
+# delete the previous one or, when it holds local files, keep it. Every move up
+# to there stays inside one parent directory, so it is a rename(2). The
+# exception is a previous installation in a lower layer of an overlayfs, such as
+# one a container image came with: the kernel refuses to rename that directory
+# (EXDEV), and mv copies it instead.
 PARENT="$(dirname -- "$TARGET")"
 LOCK="$PARENT/.ros2-engineering-skills.install-lock"
 LOCK_HELD=""
 STAGE=""
 BACKUP_ROOT=""
-RESTORE=""
+KEPT=""
+# How far the replacement is, for cleanup(). A signal is handled only after the
+# running command returns, so the step that the name says may or may not have
+# happened: aside, swap, decide, delete.
+STEP=""
 PREVIOUS=""
 
 cleanup() {
-  local status=$?
-  # RESTORE is set from just before the previous installation is moved aside
-  # until the new one is in place. A signal is handled only after the running
-  # mv returns, so either move may or may not have happened.
-  if [[ -n "$RESTORE" ]]; then
-    RESTORE=""
-    if [[ ! -e "$BACKUP_ROOT/previous" ]]; then
-      rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
-    elif [[ -e "$TARGET" || -L "$TARGET" ]]; then
-      echo "warning: interrupted after the new installation was moved into place; the previous installation is kept at $BACKUP_ROOT/previous" >&2
-    elif mv -- "$BACKUP_ROOT/previous" "$TARGET"; then
-      rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
-      echo "error: interrupted; the previous installation was restored at $TARGET" >&2
-    else
-      echo "error: interrupted; the previous installation is preserved at $BACKUP_ROOT/previous" >&2
-    fi
-  fi
+  local status=$? place
+  # Neither a second signal nor a message that a closed terminal does not take
+  # may stop this halfway.
+  trap '' HUP INT PIPE TERM
+  set +e
+  case "$STEP" in
+    aside|swap)
+      if [[ ! -e "$BACKUP_ROOT/previous" ]]; then
+        rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
+      elif [[ -e "$TARGET" || -L "$TARGET" ]]; then
+        if [[ "$STEP" == "aside" ]]; then
+          half_moved
+        else
+          echo "warning: interrupted after the new installation was moved into place; the previous installation is kept at $BACKUP_ROOT/previous" >&2
+        fi
+      elif mv -- "$BACKUP_ROOT/previous" "$TARGET"; then
+        rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
+        echo "error: interrupted; the previous installation was restored at $TARGET" >&2
+      else
+        echo "error: interrupted; the previous installation is preserved at $BACKUP_ROOT/previous" >&2
+      fi
+      ;;
+    decide)
+      for place in "$KEPT" "$BACKUP_ROOT"; do
+        if [[ -n "$place" ]] && ! rmdir -- "$place" 2>/dev/null && [[ -e "$place/previous" ]]; then
+          echo "warning: interrupted after the new installation was moved into place; the previous installation is kept at $place/previous" >&2
+        fi
+      done
+      ;;
+    delete)
+      if [[ -e "$BACKUP_ROOT" ]]; then
+        echo "warning: interrupted while the previous installation was being deleted: $BACKUP_ROOT" >&2
+      fi
+      ;;
+  esac
   if [[ -n "$STAGE" ]]; then
     rm -rf -- "$STAGE" || true
   fi
@@ -320,6 +404,12 @@ cleanup() {
     rmdir -- "$LOCK" 2>/dev/null || true
   fi
   exit "$status"
+}
+
+# Where mv has to copy (see above) it can fail or be stopped between the first
+# file it copied and the last one it deleted.
+half_moved() {
+  echo "error: the previous installation was not moved aside completely: compare $TARGET with $BACKUP_ROOT/previous, and delete neither before you have every file" >&2
 }
 
 unchanged() {
@@ -330,6 +420,7 @@ unchanged() {
 }
 
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -407,24 +498,35 @@ if [[ "$MODE" == "copy" && -d "$NEW/scripts" ]]; then
     printf '%s\n' "$runtime" >&2
     unchanged
   fi
+  if ! problem="$(python3 -B -E "$ROOT_DIR/scripts/install_skill.py" --record-copy "$NEW" 2>/dev/null)"; then
+    echo "warning: the installed files could not be recorded${problem:+ ($problem)};" \
+      "the next update keeps this copy in a backup" >&2
+  fi
 fi
 
 check_target
 PREVIOUS=""
 if [[ -e "$TARGET" ]]; then
   PREVIOUS=1
-  BACKUP_ROOT="$(mktemp -d "$PARENT/.skill-backup-XXXXXX")"
-  RESTORE=1
-  if ! mv -- "$TARGET" "$BACKUP_ROOT/previous"; then
-    RESTORE=""
-    rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
-    echo "error: could not move the previous installation aside" >&2
+  BACKUP_ROOT="$(mktemp -d "$PARENT/.skill-backup-XXXXXX")" || {
+    echo "error: could not create a directory for the previous installation" >&2
     unchanged
+  }
+  STEP="aside"
+  if ! mv -- "$TARGET" "$BACKUP_ROOT/previous"; then
+    STEP=""
+    if rmdir -- "$BACKUP_ROOT" 2>/dev/null; then
+      echo "error: could not move the previous installation aside" >&2
+      unchanged
+    fi
+    half_moved
+    exit 1
   fi
 fi
+STEP="${PREVIOUS:+swap}"
 if [[ -e "$TARGET" || -L "$TARGET" ]] || ! mv -- "$NEW" "$TARGET"; then
   if [[ -n "$PREVIOUS" ]]; then
-    RESTORE=""
+    STEP=""
     if [[ ! -e "$TARGET" && ! -L "$TARGET" ]] && mv -- "$BACKUP_ROOT/previous" "$TARGET"; then
       rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
       echo "error: could not move the new installation into place; the previous installation was restored at $TARGET" >&2
@@ -436,18 +538,62 @@ if [[ -e "$TARGET" || -L "$TARGET" ]] || ! mv -- "$NEW" "$TARGET"; then
   fi
   exit 1
 fi
-RESTORE=""
-if [[ -n "$PREVIOUS" ]] && ! rm -rf -- "$BACKUP_ROOT"; then
-  echo "warning: installed, but the previous installation could not be removed: $BACKUP_ROOT" >&2
+
+# Moves the previous installation out of the directories that clients search
+# for skills: next to the outermost skills/ directory above the target, or the
+# next one further in. Only a rename will do, since a copy to another file
+# system can fail halfway; the backup then stays where it is.
+keep_previous() {
+  local above="" rest="$TARGET"
+  while [[ "$rest" == */skills/* ]]; do
+    above+="${rest%%/skills/*}"
+    rest="/${rest#*/skills/}"
+    if KEPT="$(mktemp -d "$above/.ros2-engineering-skills-backup-XXXXXX" 2>/dev/null)"; then
+      if python3 -c 'import os, sys; os.rename(*sys.argv[1:])' \
+          "$BACKUP_ROOT/previous" "$KEPT/previous" 2>/dev/null; then
+        rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
+        BACKUP_ROOT="$KEPT"
+        KEPT=""
+        return
+      fi
+      rmdir -- "$KEPT" 2>/dev/null || true
+    fi
+    above+="/skills"
+  done
+}
+
+if [[ -n "$PREVIOUS" ]]; then
+  # Compared where it lies now, so a file that was saved while the new copy was
+  # being built counts too.
+  STEP="decide"
+  warn_about_hooks "$BACKUP_ROOT/previous"
+  answer="$NO_LOCAL_FILES"
+  if [[ "$DISCARD" -ne 1 ]]; then
+    answer="$(local_files "$BACKUP_ROOT/previous" "$TARGET")"
+  fi
+  if [[ "$answer" == "$NO_LOCAL_FILES" ]]; then
+    STEP="delete"
+    if ! rm -rf -- "$BACKUP_ROOT"; then
+      echo "warning: installed, but the previous installation could not be removed: $BACKUP_ROOT" >&2
+    fi
+  else
+    keep_previous
+    echo "warning: the previous installation is kept at $BACKUP_ROOT/previous: $answer." \
+      "Copy what you need from it, then delete $BACKUP_ROOT." >&2
+    if [[ "$TARGET" == */skills/* && "$BACKUP_ROOT" == "$PARENT"/* ]]; then
+      echo "warning: it could not be moved out of $PARENT, which clients search for skills." >&2
+    fi
+  fi
+  STEP=""
 fi
 
 echo "installed ros2-engineering-skills at $TARGET ($MODE)"
-if [[ "$MODE" == "link" ]]; then
+if [[ "$MODE" == "link" || "$PARENT" == */.claude/skills ]]; then
   cat <<NOTE
-note: the linked checkout contains .claude-plugin/plugin.json and hooks/hooks.json,
+note: the $([[ "$MODE" == "link" ]] && echo "linked checkout" || echo "copy") contains .claude-plugin/plugin.json and hooks/hooks.json,
 so a client that scans $TARGET for plugins may register its SessionStart, PreToolUse and Stop
 hooks. Whether that happens depends on the client and its version; this installer
-does not configure hooks. Restart running sessions after changing the link, and
+does not configure hooks. Restart running sessions after changing the installation, and
 use scripts/install_skill.py for a hook-free knowledge-only copy.
 NOTE
 fi

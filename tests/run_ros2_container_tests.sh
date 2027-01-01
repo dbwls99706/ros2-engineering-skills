@@ -2,10 +2,12 @@
 # Execute every ROS gate in a disposable container; image builds do not run tests.
 set -eo pipefail
 : "${ROS_DISTRO:?Source a ROS distribution or use the test image}"
-source "/opt/ros/${ROS_DISTRO}/setup.bash"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WS=/ws/test_ws
 cd "$ROOT"
+# This is the default command of the test image: started by hand, it could have a network.
+python3 tests/gate_isolation.py core
+source "/opt/ros/${ROS_DISTRO}/setup.bash"
 
 # Preserve exact installed packages, including Rolling's source-overlay revisions.
 {
@@ -42,6 +44,11 @@ python3 scripts/create_package.py test_component_pkg --type cpp --component --de
 python3 scripts/create_package.py test_lifecycle_pkg --type python --lifecycle --dest "$WS/src"
 python3 scripts/create_package.py test_iface_pkg --type interfaces --dest "$WS/src"
 python3 scripts/create_package.py test_hw_pkg --type hardware_interface --dest "$WS/src"
+# Awkward names: the class of the first is LifecycleNode like its base class. The second is also the
+# name of a lint test and sorts before the imports of its tests, and its maintainer looks like the
+# declaration of an encoding.
+python3 scripts/create_package.py lifecycle --type cpp --component --dest "$WS/src"
+python3 scripts/create_package.py copyright --type python --dest "$WS/src" --maintainer-name 'Hong (coding: ROS2)'
 cd "$WS"
 colcon build --executor sequential --event-handlers console_direct+ \
     --cmake-args -DCMAKE_BUILD_TYPE=Release
@@ -62,14 +69,49 @@ if [[ "$probe" != "$expected" ]]; then
     exit 1
 fi
 
+echo '=== Installed hardware package used by another package: object, subclass, pluginlib, commands ==='
+# The consumer gets the API macros only from the exported target. Its scenarios run through the
+# ResourceManager of the installed ros2_control: no node, no controller manager, no device.
+# The two .in names keep colcon from finding a package in a checkout of this repository.
+mkdir /ws/consumer
+cp -r "$ROOT/tests/hardware_consumer" /ws/consumer/src
+mv /ws/consumer/src/package.xml.in /ws/consumer/src/package.xml
+mv /ws/consumer/src/CMakeLists.txt.in /ws/consumer/src/CMakeLists.txt
+(
+    cd /ws/consumer
+    source "$WS/install/setup.bash"
+    colcon build --executor sequential --event-handlers console_direct+
+    source install/setup.bash
+    if [[ "$ROS_DISTRO" == rolling ]]; then
+        # The source overlay of the image replaced the setup.bash of ROS. The new one leaves out this folder,
+        # where the URDF parser is, which the ResourceManager loads as a plugin.
+        export LD_LIBRARY_PATH="/opt/ros/rolling/lib/$(gcc -print-multiarch):${LD_LIBRARY_PATH:-}"
+    fi
+    timeout --signal=TERM --kill-after=5s 60s install/hw_consumer/lib/hw_consumer/consumer
+)
+
+echo '=== Generated C++ node named like its base class: every callback calls the base class ==='
+# Without the namespace it would call itself. The base class inherits two of the four
+# callbacks from LifecycleNodeInterface, so either name is right.
+symbols="$(nm -uDC "$WS/build/lifecycle/liblifecycle_lib.so")"
+for callback in on_configure on_activate on_deactivate on_cleanup; do
+    if ! grep -qE " U rclcpp_lifecycle::[A-Za-z_:]+::$callback\\(" <<< "$symbols"; then
+        printf '%s of the generated node does not call the base class\n' "$callback" >&2
+        exit 1
+    fi
+done
+
 # Preserve the existing Rolling exclusion, without calling it a runtime pass.
-# Hardware object and interface package tests still execute on every distro. The
-# hardware test creates its object with std::make_shared; pluginlib loads nothing.
-test_pkgs=(test_cpp_pkg test_component_pkg test_iface_pkg test_hw_pkg)
+# Hardware object and interface package tests still execute on every distro.
+test_pkgs=(test_cpp_pkg test_component_pkg lifecycle test_iface_pkg test_hw_pkg)
 pytest_extra=()
+colcon_pytest_extra=()
+python_tests='test_copyright test_flake8 test_node_creation test_pep257'
 if [[ "$ROS_DISTRO" == rolling ]]; then
     test_pkgs=(test_iface_pkg test_hw_pkg)
     pytest_extra=(--deselect test/test_test_py_pkg.py::test_node_creation)
+    colcon_pytest_extra=(--pytest-args --deselect test/test_copyright_node.py::test_node_creation)
+    python_tests='test_copyright test_flake8 test_pep257'
     echo '[EXCLUDED] Rolling rclcpp/rclpy init, node discovery, and QoS runtime gates'
 fi
 echo '=== CTest / generated C++, interface and hardware object tests ==='
@@ -80,10 +122,26 @@ colcon test-result --verbose
 python3 "$ROOT/tests/check_generated_gtests.py" "$WS/build" "${test_pkgs[@]}"
 
 source "$WS/install/setup.bash"
+echo '=== Commands of the README of a generated interface package ==='
+readme_commands="$(grep '^ros2 interface show ' "$WS/src/test_iface_pkg/README.md")"
+while read -r command; do
+    $command < /dev/null
+done <<< "$readme_commands"
 echo '=== Generated QoS event example: imports, containers, signatures ==='
 # Reads the commented example out of the generated node and executes it. This
 # mode calls no rclpy.init(), so it is not covered by the Rolling exclusion.
 python3 "$ROOT/tests/check_qos_event_callbacks.py" "$WS/src/test_py_pkg"
+echo '=== colcon test runs every test of a generated Python package ==='
+colcon test --executor sequential --event-handlers console_direct+ --return-code-on-test-failure \
+    --packages-select copyright "${colcon_pytest_extra[@]}"
+# Humble's colcon also succeeds when it finds no test.
+ran="$(python3 -c 'import sys, xml.etree.ElementTree as ET
+print(*sorted(case.get("name") for case in ET.parse(sys.argv[1]).iter("testcase") if not len(case)))' \
+    "$WS/build/copyright/pytest.xml")"
+if [[ "$ran" != "$python_tests" ]]; then
+    printf 'Passed under colcon test: %s (expected %s)\n' "$ran" "$python_tests" >&2
+    exit 1
+fi
 echo '=== Generated Python package tests ==='
 (cd "$WS/src/test_py_pkg" && python3 -m pytest test/ -v "${pytest_extra[@]}")
 if [[ "$ROS_DISTRO" != rolling ]]; then

@@ -115,12 +115,13 @@ finally {
 }
 
 # A sibling of the checkout still installs through the linked parent, and a
-# link to the checkout inside the old installation is removed, not entered.
+# link to the checkout inside the old installation is removed, not entered,
+# when local changes are given up (installer_backup_check.ps1 has the rest).
 $before = Get-Snapshot $checkout
 $sibling = Join-Path $linked 'ros2-engineering-skills'
 & (Join-Path $checkout 'install.ps1') -Target $sibling
 New-DirectoryLink (Join-Path $sibling 'to-the-checkout') $checkout
-& (Join-Path $checkout 'install.ps1') -Target $sibling -Force
+& (Join-Path $checkout 'install.ps1') -Target $sibling -Force -DiscardLocalChanges
 if (Test-Path -LiteralPath (Join-Path $sibling 'to-the-checkout')) { throw 'The old installation was not replaced' }
 if (-not (Test-Path -LiteralPath (Join-Path $sibling 'SKILL.md') -PathType Leaf)) { throw 'SKILL.md was not installed' }
 if ((Get-Snapshot $checkout) -cne $before) { throw 'Replacing an installation changed the checkout' }

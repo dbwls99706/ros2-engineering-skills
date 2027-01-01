@@ -7,13 +7,14 @@ hardware stop mechanism. Source the ROS distribution and workspace first.
 
 import argparse
 import asyncio
+import contextlib
 from pathlib import Path
 import signal
 import sys
 import threading
 
 
-__version__ = '0.1.0'
+__version__ = '0.1.1'
 
 
 def run_service(service):
@@ -31,6 +32,7 @@ def run_service(service):
     previous_handler = signal.getsignal(signal.SIGINT)
     interrupted = False
     handler_installed = False
+    previous_wakeup_fd = None  # until it is taken over
 
     def latch_interrupt(signum, frame):
         nonlocal interrupted
@@ -65,6 +67,7 @@ def run_service(service):
         # ROS AsyncSafeSignalManager forwards to the fd during launch execution.
         previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         try:
+            previous_wakeup_fd = signal.set_wakeup_fd(-1)
             loop.add_signal_handler(signal.SIGINT, request_shutdown)
             handler_installed = True
             signal.signal(signal.SIGINT, latch_interrupt)
@@ -75,20 +78,23 @@ def run_service(service):
         finally:
             loop.run_until_complete(finalize())
     finally:
+        # Restore the Python handler, the loop and the wakeup fd as one
+        # transition. A signal arriving in between must stay pending until
+        # the previous handler and the fd it relies on are back in place.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         try:
             if handler_installed:
-                # Restore the loop and Python handlers as one transition. A
-                # signal arriving between the two operations must stay pending
-                # until the previous handler is back in place.
-                previous_mask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGINT})
-                try:
-                    loop.remove_signal_handler(signal.SIGINT)
-                    signal.signal(signal.SIGINT, previous_handler)
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                loop.remove_signal_handler(signal.SIGINT)
+                signal.signal(signal.SIGINT, previous_handler)
         finally:
-            loop.close()
+            try:
+                loop.close()
+            finally:
+                # Removing the last handler of a loop, also in close(), sets the fd to -1.
+                if previous_wakeup_fd is not None:
+                    with contextlib.suppress(OSError, ValueError):  # the caller has closed it since
+                        signal.set_wakeup_fd(previous_wakeup_fd)
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
 def main(argv=None):

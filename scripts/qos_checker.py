@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 
 class DDSVendor(Enum):
@@ -299,13 +299,24 @@ def check_compatibility(pub: QoSProfile, sub: QoSProfile) -> CompatibilityResult
 
     if (pub.durability == Durability.TRANSIENT_LOCAL and sub.durability == Durability.TRANSIENT_LOCAL
             and sub.reliability == Reliability.BEST_EFFORT):
+        # One text for every publisher: the bag checker reports a warning only when it
+        # is the same whatever the recorded reliability is.
         warnings.append(
             "Subscriber is TRANSIENT_LOCAL but BEST_EFFORT. Durability and reliability "
             "alone do not block the match, but even once the pair connects, "
             "Fast DDS and Cyclone DDS deliver the retained samples only to a RELIABLE "
             "subscriber of a RELIABLE publisher: a late-joining subscriber does not receive "
-            "the last sample (a map, static TF, a latched plan). Request RELIABLE on the "
-            "subscriber. rmw_zenoh_cpp delivers it."
+            "the last sample (a map, static TF, a latched plan), while rmw_zenoh_cpp delivers it. "
+            "To get it over DDS, the publisher has to offer RELIABLE and the subscriber has to "
+            "request it. Over DDS a RELIABLE subscriber does not connect to a BEST_EFFORT "
+            "publisher, so change such a publisher first or together with the subscriber."
+        )
+        suggestions.append(
+            "For the last sample: change the subscriber to RELIABLE."
+            if pub.reliability == Reliability.RELIABLE else
+            "For the last sample: change both sides to RELIABLE, the publisher first or together with "
+            "the subscriber. If the publisher cannot be changed, a late joiner cannot get the sample "
+            "over Fast DDS or Cyclone DDS: have the data published again, or offer it as a service."
         )
 
     if pub.durability == Durability.TRANSIENT_LOCAL and sub.durability == Durability.VOLATILE:
@@ -314,7 +325,8 @@ def check_compatibility(pub: QoSProfile, sub: QoSProfile) -> CompatibilityResult
             "does not block the match, but even once the pair connects a late-joining "
             "subscriber receives no retained history: "
             "if it needs the last sample (a map, static TF, a latched plan), request "
-            "TRANSIENT_LOCAL on the subscriber."
+            "TRANSIENT_LOCAL on the subscriber. Over Fast DDS and Cyclone DDS both sides then also "
+            "have to be RELIABLE; change a BEST_EFFORT publisher first or together with the subscriber."
         )
 
     # History / depth warnings
@@ -646,7 +658,8 @@ Presets: sensor, command, map, diagnostics, parameter_events, action_feedback, s
                              "(default: auto = no vendor-specific checks)")
     args = parser.parse_args()
 
-    if args.preset and (args.pub or args.sub):
+    # "is not None": an empty value is an invalid profile, not a missing option.
+    if args.preset and (args.pub is not None or args.sub is not None):
         parser.error("--preset cannot be combined with --pub/--sub: "
                      "the preset defines both profiles")
 
@@ -655,7 +668,7 @@ Presets: sensor, command, map, diagnostics, parameter_events, action_feedback, s
         sub = PRESETS[args.preset]["sub"]
         if not args.json:
             print(f"Using preset: {args.preset}")
-    elif args.pub and args.sub:
+    elif args.pub is not None and args.sub is not None:
         pub = parse_qos_string(args.pub, "Publisher")
         sub = parse_qos_string(args.sub, "Subscriber")
     else:

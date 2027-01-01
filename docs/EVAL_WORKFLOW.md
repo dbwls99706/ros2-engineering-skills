@@ -14,7 +14,11 @@ plugin-on/off experiment (`evals/benchmark_suite.json`) is run and graded throug
 | `--mode=judge` | Recorded model responses | Lexical coverage only; manually review critical criteria |
 | `--parity` | Skill-on and skill-off captures | Difference between valid paired lexical scores |
 
-All modes use the morphology-tolerant keyword matcher. It cannot reliably detect
+All modes use the morphology-tolerant keyword matcher. Words match with their
+inflections. A name (an option, a path, or a term with `::`, `_` or a dot, such as
+`rclcpp::QoS`, `best_effort` or `setup.py`) matches only when all its parts occur in
+order, also in another notation (`from rclpy.node import Node` for `rclpy.node.Node`);
+another name with the same beginning does not count. The matcher cannot reliably detect
 negation, fabricated facts, unsafe advice, or whether a tool actually executed.
 A criterion marked `critical: true` must pass even when the weighted total passes;
 that flag does not turn the matcher into a semantic safety checker.
@@ -51,7 +55,9 @@ Manifest `prompt` and `expected` paths are relative to `evals/`. Nested paths ar
 supported, but absolute paths, Windows paths, and symlink escapes are rejected.
 Capture names are unique portable filenames: letters, digits, `.`, `_`, `-`, with
 no separators, trailing dot, or Windows device names. Case-only duplicates are
-rejected too. Empty suites, duplicate YAML keys, malformed criteria, and nonfinite
+rejected too, and so is the name `README` in any letter case: `README.md` in both capture
+directories is a guide, which would be scored as an answer. A criterion id may be `README`.
+Empty suites, duplicate YAML keys, malformed criteria, and nonfinite
 or negative weights are errors, not passing empty evaluations.
 
 Inputs must be regular UTF-8 text files no larger than 20 MiB. These are snapshot
@@ -69,6 +75,11 @@ python3 scripts/eval_runner.py --min-coverage 0.5 --min-pass-rate 90
 The defaults are 0.30 per-criterion keyword coverage and 80% weighted pass rate.
 They catch absent or empty fixtures and rubric drift; they do not measure model
 behavior. An empty or unreadable fixture is an error.
+
+Weights and thresholds are used as the decimal numbers that are written, and a rate
+is compared with its threshold before it is rounded. Reports show rounded rates. When
+the rounded number would contradict the decision, it gets more digits: 79.96 against
+a threshold of 80 is shown as 79.96, not as 80.0.
 
 ## Captured-output review
 
@@ -116,12 +127,55 @@ Only pairs with valid scored files on both sides contribute to
 `avg_delta` is `null`, not an invented zero. Errors exit 1; strict completeness
 also rejects partial or absent pairs.
 
-Every attempt appends a history-schema-2 record when storage succeeds. Storage
-failures are reported and exit 1. A deprecation review signal requires complete,
+A skill-on answer and a skill-off answer must be two files. When a capture in
+`outputs/` is the same real file as one in `outputs_baseline/`, through a link or a
+hard link, both evals get the status `error`, also when the two belong to different
+evals. Separate files with equal text are valid. `outputs_baseline/` may be a link to
+another directory inside `evals/`.
+
+Every attempt appends a history-schema-2 record when storage succeeds. Several runs can
+use one history at the same time: each waits up to 10 seconds for the others, and a record
+is written completely or not at all. A missing line end after the last record is added.
+
+A complete run needs a history that it can trust. When the history cannot be written or
+read, is larger than 20 MiB in one file, has a line that is not a JSON object, or has a
+damaged record of the same comparison, the report names the file and the line in
+`history_error` and the runner exits 1. `deprecation_candidate` is then `false` because
+nothing was decided, not because there is no streak; `data_status` and the scores of this
+run are still valid. The runner never repairs, skips or deletes such a line. Correct it,
+or move the file out of the directory if you can do without it: the streak then starts
+again. Up to version 1.2.0 such a history ended the check without a message, and a file
+without a last line end got two records on one line, which you can separate by hand.
+Records of another comparison, of an earlier version and of incomplete runs are valid and
+are not counted.
+
+| Option | History that is read | Is this run recorded? |
+|---|---|---|
+| none | `history/` in the evaluation directory | Yes, except in an installed copy |
+| `--history-dir PATH` | `PATH` | Yes, in `PATH`, which is created when it is missing |
+| `--no-history` | `history/`, or `PATH` when both options are given | No |
+
+An installed copy is one with `INSTALL_PROVENANCE.json` or `LEGACY_INSTALL.json` in its
+root. A new file there would count as a local change and stop the next update, so the
+runner writes none and gives the reason in `history_not_written`. History that is
+already there is read and never deleted. Copies that were installed by `install.sh` or
+`install.ps1` of 1.13.1 or earlier have no such record, and the runner still writes into
+them. This run counts as the newest one whether or not it is recorded, so the review
+signal and the exit code are the same. Without a record, though, the next run does not
+know about it: use `--history-dir` with a directory outside the copy to build a streak.
+
+A deprecation review signal requires complete,
 distinct capture sets in the same manifest, fixtures, bundle version, runner
-version, and scoring-threshold scope. Unscoped legacy history is not evidence.
+version, and scoring-threshold scope. It uses the `threshold_met` that each run
+reported. Unscoped legacy history is not evidence.
 Rerunning unchanged files cannot manufacture trials or move old failures ahead of
 a newer success: first observations determine the ordering.
+
+A streak therefore starts again at the first `--parity` run after one of these changes.
+Runner 1.3.0 is such a change: it compares exact numbers and refuses shared files, so a
+result of an earlier runner was decided by other rules. The old records stay in the
+files and are not counted. With the default setting, three new runs with new captures
+are needed before the signal can appear again.
 
 This is a lexical review signal, not proof of independent experiments or model
 quality. Distinct hashes can reflect formatting changes, not distinct sessions;
@@ -134,8 +188,8 @@ a statistical independence test.
 | Code | Meaning |
 |---|---|
 | 0 | No scored failure; inspect status because exploratory missing data is not PASS |
-| 1 | Scored failure, invalid input, history-write failure, or required capture missing |
-| 2 | Configuration/CLI error, or lexical deprecation review signal in parity mode |
+| 1 | Scored failure, invalid input, one file used as both answers, history that cannot be written or trusted, or required capture missing |
+| 2 | Configuration/CLI error, an empty `--eval-name`, `--eval-dir` or `--history-dir`, or lexical deprecation review signal in parity mode |
 
 ## Recommended use
 

@@ -60,8 +60,10 @@ HANDOVER_NEW = ' (not reported when this conversation started)'
 # to the user instead of the model.
 USER_PREFACE = ('Findings that were already reported in packages this session did not change, or whose '
                 'change could not be told. They are shown once, not handed to the model:\n')
-# The keys of a stored record name files relative to the workspace (since 1.11.0).
-KEY_VERSION = 2
+# The keys of a stored record name files relative to the workspace (since 1.11.0), and no line number (since 1.14.0).
+# Most keys of the two are the same, so what a record of the older form says was given is still used.
+KEY_VERSION = 3
+USABLE_KEYS = (2, KEY_VERSION)
 NOTICE_HEAD = 'workspace check, static and not a review.\n'
 OMITTED = 'Additional findings omitted; run scripts/workspace_checks.py for all of them.'
 # Findings in code the workspace takes from elsewhere (hook_contract.EXTERNAL_DIRS),
@@ -110,9 +112,13 @@ TEST_OPTION_VALUES = (
     '--pdbcls', '--pythonwarnings', '--report-chars', '--rootdir', '--show-capture', '--tb', '--test-name',
     '--timeout', '--top-level-directory', '--verbosity')
 _OPTION_GROUP = re.compile(r'-[bdflqsvx]+([ckmnoprtW])')
-# What leaves it open which tests run: an argument of pytest that takes arguments or test paths from elsewhere (a
-# file, an installed package, addopts, testpaths), and a variable in front of the command that does so.
-_PYTEST_ELSEWHERE = re.compile(r'@.*|--pyargs|(-[bdflqsvx]*o|--override-ini=)?(addopts|testpaths)=.+', re.S)
+# What leaves it open which tests run: an argument of pytest that takes arguments or the choice of tests from elsewhere
+# (a file, an installed package, a setting), a configuration file it names, and a variable in front of the command
+# that does so. argparse takes off one `=` after a short option.
+_PYTEST_ELSEWHERE = re.compile(
+    r'@.*|--pyargs|(-[bdflqsvx]*o=?|--override-ini=)?'
+    r'(addopts|norecursedirs|python_classes|python_files|python_functions|testpaths)=.+', re.S)
+_PYTEST_CONFIGURATION = re.compile(r'(?:-[bdflqsvx]*c=?|--config-file=)(.*)', re.S)
 _ELSEWHERE_VARIABLES = {'pytest': ('PYTEST_ADDOPTS=',),
                         'colcon': ('PYTEST_ADDOPTS=', 'COLCON_DEFAULTS_FILE=', 'COLCON_HOME=')}
 # The options of unittest that are read here, and those it has after `discover` only. Another one may name the
@@ -161,7 +167,8 @@ DISABLE_ENV = 'ROS2_SKILL_DISABLE_HOOKS'
 # context for the model and leaves the permission flow alone; "ask" requests
 # the user's confirmation; "off" disables the analysis in the validator.
 # Unknown values mean "advise". Neither mode is a safety function: if this
-# hook fails or times out the client runs the tool call without asking.
+# hook fails or times out the client normally runs the tool call without
+# asking. docs/CLIENT_COMPATIBILITY.md, "When a hook fails", has the exception.
 ACTUATION_ENV = 'ROS2_SKILL_ACTUATION'
 _ACTUATION_STATES = ('none', 'detected', 'not_evaluated', 'off')
 _SESSION_ID = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
@@ -229,43 +236,47 @@ def _stop_state(session_id):
 
 
 def _stop_given(payload, fingerprint):
-    """(state path, keys of the findings already given) for the changed-file check at this Stop.
+    """(state path, keys already given, keys given for an earlier report) for the changed-file check at this Stop.
 
     Keys hold while the fingerprint holds (same findings on unchanged files);
     a state of 1.12.1, which is the fingerprint alone, says that everything
-    was given. The cache only reduces repetition: a missing or malformed
-    session_id, an unreadable or symlinked state all mean "nothing given".
+    was given. What an earlier report gave may be given again, after what was
+    never given: a report that differs at every Stop would else show its first
+    items each time and never the later ones. The cache only reduces
+    repetition: a missing or malformed session_id, an unreadable or symlinked
+    state all mean "nothing given".
     """
     path = _stop_state(payload.get('session_id'))
     if path is None:
-        return None, set()
+        return None, set(), set()
     # Check every directory this module creates, before reading: a matching
     # fingerprint behind a symlink must not hide a finding.
     owned = (path, path.parent, path.parent.parent)
     try:
         if any(part.is_symlink() for part in owned):
-            return None, set()
+            return None, set(), set()
         text = path.read_text(encoding='utf-8')
     except (OSError, UnicodeError):  # unreadable or corrupt state: show it
-        return path, set()
+        return path, set(), set()
     if text.strip() == fingerprint:
-        return path, {ALL_GIVEN}
+        return path, {ALL_GIVEN}, set()
     try:
         record = json.loads(text)
     except (ValueError, RecursionError):
-        return path, set()
-    if (isinstance(record, dict) and record.get('fingerprint') == fingerprint
-            and isinstance(record.get('given'), list)):
-        return path, {key for key in record['given'] if isinstance(key, str)}
-    return path, set()
+        return path, set(), set()
+    if not isinstance(record, dict):
+        return path, set(), set()
+    given, earlier = ({key for key in record[name] if isinstance(key, str)} if isinstance(record.get(name), list)
+                      else set() for name in ('given', 'earlier'))
+    return (path, given, earlier) if record.get('fingerprint') == fingerprint else (path, set(), given | earlier)
 
 
 # Stands for every finding of a 1.12.1 state whose fingerprint still holds.
 ALL_GIVEN = '*'
 
 
-def _stop_mark(path, fingerprint, given):
-    """Record the findings given for this fingerprint; a failure only means they may be shown again."""
+def _stop_mark(path, fingerprint, given, earlier):
+    """Record what was given for this fingerprint, and *earlier*; a failure only means it may be shown again."""
     owned = (path, path.parent, path.parent.parent)
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -273,7 +284,7 @@ def _stop_mark(path, fingerprint, given):
             return
         fd, tmp = tempfile.mkstemp(dir=path.parent)
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump({'fingerprint': fingerprint, 'given': sorted(given)}, handle)
+            json.dump({'fingerprint': fingerprint, 'given': sorted(given), 'earlier': sorted(earlier)}, handle)
         os.replace(tmp, path)
     except OSError:
         pass
@@ -370,8 +381,7 @@ def fresh_conventions(payload, report):
     issues = report.get('issues')
     if not isinstance(issues, list):
         return
-    log = _session_log(payload, '.conventions')
-    shown = _log_lines(log)
+    shown = _log_lines(_session_log(payload, '.conventions'))
     kept, new = [], []
     for issue in issues:
         key = issue.get('key') if isinstance(issue, dict) else None
@@ -380,8 +390,15 @@ def fresh_conventions(payload, report):
                 continue
             new.append(key)
         kept.append(issue)
-    _log_append(log, [key for key in new if re.fullmatch(r'[\w/]{1,80}', key)])
     report['issues'] = kept
+
+
+def remember_conventions(payload, report, feedback):
+    """Keep which message conventions *feedback* gives whole: one its limits cut off is shown at a later write."""
+    _log_append(_session_log(payload, '.conventions'), [
+        issue['key'] for issue in report['issues']
+        if issue.get('category') == 'convention' and isinstance(issue.get('key'), str)
+        and re.fullmatch(r'[\w/]{1,80}', issue['key']) and str(issue.get('message')) in feedback])
 
 
 def _relative_path(text):
@@ -1148,18 +1165,9 @@ def _runs_nothing(program, args):
     """
     names = NOT_A_TEST_RUN + NOT_A_RUN_OF.get(program, ())
     letters = ''.join(name[1] for name in names if len(name) == 2)
-    given = None  # the last option of colcon's own: the words after it are its arguments, `--output-on-failure` too
-    for word in args:
-        if program == 'colcon':
-            option, equals, value = word.partition('=')
-            own = [full for full in CHOOSING_OPTIONS + COLCON_LISTS + COLCON_FLAGS + COLCON_ONE_VALUE + COLCON_PLUGINS
-                   if word.startswith('--') and full.startswith(option)]
-            given = own[0] if len(own) == 1 else option if own else given
-            if given == '--ctest-args' and re.fullmatch(r'\s*-V+', value if equals else word):
-                continue  # ctest prints more with it, pytest its version
-            if equals and any(full.startswith(option) for full in COLCON_LISTS):
-                word = value  # `--pytest-args=--co`, the option shortened too
-            word = word.lstrip()  # `--pytest-args " --co"`: colcon passes the argument on without the space
+    for given, word in _colcon_words(args) if program == 'colcon' else [(None, word) for word in args]:
+        if given == '--ctest-args' and re.fullmatch('-V+', word):
+            continue  # ctest prints more with it, pytest its version
         option = word.split('=', 1)[0]
         if option in names or len(option) > 2 and option.startswith('--') and any(
                 name.startswith(option) for name in names):
@@ -1169,14 +1177,44 @@ def _runs_nothing(program, args):
     return False
 
 
+def _colcon_words(args):
+    """[(option, word)]: each argument of `colcon test` as the program behind colcon gets it, with the last option of
+    colcon's own: the words after it are its arguments, `--output-on-failure` too."""
+    read, given = [], None
+    for word in args:
+        option, equals, value = word.partition('=')
+        own = [full for full in CHOOSING_OPTIONS + COLCON_LISTS + COLCON_FLAGS + COLCON_ONE_VALUE + COLCON_PLUGINS
+               if word.startswith('--') and full.startswith(option)]
+        given = own[0] if len(own) == 1 else option if own else given
+        if equals and any(full.startswith(option) for full in COLCON_LISTS):
+            word = value  # `--pytest-args=--co`, the option shortened too
+        read.append((given, word.lstrip()))  # `--pytest-args " --co"`: colcon passes the argument on without the space
+    return read
+
+
+def _names_configuration(args):
+    """Whether these arguments of pytest name a configuration file: what it says of the tests is not read.
+
+    `-c /dev/null` is the usual way to ask for none, and pytest takes an empty name for no option.
+    """
+    for option, word in _with_options(args):
+        joined = _PYTEST_CONFIGURATION.fullmatch(word) if option is None else None
+        if (option in ('-c', '--config-file') and word not in ('', '/dev/null')
+                or joined is not None and joined[1] not in ('', '/dev/null')):
+            return True
+    return False
+
+
 def _chosen_elsewhere(program, args, front):
-    """Whether it is left open which tests *program* runs: by an argument, or by a variable among the words *front*
-    before it (_PYTEST_ELSEWHERE, _ELSEWHERE_VARIABLES, _UNITTEST_OPTION)."""
+    """Whether it is left open which tests *program* runs: by an argument, also one colcon passes on to pytest, or by
+    a variable among the words *front* before it (_PYTEST_ELSEWHERE, _ELSEWHERE_VARIABLES, _UNITTEST_OPTION)."""
     variables = _ELSEWHERE_VARIABLES.get(program, ())
     if any(word.startswith(variables) and word not in variables for word in front):
         return True
+    if program == 'colcon':
+        program, args = 'pytest', [word for option, word in _colcon_words(args) if option == '--pytest-args']
     if program == 'pytest':
-        return any(_PYTEST_ELSEWHERE.fullmatch(word) for word in args)
+        return any(_PYTEST_ELSEWHERE.fullmatch(word) for word in args) or _names_configuration(args)
     if program != 'unittest':
         return False
     # `discover` is the command only as the first argument; after another one it names a module
@@ -1371,19 +1409,21 @@ def package_of(file, paths):
     return hook_contract.package_of(file, paths)
 
 
-def changed_packages(view, now):
-    """Paths in *now* of the packages this session changed, as far as that can be told.
+def session_changes(view, report):
+    """(changed, baseline): the packages this session changed, and the findings that are not called new.
 
     A package counts when its fingerprint differs from the one recorded at the
     start. A package not recorded then counts only when the start recorded
     every package there was (packages_complete; for a record of 1.12.1 or
     earlier, baseline_complete), and not when the record is one of 1.12.1
-    that could not have held its path (_legacy_kept).
+    that could not have held its path (_legacy_kept). What else keeps the two
+    ends from being compared is in hook_contract.session_changes.
     """
     if view['packages'] is None:
-        return set()
+        return set(), None
+    now = _package_states(report)
     unrecorded = None if view['whole'] else (lambda path: not _legacy_kept(path, now[path][2]))
-    return hook_contract.changed_packages(view['packages'], now, view['packages_complete'], unrecorded)
+    return hook_contract.session_changes(view, report, unrecorded)
 
 
 # The package paths a record of 1.12.1 or earlier kept (its _relative_path, and the tests directory with it).
@@ -1434,7 +1474,8 @@ def untested_packages(payload, state, report, pending=(), view=None, root=None):
 
     A package also counts when a finding that is handed over now lies in it:
     the turn continues only once, so the tests of what is about to be fixed
-    have to be named in the same handover. Changed packages come first. A
+    have to be named in the same handover. Changed packages come first. The
+    name is None when it is not one to show (hook_contract.usable_name). A
     package is taken as tested when a test command the session issued reaches
     it: started in it, given a path in it or above it, or selecting it by name.
     Without the record made when the conversation started there is nothing to
@@ -1448,7 +1489,7 @@ def untested_packages(payload, state, report, pending=(), view=None, root=None):
     told = set(view['tests_shown'])
     now = _package_states(report)
     places, unsearched = _package_places(report), _not_searched(report)
-    changed_now = changed_packages(view, now)
+    changed_now = session_changes(view, report)[0]
     touched = {package_of(issue.get('file'), now) for issue in pending}
     changed, fixing, known = [], [], _Known()
     for path, (name, _fingerprint, tests) in sorted(now.items()):
@@ -1458,7 +1499,8 @@ def untested_packages(payload, state, report, pending=(), view=None, root=None):
                 or any(_run_reaches(run, root, path, name, tests, places.get(path), unsearched, known)
                        for run in runs)):
             continue
-        (changed if path in changed_now else fixing).append((path, name, tests))
+        (changed if path in changed_now else fixing).append(
+            (path, name if hook_contract.usable_name(name) else None, tests))
     return changed + fixing
 
 
@@ -1478,11 +1520,6 @@ def pytest_command(package_path, tests, root=None):
         return 'python3 -m pytest {tests} -q'.format(tests=shlex.quote(place(tests)))
     return 'cd {path} && python3 -m pytest {tests} -q'.format(path=shlex.quote(place(package_path)),
                                                               tests=shlex.quote(inside))
-
-
-def _finding_key(issue):
-    """Identity of a finding across the session (hook_contract.finding_key)."""
-    return hook_contract.finding_key(issue)
 
 
 def workspace_root(payload, state):
@@ -1559,6 +1596,7 @@ def session_scope(view, state):
     return {'version': SCOPE_VERSION, 'root': root, 'packages': dict(view['packages']),
             'packages_complete': bool(view['packages_complete'] and view['whole']),
             'baseline': sorted(view['baseline']) if view['baseline'] is not None else None,
+            'left_out': view['left_out'], 'bundle_version': view['bundle_version'], 'not_run': view['not_run'],
             'shown': shown if len(shown) <= MAX_SCOPE_SHOWN else []}
 
 
@@ -1598,9 +1636,12 @@ def _state_view(state, checked=None):
     package it came from: its keys are not carried over (a finding is shown
     once more rather than hidden) and its start is not taken as whole. Its
     package fingerprints still compare. A record of another checked root
-    (*checked*, compared with checked_root) claims nothing.
+    (*checked*, compared with checked_root) claims nothing. What the start
+    left out, the release that made it and the checks that did not run
+    (since 1.14.0) are None or empty when the record does not hold them;
+    session_changes then calls no finding new.
     """
-    current = state.get('key_version') == KEY_VERSION
+    current = state.get('key_version') in USABLE_KEYS
     packages = state.get('packages')
     packages = ({path: value for path, value in packages.items() if isinstance(value, str)}
                 if isinstance(packages, dict) else None)
@@ -1619,6 +1660,9 @@ def _state_view(state, checked=None):
         'whole': whole,
         'packages_complete': packages_complete,
         'baseline': set(_keys(state, 'baseline')) if complete else None,
+        'left_out': state.get('left_out'),
+        'bundle_version': state.get('bundle_version'),
+        'not_run': _keys(state, 'not_run'),
         'packages': packages,
         'shown': set(_keys(state, 'shown')) if current else set(),
         'advised': set(_keys(state, 'advised')) if current else set(),
@@ -1639,6 +1683,9 @@ def remember_workspace(payload):
     directory read whole that holds no package is recorded too, so that the
     first package made in it is known as the session's; a home directory or
     the filesystem root, which the workspace hook refuses to walk, is not.
+    What the start left out, the release that made it and the checks that did
+    not run are kept too: a later report is compared only where it looked at
+    the same thing (hook_contract.session_changes).
     """
     root = workspace_root(payload, {})
     report, why = workspace_report(payload, root)
@@ -1662,23 +1709,32 @@ def remember_workspace(payload):
     whole = (not hook_contract.is_partial(notes, ignore=(hook_contract.FINDINGS_LIMIT_NOTE,))
              and isinstance(count, int) and isinstance(listed if count else [], list)
              and len(listed or []) == count and len(states) == count == len(kept))
+    left_out = hook_contract.recorded_left_out(report)
     _write_workspace_state(path, {
         'key_version': KEY_VERSION,
-        'baseline': sorted({_finding_key(issue) for issue in report['issues']}),
+        'baseline': sorted(set(hook_contract.finding_keys(report['issues']))),
         'baseline_complete': not partial,
         'packages': {hook_contract.record_key(key): value[1] for key, value in kept.items()},
-        'packages_complete': whole, 'package_paths': 'whole',
+        'packages_complete': whole and left_out is not None, 'package_paths': 'whole',
+        'left_out': left_out, 'bundle_version': report.get('bundle_version'),
+        'not_run': list(hook_contract.YAML_CHECKS) if hook_contract.YAML_NOTE in notes else [],
         'checked_root': real,
         'root': root, 'shown': [], 'advised': []})
     return {}
 
 
-def _grouped(issues):
-    """[(key, [issue, ...])] in report order; one entry per finding key."""
+def _grouped(issues, keys=None):
+    """[(key, [issue, ...])] in report order; one entry per finding key. *keys* are those of a whole report."""
     groups = {}
-    for issue in issues:
-        groups.setdefault(_finding_key(issue), []).append(issue)
+    for key, issue in zip(hook_contract.finding_keys(issues) if keys is None else keys, issues):
+        groups.setdefault(key, []).append(issue)
     return list(groups.items())
+
+
+def _apart(found):
+    """(keys, issues) of pairs (key, issue)."""
+    found = list(found)
+    return [key for key, _issue in found], [issue for _key, issue in found]
 
 
 def _rank(issue):
@@ -1724,7 +1780,8 @@ def _finding_parts(key, issues, baseline):
     if len(issues) > 1:
         places = sorted({str(issue.get('line', 0)) for issue in issues}, key=lambda text: (len(text), text))
         more = len(places) - PLACES_SHOWN
-        tail = ' ({count} places: lines {lines}{more})'.format(
+        tail = ' ({count} on this line)' if len(places) == 1 else ' ({count} places: lines {lines}{more})'
+        tail = tail.format(
             count=len(issues), lines=', '.join(places[:PLACES_SHOWN]), more=' and %d more' % more if more > 0 else '')
     if baseline is not None and key not in baseline:
         tail += HANDOVER_NEW
@@ -1842,6 +1899,8 @@ def _colcon_hint(name, place, unsearched, root):
     return 'cd {folder} && {command}'.format(folder=shlex.quote(os.path.normpath(folder)), command=command)
 
 
+# A package name longer than this is shown shortened, and no command is given that would hold it.
+NAME_SHOWN = 100
 TEST_LINE_SHORT = ('{name}: no test command is shown, because {why}; run `python3 -m pytest -q` in the package '
                    'directory')
 
@@ -1859,13 +1918,14 @@ def _test_lines(path, name, tests, report, root=None):
     """
     named = sum(1 for other in _package_states(report).values() if other[0] == name)
     same = ' (one of %d packages of that name)' % named if named > 1 else ''
+    whole, name = name, name if len(name) <= NAME_SHOWN else name[:NAME_SHOWN] + '...'
     shown = os.path.join(root, path) if root else path
     if not (_relative_path(path) and _relative_path(tests) and (root is None or root.isprintable())):
         line = TEST_LINE_SHORT.format(name=name, why='its path holds characters this message does not show') + same
         return [line], line
     command = '{name}: `{command}`'.format(name=name, command=pytest_command(path, tests, root))
     lines = []
-    hint = _colcon_hint(name, _package_places(report).get(path), _not_searched(report), root)
+    hint = None if whole != name else _colcon_hint(name, _package_places(report).get(path), _not_searched(report), root)
     if hint:  # colcon selects by name: not for one of two copies
         lines.append(command + ' (in a built workspace: `{hint}`)'.format(hint=hint))
     lines.append(command)
@@ -1954,6 +2014,8 @@ def _pick_info(told, shown_before, room):
 
 
 REFUSED_NOTE = '%d packages are not followed because their path is not a plain relative path'
+UNNAMED_NOTE = ('the tests of %d of the packages are not asked for: the name in package.xml is not one colcon '
+                'accepts (letters, digits, _ and -)')
 
 
 def workspace_plan(payload):
@@ -1966,6 +2028,8 @@ def workspace_plan(payload):
     cannot be told, is for the user, once. Without a record of the start
     nothing can be told apart, and every finding is handed over once. A
     partial check is always said, once. *note* says why there is no plan.
+    Nothing is said of the client's own directory when it is gone: only
+    SKILL_WORKSPACE is a setting the user can correct.
     """
     path, state = _read_workspace_state(payload)
     root = workspace_root(payload, state)
@@ -1984,46 +2048,67 @@ def workspace_plan(payload):
         told.insert(0, REFUSED_NOTE % refused)
     partial = report_is_partial(report)
     plan = {'path': path, 'state': state, 'view': view, 'report': report, 'notes': notes, 'told': told,
-            'model': [], 'user': [], 'untested': [], 'now': {}, 'changed': set(), 'empty': False,
+            'model': [], 'user': [], 'untested': [], 'now': {}, 'changed': set(), 'baseline': None, 'empty': False,
             'checked': checked, 'command_root': None}
     if not report.get('packages'):
-        if not (partial and notes):
+        gone = (not os.environ.get('SKILL_WORKSPACE') and isinstance(root, str) and not os.path.isdir(root)
+                and report['checks_skipped'] == [hook_contract.unreadable_root(root)])
+        if gone or not partial:
             return None, ''
-        plan['empty'] = True
+        plan['empty'] = True  # also with every note said before: the changed-file check may name the same again
         return plan, ''
     now = _package_states(report)
-    changed = changed_packages(view, now)
+    changed, baseline = session_changes(view, report)
 
-    def held(issue):
+    def held(key, issue):
         if not view['recorded']:
             return True
-        if view['baseline'] is not None and _finding_key(issue) not in view['baseline']:
+        if baseline is not None and key not in baseline:
             return True
         return package_of(issue.get('file'), now) in changed
 
-    pending = [issue for issue in report['issues'] if _finding_key(issue) not in view['shown']]
-    to_model = [issue for issue in pending if held(issue)]
-    to_user = [issue for issue in pending if not held(issue) and _finding_key(issue) not in view['advised']]
+    pending = [found for found in zip(hook_contract.finding_keys(report['issues']), report['issues'])
+               if found[0] not in view['shown']]
+    model_keys, to_model = _apart(found for found in pending if held(*found))
+    user_keys, to_user = _apart(found for found in pending if not held(*found) and found[0] not in view['advised'])
     external = _external()
     # What continues the turn is limited (HANDOVER_FINDINGS): errors go first,
     # also those in external code, which the report lists after the others.
-    model = sorted(_grouped(to_model), key=lambda group: (_rank(group[1][0]), external(group[1][0])))
-    user = sorted(_grouped(to_user), key=lambda group: (_rank(group[1][0]), external(group[1][0])))
+    model = sorted(_grouped(to_model, model_keys), key=lambda group: (_rank(group[1][0]), external(group[1][0])))
+    user = sorted(_grouped(to_user, user_keys), key=lambda group: (_rank(group[1][0]), external(group[1][0])))
     session = state.get('root') if isinstance(state.get('root'), str) else root
     same_root = checked is None or (isinstance(session, str) and _same_directory(session, checked))
     base = named if named is not None else report_root({}, session)
-    plan.update(model=model, user=user, untested=untested_packages(payload, state, report, to_model, view, base),
-                now=now, changed=changed, command_root=None if same_root else checked)
+    asked = untested_packages(payload, state, report, to_model, view, base)
+    untested = [item for item in asked if item[1] is not None]
+    if len(untested) < len(asked):
+        told.insert(0, UNNAMED_NOTE % (len(asked) - len(untested)))
+    plan.update(model=model, user=user, untested=untested, now=now, changed=changed, baseline=baseline,
+                command_root=None if same_root else checked)
     return plan, ''
 
 
-def _stop_items(report, plan):
+# A note of the changed-file check on what it could not read (skill_stop_hook._Closed), and the paths it names.
+_CLOSED_NOTE = re.compile(r'changed files: \d+ (?:files?|director(?:y|ies)) could not be [^()]*\([^()]*\): (.+)', re.S)
+
+
+def _names_known(note, plan):
+    """True when *note* only names what the workspace check of the same directory names as unread."""
+    said = _CLOSED_NOTE.fullmatch(note)
+    unread = ' '.join(str(item) for item in plan['report']['checks_skipped']
+                      if 'could not be read or parsed' in str(item))
+    return said is not None and all(re.search('(?:: |, )' + re.escape(name) + r' \(', unread)
+                                    for name in said.group(1).split(', '))
+
+
+def _stop_items(report, plan, root=None):
     """The findings of the changed-file check, each with the key it is given under and whether it may continue the turn.
 
     A finding may go to the model only in a file of a package this session
     changed, as the start record tells it (paths compared with their links
     resolved); every other finding, and every finding without such a record,
-    is for the user.
+    is for the user. *root* is the directory that check was for: what it could
+    not read is not said twice when the workspace check names it too.
     """
     items = []
     changed = plan['changed'] if plan is not None and plan['view']['recorded'] else set()
@@ -2049,9 +2134,17 @@ def _stop_items(report, plan):
                 model = package_of(inside.replace(os.sep, '/'), plan['now']) in changed
         items.append({'key': key, 'text': text, 'issue': issue, 'model': model,
                       'error': issue.get('severity') == 'error'})
-    for note in report.get('checks_skipped', [])[:12]:
-        text = 'Skipped: ' + str(note)
-        key = hashlib.sha256(repr((None, None, text)).encode('utf-8', 'surrogatepass')).hexdigest()[:24]
+    notes = report.get('checks_skipped', [])  # all of them: _compose places as many as fit, the rest waits
+    if plan is not None and isinstance(root, str) and isinstance(checked, str):
+        known = [note for note in notes if _names_known(str(note), plan)]
+        if known and _same_directory(root, checked):
+            notes = [note for note in notes if note not in known]
+    if plan is not None:  # both checks were given the same directory, and neither could read it
+        notes = [note for note in notes if note not in plan['report']['checks_skipped']]
+    for note in notes:
+        whole = 'Skipped: ' + str(note)
+        key = hashlib.sha256(repr((None, None, whole)).encode('utf-8', 'surrogatepass')).hexdigest()[:24]
+        text = _compact('Skipped: ', str(note), '', None, NOTES_ROOM - 1, STOP_MARK)  # one longer would never fit
         items.append({'key': key, 'text': text, 'issue': None, 'model': False, 'error': False, 'note': True})
     return items
 
@@ -2076,16 +2169,18 @@ def _same_launch_error(item, group, plan):
         os.path.realpath(hook_contract.from_display(issue['file'])))
 
 
-def _compose(handover, plan, note, items, given_before):
+def _compose(handover, plan, note, items, given_before, earlier=frozenset()):
     """One composition of the Stop output: (reason lines or None, message text, what was shown).
 
     Every field is bounded as it is finally written: the reason by
     HANDOVER_FEEDBACK after HANDOVER_PREFACE, the message by MAX_FEEDBACK after
     its one prefix. Notes and the check's other notes are placed first, then
-    findings, each whole, then what is left waits for a later Stop.
+    findings, each whole, then what is left waits for a later Stop. An item
+    in *earlier*, given for an earlier report, comes after the others.
     """
     shown = {'given': [], 'advised': [], 'tests': [], 'notes': [], 'stop': set()}
-    waiting = [] if ALL_GIVEN in given_before else [item for item in items if item['key'] not in given_before]
+    waiting = sorted((item for item in items if item['key'] not in given_before),
+                     key=lambda item: item['key'] in earlier)
     message, reason = _Room(MAX_FEEDBACK), _Room(HANDOVER_FEEDBACK)
     ws = plan is not None
     model = plan['model'] if ws else []
@@ -2132,7 +2227,8 @@ def _compose(handover, plan, note, items, given_before):
             notes_room.take(text)
             notes_left -= len(text) + 1
     for item in waiting:
-        if item.get('note') and message.fits(item['text']) and len(item['text']) + 1 <= notes_left:
+        if (item.get('note') and len(stop_kept) < STOP_ITEMS and message.fits(item['text'])
+                and len(item['text']) + 1 <= notes_left):
             message.take(item['text'])
             notes_left -= len(item['text']) + 1
             stop_kept.append(item)
@@ -2143,11 +2239,11 @@ def _compose(handover, plan, note, items, given_before):
     root = plan['command_root'] if ws else None
     errors = [group for group in model if _rank(group[1][0]) == 0]
     rest = [group for group in model if _rank(group[1][0]) != 0]
-    chosen = _place_findings(findings, errors, plan['view']['baseline'] if ws else None, HANDOVER_FINDINGS,
+    chosen = _place_findings(findings, errors, plan['baseline'] if ws else None, HANDOVER_FINDINGS,
                              keep=least_test, external=None if handover else external, least=True)
     test_lines, named = _place_tests(findings, untested, plan['report'] if ws else None, root,
                                      keep=0 if chosen or not rest else least_finding, least=True)
-    chosen += _place_findings(findings, rest, plan['view']['baseline'] if ws else None, HANDOVER_FINDINGS,
+    chosen += _place_findings(findings, rest, plan['baseline'] if ws else None, HANDOVER_FINDINGS,
                               external=None if handover else external, least=not chosen, taken=len(chosen))
     placed_appendix = []
     for item in appendix:
@@ -2228,22 +2324,26 @@ def compose_stop(payload, plan, note, stop):
     """
     report, skip = stop
     note = '\n'.join(part[:500] for part in (skip, note) if part)
-    items = _stop_items(report, plan) if report is not None else []
+    root = os.environ.get('SKILL_WORKSPACE') or payload.get('cwd')
+    items = _stop_items(report, plan, root) if report is not None else []
     fingerprint = _advisory_fingerprint(report, summarize(report)) if report is not None else None
-    state_path, given_before = _stop_given(payload, fingerprint) if fingerprint else (None, set())
+    state_path, given_before, earlier = _stop_given(payload, fingerprint) if fingerprint else (None, set(), set())
+    if ALL_GIVEN in given_before:  # all but the reasons after the twelfth, which 1.12.1 never gave
+        given_before = {item['key'] for item in items} - {
+            item['key'] for item in [item for item in items if item.get('note')][12:]}
     handover = (plan is not None and plan['path'] is not None and workspace_mode() != 'advise'
                 and bool(plan['model'] or plan['untested']))
-    reason, text, shown = _compose(handover, plan, note, items, given_before)
+    reason, text, shown = _compose(handover, plan, note, items, given_before, earlier)
     if handover and not reason:
         handover = False  # nothing that continues the turn was placed: everything goes to the user
-        reason, text, shown = _compose(False, plan, note, items, given_before)
+        reason, text, shown = _compose(False, plan, note, items, given_before, earlier)
     remembered = plan is not None and plan['path'] is not None and _remember(plan, shown)
     if handover and not remembered:
         # Nothing could be stored, so the turn is not continued (it would come
         # back with the same findings): everything goes to the user.
-        reason, text, shown = _compose(False, plan, note, items, given_before)
+        reason, text, shown = _compose(False, plan, note, items, given_before, earlier)
     elif state_path is not None and shown['stop']:
-        _stop_mark(state_path, fingerprint, given_before | shown['stop'])
+        _stop_mark(state_path, fingerprint, given_before | shown['stop'], earlier & {item['key'] for item in items})
     output = {}
     if handover and remembered:
         output = {'decision': 'block', 'reason': '\n'.join(reason)}
@@ -2440,6 +2540,8 @@ def run_validator(event, payload):
         return notice('skipped: invalid validator output (' + str(exc) + ').'), '', 0
     if not feedback:
         return {}, '', 0
+    if event == 'PreToolUse':
+        remember_conventions(payload, report, feedback)
     if confirm:
         # "ask" hands the decision to the user. It never grants: there is no
         # "allow" here, and a blocking exit above always takes precedence.

@@ -216,6 +216,18 @@ class TestSourceEncoding:
         assert str(failure) == source_encoding.YAML_VALUE_FAILURE + " (line 1): KeyError"
         assert str(validated.value) == str(evaluated.value) == source_encoding.YAML_VALUE_FAILURE + ": KeyError"
 
+    def test_a_repeated_key_is_refused_for_yaml_cpp_files_only(self):
+        pytest.importorskip("yaml")
+        text = "a:\n  x: 1\n  y: 2\n  x: 3\n"
+        documents, failure = source_encoding.load_yaml(text, "generic")
+        assert documents is None and failure.line == 4 and not failure.syntax
+        assert failure.error.problem == "found the key 'x' a second time"
+        # A parameter file may repeat a key: rcl reads both copies, and callers have their own reader for that.
+        documents, failure = source_encoding.load_yaml(text)
+        assert failure is None and documents == [{"a": {"x": 3, "y": 2}}]
+        assert list(source_encoding.every_pair(documents[0]["a"])) == [("x", 1), ("x", 3), ("y", 2)]
+        assert list(source_encoding.every_pair(documents[0])) == [("a", {"x": 3, "y": 2})]
+
     def test_ros_params_reads_keys_as_written(self):
         pytest.importorskip("yaml")
         assert source_encoding.load_yaml("on:\n  ros__parameters:\n    x: on\n", single=True) == (
@@ -247,6 +259,43 @@ class TestSourceEncoding:
         assert failure is None and loop["a"][1] is loop["a"]
         (merged,), failure = source_encoding.load_yaml("b: &b {x: 1}\nc:\n  <<: *b\n  y: 2\n")
         assert failure is None and merged["c"] == {"x": 1, "y": 2}
+
+    # The names below are those rcl_yaml_param_parser gives on Humble, Jazzy, Kilted, Lyrical and Rolling.
+    @pytest.mark.parametrize("text,sections", [
+        ("a:\n  ros__parameters:\n    x: 1\n    y: 2\n", {"a": {"x": 3, "y": 4}}),
+        ("a:\n  b:\n    c:\n      d:\n        e:\n          ros__parameters:\n            x: 1\n",
+         {"a/b/c/d/e": {"x": 7}}),
+        # A node below a node, in both orders.
+        ("a:\n  ros__parameters:\n    x: 1\n  b:\n    ros__parameters:\n      y: 1\n",
+         {"a": {"x": 3}, "a/b": {"y": 6}}),
+        ("a:\n  b:\n    ros__parameters:\n      y: 1\n  ros__parameters:\n    x: 1\n",
+         {"a/b": {"y": 4}, "a": {"x": 6}}),
+        # What is written twice is read as one; the last line counts.
+        ("a:\n  ros__parameters:\n    x: 1\na:\n  ros__parameters:\n    y: 1\n    x: 2\n", {"a": {"y": 6, "x": 7}}),
+        ("a:\n  ros__parameters:\n    x: 1\n  ros__parameters:\n    y: 1\n", {"a": {"x": 3, "y": 5}}),
+        ("n:\n  a:\n    ros__parameters:\n      x: 1\nn:\n  a:\n    ros__parameters:\n      y: 1\n",
+         {"n/a": {"x": 4, "y": 8}}),
+        ("n/a:\n  ros__parameters:\n    x: 1\nn:\n  a:\n    ros__parameters:\n      y: 1\n", {"n/a": {"x": 3, "y": 7}}),
+        # The end of a nested key takes one part off the name, not the key.
+        ("n:\n  b/c:\n    ros__parameters:\n      x: 1\n  a:\n    ros__parameters:\n      x: 1\n",
+         {"n/b/c": {"x": 4}, "n/b/a": {"x": 7}}),
+        ("b/c:\n  ros__parameters:\n    x: 1\na:\n  ros__parameters:\n    x: 1\n", {"b/c": {"x": 3}, "a": {"x": 6}}),
+        # Groups are left out, and what looks like a key in a value or in a group is none of the section.
+        ("a:\n  ros__parameters:\n    g:\n      x: 1\n    t: |\n      x: 1\n    x: 1\n", {"a": {"t": 5, "x": 7}}),
+        ("a:\n  ros__parameters:\n    # \u2028 \x85\n    x: 1\n    y: 1\n", {"a": {"x": 4, "y": 5}}),
+        ("a:\n  ros__parameters:\n", {}), ("a: 1\n", {}), ("ros__parameters:\n  x: 1\n", {}),
+        ("- a\n", None), ("", None), ("a: &x\n  ros__parameters:\n    x: 1\nb: *x\n", None),
+    ])
+    def test_the_sections_of_a_parameter_file_are_those_rcl_reads(self, text, sections):
+        pytest.importorskip("yaml")
+        assert source_encoding.parameter_sections(text) == (sections, None)
+
+    def test_a_parameter_file_that_cannot_be_read_says_why(self):
+        pytest.importorskip("yaml")
+        sections, failure = source_encoding.parameter_sections("a: [unclosed\n")
+        assert sections is None and failure.syntax
+        sections, failure = source_encoding.parameter_sections("a:\n  ros__parameters:\n    x: !!bool maybe\n")
+        assert sections is None and not failure.syntax and failure.line == 3
 
     def test_unknown_profile_is_a_caller_error(self):
         pytest.importorskip("yaml")
@@ -310,6 +359,16 @@ class TestSourceEncoding:
         code = ("import sys; sys.modules['yaml'] = None; sys.path.insert(0, sys.argv[1]); "
                 "import source_encoding; print(source_encoding.load_yaml('a: 1'))")
         done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(spec.origin).parent)],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == "(None, 'PyYAML is not installed')"
+
+    def test_a_directory_named_yaml_on_the_path_is_a_missing_pyyaml(self, tmp_path):
+        spec = importlib.util.find_spec("source_encoding")
+        (tmp_path / "yaml").mkdir()
+        code = ("import sys; sys.path = [sys.argv[1], sys.argv[2]] + [p for p in sys.path if 'packages' not in p]; "
+                "import source_encoding; print(source_encoding.load_yaml('a: 1'))")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(spec.origin).parent), str(tmp_path)],
                               capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == "(None, 'PyYAML is not installed')"
@@ -634,7 +693,7 @@ class TestHookReport:
     def test_each_state_says_its_workspace_and_the_other_copies(self, tmp_path, monkeypatch, capsys):
         worktrees(tmp_path, "ws_a", "ws_b")
         report = report_of(tmp_path, monkeypatch, capsys)
-        assert report["version"] == "1.10.0" and report["root"] == os.path.realpath(tmp_path)
+        assert report["version"] == "1.11.0" and report["root"] == os.path.realpath(tmp_path)
         assert report["workspaces"] == ["ws_a", "ws_b"] and report["not_searched"] == []
         assert report["notes"][0].startswith("checked as 2 separate workspaces")
         assert report["checks_skipped"] == []
@@ -1170,6 +1229,9 @@ def test_a_php_package_manifest_is_neither_a_package_nor_left_unread(tmp_path, m
     (PECL_2, False), (PEAR_1, False),
     ('<package format="3"><name>a</name></package>', True),
     ('<package format="2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><name>a</name></package>', True),
+    ('<package format="3" xmlns="http://example.org/package"><name>a</name></package>', True),
+    ('<package xmlns="http://example.org/package"><buildtool_depend>ament_cmake</buildtool_depend></package>', True),
+    ('<package xmlns:x="http://example.org/x"><x:build_type>ament_cmake</x:build_type></package>', None),
     ('<package format="4"><name>a</name></package>', None),
     ('<package><name>a</name><buildtool_depend>ament_cmake</buildtool_depend></package>', True),
     ('<package><name>a</name><buildtool_depend>catkin</buildtool_depend></package>', True),
@@ -1275,6 +1337,28 @@ class TestBinder:
         module = named["Module"]
         assert isinstance(module.single_value("x"), ast.Constant)
         assert [module.single_value(name) for name in ("y", "z", "w")] == [None, None, None]
+
+    def test_what_an_import_a_definition_or_an_assignment_gives_a_name(self):
+        tree, named = bindings(
+            "import os.path\nimport os.path as p\nfrom a.b import c\nfrom . import d\nfrom .e import f as g\n"
+            "x = y = 1\nz: int = 2\nw: int\nfor v in []:\n    pass\ndef h():\n    pass\n")
+        given = {name: [ast.unparse(item) if isinstance(item, ast.expr) else getattr(item, "name", item)
+                        for item in held] for name, held in named["Module"].sources.items()}
+        assert given == {"os": ["os"], "p": ["os.path"], "c": ["a.b.c"], "d": [".d"], "g": [".e.f"],
+                         "x": ["1"], "y": ["1"], "z": ["2"], "h": ["h"]}  # w holds nothing, and v is not read
+
+    def test_a_name_declared_global_or_nonlocal_is_given_where_it_lives(self):
+        tree, named = bindings("a = 1\ndef f():\n    global a\n    a = 2\n    b = 3\n    def g():\n"
+                               "        nonlocal b\n        b = 4\n")
+        assert [item.value for item in named["Module"].sources["a"]] == [1, 2]
+        assert [item.value for item in named["f"].sources["b"]] == [3, 4]
+        assert "a" not in named["f"].sources and "b" not in named["g"].sources
+
+    def test_global_at_module_level_leaves_the_name_where_it_is(self):
+        tree, named = bindings("global a\na = 1\ndef f():\n    return a\n")
+        module = named["Module"]
+        assert "a" in module.value_bound and module.count["a"] == 1
+        assert checks._resolve(named["f"], "a") is module
 
     def test_lookup_follows_legb_and_skips_class_scopes(self):
         tree, named = bindings("x = 1\nclass K:\n    x = 2\n    def m(self):\n        return x\n"

@@ -402,6 +402,8 @@ def workspace(issues=(), packages=1, **changes):
     if packages == 1:
         changes.setdefault('package_state', [DEMO])
     changes.setdefault('not_searched', [])
+    changes.setdefault('left_out', [])
+    changes.setdefault('bundle_version', '1.0.0')
     return completed(status='fail' if any(i['severity'] == 'error' for i in issues) else 'pass',
                      packages=packages, issues=list(issues), **changes)
 
@@ -687,7 +689,7 @@ def test_symlinked_state_is_not_trusted(state, tmp_path):
     state('SessionStart', start_payload(), workspace([ISSUE]))
     path = hook._workspace_state_path('session-1')
     real = tmp_path / 'elsewhere.json'
-    real.write_text(json.dumps({'baseline': [], 'tree': 't0', 'shown': [hook._finding_key(ISSUE)]}))
+    real.write_text(json.dumps({'baseline': [], 'tree': 't0', 'shown': [hook_contract.finding_key(ISSUE)]}))
     path.unlink()
     path.symlink_to(real)
     (output, _error, _status), _calls = state('Stop', stop_payload(), workspace([ISSUE]))
@@ -870,6 +872,31 @@ def test_tests_of_a_changed_package_end_to_end(tmp_path):
     assert 'leaves the shell in the package directory' in output['reason']
     driver.write_text(driver.read_text() + '# again\n')
     assert 'decision' not in run('Stop')  # named once
+
+
+@pytest.mark.parametrize('name', ['copyright', 'demo'])
+def test_tests_of_a_changed_generated_package_end_to_end(tmp_path, name):
+    """A package can have the name of a lint test, and its own test is asked for all the same."""
+    from scripts.create_package import create_python_package
+    create_python_package(name, tmp_path / 'src')
+    script = os.path.join(os.path.dirname(hook.__file__), 'claude_hook.py')
+    env = {key: value for key, value in os.environ.items()
+           if key not in (hook.DISABLE_ENV, hook.WORKSPACE_ENV, 'SKILL_WORKSPACE', 'CLAUDE_PROJECT_DIR')}
+    env['XDG_CACHE_HOME'] = str(tmp_path / 'cache')
+
+    def run(event, **extra):
+        payload = {'hook_event_name': event, 'cwd': str(tmp_path), 'session_id': 'generated', **extra}
+        done = subprocess.run([hook.sys.executable, '-B', script, event], capture_output=True, text=True,
+                              env=env, input=json.dumps(payload), timeout=60)
+        assert done.returncode == 0 and done.stderr == ''
+        return json.loads(done.stdout)
+
+    assert run('SessionStart', source='startup') == {}
+    node = tmp_path / 'src' / name / name / f'{name}_node.py'
+    node.write_text(node.read_text(encoding='utf-8') + '# edited in the session\n', encoding='utf-8')
+    output = run('Stop')
+    assert output['decision'] == 'block'
+    assert f'{name}: `cd src/{name} && python3 -m pytest test -q`' in output['reason']
 
 
 @pytest.mark.parametrize('command,asked', [
@@ -1111,7 +1138,12 @@ def test_without_the_record_from_the_start_nothing_is_claimed(state):
 def test_malformed_package_states_never_reach_the_model(state, entry):
     state('SessionStart', start_payload(), workspace(package_state=states()))
     (output, _error, _status), _calls = state('Stop', stop_payload(), workspace(package_state=[entry]), completed())
-    assert output == {}
+    if isinstance(entry, dict) and ';' in entry['package']:
+        # The package changed, but no command holds its name: that is said, to the user only and without the name.
+        assert set(output) == {'systemMessage'} and 'are not asked for' in output['systemMessage']
+        assert 'demo' not in output['systemMessage']
+    else:
+        assert output == {}
 
 
 def test_a_package_outside_the_workspace_is_said_without_its_path(state):
@@ -1259,9 +1291,9 @@ def test_a_note_on_packages_of_one_name_is_not_a_partial_check(state):
 def legacy_record(**changes):
     """A record as 1.10.0 wrote it: keys from paths below the package's parent, no key_version."""
     old_issue = dict(ISSUE, file='demo/launch/demo.launch.py')
-    record = {'baseline': [hook._finding_key(old_issue), hook._finding_key(ISSUE)],
+    record = {'baseline': [hook_contract.finding_key(old_issue), hook_contract.finding_key(ISSUE)],
               'packages': {'src/demo': 'aaaa'}, 'root': '/workspace',
-              'shown': [hook._finding_key(old_issue), hook._finding_key(ISSUE)], 'advised': []}
+              'shown': [hook_contract.finding_key(old_issue), hook_contract.finding_key(ISSUE)], 'advised': []}
     record.update(changes)
     path = hook._workspace_state_path('session-1')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2504,6 +2536,21 @@ def test_a_word_in_front_that_is_not_read_makes_no_test_run(command):
     'pytest -otestpaths=src/clean', 'pytest --override-ini=testpaths=src/clean', 'pytest -o addopts=--co',
     # pytest 8 reads the file here too, and an earlier one refuses the expression
     'pytest src/demo -k @smoke', 'pytest -m @smoke src/demo',
+    # a configuration file that is named may choose the tests, or run none (addopts, testpaths, python_files)
+    'pytest -c only.ini', 'pytest -c only.ini src/demo', 'pytest -conly.ini', 'pytest -c=only.ini',
+    'pytest -qc only.ini', 'pytest -qconly.ini', 'pytest --config-file only.ini src/demo',
+    'python3 -m pytest -q --config-file=only.ini', 'pytest -W ignore -c only.ini', 'pytest -c pytest.ini',
+    'pytest -c conf/dev/null', 'pytest -c /dev/null -c only.ini',
+    # the other settings that choose tests, and `=` after a short option, which argparse takes off
+    'pytest -o python_files=check_*.py', 'pytest -opython_classes=Check', 'pytest --override-ini python_functions=x',
+    'pytest --override-ini=norecursedirs=src', 'pytest -o=addopts=--co', 'pytest -qo=addopts=--co',
+    # behind colcon, which passes an argument on without the space in front of it
+    'colcon test --pytest-args -c only.ini', 'colcon test --pytest-args " -c" only.ini',
+    'colcon test --pytest-args=-conly.ini', 'colcon test --pytest-args=-c only.ini',
+    'colcon test --packages-select demo --pytest-args -q --config-file=only.ini',
+    'colcon test --pytest-args " -o" addopts=--co', 'colcon test --pytest-args " -opython_files=x"',
+    'colcon test --pytest-a " -c" only.ini --event-handlers console_direct+',
+    'colcon test --pytest-args @list.txt', 'colcon test --pytest-args " --pyargs" clean.tests',
     # unittest: a directory that is not read, -c, which is no file there, and `discover` after an option, a module name
     'python3 -m unittest discover -ssrc/clean', 'python3 -m unittest discover --start-directory=src/clean',
     'python3 -m unittest -c src.clean.test.test_x', 'python3 -m unittest -v discover',
@@ -2560,6 +2607,14 @@ def test_a_directory_below_an_unknown_one_is_not_the_checked_root(command):
     'exec env pytest src/demo',
     'command cd src/demo && pytest', 'PYTEST_ADDOPTS= pytest src/demo',
     'PYTEST_ADDOPTS=-q launch_test src/demo/test/x.launch.py',
+    # no configuration file, or an option that only looks like one
+    'pytest -c /dev/null', 'pytest -c=/dev/null', 'pytest -qc/dev/null src/demo', 'pytest --config-file=/dev/null',
+    'pytest -c ""', 'pytest --config-file=', 'pytest -k test_c -c /dev/null', 'pytest -k -conly.ini src/demo',
+    'pytest -m config-file src/demo', 'pytest --rootdir src/demo', 'pytest --confcutdir=src/demo src/demo',
+    'pytest -o=addopts= src/demo', 'pytest -o log_level=INFO', 'pytest -olog_level=INFO', 'pytest -o python_files=',
+    'colcon test --pytest-args " -c" /dev/null', 'colcon test --pytest-args " -q" --event-handlers console_direct+',
+    'colcon test --pytest-args " -k" test_c', 'colcon test --pytest-args -o log_level=INFO',
+    'colcon test --ctest-args " -c" only.ini', 'colcon test --pytest-args " -q" --ctest-args -C Release',
     'COLCON_HOME= colcon test', 'pytest src/demo -k smoke', 'pytest -o addopts= src/demo',
     'pytest --deselect src/demo/test/test_x.py::test_a',
     'python3 -m unittest discover -s src/demo/test', 'python3 -m unittest discover -vs src/demo/test',
@@ -2570,6 +2625,28 @@ def test_a_directory_below_an_unknown_one_is_not_the_checked_root(command):
 ])
 def test_a_test_run_with_words_that_change_nothing_about_it_still_counts(state, command):
     assert not demo_asked(state, command)
+
+
+@pytest.mark.parametrize('command', [
+    'pytest --ignore=src/demo/test/test_x.py', 'pytest --ignore src/demo/test/test_x.py',
+    'pytest --ignore=./src/demo/../demo/test/test_x.py', 'pytest --deselect src/demo/test/test_x.py::test_a',
+    'pytest --deselect=src/demo/test/test_x.py::', 'pytest --deselect src/demo/test/test_x.py::test_',
+    'pytest -k no_such_test', 'pytest -m no_such_mark', 'pytest --lf', 'pytest src/demo/test/test_flake8.py',
+    'pytest src/demo/test/test_x.py -k no_such_test',
+    'colcon test --pytest-args " -k" no_such_test', 'colcon test --pytest-args " --ignore" test/test_x.py',
+    'colcon test --pytest-args " --deselect" test/test_x.py::', 'colcon test --ctest-args -R no_such_test',
+])
+def test_a_run_of_a_part_of_the_tests_counts_whatever_the_part_holds(command):
+    # Decided per command: that the test left out is the only one would be known only from the test files.
+    assert demo_reached(command)
+
+
+@pytest.mark.parametrize('command', [
+    'pytest --ignore=src/demo/test', 'pytest --ignore src/demo', 'pytest "--ignore-glob=*test_x*"',
+    'pytest --deselect src/demo/test/test_x.py', 'pytest src/clean',
+])
+def test_a_run_that_leaves_the_package_out_by_its_words_does_not_count(command):
+    assert hook.test_runs(command, '/ws') and not demo_reached(command)
 
 
 @pytest.mark.parametrize('command', [
@@ -2945,6 +3022,94 @@ def test_n07_a_partial_check_that_found_no_package_is_said_beside_a_long_advisor
     assert '/elsewhere/f00.py:1' in message
 
 
+# --- what the changed-file check did not check: every reason is given --------------------------------------------
+
+def reasons(count, size=0):
+    return ['package_xml: /elsewhere/p%02d%s/package.xml: not checked' % (number, 'd' * size)
+            for number in range(count)]
+
+
+def stop_with(state, notes, *issues):
+    """The bounded text of one Stop whose changed-file check leaves *notes*."""
+    (output, _error, _status), _calls = state(
+        'Stop', stop_payload(), workspace([]),
+        completed(1 if issues else 0, status='fail' if issues else 'pass', issues=list(issues), checks_skipped=notes))
+    assert 'decision' not in output
+    return bounded(output)
+
+
+def lines_of(text, notes):
+    lines = text.replace('ROS 2 validation: ', '').split('\n')
+    return [note for note in notes if 'Skipped: ' + note in lines]
+
+
+@pytest.mark.parametrize('count,size', [(1, 0), (12, 0), (13, 0), (15, 0), (40, 0), (13, 240), (9, 900)])
+def test_every_reason_for_a_check_left_out_is_given_once(state, count, size):
+    notes, given = reasons(count, size), []
+    for _stop in range(count + 1):
+        text = stop_with(state, notes)
+        now = lines_of(text, notes)
+        given += now
+        assert len(now) <= hook.STOP_ITEMS
+        assert (hook.STOP_OMITTED in text) == (len(given) < count)  # what waits is said
+        if not now:
+            break
+    assert given == notes and not text.strip()
+
+
+def test_a_reason_longer_than_its_room_is_shortened_and_holds_nothing_back(state):
+    long = 'nav2_yaml: /elsewhere/' + 'd' * 6000 + '/nav2_params.yaml: larger than 1048576 bytes'
+    notes = [long] + reasons(13)
+    texts = [stop_with(state, notes) for _stop in range(4)]
+    line, = [line for text in texts for line in text.split('\n') if 'nav2_params.yaml: larger than' in line]
+    assert 'Skipped: nav2_yaml: /elsewhere/ddd' in line and 'characters omitted; the validator gives the whole' in line
+    assert [note for text in texts for note in lines_of(text, notes)] == notes[1:]
+    assert not texts[-1].strip()
+
+
+def test_only_the_reason_that_changed_is_given_again(state):
+    notes = reasons(13) + ['nav2_yaml: /elsewhere/a.yaml: not checked']
+    while stop_with(state, notes).strip():
+        pass
+    notes[-1] = 'nav2_yaml: /elsewhere/b.yaml: not checked'
+    text = stop_with(state, notes)
+    assert lines_of(text, notes) == notes[-1:]
+    assert not stop_with(state, notes).strip()
+
+
+def test_a_reason_that_changes_at_every_stop_does_not_hold_back_the_others(state):
+    # the count in it makes each report another one, and what was given before is given again
+    notes, given = reasons(20), set()
+    for stop in range(3):
+        now = ['time limit reached: %d changed files were not checked' % (stop + 5)] + notes
+        text = stop_with(state, now)
+        assert lines_of(text, now)[0] == now[0]
+        given |= set(lines_of(text, now))
+    assert given >= set(notes)
+
+
+def test_a_file_edited_at_every_stop_does_not_hold_back_the_findings_after_the_limit(state, tmp_path):
+    edited, given = tmp_path / 'a.launch.py', set()
+    for stop in range(3):
+        edited.write_text('#' * stop)
+        issues = [{'file': str(edited), 'line': number, 'severity': 'error', 'message': 'finding %02d.' % number}
+                  for number in range(20)]
+        text = stop_with(state, [], *issues)
+        given |= {number for number in range(20) if 'finding %02d.' % number in text}
+    assert given == set(range(20))
+
+
+@pytest.mark.parametrize('count,more', [(12, []), (13, reasons(13)[12:])])
+def test_a_record_of_1_12_1_holds_back_no_reason_it_did_not_give(state, count, more):
+    notes = reasons(count)
+    report = json.loads(completed(checks_skipped=notes).stdout)
+    path = hook._advisory_state_path('session-1')
+    path.parent.mkdir(parents=True)
+    path.write_text(hook._advisory_fingerprint(report, hook.summarize(report)))
+    given = [note for _stop in range(3) for note in lines_of(stop_with(state, notes), notes)]
+    assert given == more
+
+
 # --- one definition of what a record holds, shared by the adapter and the workspace hook (S1) ----------------------
 
 def test_the_adapter_and_the_workspace_hook_share_one_record_form(tmp_path, monkeypatch):
@@ -3172,3 +3337,8 @@ def test_only_packages_the_session_changed_are_compared_with_its_test_runs(state
     assert 'p01: `cd src/p01 && ' in output['reason'] and 'p03: `cd src/p03 && ' in output['reason']
     assert 'p02: `' not in output['reason']
     assert sorted(set(asked)) == ['src/p01', 'src/p02', 'src/p03']
+
+
+def test_two_findings_on_one_line_name_the_line_once():
+    issue = {'severity': 'warning', 'file': 'a.py', 'line': 6, 'message': 'twice', 'check': 'c'}
+    assert hook._finding_parts('key', [issue, issue], None)[2] == ' (2 on this line)'

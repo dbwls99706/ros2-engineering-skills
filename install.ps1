@@ -3,6 +3,9 @@ param(
     [string]$Target = (Join-Path $HOME '.agents/skills/ros2-engineering-skills'),
     [switch]$Link,
     [switch]$Force,
+    # With -Force: also delete files that were changed or added in the previous
+    # installation. Without it they are kept in a backup, whose path is printed.
+    [switch]$DiscardLocalChanges,
     [switch]$DryRun
 )
 
@@ -14,6 +17,9 @@ $ProvenanceSchema = 1
 # The Python the bundle's scripts need (README.md); an older one cannot run
 # the runtime check of the staged copy.
 $MinimumPython = '3.10'
+# The answer of install_skill.py --local-files that allows deleting an installation.
+$NoLocalFiles = 'no local files'
+if ($DiscardLocalChanges -and -not $Force) { throw '-DiscardLocalChanges requires -Force' }
 $Root = [System.IO.Path]::GetFullPath($PSScriptRoot)
 if ($Target.StartsWith('~')) {
     $Target = Join-Path $HOME $Target.Substring(1).TrimStart('/', '\')
@@ -400,6 +406,48 @@ function Find-Python {
     return $Found
 }
 
+function Invoke-Bundled([string]$Python, [string[]]$Arguments) {
+    # What scripts/install_skill.py of this checkout prints, errors included; the caller reads $LASTEXITCODE.
+    $ErrorActionPreference = 'Continue'
+    & $Python -B -E (Join-Path $Root 'scripts/install_skill.py') @Arguments 2>&1 | ForEach-Object { "$_" }
+}
+
+function Get-LocalFiles([string]$Previous, [string]$NewCopy) {
+    # One line about the files of the installation $Previous that neither its
+    # own record nor the new copy has. Only the answer $NoLocalFiles of a check
+    # that ran allows deleting it.
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'scripts/install_skill.py') -PathType Leaf)) {
+        return 'its files could not be compared with what was installed'
+    }
+    $Python = (Find-Python).Path
+    if ($null -eq $Python) {
+        return "its files could not be compared with what was installed without Python $MinimumPython or later"
+    }
+    # Windows PowerShell 5.1 passes on a quoted path that ends in a backslash with the quote.
+    $Paths = @($Previous, $NewCopy) | ForEach-Object { $_.TrimEnd([char[]]'/\') }
+    try { $Lines = @(Invoke-Bundled $Python (@('--local-files') + $Paths)) }
+    catch { $Lines = @($_.Exception.Message) }
+    if ($LASTEXITCODE -notin 0, 1 -or $Lines.Count -eq 0) {
+        return 'its files could not be compared with what was installed'
+    }
+    return Format-Bounded $Lines[-1] 1000
+}
+
+function Test-HookFree([string]$Path) {
+    # The layout that scripts/install_skill.py records; claude_hook.py reads it too.
+    try {
+        $Raw = Get-Content -LiteralPath (Join-Path $Path 'INSTALL_PROVENANCE.json') -Raw -Encoding UTF8
+        return ($Raw | ConvertFrom-Json).layout -ceq 'knowledge-only'
+    }
+    catch { return $false }
+}
+
+function Write-HookWarning {
+    Write-Warning ('The previous installation is a hook-free copy from scripts/install_skill.py. This one ' +
+        'holds the whole checkout with .claude-plugin/ and hooks/, which a client may register; ' +
+        'to stay without hooks, update with scripts/install_skill.py instead.')
+}
+
 # Copies what $From holds into $To. Left out in every directory: the repository,
 # virtual environments, and the names that scripts/install_skill.py (IGNORES)
 # counts as generated. A test run in the checkout can also change them while
@@ -422,6 +470,19 @@ function Copy-Bundle([string]$From, [string]$To) {
     }
 }
 
+function Get-PlaceForBackup {
+    # Above every skills/ directory on the way to the target, the outermost
+    # first: clients search those directories for skills.
+    $Places = @()
+    $Folder = Split-Path -Parent $Target
+    while ($Folder) {
+        $Above = Split-Path -Parent $Folder
+        if ($Above -and (Split-Path -Leaf $Folder) -eq 'skills') { $Places = @($Above) + $Places }
+        $Folder = $Above
+    }
+    return $Places
+}
+
 function New-SiblingName([string]$Prefix) {
     return Join-Path $Parent ($Prefix + [guid]::NewGuid().ToString('N').Substring(0, 12))
 }
@@ -434,14 +495,22 @@ if ($DryRun) {
     Write-Output "source=$Root"
     Write-Output "target=$Target"
     Write-Output "force=$($Force.IsPresent)"
+    if ($Exists) {
+        $Answer = Get-LocalFiles $Target $Root
+        if ($Answer -ceq $NoLocalFiles) { Write-Output "previous=deleted ($Answer)" }
+        elseif ($DiscardLocalChanges) { Write-Output "previous=deleted, local files included ($Answer)" }
+        else { Write-Output "previous=kept in a backup ($Answer)" }
+        if (Test-HookFree $Target) { Write-HookWarning }
+    }
     exit 0
 }
 
 # The replacement is a transaction, as in scripts/install_skill.py: build the
 # new copy or link in a staging directory next to the target, check it, move
 # the previous installation aside, move the new one into place, and only then
-# delete the previous one. Directory.Move renames within one parent directory
-# and fails rather than copying across volumes or onto an existing path.
+# delete the previous one or, when it holds local files, keep it. Directory.Move
+# renames within one parent directory and fails rather than copying across
+# volumes or onto an existing path.
 $Parent = Split-Path -Parent $Target
 New-Item -ItemType Directory -Path $Parent -Force | Out-Null
 $Lock = Join-Path $Parent ".$SkillName.install-lock"
@@ -450,7 +519,9 @@ $Stage = $null
 $New = $null
 $BackupRoot = $null
 $Backup = $null
+$Kept = $null
 $Restore = $false
+$Deciding = $false
 try {
     # The same lock directory install_skill.py and install.sh take. It is
     # claimed by renaming a fresh directory onto its name, which fails when
@@ -498,13 +569,14 @@ try {
         $Python = $Found.Path
         if ($Found.Note) { Write-Warning $Found.Note }
         if ($null -ne $Python) {
-            $Checker = Join-Path $Root 'scripts/install_skill.py'
-            $Output = & {
-                $ErrorActionPreference = 'Continue'
-                & $Python -B -E $Checker --check-runtime $New 2>&1 | ForEach-Object { "$_" }
-            }
+            $Output = Invoke-Bundled $Python @('--check-runtime', $New)
             if ($LASTEXITCODE -ne 0) {
                 throw 'Staged skill failed runtime check: ' + (Format-Bounded ($Output -join "`n") 4000)
+            }
+            $Output = Invoke-Bundled $Python @('--record-copy', $New)
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning ('The installed files could not be recorded; the next update keeps this copy in a ' +
+                    'backup: ' + (Format-Bounded ($Output -join "`n") 1000))
             }
         }
     }
@@ -560,13 +632,49 @@ try {
         }
         throw "Could not move the new installation into place at ${Target}: $Reason"
     }
+    # Set first, so that an interruption always finds one of the two.
+    $Deciding = $null -ne $BackupRoot
     $Restore = $false
-    if ($null -ne $BackupRoot) {
-        try {
-            Remove-Item -LiteralPath $BackupRoot -Recurse -Force
+    if ($Deciding) {
+        # Compared where it lies now, so a file that was saved while the new copy
+        # was being built counts too.
+        if (Test-HookFree $Backup) { Write-HookWarning }
+        $Answer = if ($DiscardLocalChanges) { $NoLocalFiles } else { Get-LocalFiles $Backup $Target }
+        if ($Answer -ceq $NoLocalFiles) {
+            $Deciding = $false
+            try {
+                Remove-Item -LiteralPath $BackupRoot -Recurse -Force
+            }
+            catch {
+                Write-Warning "Installed, but the previous installation could not be removed: $BackupRoot"
+            }
         }
-        catch {
-            Write-Warning "Installed, but the previous installation could not be removed: $BackupRoot"
+        else {
+            foreach ($Place in Get-PlaceForBackup) {
+                # Only a rename will do, since a copy to another volume can fail
+                # halfway; the backup then stays where it is.
+                $Outside = Join-Path $Place ('.ros2-engineering-skills-backup-' +
+                    [guid]::NewGuid().ToString('N').Substring(0, 12))
+                try {
+                    New-Item -ItemType Directory -Path $Outside | Out-Null
+                    $Kept = Join-Path $Outside 'previous'
+                    [System.IO.Directory]::Move($Backup, $Kept)
+                }
+                catch {
+                    Remove-Item -LiteralPath $Outside -Force -ErrorAction SilentlyContinue
+                    continue
+                }
+                Remove-Item -LiteralPath $BackupRoot -Force -ErrorAction SilentlyContinue
+                $BackupRoot = $Outside
+                $Backup = $Kept
+                break
+            }
+            $Deciding = $false
+            Write-Warning ("The previous installation is kept at ${Backup}: $Answer. " +
+                "Copy what you need from it, then delete $BackupRoot.")
+            if ((Split-Path -Parent $BackupRoot) -eq $Parent -and @(Get-PlaceForBackup).Count) {
+                Write-Warning "It could not be moved out of $Parent, which clients search for skills."
+            }
         }
     }
 }
@@ -591,6 +699,13 @@ finally {
             }
         }
     }
+    elseif ($Deciding) {
+        foreach ($Place in @($Kept, $Backup)) {
+            if ($Place -and $null -ne (Get-Item -LiteralPath $Place -Force -ErrorAction SilentlyContinue)) {
+                Write-Warning "Interrupted after the new installation was moved into place; the previous installation is kept at $Place"
+            }
+        }
+    }
     if ($null -ne $Stage -and (Test-Path -LiteralPath $Stage)) {
         # Remove a staged link itself first, so deleting the staging
         # directory can never reach into the linked checkout.
@@ -610,12 +725,14 @@ finally {
 }
 
 Write-Output "installed ros2-engineering-skills at $Target ($Mode)"
-if ($Link) {
+if ($Link -or ((Split-Path -Leaf $Parent) -eq 'skills' -and
+        (Split-Path -Leaf (Split-Path -Parent $Parent)) -eq '.claude')) {
+    $Holder = if ($Link) { 'linked checkout' } else { 'copy' }
     Write-Output @"
-note: the linked checkout contains .claude-plugin/plugin.json and hooks/hooks.json,
+note: the $Holder contains .claude-plugin/plugin.json and hooks/hooks.json,
 so a client that scans $Target for plugins may register its SessionStart, PreToolUse and Stop
 hooks. Whether that happens depends on the client and its version; this installer
-does not configure hooks. Restart running sessions after changing the link, and
+does not configure hooks. Restart running sessions after changing the installation, and
 use scripts/install_skill.py for a hook-free knowledge-only copy.
 "@
 }

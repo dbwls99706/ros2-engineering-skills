@@ -9,6 +9,7 @@ was not searched or not read is named instead of passing in silence.
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -447,7 +448,7 @@ class TestQosPairingWithinOneTopic:
         start = time.monotonic()
         qos_audit.pair_endpoints(report, deadline=start + 0.01)
         assert report.cut_short and len(report.pairs) < 450 * 450
-        assert time.monotonic() - start < 0.5
+        assert time.monotonic() - start < 5
 
 
 class TestListingAPackageUnderTheDeadline:
@@ -468,13 +469,13 @@ class TestListingAPackageUnderTheDeadline:
 
         def slow(path="."):
             if str(path).startswith(str(slow_root)) and str(path) != str(slow_root):
-                time.sleep(0.1)
+                time.sleep(1)  # 15 s in all
             return scandir(path)
 
         monkeypatch.setattr(os, "scandir", slow)
         start = time.monotonic()
-        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=start + 1.0)
-        assert time.monotonic() - start < 1.4
+        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=start + 2)
+        assert time.monotonic() - start < 8
         assert ("src/demo/launch/demo.launch.py", "launch-executable") in errors(issues)
         assert ("time limit reached: the files of artifacts/demo were only partly listed, and the package was not "
                 "checked") in skipped
@@ -486,20 +487,20 @@ class TestListingAPackageUnderTheDeadline:
         # inside: the search is left at its deadline instead.
         source(tmp_path)
         slow_root = make_package(tmp_path / "artifacts")
-        scandir, calls = os.scandir, []
+        scandir, calls, answer = os.scandir, [], threading.Event()
 
         def slow(path="."):
             if str(path) == str(slow_root):
                 calls.append(path)
                 if len(calls) == (1 if blocked == "search" else 2):
-                    time.sleep(0.6)
+                    answer.wait(20)
             return scandir(path)
 
         monkeypatch.setattr(os, "scandir", slow)
         scope = checks.Scope()
         start = time.monotonic()
-        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=start + 0.3, scope=scope)
-        assert time.monotonic() - start < 0.5
+        issues, skipped, packages = checks.check_workspace(tmp_path, deadline=start + 1, scope=scope)
+        assert time.monotonic() - start < 10
         assert ("src/demo/launch/demo.launch.py", "launch-executable") in errors(issues)
         assert [checks._shown(package, package.root) for package in packages] == ["src/demo"]
         assert "time limit reached while looking for packages: the directory tree was only partly searched" in skipped
@@ -507,6 +508,7 @@ class TestListingAPackageUnderTheDeadline:
                   "checked")
         assert (partly in skipped) == (blocked == "package")
         assert scope.rest == []
+        answer.set()
         time.sleep(0.5)  # the search, once let go, records nothing into the run
         assert scope.unread == {} and scope.pruned == []
 

@@ -18,9 +18,9 @@ from scripts.create_package import create_hardware_interface_package
 
 MACRO = 'HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES'
 LEGACY_ONLY = ('export_state_interfaces', 'export_command_interfaces',
-               '&hw_positions_[', '&hw_velocities_[', '&hw_commands_[')
+               '&hw_positions_[', '&hw_velocities_[', 'command_interface_values_', 'active_')
 MODERN_ONLY = ('get_state_interface_handle(', 'get_command_interface_handle(',
-               'std::isfinite(', 'position_commands_', 'missed_state_updates_')
+               'position_commands_', 'missed_state_updates_')
 
 
 def preprocess(text, defined):
@@ -87,9 +87,31 @@ def test_cmake_probes_the_api_instead_of_comparing_versions(tmp_path):
     # The cache contract the container gates assert per distro.
     assert 'set(%s 1 CACHE INTERNAL' % MACRO in cmake
     assert 'set(%s "" CACHE INTERNAL' % MACRO in cmake
-    assert 'add_definitions(-D%s)' % MACRO in cmake
     assert 'set(CMAKE_CXX_STANDARD 17)' in cmake
     assert 'hardware_interface_VERSION VERSION_GREATER_EQUAL' not in cmake.split('try_compile(')[1]
+
+
+def test_every_macro_of_the_public_header_is_exported_with_the_target(tmp_path):
+    """Another package compiles the installed header: it has to see the class of the library."""
+    header, _, cmake = generated(tmp_path)
+    macros = set(re.findall(r'^#if(?:n?def)? +(?:defined\()?(\w+)', header, re.M))
+    assert macros == {MACRO, 'HARDWARE_INTERFACE_HAS_PARAMS_API'}
+    assert not re.search(r'^\s*(add_definitions|add_compile_definitions)\(', cmake, re.M)
+    loop = re.search(r'^foreach\((\w+) ([\w ]+)\)\n(.*?)^endforeach\(\)', cmake, re.M | re.S)
+    assert set(loop[2].split()) == macros
+    assert 'target_compile_definitions(${PROJECT_NAME} PUBLIC ${%s})' % loop[1] in loop[3]
+    assert cmake.index('add_library(${PROJECT_NAME} SHARED') < loop.start()
+    for macro in macros:  # set for the installed ros2_control before it is used
+        assert 0 < cmake.index('set(%s ' % macro) < loop.start()
+
+
+@pytest.mark.parametrize('defined', [set(), {MACRO}], ids=['humble', 'jazzy'])
+def test_no_controller_writes_into_the_last_valid_command(tmp_path, defined):
+    """write() takes over finite values only, so what a controller wrote never reaches the hardware as it is."""
+    _, source, _ = generated(tmp_path)
+    path = preprocess(source, defined)
+    assert '&hw_commands_[' not in path
+    assert 'std::isfinite(' in method_body(path, 'write')
 
 
 def probe_block(cmake):
@@ -187,6 +209,7 @@ STUB = r'''
 #include <vector>
 
 #define RCLCPP_INFO(...) ((void)0)
+#define RCLCPP_ERROR(...) ((void)0)
 namespace rclcpp {
 struct Time {};
 struct Duration {};
@@ -197,7 +220,7 @@ namespace hardware_interface {
 constexpr char HW_IF_POSITION[] = "position";
 constexpr char HW_IF_VELOCITY[] = "velocity";
 enum class return_type { OK, ERROR };
-enum class CallbackReturn { SUCCESS, ERROR };
+enum class CallbackReturn { SUCCESS, FAILURE, ERROR };
 struct Handle {
   double value = std::numeric_limits<double>::quiet_NaN();
   bool locked = false;  // simulates a contended try_lock
@@ -207,6 +230,7 @@ struct CommandInterface : Handle { using SharedPtr = std::shared_ptr<CommandInte
 }  // namespace hardware_interface
 
 struct Joint { std::string name; };
+inline double initial_position(const Joint &) { return 0.0; }  // see test_generated_hardware_scenarios.py
 struct Info { std::vector<Joint> joints; };
 
 class ApiProbeHardware {

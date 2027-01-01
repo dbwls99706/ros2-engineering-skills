@@ -3,7 +3,8 @@
 The gates that start nodes, publish commands or load mock hardware are meant for
 tests/run_ros2_tests.sh: a container with --network none and no device. Run directly
 on a robot's or a developer's machine they would join whatever ROS graph is there. A
-gate calls refused() before it starts a process, a node or a publisher.
+gate calls refused() before it starts a process, a node or a publisher. The core suite runs
+this file (`python3 tests/gate_isolation.py core`) before its first gate.
 
 This looks at what the process can observe, not at a variable: the interfaces of its
 network namespace, the mark a container engine leaves, and device files. It does not
@@ -16,6 +17,7 @@ import glob
 import os
 import socket
 import struct
+import sys
 
 CONTAINER_MARKS = ('/.dockerenv', '/run/.containerenv')  # Docker, Podman
 DEVICES = ('/dev/ttyS*', '/dev/ttyUSB*', '/dev/ttyACM*', '/dev/ttyAMA*', '/dev/ttyTHS*',
@@ -62,14 +64,18 @@ def problem(domain=None):
     return None
 
 
-def refused(domain=None):
-    """True, with the reason printed, when the gate must not start."""
+def refused(domain=None, suite='reference'):
+    """True, with the reason printed, when a gate of this suite must not start."""
     found = problem(domain)
     if found is None:
         return False
     print('FAIL: not started, %s.\n'
-          'Run it with: ROS_TEST_SUITE=reference bash tests/run_ros2_tests.sh DISTRO (a container with '
+          'Run it with: ROS_TEST_SUITE=%s bash tests/run_ros2_tests.sh DISTRO (a container with '
           '--network none and no device).\n'
           'ROS_DOMAIN_ID and localhost settings do not replace that. Passing this check is no proof '
-          'either: a robot process in the same network namespace would still be reachable.' % found)
+          'either: a robot process in the same network namespace would still be reachable.' % (found, suite))
     return True
+
+
+if __name__ == '__main__':
+    sys.exit(refused(suite=sys.argv[1]))

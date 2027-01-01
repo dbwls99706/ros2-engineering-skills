@@ -32,7 +32,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_skill as vs  # noqa: E402
 
-INSTALLER_VERSION = '0.3.0'
+INSTALLER_VERSION = '0.4.0'
 NAME = 'ros2-engineering-skills'
 PROVENANCE = 'INSTALL_PROVENANCE.json'
 PROVENANCE_SCHEMA = 1
@@ -154,6 +154,12 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def is_junction(entry):
+    """Whether a directory entry is a Windows junction, which Python calls a directory and not a link."""
+    tag = getattr(entry.stat(follow_symlinks=False), 'st_reparse_tag', 0)
+    return bool(tag) and tag == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None)
+
+
 def file_digests(root, patterns):
     """Hash regular files under root without following symlinks.
 
@@ -174,7 +180,7 @@ def file_digests(root, patterns):
             if relative == PROVENANCE:
                 continue
             # A symlink is drift even under an ignored name; check it first.
-            if entry.is_symlink():
+            if entry.is_symlink() or is_junction(entry):
                 symlinks.append(relative)
                 continue
             if ignored(parts, patterns):
@@ -203,21 +209,43 @@ def source_version(source):
     return version
 
 
-def copied_changes(porcelain):
-    """Porcelain lines that describe bytes the installer would copy.
+# Set in a hook that Git runs, for example, these name another repository than the one
+# the source directory lies in. Settings such as GIT_CONFIG_COUNT stay: without
+# safe.directory Git does not read a checkout of another user.
+GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+                'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_SHALLOW_FILE',
+                'GIT_GRAFT_FILE')
 
-    ``git status --ignored`` lists ignored files too, so a regenerated
-    ``evals/history/*.jsonl`` counts as dirty; an entry excluded by IGNORES
-    (``__pycache__``, an editor backup, ``coverage.xml``) does not.
+
+def _git(source, *arguments):
+    """The bytes that Git prints in the source directory, or None when it fails."""
+    environment = {name: value for name, value in os.environ.items() if name.upper() not in GIT_LOCATION}
+    try:
+        result = subprocess.run(['git', '-C', str(source), *arguments], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=20, env=environment)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def source_dirty(source):
+    """Whether files that the installer copies differ from HEAD, or None when Git cannot tell.
+
+    Asked for single paths relative to the source, NUL-terminated and without
+    renames, so that no setting, no name and no directory above the source
+    decides. ``--others`` without an exclude option lists ignored files too: a
+    regenerated ``evals/history/*.jsonl`` is copied. Git decides for tracked
+    files, so a difference that only its filters make, such as line endings
+    with ``core.autocrlf``, is none.
     """
-    changes = []
-    for line in str(porcelain).splitlines():
-        if len(line) < 4:
-            continue
-        path = line[3:].split(' -> ')[-1].strip().strip('"').rstrip('/')
-        if path and not ignored(path.split('/'), IGNORES):
-            changes.append(line)
-    return changes
+    changed = _git(source, '-c', 'diff.autoRefreshIndex=true', 'diff', '--name-only', '-z', '--no-renames',
+                   '--no-ext-diff', '--ignore-submodules=none', '--relative', '-O/dev/null', 'HEAD', '--', *BUNDLE)
+    others = _git(source, 'ls-files', '-z', '--others', '--', *BUNDLE)
+    if changed is None or others is None:
+        return None
+    # A name need not be valid UTF-8, and the excluded names are ASCII.
+    paths = (changed + others).decode('utf-8', 'surrogateescape').split('\0')
+    return any(path and not ignored(path.rstrip('/').split('/'), IGNORES) for path in paths)
 
 
 def source_commit(source):
@@ -225,22 +253,17 @@ def source_commit(source):
 
     ``dirty`` means the bytes the installer copies may differ from HEAD: it
     covers modified, untracked, and ignored files under the installed paths
-    (BUNDLE), minus IGNORES, and ignores tests or CI configuration.
+    (BUNDLE), minus IGNORES, and ignores tests or CI configuration. It is None
+    when only the commit could be read.
     """
-    try:
-        head = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'],
-                              capture_output=True, text=True, timeout=20)
-        if head.returncode != 0:
-            return None, None
-        status = subprocess.run(['git', '-C', str(source), 'status', '--porcelain',
-                                 '--ignored=matching', '--', *BUNDLE],
-                                capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
+    head = _git(source, 'rev-parse', 'HEAD')
+    if head is None or not re.fullmatch(rb'[0-9a-f]{40}\s*', head):
         return None, None
-    commit = str(head.stdout).strip()
-    if len(commit) != 40 or status.returncode != 0:
-        return None, None
-    return commit, bool(copied_changes(status.stdout))
+    return head.decode('ascii').strip(), source_dirty(source)
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
 def write_provenance(staging, source):
@@ -259,8 +282,7 @@ def write_provenance(staging, source):
         'installer': 'scripts/install_skill.py',
         'installer_version': INSTALLER_VERSION,
         'layout': 'knowledge-only',
-        'installed_at': datetime.now(timezone.utc).replace(microsecond=0)
-        .isoformat().replace('+00:00', 'Z'),
+        'installed_at': _now(),
         'files': digests,
     }
     (Path(staging) / PROVENANCE).write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
@@ -270,8 +292,8 @@ def write_provenance(staging, source):
 # ------------------------------------------------------------- manifest checks
 #
 # The manifest is part of the verdict, not only the files it lists. Every
-# schema-1 manifest so far (installer 0.2.0 in releases 1.7.0 to 1.12.1, and
-# 0.3.0) was written by write_provenance with the keys and value ranges checked
+# schema-1 manifest so far (installer 0.2.0 in releases 1.7.0 to 1.12.1, 0.3.0
+# and 0.4.0) was written by write_provenance with the keys and value ranges checked
 # below. Unknown keys are ignored, so a later writer may add fields.
 
 SHA256_HEX = re.compile(r'[0-9a-f]{64}')
@@ -569,6 +591,100 @@ def refuse_drift(target, discard):
                      + details + '); ' + DISCARD_HINT)
 
 
+# ------------------------------------------- copies of install.sh and install.ps1
+#
+# Both copy the whole checkout and replace an older copy without asking. What
+# they copied is recorded, so that the next update can tell what was changed or
+# added since and keeps those files. A Git lookup could not: the checkout can
+# hold uncommitted work, or be a shallow clone or an unpacked archive.
+
+LEGACY_RECORD = 'LEGACY_INSTALL.json'
+# What the two leave out next to IGNORES.
+NOT_COPIED = ('.git', '.venv', 'venv')
+# IGNORES without the names an editor gives to somebody's text: a swap file can
+# hold the only copy of an edit, while a tool writes its caches again.
+CACHES = tuple(pattern for pattern in IGNORES if pattern not in ('*~', '*.swp', '*.swo'))
+NO_LOCAL_FILES = 'no local files'
+
+
+def _links(root, names):
+    return {name: os.readlink(Path(root) / name) for name in names}
+
+
+def record_copy(root):
+    """Write the digests of a copy that install.sh or install.ps1 made into its LEGACY_RECORD."""
+    digests, symlinks, _ = file_digests(root, CACHES)
+    digests.pop(LEGACY_RECORD, None)
+    record = {
+        'schema_version': 1,
+        'skill_name': NAME,
+        'hash_algorithm': HASH_ALGORITHM,
+        'installed_at': _now(),
+        'files': digests,
+        'links': _links(root, symlinks),
+    }
+    (Path(root) / LEGACY_RECORD).write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+
+
+def _recorded_copy(root):
+    """(digests, link targets) that the copy at root was installed with, or None without a usable record."""
+    path = Path(root) / LEGACY_RECORD
+    if not os.path.lexists(path):
+        manifest, _, _ = load_provenance(root)
+        return None if manifest is None else (manifest['files'], {})
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding='utf-8'))
+    except (ValueError, RecursionError):
+        return None
+    if (identity_errors(record) or record.get('hash_algorithm') != HASH_ALGORITHM
+            or not isinstance(record.get('files'), dict) or not isinstance(record.get('links'), dict)):
+        return None
+    return record['files'], record['links']
+
+
+def _shown_name(name):
+    return name if name.isprintable() else ascii(name)
+
+
+def local_files(previous, new_copy):
+    """What the installation at previous holds that neither its record nor new_copy has.
+
+    Returns NO_LOCAL_FILES when nothing is lost by deleting it, and otherwise a
+    line that says what would be. Changed and added files, links and special
+    files count. A file that was deleted there leaves nothing to keep, and what
+    tools generate (CACHES) does not count. No link is followed in previous.
+    An OSError means that this cannot be told.
+    """
+    previous, new_copy = Path(previous), Path(new_copy)
+    digests, symlinks, found = file_digests(previous, CACHES)
+    digests.pop(LEGACY_RECORD, None)
+    recorded = _recorded_copy(previous)
+    files, links = recorded or ({}, {})
+
+    def in_new_copy(name):
+        return not ignored(name.split('/'), NOT_COPIED + IGNORES)
+
+    for name, digest in digests.items():
+        path = new_copy / name
+        if files.get(name) != digest and not (
+                in_new_copy(name) and os.path.isfile(path) and not path.is_symlink() and sha256_file(path) == digest):
+            found.append(name)
+    for name, leads_to in _links(previous, symlinks).items():
+        path = new_copy / name
+        if links.get(name) != leads_to and not (
+                in_new_copy(name) and path.is_symlink() and os.readlink(path) == leads_to):
+            found.append(name)
+    if not found:
+        return NO_LOCAL_FILES
+    if recorded is None:
+        return 'it has no record of the files it was installed with, so changes cannot be told apart'
+    found.sort()
+    more = ' and %d more' % (len(found) - 5) if len(found) > 5 else ''
+    return 'changed or added there: ' + ', '.join(map(_shown_name, found[:5])) + more
+
+
 # ---------------------------------------------------------------- runtime check
 
 # Run in a fresh interpreter with -c, so the installer's own scripts directory
@@ -689,6 +805,35 @@ def check_runtime(stage, timeout=RUNTIME_CHECK_TIMEOUT):
 
 # --------------------------------------------------------------------- install
 
+def copy_bundle(source, staging):
+    """Copy what gets installed into the new directory staging."""
+    staging.mkdir()
+    for relative in BUNDLE:
+        entry, dest = source / relative, staging / relative
+        if entry.is_dir():
+            shutil.copytree(entry, dest, ignore=shutil.ignore_patterns(*IGNORES))
+        else:
+            shutil.copy2(entry, dest)
+
+
+def validate_copy(source, staging):
+    """Refuse a staged copy that the validator of the source refuses.
+
+    A dry run asks the same about a copy of its own and not about the source,
+    which also holds files that no installation has: SKILL.md may lead to one.
+    """
+    validator = source / 'scripts/validate_skill.py'
+    result = subprocess.run(
+        [sys.executable, str(validator), '--root', str(staging), '--installed', '--portable'],
+        text=True, capture_output=True, timeout=20,
+    )
+    if result.returncode != 0:
+        raise ValueError('Staged skill failed validation: ' + result.stdout + result.stderr)
+    report = json.loads(result.stdout)
+    if not isinstance(report, dict) or report.get('status') != 'pass':
+        raise ValueError('Staged skill failed validation: unrecognized report')
+
+
 def install(source, target, force=False, dry_run=False, discard_local_changes=False):
     source = Path(source).resolve()
     target = Path(target).expanduser().absolute()
@@ -719,21 +864,24 @@ def install(source, target, force=False, dry_run=False, discard_local_changes=Fa
         if any(item.is_symlink() for item in candidates):
             raise ValueError('Copy installation requires a bundle without nested symlinks')
     if dry_run:
+        try:
+            vs.pyyaml()
+            readable = True
+        except ValueError:
+            readable = False  # a dry run needs no PyYAML, and says what it could not check
+        if readable:
+            with tempfile.TemporaryDirectory(prefix='skill-dry-run-') as tmp:  # not at the target
+                copy_bundle(source, Path(tmp) / NAME)
+                validate_copy(source, Path(tmp) / NAME)
         return {'status': 'dry-run', 'target': str(target), 'layout': 'knowledge-only',
-                'files': list(BUNDLE), 'provenance': PROVENANCE}
+                'files': list(BUNDLE), 'provenance': PROVENANCE, 'metadata_checked': readable}
     target.parent.mkdir(parents=True, exist_ok=True)
     # Validate in a sibling staging directory before touching an existing install.
     # Backup rename allows restoration if the final rename fails.
     with install_lock(target.parent), tempfile.TemporaryDirectory(prefix='.skill-install-', dir=target.parent) as tmp:
         guard()
         staging = Path(tmp) / NAME
-        staging.mkdir()
-        for relative in BUNDLE:
-            entry, dest = source / relative, staging / relative
-            if entry.is_dir():
-                shutil.copytree(entry, dest, ignore=shutil.ignore_patterns(*IGNORES))
-            else:
-                shutil.copy2(entry, dest)
+        copy_bundle(source, staging)
         # The manifest is part of the installation, so the validator sees the
         # final staged tree including it.
         manifest = write_provenance(staging, source)
@@ -741,16 +889,7 @@ def install(source, target, force=False, dry_run=False, discard_local_changes=Fa
         _, problems = read_manifest(staging / PROVENANCE)
         if problems:
             raise ValueError('Written provenance manifest is invalid: ' + '; '.join(problems))
-        validator = source / 'scripts/validate_skill.py'
-        result = subprocess.run(
-            [sys.executable, str(validator), '--root', str(staging), '--installed', '--portable'],
-            text=True, capture_output=True, timeout=20,
-        )
-        if result.returncode != 0:
-            raise ValueError('Staged skill failed validation: ' + result.stdout + result.stderr)
-        report = json.loads(result.stdout)
-        if not isinstance(report, dict) or report.get('status') != 'pass':
-            raise ValueError('Staged skill failed validation: unrecognized report')
+        validate_copy(source, staging)
         # The validator checks the files SKILL.md names; this starts the code.
         failures = check_runtime(staging)
         if failures:
@@ -763,20 +902,23 @@ def install(source, target, force=False, dry_run=False, discard_local_changes=Fa
         if force and target.exists():
             backup_root = Path(tempfile.mkdtemp(prefix='.skill-backup-', dir=target.parent))
             backup = backup_root / 'previous'
-            try:
-                target.rename(backup)
-            except OSError:
-                backup_root.rmdir()
-                raise
         try:
-            staging.rename(target)
-        except OSError as install_error:
             if backup is not None:
-                try:
-                    backup.rename(target)
-                except OSError as restore_error:
-                    raise OSError('Installation and rollback failed; previous installation '
-                                  f'preserved at {backup}: {restore_error}') from install_error
+                target.rename(backup)
+            staging.rename(target)
+        except BaseException as install_error:
+            # Also for Ctrl-C, which can arrive before or after either rename: what is
+            # there says how far they got.
+            if backup is not None:
+                if os.path.lexists(backup):
+                    if os.path.lexists(target) and not isinstance(install_error, OSError):
+                        print(f'interrupted; the previous installation is kept at {backup}', file=sys.stderr)
+                        raise
+                    try:
+                        backup.rename(target)
+                    except OSError as restore_error:
+                        raise OSError('Installation and rollback failed; previous installation '
+                                      f'preserved at {backup}: {restore_error}') from install_error
                 backup_root.rmdir()
             raise
         retained_backup = None
@@ -801,8 +943,8 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--version', action='version', version=INSTALLER_VERSION)
     parser.add_argument('--client', choices=tuple(CLIENT_DIRS), default='portable')
-    parser.add_argument('--project', type=Path, help='project root; omitted means user scope')
-    parser.add_argument('--target', type=Path, help='explicit final skill directory')
+    parser.add_argument('--project', help='project root; omitted means user scope')
+    parser.add_argument('--target', help='explicit final skill directory')
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--discard-local-changes', action='store_true',
                         help='with --force: replace an installation that differs from its '
@@ -811,21 +953,53 @@ def main(argv=None):
     parser.add_argument('--verify', action='store_true',
                         help='report whether an installation has a valid provenance manifest '
                              'of this skill and matches it; exit 0 only when clean')
-    parser.add_argument('--check-runtime', type=Path, metavar='PATH',
+    parser.add_argument('--check-runtime', metavar='PATH',
                         help='import every script of the bundle at PATH and start each '
-                             'command-line tool with --help; exit 0 only when all start '
+                             'command-line tool with --help; exit 0 when all start, or when '
+                             'PATH has no scripts/ directory and the check is skipped '
                              '(install.sh and install.ps1 run this on their staged copy)')
+    parser.add_argument('--record-copy', metavar='PATH',
+                        help='for install.sh and install.ps1: record in ' + LEGACY_RECORD
+                             + ' the files of the copy at PATH')
+    parser.add_argument('--local-files', nargs=2, metavar=('PREVIOUS', 'NEW'),
+                        help='for install.sh and install.ps1: say in one line which files of the '
+                             'installation at PREVIOUS are neither recorded there nor in the copy at '
+                             'NEW; exit 0 only when there are none')
     args = parser.parse_args(argv)
+    # Path('') is the current directory; an empty value never means that.
+    for option in ('project', 'target', 'check_runtime', 'record_copy', 'local_files'):
+        value = getattr(args, option)
+        paths = value if isinstance(value, list) else [value]
+        if '' in paths:
+            print(json.dumps({'status': 'error', 'error': '--' + option.replace('_', '-')
+                              + ' needs a path, not an empty value'}))
+            return 1
+        if value is not None:
+            setattr(args, option, [Path(path) for path in paths] if paths is value else Path(value))
     if args.target and args.project:
         parser.error('--target and --project are mutually exclusive')
     if args.discard_local_changes and not args.force:
         parser.error('--discard-local-changes requires --force')
     if args.verify and (args.force or args.dry_run or args.discard_local_changes):
         parser.error('--verify cannot be combined with --force, --dry-run, or --discard-local-changes')
-    if args.check_runtime is not None and (args.verify or args.force or args.dry_run
-                                           or args.target or args.project):
-        parser.error('--check-runtime cannot be combined with --verify, --force, --dry-run, '
-                     '--target, or --project')
+    of_a_copy = [option for option, value in (('--check-runtime', args.check_runtime),
+                                              ('--record-copy', args.record_copy),
+                                              ('--local-files', args.local_files)) if value is not None]
+    if of_a_copy and (len(of_a_copy) > 1 or args.verify or args.force or args.dry_run
+                      or args.target or args.project):
+        parser.error(of_a_copy[0] + ' cannot be combined with --verify, --force, --dry-run, --target, '
+                     '--project, or another option for a copy')
+    if args.record_copy is not None or args.local_files is not None:
+        sys.stdout.reconfigure(errors='backslashreplace')  # a file name may not fit the terminal
+        try:
+            if args.record_copy is not None:
+                record_copy(args.record_copy)
+                return 0
+            found = local_files(*args.local_files)
+        except (OSError, ValueError, RecursionError) as exc:
+            found = 'its files could not be read: ' + (str(exc) or type(exc).__name__)
+        print(found)
+        return int(found != NO_LOCAL_FILES)
     if args.check_runtime is not None:
         bundle = args.check_runtime.expanduser().absolute()
         try:

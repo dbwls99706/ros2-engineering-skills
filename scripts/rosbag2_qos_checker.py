@@ -24,9 +24,17 @@ Without --sub nothing is compared: the recorded profiles are listed.
 Exit status: 1 when the metadata was read and compared and a topic is
 incompatible, and with --strict when a topic is inconclusive; otherwise 0.
 Metadata that cannot be read as a whole is 1 as well, with the reason on
-stderr and nothing on stdout; a file without a list of topics is such
-metadata, while an empty list is a bag without topics. A value inside it
-that cannot be read is reported in the result and never ends the run.
+stderr and nothing on stdout; a file without a list of topics, or with a key
+written twice in one mapping, is such metadata, while an empty list is a bag
+without topics. A value inside it that cannot be read is reported in the
+result and never ends the run.
+
+A policy counts as rosbag2 reads it: a number, quoted or not, or a lowercase
+name, and all policies of a profile in the form of its history. Up to metadata
+version 8 the profiles are a list inside a string, from version 9 on a list;
+without a version both are read. A duration in whole nanoseconds or as
+{sec, nanosec} is read here as well, although rosbag2 takes {sec, nsec} only.
+The first field of a topic that rosbag2 cannot read is a warning.
 
 Usage:
     python rosbag2_qos_checker.py path/to/metadata.yaml
@@ -39,10 +47,11 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, NoReturn, Optional
+from typing import Any, Callable, NoReturn, Optional
 
 try:
     import yaml  # type: ignore[import-untyped]
@@ -62,7 +71,7 @@ from qos_checker import (  # noqa: E402
 )
 import source_encoding  # noqa: E402
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 # The numbers rmw gives each policy (rmw/types.h). They differ by policy:
 # 3 is UNKNOWN for reliability, durability and history but MANUAL_BY_TOPIC
@@ -86,7 +95,9 @@ _VALUES: dict[str, dict[str, Any]] = {
     "history": {"keep_last": History.KEEP_LAST, "keep_all": History.KEEP_ALL},
     # MANUAL_BY_NODE is deprecated and sits between AUTOMATIC and
     # MANUAL_BY_TOPIC in strictness: like AUTOMATIC it does not satisfy a
-    # MANUAL_BY_TOPIC subscriber and satisfies an AUTOMATIC one.
+    # MANUAL_BY_TOPIC subscriber and satisfies an AUTOMATIC one. rmw has a
+    # number and no name for it, so rosbag2 reads the name as UNKNOWN. Some
+    # writers record it, and then it is what the publisher offered.
     "liveliness": {"automatic": Liveliness.AUTOMATIC,
                    "manual_by_node": Liveliness.AUTOMATIC,
                    "manual_by_topic": Liveliness.MANUAL_BY_TOPIC},
@@ -110,8 +121,14 @@ _DECIDING = ("reliability", "durability", "deadline", "liveliness",
 # is reserved for BEST_AVAILABLE on deadline and liveliness lease.
 _INFINITE_NS = 9_223_372_036_854_775_807
 _BEST_AVAILABLE_NS = _INFINITE_NS - 1
+# {sec, nsec} that Fast DDS and Connext recorded for infinite on Foxy. rosbag2 reads both as infinite.
+_FOXY_INFINITE = {(0x7FFFFFFF, 0xFFFFFFFF), (0x7FFFFFFF, 0x7FFFFFFF)}
+_INT_MAX = 2 ** 31 - 1
 
 _NOT_RECORDED = "(not recorded)"
+# Stands for a key the metadata does not hold, which is not a null value.
+_ABSENT: Any = object()
+_BOOLEANS = {"true", "false", "yes", "no", "on", "off", "y", "n"}  # as yaml-cpp reads them
 
 # A recorded value is shown, never trusted: it is cut while it is walked, so
 # that no alias, nesting, number or character of the file can end the report.
@@ -161,6 +178,7 @@ class RecordedProfile:
     label: str = ""
     policies: dict[str, Policy] = field(default_factory=dict)
     unreadable: str = ""
+    refused: str = ""  # the first field that rosbag2 cannot read, and why
 
     def __getitem__(self, name: str) -> Policy:
         return self.policies[name]
@@ -271,32 +289,50 @@ def _name(raw: object) -> str:
     return _spell_text(raw, _NAME_SHOWN) if isinstance(raw, str) else _show(raw)
 
 
-def _enum_policy(name: str, raw: object) -> Policy:
+# yaml-cpp reads a number from the text of a scalar with a C++ stream. Quotes
+# make no difference; white space may follow the number, not come before it.
+_NUMBER = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)\s*", re.ASCII)
+
+
+def _number(raw: object) -> Optional[int]:
+    """The integer yaml-cpp reads from a value, None when it reads none. 10.0 is no integer to it."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    found = _NUMBER.fullmatch(raw) if isinstance(raw, str) and len(raw) <= _SHOWN else None
+    if found is None:
+        return None
+    sign, digits = found.groups()
+    base = 16 if digits[1:2] in ("x", "X") else 8 if digits[0] == "0" else 10
+    return int(sign + digits, base)
+
+
+def _enum_policy(name: str, raw: object, history: object = _ABSENT) -> Policy:
+    """A policy that is recorded as a number or a name. With a number from 0
+    to 3 for the history rosbag2 reads the others as numbers, else as names."""
     if isinstance(raw, bool) or not isinstance(raw, (int, str)):
         return Policy(recorded=_show(raw), why=f"is not a {name} value")
-    if isinstance(raw, int):
-        word = _NUMBERS[name].get(raw)
+    number = _number(raw)
+    if number is not None:
+        word = _NUMBERS[name].get(number)
         if word is None:
-            return Policy(recorded=_spell_int(raw), why=f"is not a number rmw defines for {name}")
-        recorded = f"{word} ({raw})"
+            return Policy(recorded=_spell_int(number), why=f"is not a number rmw defines for {name}")
+        recorded = f"{word} ({number})"
     else:
-        word = raw.strip().lower()
+        word = str(raw)
         recorded = _spell_text(word)
+    if history is not _ABSENT and (number is not None) is not (_number(history) in _NUMBERS["history"]):
+        if number is None:
+            why = "is a name beside a history that is a number: rosbag2 after Humble reads numbers only there"
+        elif _number(history) is None:
+            why = "is a number beside a history that is a name: rosbag2 after Humble reads names only there"
+        else:
+            why = "is not established either: rosbag2 after Humble reads it as unknown beside that history number"
+        return Policy(recorded=recorded, why=why)
     if word in _VALUES[name]:
         return Policy(value=_VALUES[name][word], recorded=recorded, key=word)
     if word in _NUMBERS[name].values():
         return Policy(recorded=recorded, why=_UNSETTLED[word], key=word)
     return Policy(recorded=recorded, why=f"is not a {name} value")
-
-
-def _whole(raw: object) -> Optional[int]:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        return raw
-    if isinstance(raw, float) and raw.is_integer():
-        return int(raw)
-    return None
 
 
 def _spell_ns(nanoseconds: int) -> str:
@@ -310,12 +346,14 @@ def _duration_policy(raw: object) -> Policy:
     """A duration of the metadata: nanoseconds, or a {sec, nsec} mapping."""
     total: Optional[int] = None
     if isinstance(raw, dict):
-        sec = _whole(raw.get("sec"))
-        nsec = _whole(raw.get("nsec", raw.get("nanosec")))
-        if sec is not None and nsec is not None and sec >= 0 and nsec >= 0:
+        sec = _number(raw.get("sec"))
+        nsec = _number(raw.get("nsec", raw.get("nanosec")))
+        if (sec, nsec) in _FOXY_INFINITE:
+            total = _INFINITE_NS
+        elif sec is not None and nsec is not None and sec >= 0 and nsec >= 0:
             total = sec * 1_000_000_000 + nsec
     else:
-        total = _whole(raw)
+        total = _number(raw)
     if total is None or total < 0 or total > _INFINITE_NS:
         return Policy(recorded=_show(raw), why="is not a duration")
     if total == 0:
@@ -328,10 +366,45 @@ def _duration_policy(raw: object) -> Policy:
 
 
 def _depth_policy(raw: object) -> Policy:
-    depth = _whole(raw)
+    depth = _number(raw)
     if depth is None or depth < 0 or depth > _SIZE_MAX:
         return Policy(recorded=_show(raw), why="is not a depth")
     return Policy(value=depth, recorded=str(depth), key=depth)
+
+
+def _refused(profile: dict) -> str:
+    """The first field of a profile that rosbag2 after Humble cannot read, with the reason, "" when it reads all.
+
+    In the order of its code: any scalar is a name to it, and the depth is read only for keep_last."""
+    def problem(name: str, wanted: str, reads: Callable[[Any], bool]) -> str:
+        if name not in profile:
+            return f"{name} is missing"
+        return "" if reads(profile[name]) else f"{name} `{_show(profile[name])}` is not {wanted}"
+
+    def is_int(value: Any) -> bool:
+        number = _number(value)
+        return number is not None and -_INT_MAX - 1 <= number <= _INT_MAX
+
+    def is_name(value: Any) -> bool:
+        return not isinstance(value, (dict, list, set))
+
+    def is_duration(value: Any) -> bool:
+        parts = [_number(value.get(key)) for key in ("sec", "nsec")] if isinstance(value, dict) else [None]
+        return all(part is not None and 0 <= part <= _SIZE_MAX for part in parts)
+
+    def is_bool(value: Any) -> bool:
+        return isinstance(value, bool) or isinstance(value, str) and value.lower() in _BOOLEANS
+
+    history = profile.get("history")
+    word = _NUMBERS["history"].get(_number(history), "")  # type: ignore[arg-type]
+    enums = ("a number, as the history is", is_int) if word else ("a name", is_name)
+    checks: list[tuple[str, str, Callable[[Any], bool]]] = [("history", "a number or a name", is_name)]
+    checks += [(name, *enums) for name in ("reliability", "durability", "liveliness")]
+    if "keep_last" in (word, history if isinstance(history, str) else ""):
+        checks.append(("depth", "an integer of 32 bits", is_int))
+    checks += [(name, "a mapping of sec and nsec", is_duration) for name in _DURATIONS]
+    checks.append(("avoid_ros_namespace_conventions", "true or false", is_bool))
+    return next(filter(None, (problem(*check) for check in checks)), "")
 
 
 def _parse_yaml_qos(qos_dict: object, label: str = "") -> RecordedProfile:
@@ -348,15 +421,13 @@ def _parse_yaml_qos(qos_dict: object, label: str = "") -> RecordedProfile:
                                unreadable=f"{_show(qos_dict)} is not a mapping of QoS policies")
     policies: dict[str, Policy] = {}
     for name in _NUMBERS:
-        policies[name] = _enum_policy(name, qos_dict[name]) if name in qos_dict else replace(missing)
+        policies[name] = (_enum_policy(name, qos_dict[name], qos_dict.get("history", _ABSENT))
+                          if name in qos_dict else replace(missing))
     for name in _DURATIONS:
         policies[name] = _duration_policy(qos_dict[name]) if name in qos_dict else replace(missing)
     policies["depth"] = _depth_policy(qos_dict["depth"]) if "depth" in qos_dict else replace(missing)
-    return RecordedProfile(label, policies)
+    return RecordedProfile(label, policies, refused=_refused(qos_dict))
 
-
-# Stands for a key the metadata does not hold, which is not a null value.
-_ABSENT: Any = object()
 
 # What loading YAML raises besides its own error: an integer too long to
 # convert (ValueError) and nesting deeper than the interpreter's stack.
@@ -367,6 +438,8 @@ _UNLOADABLE: tuple[type[BaseException], ...] = (
 def _load(text: Any, whole: bool = False) -> Any:
     """The YAML document of *text*, as yaml-cpp and PyYAML type it; raises _Unloadable.
 
+    A key written twice in one mapping is refused: rosbag2 would read the first
+    value and PyYAML the last, so neither is reported as the recorded one.
     Every exception PyYAML raises while it builds a value is caught by
     source_encoding.load_yaml: an explicit `!!bool maybe` (KeyError) or
     `!!timestamp x` (AttributeError) is a file or string that cannot be read,
@@ -407,6 +480,9 @@ def parse_metadata(metadata_path: str) -> list[dict]:
               file=sys.stderr)
         sys.exit(1)
 
+    if not metadata_path:  # Path("") would be the current directory
+        print("Error: the path of the metadata is empty", file=sys.stderr)
+        sys.exit(1)
     path = Path(metadata_path)
     if os.path.isdir(path):  # Path.is_dir() raises up to Python 3.13 when it cannot be told
         # `ros2 bag info` and `ros2 bag play` take the bag directory.
@@ -447,9 +523,8 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         malformed("rosbag2_bagfile_information is not a mapping")
 
     # Metadata older than version 4 has no recorded QoS to read.
-    version = bag_info.get("version")
-    before_qos = (isinstance(version, int) and not isinstance(version, bool)
-                  and version < 4)
+    version = _number(bag_info.get("version"))
+    before_qos = version is not None and version < 4
     topics_with_qos = []
     # rosbag2 reads the list without a default. Only an explicit empty list
     # is a bag without topics: a file that leaves the list out, or holds
@@ -469,7 +544,7 @@ def parse_metadata(metadata_path: str) -> list[dict]:
         topic_name = _name(topic_meta.get("name", topic_meta.get("topic", "")))
         msg_type = _name(topic_meta.get("type", ""))
 
-        # QoS profiles can be a YAML string or a list of dicts
+        # A list of profiles, up to version 8 inside a string.
         offered_qos = topic_meta.get(
             "offered_qos_profiles",
             topic_meta.get("qos_profile", _ABSENT))
@@ -488,6 +563,9 @@ def parse_metadata(metadata_path: str) -> list[dict]:
                              "rosbag2 reads from metadata version 4 on")
         elif offered_qos is None:
             qos_error = "offered_qos_profiles is null"
+        elif version is not None and version >= 4 and isinstance(offered_qos, str if version > 8 else list):
+            qos_error = (f"offered_qos_profiles is {'a string' if version > 8 else 'a list'}, and rosbag2 after "
+                         f"Humble does not read this form in metadata of version {version}")
         elif offered_qos != "":
             held = offered_qos
             if isinstance(offered_qos, str):
@@ -499,7 +577,7 @@ def parse_metadata(metadata_path: str) -> list[dict]:
             if isinstance(held, list):
                 qos_profiles = held
             elif isinstance(held, dict):
-                qos_profiles = [held]
+                qos_error = "offered_qos_profiles is one mapping, and rosbag2 reads a list of profiles only"
             elif held is None:
                 qos_error = ("offered_qos_profiles is a non-empty string that "
                              "holds no list of profiles")
@@ -685,6 +763,11 @@ def check_playback_compatibility(
                 issues.extend(text for text in found_issues if text not in issues)
                 warnings.extend(text for text in found_warnings if text not in warnings)
 
+        refused = next(((index, profile.refused) for index, profile in enumerate(profiles) if profile.refused), None)
+        if refused is not None:
+            warnings.append(
+                "rosbag2 after Humble cannot read profile #{}: {}. It does not open the bag then, or drops the "
+                "recorded QoS of the topic.".format(*refused))
         differ, untold = _differing(profiles)
         if differ:
             warnings.append(
@@ -798,8 +881,8 @@ Examples:
 Exit status: 1 when the metadata was read and compared and a topic is
 incompatible; with --strict also when a topic is inconclusive; otherwise 0.
 Metadata that cannot be read as a whole is 1 too, with the reason on stderr
-and nothing on stdout. A file without a list of topics is such metadata; an
-empty list is a bag without topics.
+and nothing on stdout. A file without a list of topics, or with a key written
+twice in one mapping, is such metadata; an empty list is a bag without topics.
 
 The comparison is of the recorded publisher QoS. What `ros2 bag play` offers
 can differ (mixed recorded profiles, QoS overrides): confirm with
@@ -820,13 +903,13 @@ can differ (mixed recorded profiles, QoS overrides): confirm with
     parser.add_argument("--json", action="store_true", default=False,
                         help="Output results as JSON")
     args = parser.parse_args()
-    if args.strict and not args.sub:
+    if args.strict and args.sub is None:
         parser.error("--strict requires --sub: without a subscriber nothing is compared")
 
     topics_qos = parse_metadata(args.metadata)
 
     sub_qos = None
-    if args.sub:
+    if args.sub is not None:  # an empty value is an invalid profile, not a missing option
         from qos_checker import parse_qos_string
         sub_qos = parse_qos_string(args.sub, "Subscriber")
 

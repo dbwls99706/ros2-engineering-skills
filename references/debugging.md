@@ -125,7 +125,7 @@ QoS profile:
   Liveliness lease duration: Infinite
 ```
 
-Use this output to diagnose QoS mismatches — if publisher is `BEST_EFFORT` and subscriber is `RELIABLE`, no messages will be delivered. The reverse (`RELIABLE` publisher, `BEST_EFFORT` subscriber) is compatible. Compare the `Reliability` and `Durability` fields between publisher and subscriber. The GID is printed as dot-separated bytes: 16 bytes on Jazzy and later, 24 bytes on Humble.
+Use this output to diagnose QoS mismatches. With a DDS-based RMW, a `BEST_EFFORT` publisher and a `RELIABLE` subscriber do not connect, and no messages are delivered; `rmw_zenoh_cpp` connects them, so there the cause is another one. The reverse (`RELIABLE` publisher, `BEST_EFFORT` subscriber) is compatible. Compare the `Reliability` and `Durability` fields between publisher and subscriber. The GID is printed as dot-separated bytes: 16 bytes on Jazzy and later, 24 bytes on Humble.
 
 **`ros2 topic hz /joint_states` (rate check):**
 
@@ -819,14 +819,15 @@ is published once (`/tf_static`, a map) is checked with `echo --once`, not
 
 **3. Whether the display's subscription matches.** Each RViz topic display has
 its own QoS under Topic: Depth, History Policy, Reliability Policy, Durability
-Policy. A Reliable display does not connect to a BEST_EFFORT publisher, which
-sensor drivers commonly are; a Transient Local display does not connect to a
-VOLATILE publisher; a Volatile display that starts after a latched message was
+Policy. With a DDS-based RMW, a Reliable display does not connect to a
+BEST_EFFORT publisher, which sensor drivers commonly are, and a Transient Local
+display does not connect to a VOLATILE publisher; `rmw_zenoh_cpp` connects both
+pairs. A Volatile display that starts after a latched message was
 published never receives it. While the viewer runs, `ros2 topic info -v <topic>`
 lists its subscription beside the publishers: compare the two.
 
 The display's own status is not this evidence. With a Reliable display on a
-BEST_EFFORT publisher, RViz on Kilted drew nothing and still showed
+BEST_EFFORT publisher over DDS, RViz on Kilted drew nothing and still showed
 `Status: Ok` for the display; what told the two apart was `ros2 topic info -v`
 and the line `New publisher discovered on topic '<topic>', offering
 incompatible QoS` in the viewer's log.

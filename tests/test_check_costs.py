@@ -28,6 +28,7 @@ import skill_validate_hook as validate  # noqa: E402
 import skill_workspace_hook as workspace_hook  # noqa: E402
 import workspace_checks as checks  # noqa: E402
 from tests.test_workspace_checks import found, make_package  # noqa: E402
+from tests.timing import cpu_clock  # noqa: E402
 
 
 @pytest.fixture
@@ -399,6 +400,40 @@ def test_a_shared_callback_and_its_definition_are_read_once(tmp_path, count):
     assert (len(uses), len(read)) == (2, 1)  # the second callback binds its parameter again: nothing is said
 
 
+def test_names_and_stored_attributes_are_worked_out_once_for_all_the_calls(tmp_path, count):
+    many = 200
+    lines = ["import rclpy", "from rclpy.node import Node", "from std_msgs.msg import String", "from os import *",
+             "", "Text = String", "", "", "def show(first, second, third):", "    pass", "", "", "class Driver(Node):",
+             "    def __init__(self):", "        super().__init__('driver')", "        self.other = 1"]
+    lines += [f"        self.create_subscription(Text, 't{number}', {callback}, 10)"
+              for number in range(many) for callback in ("show", "self.on_text")]
+    lines += ["", "    def on_text(self, first, second, third):", "        pass", ""]
+    make_package(tmp_path, files={"demo/driver.py": "\n".join(lines)})
+    followed, places = count(checks, "_follow_names"), count(checks, "_module_order")
+    checks._stored_attributes.cache_clear()
+    package = checks.find_packages(tmp_path)[0]
+    path = tmp_path / "demo" / "demo" / "driver.py"
+    tree = checks._source_tree(path)[1]
+    assert len(checks._callback_signatures(package, path, tree)) == 2 * many  # each call is reported, as before
+    assert checks._stored_attributes.cache_info().misses == 1
+    assert [args[1].id for args in followed] == ["show"]
+    places.clear()
+    checks._star_names(package, path, tree)
+    assert places == []  # what the star import brings was kept
+
+
+def test_the_scopes_of_a_file_are_not_worked_out_for_calls_of_what_it_imports(count):
+    """A launch file is mostly calls of imported names with keywords; no function of the file is among them."""
+    source = "from launch_ros.actions import Node\n\n\ndef build():\n    return [{}]\n"
+    package = checks.Package(Path("demo"), "demo")
+    scopes = count(checks, "_scope_bindings")
+    for call, looked_up in (("Node(package='demo')", False), ("build(size=1)", True)):
+        tree = checks._parse(source.format(", ".join([call] * 50)))
+        scopes.clear()
+        assert len(checks._local_keywords(package, Path("demo/demo.launch.py"), tree)) == 50 * looked_up
+        assert bool(scopes) is looked_up
+
+
 def test_the_comments_of_a_file_are_read_once_for_all_its_timers(tmp_path, count):
     make_package(tmp_path, files={
         "demo/driver.py": module(f"node.create_timer(5, print)  # {rate} Hz" for rate in range(1, 31)),
@@ -440,7 +475,7 @@ def test_a_node_is_held_against_the_sections_that_can_be_its(tmp_path, count):
     parameter_workspace(tmp_path, names[1:] + ["other"], "".join(section.format(f"'{name}'") for name in names),
                         DRIVER.format(body="        self.declare_parameter('rate', 1)"))
     matched, declared = count(checks, "_section_matches"), count(checks, "_program_parameters")
-    read = count(checks, "_sections")
+    read = count(checks.source_encoding, "parameter_sections")
     issue, = found(tmp_path, "parameter-section")
     assert f"node 'other' is given config/p.yaml, which has no section for that name (sections: "\
            f"{', '.join(sorted(names))})" in issue["message"]
@@ -453,7 +488,7 @@ def test_the_sections_that_match_are_those_of_the_comparison_with_all():
     applied = 0
     for _ in range(3000):
         keys = ["/".join(pick.choice(tokens) for _ in range(pick.randint(1, 5))) for _ in range(pick.randint(1, 8))]
-        sections = checks._Sections("", {key: {"ros__parameters": {}} for key in keys})
+        sections = checks._Sections({key: {} for key in keys})
         name = pick.choice(["a", "b", "demo", "ns", "a/b", "", "*", "**"])
         namespace = pick.choice([None, "", "/", "ns", "/ns", "/a/b", "a/b", "//"])
         expected = [key for key in sections.values if checks._section_matches(key, name, namespace)]
@@ -462,16 +497,25 @@ def test_the_sections_that_match_are_those_of_the_comparison_with_all():
     assert applied > 500
 
 
-def test_the_line_of_a_key_is_the_one_a_search_for_it_finds():
+def test_the_line_of_a_parameter_is_the_one_it_was_written_on():
+    # The writer of the file knows the lines; what the values and the comments say looks like a key as well.
     pick = random.Random(5)
-    keys = ["a", "b", "a b", "'a'", "a:b", " a", "a ", "", "\u00e9", "a\r", "\x0ba", "1", "on", "a\nb", ".*", "\u2028b"]
-    for _ in range(3000):
-        text = "".join(pick.choice(["", " ", "\t", "\r", "- "]) + pick.choice(keys + ["# a", '"b"'])
-                       + pick.choice([":", " :", "\t:", ": 1", "", ": {a: 1}", "::"])
-                       + pick.choice(["\n", "\n", "\r\n", "", "\u2028", "\x0c"]) for _ in range(pick.randint(0, 9)))
-        sections = checks._Sections(text, {})
-        for key in keys:
-            assert sections.line_of(key) == checks._line_of(text, key), (text, key)
+    names = ["a", "b", "a b", "a.b", "\u00e9", "1", "on", "17", ".*", "driver"]
+    values = [" 1", " 'a: 1'", " [1,\n{0}  2]", " |\n{0}  a: 1\n{0}  b: 2", "\n{0}  - 1\n{0}  - 2",
+              "  # b: 1\n{0}    3"]
+    for _ in range(1500):
+        lines, expected = [], {}
+        for _ in range(pick.randint(1, 6)):
+            section = pick.choice(["driver", "robot/driver", "a"])
+            lines += [f"{section}:", "  ros__parameters:"]
+            for _ in range(pick.randint(1, 4)):
+                lines += pick.choice([[], [], [""], ["# a: 1"], ["    # b:"]])
+                name = pick.choice(names)
+                expected.setdefault(section, {})[name] = len(lines) + 1
+                lines += ("    " + pick.choice(["{}", "'{}'", '"{}"']).format(name) + pick.choice([":", " :"])
+                          + pick.choice(values).format("    ")).split("\n")
+        text = pick.choice(["\n", "\r\n"]).join(lines) + pick.choice(["", "\n"])
+        assert checks.source_encoding.parameter_sections(text) == (expected, None), text
 
 
 def test_undeclared_parameters_of_a_file_are_placed_together(tmp_path, count):
@@ -480,9 +524,9 @@ def test_undeclared_parameters_of_a_file_are_placed_together(tmp_path, count):
                         DRIVER.format(body="        self.declare_parameter('p03', 1)\n"
                                            "        self.declare_parameter('b', 1)\n"
                                            "        self.declare_parameters(self.ns, [('a.p04', 1)])"))
-    searched, together = count(checks, "_line_of"), count(checks, "_key_lines")
+    read = count(checks.source_encoding, "parameter_sections")
     issues = found(tmp_path, "parameter-name")
-    assert (len(searched), len(together)) == (0, 1)
+    assert len(read) == 1
     assert [issue["line"] for issue in issues] == [number + 3 for number in range(30) if number != 3]
     # What the program declares, and not what every node accepts besides.
     assert all("does not declare (it declares: *.a.p04, a.p04, b, p03); the value" in issue["message"]
@@ -564,7 +608,7 @@ class Judge(launch_validator.LaunchFileVisitor):
     """check_duplicates() over given (name, namespace, line, conditions)."""
 
     def __init__(self, node_names):
-        self.node_names, self.said = node_names, []
+        self.node_names, self.said, self._on_humble = node_names, [], {}
 
     def _add_duplicate(self, *said):
         self.said.append(said)
@@ -689,8 +733,8 @@ def test_the_place_of_an_edit_is_looked_up_among_the_later_replacements(tmp_path
     edits.append({"old_string": "zz", "new_string": "yyy", "replace_all": True})
     looked = count(validate.bisect, "bisect_right")
     text, places, _written = validate._apply_edits(str(path), edits)
-    # The place and both ends of the text written of each of the 20 edits before.
-    assert len([args for args in looked if len(args[0]) == 300]) == 60
+    # The place of each of the 20 edits before, and the start of the 300 lines they left alone.
+    assert len([args for args in looked if len(args[0]) == 300]) == 21
     assert [text[start:end] for start, end in places[:-1]] == [edit["new_string"] for edit in edits[:-1]]
     assert places[-1] is None and text.count("yyy") == 300
 
@@ -721,13 +765,15 @@ def test_places_after_replace_all_are_those_of_going_through_every_replacement(t
         if old == "\0":
             continue
         new = pick.choice(["", "c", "ccc"])
-        starts, at = [], middle.find(old)
+        # Text that is removed takes the line break behind it along, where there is one.
+        gone = old + "\n" if not new and old != "\n" and old + "\n" in middle else old
+        starts, at = [], middle.find(gone)
         while at >= 0:
             starts.append(at)
-            at = middle.find(old, at + len(old))
+            at = middle.find(gone, at + len(gone))
         _text, places, _written = validate._apply_edits(str(path), [
             first, {"old_string": old, "new_string": new, "replace_all": True}])
-        assert places[0] == moved_as_before(place, starts, len(old), len(new)), (text, first, old, new)
+        assert places[0] == moved_as_before(place, starts, len(gone), len(new)), (text, first, old, new)
         kept += places[0] is not None
     assert kept > 200
 
@@ -769,6 +815,43 @@ def test_the_syntax_tree_does_not_outlast_the_check():
     assert len(made) == 2 and [reference() for reference in made] == [None, None]
 
 
+def test_a_python_file_is_parsed_once_for_its_ros_context_and_its_checks(tmp_path, monkeypatch, count):
+    path = tmp_path / "node.py"
+    path.write_text("import os, rclpy\nend = 1\ndef f():\n    global x\n")
+    edit = {"old_string": "end = 1", "new_string": "global end"}
+
+    def parsed(tool, **tool_input):
+        monkeypatch.setattr(validate, "_read_hook_payload", lambda: (
+            tool, {"file_path": str(path), **tool_input}, str(tmp_path), {}))
+        calls = count(validate.ast, "parse")
+        return len(validate._event_mode_issues()[0]), len(calls)
+    assert parsed("Edit", **edit) == (1, 1)
+    assert parsed("Write", content=path.read_text()) == (1, 1)
+    # Text without the name of a ROS module is not parsed to find out that it imports none.
+    path.write_text("import os\nend = 1\n")
+    assert parsed("Edit", **edit) == parsed("Write", content="import time\nglobal end\n") == (0, 0)
+    # The file as edited, then as it is on disk.
+    path.write_text('"""\nimport rclpy\n"""\nend = 1\n')
+    assert parsed("Edit", **edit) == (0, 2)
+    # A manifest answers before either is read.
+    (tmp_path / "package.xml").write_text("<package><buildtool_depend>ament_python</buildtool_depend></package>")
+    assert parsed("Edit", **edit) == (1, 1)
+
+
+@pytest.mark.no_cover
+@pytest.mark.parametrize("part", [
+    "a, ", "import ", "import a, \\\n", ";import ", "from a import (\n", "if :", "if;", "\\\n", "; ",
+    '\\"""', "''' ", '"', "\"'", "# '\n", " ", "x"])
+def test_the_imports_of_a_large_text_that_does_not_parse_are_found_in_linear_time(part):
+    seconds = cpu_clock()
+    for before in ("", "import ", "if ", '"""', "x = '"):
+        text = "def broken(:\nrclpy\n" + before + part * (400000 // len(part)) + "\\"
+        code = validate._Code(text)
+        code.__dict__["tree"] = None  # the parser is not what is measured
+        assert not validate._has_ros_marker(text, "node.py", code)
+    assert seconds() < 3
+
+
 # ---------------------------------------------------------- the workspace hook
 
 def test_what_follows_from_the_packages_is_worked_out_once(tmp_path, count):
@@ -786,6 +869,18 @@ def test_what_follows_from_the_packages_is_worked_out_once(tmp_path, count):
     assert len(full) > 8 and all(snapshot["workspaces"] == [f"ws{number}" for number in range(8)] for snapshot in full)
     first = full[0]
     assert first["issues"] == [] and first["workspaces"] is not full[-1]["workspaces"]
+
+
+def test_the_directories_left_out_are_listed_once(tmp_path, count):
+    for number in range(20):
+        make_package(tmp_path / "src", name=f"demo{number}")
+        (tmp_path / "old" / str(number)).mkdir(parents=True)
+        (tmp_path / "old" / str(number) / "COLCON_IGNORE").write_text("")
+    listed, record = count(workspace_hook, "left_out"), workspace_hook._Record()
+    workspace_hook._collect(str(tmp_path), workspace_hook.time.monotonic() + 60, record)
+    # Before the search, and when it is finished: not for each package that is checked.
+    assert len(listed) <= 3 and [item["path"] for item in record.snapshot()["left_out"]] == sorted(
+        f"old/{number}" for number in range(20))
 
 
 def test_packages_found_later_are_told_apart_from_those_before(tmp_path, monkeypatch):
@@ -895,6 +990,65 @@ def test_a_command_is_read_and_a_path_resolved_once_for_all_the_packages(tmp_pat
     assert [path for path, _name, _tests in asked] == ["src/p8", "src/p9"]
     assert len({args[0] for args in resolved_paths}) == len(resolved_paths)
     assert len([args for args in parsed if args[0] != "{"]) == len(runs) - 1
+
+
+def test_launch_files_are_searched_only_for_directories_without_an_install_rule(tmp_path, count):
+    launch = "from launch import LaunchDescription\nFILES = ['launch/a.launch.py', 'config/a.yaml', 'rviz/a.rviz']\n"
+    searched = count(checks, "_mentions")
+    for installed, reported, asked in ((("launch", "config", "rviz"), [], set()),
+                                       (("config", "rviz"), ["launch"], set()),
+                                       (("launch", "rviz"), ["config"], {"config"})):
+        root = tmp_path / "-".join(installed)
+        make_package(root, installed=installed, files={
+            "launch/a.launch.py": launch, "config/a.yaml": "", "rviz/a.rviz": ""})
+        package, = checks.find_packages(root)
+        searched.clear()
+        assert [issue["message"].split("/")[0] for issue in checks.check_install_rules(package)] == reported
+        assert {directory for directory, _texts in searched} == asked
+
+
+def test_what_a_package_ships_is_looked_up_once_for_all_its_files(tmp_path, count):
+    code = "from robot_msgs.msg import State\nfrom library_msgs import x\nimport serial\n"
+    make_package(tmp_path, files={
+        **{f"demo/part{number}.py": code for number in range(60)}, "code/library_msgs/__init__.py": ""})
+    setup = tmp_path / "demo" / "setup.py"
+    setup.write_text(setup.read_text().replace("packages=", "package_dir=find_dirs(), packages="))
+    package, = checks.find_packages(tmp_path)
+    listed, asked = count(os, "listdir"), count(checks._OwnModules, "provides")
+    read = count(checks._OwnModules, "read_build_files")
+    messages = [issue["message"] for issue in checks.check_dependencies(package)]
+    assert [name for name in ("robot_msgs", "library_msgs", "serial")
+            if any(name in message for message in messages)] == ["robot_msgs", "serial"]
+    assert len(asked) == 3 and len(read) == 1
+    folders = [str(path) for path, in listed]
+    assert len(folders) == len(set(folders)) < 20
+
+
+def test_a_condition_is_read_once_for_all_the_imports_below_it(count):
+    lines = [f"    import part{number}_msgs\n" for number in range(200)]
+    tree = ast.parse("from typing import TYPE_CHECKING as TC\nif ready and TC:\n" + "".join(lines))
+    read = count(checks, "_at_runtime")
+    assert [kind for _names, kind in checks._runtime_imports(tree)] == ["required"] + ["typing"] * 200
+    assert len(read) == 3  # the condition and its two parts
+
+
+def test_a_long_row_of_names_is_not_followed_for_each_condition(count):
+    lines = [f"n{number + 1} = n{number}\nif n{number + 1}:\n    import part{number}_msgs\n" for number in range(300)]
+    tree = ast.parse("from typing import TYPE_CHECKING as n0\n" + "".join(lines))
+    checks._written_bindings(tree)
+    looked_up = count(checks, "_name_owner")
+    kinds = [kind for _names, kind in checks._runtime_imports(tree)]
+    assert kinds[1:9] == ["typing"] * 8 and kinds[-1] == "required"
+    assert len(looked_up) < 300 * 20
+
+
+def test_an_except_branch_is_read_once_for_all_the_imports_it_guards(count):
+    tried = [f"    import part{number}_msgs\n" for number in range(200)]
+    given = [f"    part{number}_msgs = None\n" for number in range(199)]
+    tree = ast.parse("try:\n" + "".join(tried) + "except ImportError:\n" + "".join(given))
+    read = count(checks, "_handled")
+    assert [kind for _names, kind in checks._runtime_imports(tree)] == ["optional"] * 199 + ["unsure"]
+    assert len(read) == 1
 
 
 def test_nothing_is_remembered_from_one_look_to_the_next(tmp_path):

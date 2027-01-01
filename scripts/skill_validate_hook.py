@@ -54,7 +54,7 @@ Scope and limits — read before relying on this:
   launch_ros's Node, LifecycleNode or ComposableNodeContainer (and, for
   ``node_name=`` and ``node_namespace=``, ComposableNode). For an Edit
   the file is rebuilt with the edit applied and only the lines the edit
-  wrote are reported. Where no syntax tree can be had, a narrower
+  wrote are reported, for every pattern. Where no syntax tree can be had, a narrower
   one-line pattern decides; a judgement that cannot be made is not made.
   An edit fragment checked on its own shows no call around keywords it
   cuts out of one: ``node_name='x',`` parses as an assignment, and
@@ -150,10 +150,36 @@ finally:
 # wording depends on whether the distribution is known.
 
 # ROS_AUTOMATIC_DISCOVERY_RANGE arrived in Iron, which also deprecated
-# ROS_LOCALHOST_ONLY. On these earlier distributions the deprecated variable is
+# ROS_LOCALHOST_ONLY. On the earlier distributions the deprecated variable is
 # the only way to confine discovery, so recommending its replacement there
 # would make a follower open the robot's DDS traffic to the network.
-_DISTROS_WITHOUT_DISCOVERY_RANGE = frozenset(('foxy', 'galactic', 'humble'))
+_LOCALHOST_ONLY_STATUS = {
+    'foxy': 'current', 'galactic': 'current', 'humble': 'current',
+    'iron': 'deprecated', 'jazzy': 'deprecated',
+    'kilted': 'removed', 'lyrical': 'removed', 'rolling': 'removed'}
+_LOCALHOST_ONLY = 'ROS_LOCALHOST_ONLY is deprecated since Iron'
+
+
+def _localhost_only_message(distro):
+    """The advice, which holds for each value: only 1 confined discovery, and a 0 is not judged by its text.
+
+    An unset ROS_DISTRO is common in editors and CI, and telling a Humble or
+    Foxy project to switch would open its discovery, so nothing is prescribed
+    for a distribution that is not known.
+    """
+    status = _LOCALHOST_ONLY_STATUS.get(distro)
+    if status == 'deprecated':
+        return (_LOCALHOST_ONLY + ' but still read, and only 1 confines discovery: replace a 1 with '
+                'ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST. Do not do that for a 0, which leaves discovery open '
+                'and only cancels an inherited 1')
+    if status == 'removed':
+        return (_LOCALHOST_ONLY + ' and was removed in Kilted, so it has no effect. Where 1 was meant to confine '
+                'discovery, set ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST. Do not do that for a 0, which left '
+                'discovery open')
+    return (_LOCALHOST_ONLY + ' in favor of ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST, but on Humble and earlier '
+            'it is the only way to confine discovery. ROS_DISTRO '
+            + ('names no distribution this check knows' if distro else 'is not set')
+            + ': confirm the target distribution before changing it')
 
 
 def _ros_distro():
@@ -192,19 +218,9 @@ ANTIPATTERN_CHECKS = [
     },
     {
         'pattern': r'ROS_LOCALHOST_ONLY',
-        # Unknown distro: keep warning, but do not prescribe the replacement.
-        # An unset ROS_DISTRO is common in editors and CI, and telling a
-        # Humble or Foxy project to switch would open its discovery.
-        'message': lambda distro: (
-            'ROS_LOCALHOST_ONLY is deprecated since Iron. '
-            'Use ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST instead'
-            if distro else
-            'ROS_LOCALHOST_ONLY is deprecated since Iron in favor of '
-            'ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST, but on Humble and earlier '
-            'it is the only way to confine discovery. ROS_DISTRO is not set: '
-            'confirm the target distribution before changing it'),
+        'message': _localhost_only_message,
         'severity': 'warning',
-        'distro_filter': lambda distro: distro not in _DISTROS_WITHOUT_DISCOVERY_RANGE,
+        'distro_filter': lambda distro: _LOCALHOST_ONLY_STATUS.get(distro) != 'current',
     },
     {
         'pattern': r'(?<![\w.])node_executable[ \t]*=(?!=)',
@@ -247,15 +263,25 @@ _PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
 
 
 class _Code:
-    """A syntax tree under check, gone through once for all the checks that read it. It lasts as long as the check."""
+    """A Python text under check, parsed when first asked and gone through once for all that read it.
 
-    def __init__(self, tree):
-        self.tree = tree
+    It lasts as long as the check. *dedent* is that of _python_tree.
+    """
+
+    def __init__(self, text, dedent=True):
+        self.text = source_encoding.strip_bom(text)
+        self._dedent = dedent
+
+    @functools.cached_property
+    def tree(self):
+        """The syntax tree, None when the text does not parse."""
+        return _python_tree(self.text, self._dedent)
 
     @functools.cached_property
     def statements(self):
-        """Every `global` statement and every call, in the order of ast.walk()."""
-        return [node for node in ast.walk(self.tree) if isinstance(node, (ast.Global, ast.Call))]
+        """Every `global` statement, call and import, in the order of ast.walk()."""
+        return [node for node in ast.walk(self.tree)
+                if isinstance(node, (ast.Global, ast.Call, ast.Import, ast.ImportFrom))]
 
 
 def _ast_globals(code):
@@ -394,20 +420,15 @@ def _is_in_comment(content, pos, markers=('#', '//')):
     variable name appears adjacent to quotes.
     """
     line_start = content.rfind('\n', 0, pos) + 1
-    line_end = content.find('\n', pos)
-    if line_end == -1:
-        line_end = len(content)
-    line = content[line_start:line_end]
-    col = pos - line_start
 
     # Single-line comment: if the first marker on the line is
     # before the match position, the match is in a comment.
     for marker in markers:
-        idx = line.find(marker)
-        if idx != -1 and col > idx:
+        idx = content.find(marker, line_start, pos + len(marker) - 1)
+        if idx != -1:
             # Make sure the '#' isn't inside a string on that line
             # by checking that there's no odd number of quotes before it
-            prefix = line[:idx]
+            prefix = content[line_start:idx]
             in_str = False
             for q in ('"', "'"):
                 if len(re.findall(r'(?<!\\)' + q, prefix)) % 2 == 1:
@@ -425,45 +446,119 @@ def _is_in_comment(content, pos, markers=('#', '//')):
 # project. The anti-pattern advice is only true of ROS 2 code, so event mode
 # applies it only where ROS context is established by one of:
 #
-#   1. an unambiguous ROS import or include in the text being written;
+#   1. an unambiguous ROS import or include in the text being written (for an
+#      Edit, in the lines it writes as the edited file has them);
 #   2. a valid ROS package manifest in the file's directory or above it;
 #   3. such an import or include in the first _CONTEXT_HEAD_BYTES of the file
 #      already on disk (an Edit fragment rarely repeats the imports).
+#
+# The import statements of a Python file are read from its syntax tree: their
+# order does not matter, and text in a docstring or a string is no import. Text
+# that does not parse is read line by line, without its comments and strings.
 #
 # Anything else is skipped: an unconfirmed context gets no advice rather than
 # advice that may be wrong. `from launch import ...` and names starting with
 # `ament_` are deliberately not evidence on their own - neither is unique to
 # ROS. A launch-named file may additionally use a `launch` import.
-_ROS_PY_MARKER = re.compile(
-    r'^[ \t]*(?:import|from)[ \t]+'
-    r'(?:rclpy|launch_ros|ament_index_python|rcl_interfaces|rosbag2_py|rosidl_runtime_py)\b'
-    r'|^[ \t]*from[ \t]+\w+_(?:msgs|interfaces)\.(?:msg|srv|action)[ \t]+import\b',
-    re.MULTILINE)
+_ROS_PY_MODULES = frozenset(
+    ('rclpy', 'launch_ros', 'ament_index_python', 'rcl_interfaces', 'rosbag2_py', 'rosidl_runtime_py'))
+_LAUNCH_PY_MODULES = frozenset(('launch', 'launch_ros', 'launch_xml', 'launch_yaml', 'launch_testing'))
+_INTERFACE_PACKAGE = re.compile(r'\w+_(?:msgs|interfaces)')
+_INTERFACE_KINDS = frozenset(('msg', 'srv', 'action'))
+# A text without one of these words has no such import, and is not parsed to find that out.
+_ROS_PY_WORD = re.compile('|'.join(sorted(_ROS_PY_MODULES)) + r'|_(?:msgs|interfaces)\b')
+# Comments and strings. One that is not closed ends with the text (triple quotes) or with its line.
+_PY_NO_CODE = re.compile(
+    r'#[^\n]*'
+    r'|"""(?:[^"\\]|\\.|"(?!""))*(?:"""|\\?\Z)'
+    r"|'''(?:[^'\\]|\\.|'(?!''))*(?:'''|\\?\Z)"
+    r'|"(?:[^"\\\n]|\\.)*"?'
+    r"|'(?:[^'\\\n]|\\.)*'?", re.DOTALL)
+# An import at the start of a line, behind the header of a block on that line,
+# or behind a semicolon. A line that continues another one starts nothing.
+_PY_IMPORT = re.compile(
+    r'(?:^(?<!\\\n)(?:[ \t\f]*(?:try|else|finally|if|elif|except|with)\b[^\n;]*?:)?|;)(?:[ \t\f]|\\\n)*'
+    r'(?:import(?:[ \t\f]|\\\n)+(?P<modules>(?:[^\n;\\]|\\\n)*)'
+    r'|from(?:[ \t\f]|\\\n)+(?P<package>\w[\w.]*)'
+    r'(?:(?:[ \t\f]|\\\n)+import\b(?P<names>(?:[^\n;\\]|\\\n)*))?)', re.MULTILINE)
+_PY_LISTED_NAME = re.compile(r'(?:^|,)[\s\\(]*([\w.]+)')
 _ROS_CPP_MARKER = re.compile(
     r'^[ \t]*#[ \t]*include[ \t]*[<"]'
     r'(?:(?:rclcpp(?:_lifecycle|_action|_components)?|rclc(?:_lifecycle|_parameter)?'
     r'|rcl|rcutils|rmw|ament_index_cpp)/'
     r'|\w+_(?:msgs|interfaces)/(?:msg|srv|action)/)',
     re.MULTILINE)
-_LAUNCH_PY_MARKER = re.compile(
-    r'^[ \t]*(?:import|from)[ \t]+launch(?:_ros|_xml|_yaml|_testing)?\b', re.MULTILINE)
 _CONTEXT_HEAD_BYTES = 64 * 1024
 _MANIFEST_MAX_BYTES = 256 * 1024
 _ANCESTOR_LIMIT = 8
 
 
-def _has_ros_marker(text, filename=''):
-    """True when *text* carries an unambiguous ROS 2 import or include."""
+def _is_ros_module(module, names=(), launch=False):
+    """Whether `import module`, or `from module import names`, is an unambiguous ROS 2 import.
+
+    *launch* says that the file is named as a launch file.
+    """
+    package, _, rest = module.partition('.')
+    if package in _ROS_PY_MODULES or (launch and package in _LAUNCH_PY_MODULES):
+        return True
+    kinds = [rest.partition('.')[0]] if rest else names
+    return _INTERFACE_PACKAGE.fullmatch(package) is not None and not _INTERFACE_KINDS.isdisjoint(kinds)
+
+
+def _python_imports(code):
+    """(module, names, first line, last line) of each import; names is empty for `import module`.
+
+    Relative imports are left out: they name no ROS 2 package.
+    Without a syntax tree the import statements are found in the text.
+    """
+    if code.tree is not None:
+        for node in code.statements:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    yield alias.name, (), node.lineno, node.end_lineno or node.lineno
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                names = [alias.name for alias in node.names]
+                yield node.module or '', names, node.lineno, node.end_lineno or node.lineno
+        return
+    # What a comment or string leaves is its line breaks, so that each line keeps its number.
+    text = _PY_NO_CODE.sub(lambda match: '\n' * match.group().count('\n') + '""', code.text)
+    line, counted = 1, 0
+    for match in _PY_IMPORT.finditer(text):
+        line += text.count('\n', counted, match.start())
+        counted = match.start()
+        last = line + match.group().count('\n')
+        if match.group('modules') is not None:
+            for module in _PY_LISTED_NAME.findall(match.group('modules')):
+                yield module, (), line, last
+        else:
+            yield match.group('package'), _PY_LISTED_NAME.findall(match.group('names') or ''), line, last
+
+
+def _has_ros_marker(text, filename='', code=None, counts=None):
+    """True when *text* carries an unambiguous ROS 2 import or include.
+
+    *code* is the _Code of *text*, when the caller reads it too. *counts*, when
+    given, is a callable(first line, last line) that says whether an import or
+    include there counts.
+    """
     if not text:
         return False
     text = source_encoding.strip_bom(text)  # a byte order mark is not part of the first line
     ext = os.path.splitext(filename)[1] if filename else ''
-    if ext == '.py':
-        return bool(_ROS_PY_MARKER.search(text)
-                    or (_is_launch_file(filename) and _LAUNCH_PY_MARKER.search(text)))
-    if ext in _CPP_EXTENSIONS:
-        return bool(_ROS_CPP_MARKER.search(text))
-    return bool(_ROS_PY_MARKER.search(text) or _ROS_CPP_MARKER.search(text))
+    if ext != '.py':
+        line, counted = 1, 0
+        for match in _ROS_CPP_MARKER.finditer(text):
+            line += text.count('\n', counted, match.start())
+            counted = match.start()
+            if counts is None or counts(line, line):
+                return True
+        if ext in _CPP_EXTENSIONS:
+            return False
+    launch = _is_launch_file(filename)
+    if not _ROS_PY_WORD.search(text) and not (launch and 'launch' in text):
+        return False
+    return any(_is_ros_module(module, names, launch) and (counts is None or counts(first, last))
+               for module, names, first, last in _python_imports(code or _Code(text)))
 
 
 def _is_ros_package_manifest(path):
@@ -474,10 +569,11 @@ def _is_ros_package_manifest(path):
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError, ValueError, LookupError):
         return False
-    if root.tag != 'package':
+    if root.tag.rsplit('}', 1)[-1] != 'package':
         return False
-    declared = [node.text for tag in ('buildtool_depend', 'build_type')
-                for node in root.iter(tag)]
+    # The names in the namespace of the root, as hook_contract.manifest_tag reads them.
+    names = {space + tag for space in ('', root.tag[:-len('package')]) for tag in ('buildtool_depend', 'build_type')}
+    declared = [node.text for node in root.iter() if node.tag in names]
     return any(isinstance(text, str) and text.strip().startswith('ament_')
                for text in declared)
 
@@ -519,18 +615,20 @@ def _read_head(path):
         return ''
 
 
-def _has_ros_context(filepath, content, cwd=''):
-    """Decide whether automatic anti-pattern advice applies to this write."""
-    if _has_ros_marker(content, filepath):
-        return True
-    if not filepath:
-        return False
+def _has_ros_context(filepath, content, cwd='', code=None, counts=None):
+    """Decide whether automatic anti-pattern advice applies to this write.
+
+    *content* is the new text of the file. *code* and *counts* are those of _has_ros_marker.
+    """
     path = filepath
-    if cwd and not os.path.isabs(path):
+    if filepath and cwd and not os.path.isabs(path):
         path = os.path.join(cwd, path)
-    if _ros_package_above(path, cwd):
+    # The manifest is asked first: it spares a file in a package the search for imports.
+    if filepath and _ros_package_above(path, cwd):
         return True
-    return _has_ros_marker(_read_head(path), filepath)
+    if _has_ros_marker(content, filepath, code, counts):
+        return True
+    return bool(filepath) and _has_ros_marker(_line_feeds(_read_head(path)), filepath)
 
 
 # What a message means beyond its field list, for the types whose misuse the
@@ -553,9 +651,9 @@ MESSAGE_CONVENTIONS = {
         'bytes: index rows by step, not by width x channels. The encoding string defines the '
         'channel type and order.'),
     ('sensor_msgs', 'JointState'): (
-        'position, velocity and effort are indexed like name, and velocity and effort may be '
-        'empty. Joint order differs between publishers: look a joint up by name, never by a '
-        'fixed index.'),
+        'position, velocity and effort are each empty or as long as name, and indexed like it. '
+        'An empty array means not provided, not position 0: check the length first. Joint order '
+        'differs between publishers: look a joint up by name, never by a fixed index.'),
     ('sensor_msgs', 'PointCloud2'): (
         'when is_dense is false, points can be NaN and must be checked before use. height 1 '
         'means an unorganized cloud; the byte layout is given by point_step, row_step and '
@@ -564,28 +662,63 @@ MESSAGE_CONVENTIONS = {
         'pose is the pose of child_frame_id in header.frame_id; twist is the velocity of '
         'child_frame_id expressed in child_frame_id (the body frame), not in the odom frame.'),
     ('nav_msgs', 'OccupancyGrid'): (
-        'data is row-major from the origin (index = y * width + x); -1 is unknown, 0 is free '
-        'and 100 is occupied.'),
+        'data is row-major from the origin (index = y * width + x). What a value means depends on '
+        'the publisher: -1 is commonly unknown and 0 free; map servers use 0 to 100 with 100 '
+        'occupied, on a Nav2 costmap topic 99 is inscribed and 100 lethal, and a binary grid may '
+        'use 1 for occupied.'),
     ('geometry_msgs', 'Quaternion'): (
         'the field order is x, y, z, w and the quaternion must be normalized; identity is '
         'w = 1.0 with the rest 0, and a zero norm is invalid.'),
 }
+# The names in parentheses hold no parenthesis outside a comment: a list that is
+# not closed is read up to the next `(`, not to the end of the file.
 _PY_MSG_IMPORT = re.compile(
-    r'^[ \t]*from[ \t]+(\w+)\.msg[ \t]+import[ \t]+(\([^)]*\)|[^\n]+)', re.MULTILINE)
+    r'^[ \t]*from[ \t]+(\w+)\.msg[ \t]+import[ \t]+'
+    r'(\([^()#]*(?:#[^\n]*\n[^()#]*)*\)|[^\n]+)', re.MULTILINE)
+_PY_MSG_NAME = re.compile(r'\b(\w+)\.msg\.([A-Z]\w*)')
 _CPP_MSG_INCLUDE = re.compile(
     r'^[ \t]*#[ \t]*include[ \t]*[<"](\w+)/msg/(\w+)\.hpp[>"]', re.MULTILINE)
 
 
-def message_conventions(text, filename='<input>'):
-    """One advisory per message type *text* imports that the skill has conventions for."""
+# The same for C++. An #include is read first: its name may stand in quotes.
+_CPP_NO_CODE = re.compile(
+    r'(?P<include>^[ \t]*#[ \t]*include[ \t]*[<"][^>"\n]*[>"])'
+    r'|//(?:\\\r?\n|[^\n])*|/\*(?:.*?\*/|.*\Z)'
+    r'|R"(?P<mark>[^()\\\s"]{0,16})\((?:.*?\)(?P=mark)"|.*\Z)'
+    r'|"(?:\\.|[^"\\\n])*"?|' r"(?<![0-9A-Fa-f])'(?:\\.|[^'\\\n])*'?", re.DOTALL | re.MULTILINE)
+
+
+def _blank_no_code(text, cpp):
+    """*text* with spaces for its comments and strings, so that every other character keeps its place."""
+    def blank(match):
+        return match.group() if cpp and match.group('include') else re.sub(r'[^\n]', ' ', match.group())
+
+    return (_CPP_NO_CODE if cpp else _PY_NO_CODE).sub(blank, text)
+
+
+def message_conventions(text, filename='<input>', wanted=None):
+    """One advisory per message type *text* imports that the skill has conventions for.
+
+    *wanted*, when given, is a callable(start, end) that says whether what
+    stands at text[start:end] counts; each type is named at its first place
+    that does.
+    """
     found = {}
-    for match in _PY_MSG_IMPORT.finditer(text):
+    if '_msgs' not in text:
+        return []
+    cpp = _is_cpp_file(filename)
+    code = _blank_no_code(text, cpp)
+
+    def places(pattern):
+        return (match for match in pattern.finditer(code) if wanted is None or wanted(match.start(), match.end()))
+
+    for match in places(_PY_MSG_IMPORT):
         names = re.sub(r'#[^\n]*', '', match.group(2))  # a comment inside a parenthesized import
         for name in re.findall(r'[A-Za-z_]\w*', re.sub(r'\bas\s+\w+', '', names)):
             found.setdefault((match.group(1), name), match.start())
-    for match in re.finditer(r'\b(\w+)\.msg\.([A-Z]\w*)', text):
+    for match in places(_PY_MSG_NAME):
         found.setdefault((match.group(1), match.group(2)), match.start())
-    for match in _CPP_MSG_INCLUDE.finditer(text):
+    for match in places(_CPP_MSG_INCLUDE):
         camel = ''.join(part.capitalize() for part in match.group(2).split('_'))
         found.setdefault((match.group(1), camel), match.start())
     issues = []
@@ -604,7 +737,8 @@ def _report(check, filename, line, distro):
             'message': message(distro) if callable(message) else message}
 
 
-def check_content(content, filename='<input>', ast_entries=True, fragment=False, context=None):
+def check_content(content, filename='<input>', ast_entries=True, fragment=False, context=None,
+                  text_entries=True, written=None, code=None):
     """Check content for ROS 2 anti-patterns.
 
     Entries with an ``ast_check`` (``global``, the deprecated launch_ros
@@ -618,6 +752,10 @@ def check_content(content, filename='<input>', ast_entries=True, fragment=False,
     *context*, for a fragment, is a callable that gives the import names of
     the file it goes into, or None (``ast_check``); without one only the
     fragment's own names decide.
+    *text_entries* False leaves out the entries without an ``ast_check``: they
+    were matched in the whole edited file. *written*, for that file, is its
+    _WrittenLines: a text match on other lines is not reported.
+    *code* is the _Code of *content*, when the caller has read it.
     Text matches inside single-line ``#``/``//`` comments are skipped.
     Patterns with a ``file_filter`` entry only run for files the filter
     approves — used to scope deprecated-launch-kwarg checks to launch files
@@ -628,10 +766,10 @@ def check_content(content, filename='<input>', ast_entries=True, fragment=False,
     content = source_encoding.strip_bom(content)
     markers = _comment_markers(filename)
     distro = _ros_distro()
-    code = None
-    if ast_entries and not _is_cpp_file(filename):
-        tree = _python_tree(content)
-        code = _Code(tree) if tree is not None else None
+    if not ast_entries or _is_cpp_file(filename):
+        code = None
+    else:
+        code = code or _Code(content)
     for check in ANTIPATTERN_CHECKS:
         file_filter = check.get('file_filter')
         if file_filter and not file_filter(filename):
@@ -644,44 +782,48 @@ def check_content(content, filename='<input>', ast_entries=True, fragment=False,
             if not ast_entries:
                 continue
             scope = (context or (lambda: None)) if fragment else None
-            found = ast_check(code, scope) if code is not None else None
+            found = ast_check(code, scope) if code is not None and code.tree is not None else None
             if found is not None:
                 cut = check.get('ast_cut')
                 if fragment and cut is not None:
                     found = found + cut(code.tree)
                 issues.extend(_report(check, filename, first, distro) for first, _last in found)
                 continue
+        elif not text_entries:
+            continue
         flags = check.get('pattern_flags', 0)
         line_num, counted = 1, 0  # the line at *counted*; each pattern starts again at the top
         for match in re.finditer(check['pattern'], content, flags):
-            if _is_in_comment(content, match.start(), markers):
-                continue
             line_num += content.count('\n', counted, match.start())
             counted = match.start()
+            if written is not None and not written.meet(line_num, line_num + match.group().count('\n')):
+                continue
+            if _is_in_comment(content, match.start(), markers):
+                continue
             issues.append(_report(check, filename, line_num, distro))
     return issues
 
 
-def edit_antipatterns(path, applied, filename=None):
+def edit_antipatterns(path, applied, filename=None, written=None, code=None):
     """(issues, done): the syntax-tree anti-patterns an Edit or MultiEdit writes into *path*.
 
     The file with the edits applied (*applied*, of _apply_edits) is parsed whole,
     so a fragment that is not complete Python on its own is still read. Only
-    findings on the lines the edits wrote are reported, with the edited
-    file's line numbers: a `global` the file already had is not reported
-    again by an edit elsewhere in it, and replace_all is reported at each
-    place it wrote. *done* is False when the file is not Python, cannot be
-    rebuilt, does not parse, or a check cannot decide; check_content then
-    checks the fragment instead.
+    findings on the lines the edits wrote (*written*, _WrittenLines) are reported,
+    with the edited file's line numbers: a `global` the file already had is not
+    reported again by an edit elsewhere in it, and replace_all is reported at
+    each place it wrote. *done* is False when the file is not Python, cannot
+    be rebuilt, does not parse, or a check cannot decide; check_content then
+    checks the fragments for these entries instead. *code* is the _Code of the
+    edited file, when the caller has read it.
     """
     if applied is None or os.path.splitext(path)[1] != '.py':
         return [], False
-    text, _places, written = applied
-    tree = _python_tree(source_encoding.strip_bom(text), dedent=False)
-    if tree is None:
+    text, _places, kept = applied
+    code = code or _Code(text, dedent=False)
+    if code.tree is None:
         return [], False
-    code = _Code(tree)
-    lines = {line for first, last in _line_spans(text, written) for line in range(first, last + 1)}
+    written = written or _WrittenLines(text, kept)
     shown = filename or path
     distro = _ros_distro()
     issues = []
@@ -693,8 +835,7 @@ def edit_antipatterns(path, applied, filename=None):
         found = ast_check(code)
         if found is None:
             return [], False
-        issues.extend(_report(check, shown, first, distro) for first, last in found
-                      if not lines.isdisjoint(range(first, last + 1)))
+        issues.extend(_report(check, shown, first, distro) for first, last in found if written.meet(first, last))
     return issues, True
 
 
@@ -1631,6 +1772,16 @@ _MOTION_TOPIC = re.compile(
 _MOTION_MESSAGES = frozenset(('Twist', 'TwistStamped', 'JointTrajectory',
                               'MultiDOFJointTrajectory', 'AckermannDrive',
                               'AckermannDriveStamped', 'JointJog'))
+# What a ros2_controllers controller subscribes to in its own namespace (docs/sources.json:
+# ros2-controllers-*). A name that ends in `controller` settles it; a controller of another
+# name is told by the pair of topic and message type.
+_CONTROLLER_TOPICS = frozenset(('commands', 'command', 'reference', 'joint_references', 'wrench_reference'))
+_CONTROLLER_COMMANDS = frozenset((('commands', 'std_msgs', 'Float64MultiArray'),
+                                  ('commands', 'control_msgs', 'DynamicInterfaceGroupValues'),
+                                  ('reference', 'control_msgs', 'MultiDOFCommand')))
+# The programs of the package controller_manager: they load, start or stop controllers and
+# hardware components, or run them all (docs/sources.json: controller-manager-programs-*).
+_CONTROLLER_PROGRAMS = frozenset(('spawner', 'unspawner', 'hardware_spawner', 'ros2_control_node'))
 _MOTION_ACTIONS = frozenset((
     'NavigateToPose', 'NavigateThroughPoses', 'FollowPath', 'FollowWaypoints',
     'FollowGPSWaypoints', 'Spin', 'BackUp', 'DriveOnHeading', 'AssistedTeleop',
@@ -2857,6 +3008,12 @@ def _ros2_run(rest, depth, out):
         named = [word(value) for value in (package, executable) if value is not None]
         if any('teleop' in text.lower() for text, dynamic in named if not dynamic):
             out.add('high', '`ros2 run` of a teleoperation node')
+        if len(named) == 2 and named[0] == ('controller_manager', False):
+            program, dynamic = named[1]
+            if dynamic:
+                out.abstain('the program of controller_manager that ros2 run starts is not literal')
+            elif program in _CONTROLLER_PROGRAMS:
+                out.add('high', '`ros2 run controller_manager ' + program + '`')
         if not prefix or executable is None:
             continue  # an interactive choice is not followed
         if prefix[0][1]:
@@ -3117,8 +3274,9 @@ def _ros2_topic_pub(rest, out):
         return
     package, interface = _interface(type_name)
     parts = _segments(topic)
-    controller_command = (len(parts) >= 2 and parts[-2].endswith('controller')
-                          and parts[-1] in ('commands', 'command', 'reference'))
+    controller_command = len(parts) >= 2 and (
+        parts[-2].endswith('controller') and parts[-1] in _CONTROLLER_TOPICS
+        or (parts[-1], package, interface) in _CONTROLLER_COMMANDS)
     if (controller_command or (parts and _MOTION_TOPIC.match(parts[-1]))
             or interface in _MOTION_MESSAGES):
         out.add('high', '`ros2 topic pub` to ' + (topic or 'a ' + type_name + ' topic'))
@@ -3947,29 +4105,37 @@ def _manual_check_files(paths):
 _EDIT_READ_MAX = 1024 * 1024
 
 
+def _line_feeds(text):
+    """*text* with the line ends as a file is read here: \\r\\n and \\r are \\n."""
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def _with_line_feeds(edit):
-    """*edit* with the line ends of its strings as the file is read here: \\r\\n is \\n."""
+    """*edit* with the line ends of its strings as the file is read here."""
     if not isinstance(edit, dict):
         return edit
-    return {**edit, **{key: edit[key].replace('\r\n', '\n') for key in ('old_string', 'new_string')
+    return {**edit, **{key: _line_feeds(edit[key]) for key in ('old_string', 'new_string')
                        if isinstance(edit.get(key), str)}}
 
 
 def _apply_edits(path, edits):
-    """(new text, places, written) of the file at *path* after *edits*, applied in order as the Edit tool applies them.
+    """(new text, places, kept) of the file at *path* after *edits*, applied in order as the Edit tool applies them.
 
     Each edit is a dict with old_string, new_string and replace_all. As the
     client does (code.claude.com/docs/en/tools-reference, Edit tool
     behavior), old_string must occur exactly once in the text so far unless
     replace_all replaces every occurrence. The client also takes an empty
     old_string for a missing, empty or blank file: new_string is then its
-    whole text. The file is read as check_file reads it, up to _EDIT_READ_MAX
-    bytes. places[k] is the [start, end) that edit k's new text takes in the
-    new text, or None when it has no one place: replace_all replaced several
-    occurrences, or a later edit changed text within or across it. written
-    lists every place the edits wrote (_written_places), those of replace_all
-    included. None for the whole when the file cannot be read or decoded, is
-    larger than the limit or would be after an edit, or an edit would not apply.
+    whole text. Where it removes text that is followed by a line break
+    somewhere, it removes those places only, each with its line break
+    (observed with the Edit tool of Claude Code 2.1.358). The file is read as
+    check_file reads it, up to _EDIT_READ_MAX bytes. places[k] is the
+    [start, end) that edit k's new text takes in the new text, or None when it
+    has no one place: replace_all replaced several occurrences, or a later
+    edit changed text within or across it. kept lists the [start, end) of the
+    lines the edits left alone (_kept_lines). None for the whole when the file
+    cannot be read or decoded, is larger than the limit or would be after an
+    edit, or an edit would not apply.
     """
     try:
         if not isinstance(path, str) or not path or os.path.getsize(path) > _EDIT_READ_MAX:
@@ -3982,7 +4148,7 @@ def _apply_edits(path, edits):
         text = ''  # an edit may create the file
     except (OSError, ValueError) + source_encoding.DECODE_ERRORS:
         return None
-    places, written = [], []
+    places, kept = [], [(0, len(text))]
     for edit in edits:
         if not isinstance(edit, dict):
             return None
@@ -3990,12 +4156,14 @@ def _apply_edits(path, edits):
         if not isinstance(old, str) or not isinstance(new, str) or (not old and text.strip()):
             return None
         if not old:
-            text = ''  # white space is replaced as a whole
+            text, kept = '', []  # white space is replaced as a whole
         everywhere = bool(old) and edit.get('replace_all') is True
         count = text.count(old)
         if (count == 0 or (count > 1 and not everywhere)
                 or len(text) + count * (len(new) - len(old)) > _EDIT_READ_MAX):
             return None
+        if old and not new and not old.endswith('\n') and old + '\n' in text:
+            old += '\n'
         if everywhere:
             starts, index = [], text.find(old)
             while index >= 0:
@@ -4014,40 +4182,59 @@ def _apply_edits(path, edits):
                 places[number] = None  # an edit changed text inside it
             else:
                 places[number] = (start + before * delta, end + before * delta)
+        kept = _kept_lines(text, kept, starts, len(old), delta)
         first = starts[0]
         text = text[:first] + new + text[first + len(old):] if len(starts) == 1 else text.replace(old, new)
         places.append((first, first + len(new)) if len(starts) == 1 else None)
-        written = _written_places(text, written, starts, len(old), len(new))
-    return text, places, written
+    return text, places, kept
 
 
-def _written_places(text, written, starts, old_length, new_length):
-    """Every [start, end) of *text* that the edits so far wrote, in order.
+def _kept_lines(text, kept, starts, old_length, delta):
+    """The [start, end) of the runs of lines that an edit leaves as they are, in the text after it.
 
-    *text* is the text after the latest edit, which put new_length characters
-    for the old_length at each of *starts*; *written* are the places before
-    it. A place it cuts keeps what lies outside the replaced text and takes in
-    the new text; text that was only removed counts as the character after
-    it. Places on one line are joined, since only their lines count; one that
-    ends with its line break stays apart from the next line's.
+    *kept* are the runs in *text*, the text before the edit, which replaces
+    old_length characters at each of *starts* and makes each *delta* longer.
+    A run goes from the start of a line to the end of one, without its line
+    break. A line that loses or gets any text is in no run any more, also
+    when a line break put into it makes two lines of its old text or
+    removing one joins it with the next; removing whole lines leaves the
+    lines around them in two runs.
     """
-    delta = new_length - old_length
+    left = []
+    for start, end in kept:
+        before = bisect.bisect_right(starts, start - old_length)  # replaced texts that end by *start*
+        while start < end:
+            while before < len(starts) and starts[before] + old_length <= start:
+                before += 1
+            cut = starts[before] if before < len(starts) else end
+            stop = end if cut >= end else text.rfind('\n', start, cut + 1)
+            if stop > start:
+                left.append((start + before * delta, stop + before * delta))
+            if cut >= end:
+                break
+            # The line that holds the end of the replaced text is changed; the next one may be whole.
+            start = text.find('\n', cut + old_length - 1, end) + 1 or end
+    return left
 
-    def moved(position, within):
-        before = bisect.bisect_right(starts, position - old_length)  # replaced texts that end by *position*
-        if before < len(starts) and starts[before] < position:
-            return starts[before] + before * delta + within
-        return position + before * delta
 
-    joined = []
-    for start, end in sorted([(moved(start, 0), moved(end, new_length)) for start, end in written]
-                             + [(at + count * delta, at + count * delta + max(new_length, 1))
-                                for count, at in enumerate(starts)]):
-        if joined and text.find('\n', joined[-1][1] - 1, start) < 0:
-            joined[-1] = (joined[-1][0], max(end, joined[-1][1]))
-        else:
-            joined.append((start, end))
-    return joined
+class _WrittenLines:
+    """The lines of an edited file that its edits wrote: all but the runs of lines they left alone (_kept_lines)."""
+
+    def __init__(self, text, kept):
+        breaks = [match.start() for match in re.finditer('\n', text)]
+        self._firsts, self._lasts = [], []
+        for start, end in kept:
+            # The text before or behind a run may have become part of its first or last line.
+            first = bisect.bisect_left(breaks, start) + 1 + (start > 0 and text[start - 1] != '\n')
+            last = bisect.bisect_left(breaks, end) + 1 - (end < len(text) and text[end] != '\n')
+            if first <= last:
+                self._firsts.append(first)
+                self._lasts.append(last)
+
+    def meet(self, first, last):
+        """Whether the edits wrote one of the lines *first* to *last* (1-based), or brought them together."""
+        run = bisect.bisect_right(self._firsts, first) - 1
+        return run < 0 or last > self._lasts[run]
 
 
 def _line_spans(text, places):
@@ -4082,8 +4269,12 @@ def _names_on_disk(path):
     return launch_validator.import_names(tree) if tree is not None else None
 
 
-def _edit_issues(path, edits, applied, filename, ast_entries=True):
-    """check_content for each fragment of an Edit or MultiEdit, with the lines of the file it changes."""
+def _edit_issues(path, edits, applied, filename):
+    """check_content for each fragment of an Edit or MultiEdit, with the lines of the file it changes.
+
+    The entries that match text are left out when the edits can be applied
+    (*applied*, of _apply_edits): the edited file is checked for those.
+    """
     issues = []
     # The file is parsed and its names built once, and only when a fragment
     # has a call to resolve; each fragment adds its own small set to them.
@@ -4091,38 +4282,85 @@ def _edit_issues(path, edits, applied, filename, ast_entries=True):
     for edit, offset in zip(edits, _fragment_offsets(edits, applied)):
         if not isinstance(edit, dict) or not isinstance(edit.get('new_string'), str) or not edit['new_string']:
             continue
-        for issue in check_content(edit['new_string'], filename, ast_entries=ast_entries, fragment=True,
-                                   context=context):
+        for issue in check_content(edit['new_string'], filename, fragment=True, context=context,
+                                   text_entries=applied is None):
             issues.append(dict(issue, line=issue['line'] + offset if offset is not None else 0))
     return issues
 
 
-def _edit_conventions(path, edits, applied, filename):
-    """message_conventions for an Edit or MultiEdit, each named by the line it takes in the edited file.
+def _edit_conventions(path, edits, filename):
+    """message_conventions for an Edit or MultiEdit that cannot be applied: each names line 0.
 
-    A type a fragment imports is named at its line in the fragment plus the
-    fragment's offset (_fragment_offsets). A fragment rarely repeats the
-    imports, so the head of the file also says which message types the code
-    is about: the head of the file as edited when the edits can be applied
-    (_apply_edits), read with its own lines; otherwise the head of the
-    file on disk, whose lines the edits may move. Where the line cannot be
-    told, it is 0.
+    A fragment rarely repeats the imports, so the head of the file on disk
+    also says which message types the code is about.
     """
     found = {}
-
-    def add(issue):
-        known = found.get(issue['key'])
-        if known is None or (known['line'] == 0 and issue['line']):
-            found[issue['key']] = issue
-
-    for edit, offset in zip(edits, _fragment_offsets(edits, applied)):
-        if isinstance(edit, dict) and isinstance(edit.get('new_string'), str):
-            for issue in message_conventions(edit['new_string'], filename):
-                add(dict(issue, line=issue['line'] + offset if offset is not None else 0))
-    for issue in message_conventions(applied[0][:_CONTEXT_HEAD_BYTES] if applied is not None
-                                     else _read_head(path), filename):
-        add(issue if applied is not None else dict(issue, line=0))
+    for text in [edit['new_string'] for edit in edits
+                 if isinstance(edit, dict) and isinstance(edit.get('new_string'), str)] + [_read_head(path)]:
+        for issue in message_conventions(text, filename):
+            found.setdefault(issue['key'], dict(issue, line=0))
     return list(found.values())
+
+
+def _new_text(edits):
+    """The new texts of *edits*, one below the other."""
+    return '\n'.join(edit['new_string'] for edit in (edits if isinstance(edits, list) else [])
+                     if isinstance(edit, dict) and isinstance(edit.get('new_string'), str) and edit['new_string'])
+
+
+def _changed_file_issues(path, edits, filename, cwd):
+    """The findings for an Edit or MultiEdit of the file at *path*, shown as *filename*.
+
+    The file is checked as the edits leave it, and only the lines they wrote
+    are reported. When that text cannot be had (_apply_edits), each new text
+    is checked by itself.
+    """
+    edits = [_with_line_feeds(edit) for edit in edits] if isinstance(edits, list) else []
+    new = _new_text(edits)
+    applied = _apply_edits(path, edits) if edits else None
+    if applied is None:
+        if not new or not _has_ros_context(filename, new, cwd):
+            return []
+        return _edit_issues(path, edits, None, filename) + _edit_conventions(path, edits, filename)
+    written = _WrittenLines(applied[0], applied[2])
+    text = source_encoding.strip_bom(applied[0])
+    code = _Code(text, dedent=False)
+    head_lines = text.count('\n', 0, _CONTEXT_HEAD_BYTES) + 1
+
+    def counts(first, last):
+        # An import in the head that the edits left alone was on disk: that spares reading the file there.
+        return first <= head_lines or written.meet(first, last)
+
+    if not _has_ros_context(filename, text, cwd, code, counts):
+        return []
+    issues = check_content(text, filename, ast_entries=False, written=written)
+    found, done = edit_antipatterns(path, applied, filename, written, code)
+    issues += found if done else _edit_issues(path, edits, applied, filename)
+    if new:
+        # An edit rarely repeats the imports, so the head of the file also says
+        # which message types the code is about. Removing text writes no code
+        # that uses one.
+        breaks = [match.start() for match in re.finditer('\n', text)]
+        issues += message_conventions(text, filename, lambda start, end: start < _CONTEXT_HEAD_BYTES or written.meet(
+            bisect.bisect_left(breaks, start) + 1, bisect.bisect_left(breaks, end - 1) + 1))
+    return issues
+
+
+def _by_kind(issues):
+    """*issues* with one finding of each kind first, then the message conventions, then the repeats.
+
+    The adapter passes on 12 findings: many places of one kind must not hide
+    another kind. A convention that is cut off is shown at a later write
+    (claude_hook.remember_conventions).
+    """
+    seen, first, conventions, repeats = set(), [], [], []
+    for issue in issues:
+        if issue.get('category') == 'convention':
+            conventions.append(issue)
+        else:
+            (repeats if issue['message'] in seen else first).append(issue)
+            seen.add(issue['message'])
+    return first + conventions + repeats
 
 
 def _event_mode_issues():
@@ -4148,17 +4386,6 @@ def _event_mode_issues():
         'create_file', 'write_file',
     ) and tool_input:
         filepath = tool_input.get('file_path', '') or tool_input.get('path', '')
-        # MultiEdit carries a list of edits — flatten content checks across them.
-        if tool_name_lower == 'multiedit':
-            content_parts = [
-                e.get('new_string', '')
-                for e in (tool_input.get('edits') or [])
-                if isinstance(e, dict)
-            ]
-            content = '\n'.join(p for p in content_parts if p)
-        else:
-            content = (tool_input.get('content', '')
-                       or tool_input.get('new_string', ''))
         # Same file types as check_file() and manual --file: these are
         # source-code patterns. Prose (README.md, notes.txt), shell scripts and
         # parameter files that mention time.sleep() or ROS_LOCALHOST_ONLY are
@@ -4167,25 +4394,19 @@ def _event_mode_issues():
         # confirmed ROS context; a payload without a path needs it in its text.
         if not isinstance(filepath, str):
             filepath = ''
-        ext = os.path.splitext(filepath)[1]
-        if (content and (not filepath or ext in CHECKABLE_EXTENSIONS)
-                and _has_ros_context(filepath, content, cwd)):
+        checkable = not filepath or os.path.splitext(filepath)[1] in CHECKABLE_EXTENSIONS
+        # MultiEdit carries a list of edits.
+        edits = tool_input.get('edits') if tool_name_lower == 'multiedit' else [tool_input]
+        content = tool_input.get('content', '')
+        if checkable and filepath and (tool_name_lower in ('edit', 'multiedit') or not content):
             path = filepath if os.path.isabs(filepath) or not cwd else os.path.join(cwd, filepath)
-            if tool_name_lower in ('edit', 'multiedit') and filepath:
-                # Each fragment is checked by itself and its findings named by
-                # the lines they take in the file once edited; the syntax-tree
-                # checks read the whole edited file when it can be rebuilt.
-                edits = (tool_input.get('edits') or []) if tool_name_lower == 'multiedit' else [tool_input]
-                edits = [_with_line_feeds(edit) for edit in edits] if isinstance(edits, list) else []
-                # Its findings come last: replace_all can give more of them than
-                # the adapter passes on, which would cut off the conventions.
-                applied = _apply_edits(path, edits)
-                edited, done = edit_antipatterns(path, applied, filepath)
-                issues = (_edit_issues(path, edits, applied, filepath, ast_entries=not done)
-                          + _edit_conventions(path, edits, applied, filepath) + edited)
-            else:
-                issues = check_content(content, filepath)
-                issues.extend(message_conventions(content + '\n' + _read_head(path), filepath))
+            issues = _by_kind(_changed_file_issues(path, edits, filepath, cwd))
+        elif checkable:
+            # The whole new text of the file, or edits that name no file.
+            content = _line_feeds(content if isinstance(content, str) and content else _new_text(edits))
+            code = _Code(content)
+            if content and _has_ros_context(filepath, content, cwd, code):
+                issues = _by_kind(check_content(content, filepath, code=code) + message_conventions(content, filepath))
 
     # For shell-style tools, check for dangerous patterns. Includes PowerShell
     # variants so the same regex set protects Windows hosts where the agent's
@@ -4211,7 +4432,7 @@ def _report_versions():
         import hook_contract
         return hook_contract.CONTRACT_VERSION, hook_contract.read_release()
     except ImportError:  # pragma: no cover - ships next to this file
-        return '1.10.0', lambda deadline: None
+        return '1.11.0', lambda deadline: None
     finally:
         sys.path.pop(0)
 

@@ -41,6 +41,9 @@ in RViz:
    rules in `references/system-bringup.md` §2.
 2. Publishes with **sensor-data QoS** (BEST_EFFORT, VOLATILE, shallow KEEP_LAST) —
    a RELIABLE camera stream stalls the driver when any subscriber falls behind.
+   Released drivers differ: usb_cam 0.8.1 publishes RELIABLE and has no parameter for
+   it, realsense2_camera has `<stream>_qos` parameters. Check with
+   `ros2 topic info -v <topic>`; a sensor-data subscription connects to both.
 3. Every message carries a **correct `header.stamp`** (capture time, not publish
    time) and a **correct `header.frame_id`** that exists in the URDF (Section 2).
 4. Wrapped in a **lifecycle node** where the driver supports it, so bringup can
@@ -54,19 +57,32 @@ sudo apt install ros-${ROS_DISTRO}-usb-cam
 ```
 
 ```yaml
-# config/camera_front.yaml
-camera_front:
+# config/camera_front.yaml: the key is the full node name, namespace + node
+/camera_front/usb_cam:
   ros__parameters:
-    video_device: /dev/camera_front    # udev symlink, never /dev/video0
+    video_device: /dev/camera_front    # udev symlink directly in /dev, never /dev/video0
     pixel_format: mjpeg2rgb            # MJPEG off the wire, RGB out — 30 fps at 1080p
     image_width: 1920
     image_height: 1080
     framerate: 30.0
-    camera_frame_id: camera_front_optical_frame   # must match the URDF (Section 2)
+    frame_id: camera_front_optical_frame   # must match the URDF (Section 2)
     # Intrinsics from `camera_calibration` (perception.md §5). Without this file the
     # driver publishes zeroed CameraInfo and everything downstream silently degrades.
     camera_info_url: package://my_robot_bringup/config/camera_front_info.yaml
 ```
+
+```bash
+ros2 run usb_cam usb_cam_node_exe --ros-args -r __ns:=/camera_front \
+  --params-file config/camera_front.yaml
+# Both print camera_front_optical_frame; default_cam means that the file was not applied
+ros2 topic echo --once --field header.frame_id /camera_front/image_raw
+ros2 topic echo --once --field header.frame_id /camera_front/camera_info
+```
+
+A key that matches no node, or a parameter that the node does not declare, is ignored
+without an error (`ros2 param get /camera_front/usb_cam frame_id` shows the value in
+use). The driver follows only a link that stands directly in `/dev`: with a rule such
+as `SYMLINK+="robot/camera_front"` it looks for a wrong device and stops.
 
 USB bandwidth is the classic multi-camera failure: two uncompressed 1080p30 streams
 exceed one USB 3 root hub. Prefer MJPEG on the wire, and check allocation with
@@ -110,8 +126,18 @@ velodyne_driver_node:
 velodyne_transform_node:
   ros__parameters:
     model: VLP16
-    calibration: /opt/ros/${ROS_DISTRO}/share/velodyne_pointcloud/params/VLP16db.yaml
+    calibration: $(find-pkg-share velodyne_pointcloud)/params/VLP16db.yaml
     fixed_frame: ''            # leave empty unless de-skewing against odom (Section 3)
+```
+
+A parameter file replaces nothing by itself, neither `$(find-pkg-share ...)` nor
+`${ROS_DISTRO}`. Load this one through launch with substitutions allowed. With
+`ros2 run ... --params-file`, write the absolute path instead.
+
+```python
+from launch_ros.parameter_descriptions import ParameterFile
+
+parameters=[ParameterFile(params_file, allow_substs=True)]
 ```
 
 The Ouster driver (`ros-${ROS_DISTRO}-ouster-ros`, Humble+) is a **lifecycle node** —

@@ -5,8 +5,8 @@
 #   5a-tools  installed tools and libraries, no node: daemon port, rclcpp_components
 #             executables, launch Command, tf2 Buffer, ros2 trace verbs
 #   5a-build  ament_target_dependencies() configure, P05 action server + driver,
-#             WaitSet example and executor headers (colcon build)
-#   5a-graph  nodes: P05 race scenarios on rclcpp_action, QoS pair, GIDs, rclpy Rate /
+#             clients, RT executor and program, WaitSet example, executor headers (colcon build)
+#   5a-graph  nodes: P05 race scenarios on rclcpp_action, client and RT executor scenarios, QoS pair, GIDs, rclpy Rate /
 #             parameters / rosout, ROS_LOCALHOST_ONLY, content filters, Zenoh routers
 gate_or_skip 5a-tools tool 20 python3 "$ROOT/tests/check_5a_reference.py" tools
 gate_or_skip 5a-build tool 125 bash "$ROOT/tests/check_5a_build.sh"

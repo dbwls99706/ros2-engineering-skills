@@ -63,12 +63,14 @@ jobs:
             "$RUNNER_TEMP/plugin-list.json" "$RUNNER_TEMP/plugin-details.txt"
 
   unit-tests:
+    # Each version in as many jobs as there are shards; unit-coverage puts them together again.
     runs-on: ubuntu-latest
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        shard: [1, 2, 3]
     env:
       COVERAGE_FILE: /tmp/unit-tests.coverage
     steps:
@@ -83,17 +85,62 @@ jobs:
         # local run without dev dependencies still collects; CI must have it.
         run: python -c "import hypothesis, setuptools"
       - name: Run tests with coverage
-        # Every test file, in one pytest process for each core of the runner: with two of them the
-        # larger part needs almost the whole limit.
+        # Every test file of this shard, in one pytest process for each core of the runner. When the
+        # slowest job comes near the limit, add a shard to the matrix and to the 3 below; the limit stays.
         run: |
           set -o pipefail
           timeout --signal=TERM --kill-after=10s 8m \
-            python tests/run_unit_tests.py 4 -ra --tb=short --durations=15 \
+            python tests/run_unit_tests.py 4 --shard ${{ matrix.shard }}/3 -ra --tb=short --durations=15 \
               -o faulthandler_timeout=60 '--junitxml=pytest-results-{part}.xml' \
               --cov=scripts --cov-report= 2>&1 | tee pytest-output.log
+      - name: Record test environment and coverage data
+        if: always()
+        run: |
+          { python --version; python -m pip freeze; git rev-parse HEAD; } > test-environment.txt
+          cp "$COVERAGE_FILE".* .
+      - name: Retain unit test and timeout diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: unit-evidence-${{ matrix.python-version }}-${{ matrix.shard }}
+          path: |
+            pytest-output.log
+            pytest-results-*.xml
+            test-environment.txt
+            unit-tests.coverage.*
+          if-no-files-found: error
+          retention-days: 14
+
+  unit-coverage:
+    # Judges the shards of one Python version together, never those of two versions. It also runs after a
+    # failed shard, to say which test files are missing.
+    needs: unit-tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    env:
+      COVERAGE_FILE: /tmp/unit-tests.coverage
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Fetch what the shards of this version kept
+        uses: actions/download-artifact@v7
+        with:
+          pattern: unit-evidence-${{ matrix.python-version }}-*
+          path: unit-evidence
+      - name: Every test file ran in exactly one shard
+        run: python tests/check_unit_evidence.py unit-evidence
       - name: Enforce total coverage
         run: |
-          python -m coverage combine
+          python -m coverage combine unit-evidence/*/
           python -m coverage xml
           python -m coverage report --show-missing --fail-under=90
       - name: Enforce individual validator coverage
@@ -107,33 +154,32 @@ jobs:
         with:
           name: coverage-report
           path: coverage.xml
-
-      - name: Record test environment
-        if: always()
-        run: |
-          { python --version; python -m pip freeze; git rev-parse HEAD; } > test-environment.txt
-      - name: Retain unit test and timeout diagnostics
+      - name: Retain the coverage of this version
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: unit-evidence-${{ matrix.python-version }}
-          path: |
-            pytest-output.log
-            pytest-results-*.xml
-            test-environment.txt
-            coverage.xml
-          if-no-files-found: error
+          name: unit-coverage-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: warn
           retention-days: 14
 
   windows-installer:
+    # Every step with PowerShell 7 and with Windows PowerShell 5.1, which read files, JSON and errors differently.
     runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Exercise PowerShell installer
-        shell: pwsh
         run: |
           $target = Join-Path $env:RUNNER_TEMP 'ros2-engineering-skills'
           .\install.ps1 -Target $target -DryRun
@@ -151,7 +197,6 @@ jobs:
             throw 'Force did not replace the existing target'
           }
       - name: Refuse to replace anything that is not this skill
-        shell: pwsh
         run: |
           # -Force must only ever remove a previous installation of this skill.
           $fakeHome = Join-Path $env:RUNNER_TEMP 'fakehome'
@@ -191,7 +236,6 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $fakeHome '.codex/skills'))) { throw 'empty skills parent was deleted' }
           if (-not (Test-Path -LiteralPath (Join-Path $noRefs 'SKILL.md'))) { throw 'directory without references/ was deleted' }
       - name: Refuse a provenance manifest that does not describe this skill
-        shell: pwsh
         run: |
           # A wrong or mistyped manifest must never authorise -Force to delete
           # the directory. The cases are the shared table that the pytest
@@ -206,7 +250,7 @@ jobs:
           $manifest = Join-Path $skill 'INSTALL_PROVENANCE.json'
           $junctionTarget = Join-Path $env:RUNNER_TEMP 'manifest-junction-target'
           New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
-          $cases = (Get-Content -LiteralPath tests/provenance_identity_cases.json -Raw | ConvertFrom-Json).cases
+          $cases = (Get-Content -LiteralPath tests/provenance_identity_cases.json -Raw -Encoding UTF8 | ConvertFrom-Json).cases
           $checked = 0
           foreach ($case in $cases) {
             $kind = if ($null -ne $case.kind) { $case.kind } else { 'text' }
@@ -247,7 +291,6 @@ jobs:
           if (Test-Path -LiteralPath (Join-Path $skill 'stale.txt')) { throw 'A valid manifest did not allow replacement' }
           if (-not (Test-Path -LiteralPath (Join-Path $skill 'SKILL.md') -PathType Leaf)) { throw 'SKILL.md missing after replacement' }
       - name: Force with an incomplete source keeps the previous installation
-        shell: pwsh
         run: |
           # The new copy is checked in a staging directory before the previous
           # installation is moved aside: a source without references/, or one
@@ -286,8 +329,33 @@ jobs:
           }
           # The check of the last copy is meant to fail; its exit code is not the result of this step.
           exit 0
+      - name: Refuse while another installer holds the lock
+        run: |
+          $parent = Join-Path $env:RUNNER_TEMP 'locked'
+          $target = Join-Path $parent 'ros2-engineering-skills'
+          $lock = Join-Path $parent '.ros2-engineering-skills.install-lock'
+          .\install.ps1 -Target $target
+          Set-Content -LiteralPath (Join-Path $target 'marker.txt') -Value 'previous'
+          New-Item -ItemType Directory -Path $lock | Out-Null
+          $refused = $false
+          try {
+            .\install.ps1 -Target $target -Force
+          }
+          catch {
+            if ($_.Exception.Message -notmatch 'stale lock exists') { throw }
+            $refused = $true
+          }
+          if (-not $refused) { throw 'The lock of another installer was ignored' }
+          if ((Get-Content -LiteralPath (Join-Path $target 'marker.txt')) -ne 'previous') {
+            throw 'The previous installation was changed'
+          }
+          $left = @(Get-ChildItem -LiteralPath $parent -Force | Where-Object { $_.FullName -notin $target, $lock })
+          if ($left.Count -ne 0) { throw "Left behind: $($left.Name -join ', ')" }
+          if (-not (Test-Path -LiteralPath $lock -PathType Container)) { throw 'The lock was removed' }
+          Remove-Item -LiteralPath $lock -Force
+          .\install.ps1 -Target $target -Force
+          if (Test-Path -LiteralPath (Join-Path $target 'marker.txt')) { throw 'Force did not replace the target' }
       - name: Backup move failure leaves original
-        shell: pwsh
         run: |
           # An open handle inside the target makes the move aside fail on
           # Windows. The handle is on a file other than SKILL.md, which the
@@ -317,7 +385,6 @@ jobs:
           .\install.ps1 -Target $target -Force
           if (Test-Path -LiteralPath $held) { throw 'Force did not replace the target once the handle was closed' }
       - name: Refuse to replace a reparse-point target
-        shell: pwsh
         run: |
           # A directory junction carries the ReparsePoint attribute without
           # needing symbolic-link privileges on the runner.
@@ -345,21 +412,26 @@ jobs:
             throw 'Linked target was modified'
           }
       - name: Refuse the checkout under another name and other Git checkouts
-        shell: pwsh
         run: .\tests\installer_alias_check.ps1
-      - name: Refuse the same targets with Windows PowerShell 5.1
-        shell: powershell
-        run: .\tests\installer_alias_check.ps1
-      - name: Exercise the benchmark helper's JSON writes on Windows
+      - name: Keep changed and added files of a replaced installation
+        run: .\tests\installer_backup_check.ps1
+
+  windows-files:
+    # Locks and file replacement of the Python tools, which behave differently on Windows.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Exercise locks and file replacement
         shell: pwsh
         run: |
-          # save_json() uses mkstemp + os.replace and must not depend on POSIX-only
-          # calls; run the tests that write capture.json, order.json, grades.json
-          # and key.json through it (symlink-based tests stay on Linux).
           python -m pip install -r requirements-dev.txt
-          python -m pytest tests/test_benchmark_capture.py -ra --tb=short -p no:cacheprovider `
-            -k "save_json or TestInit or test_score_keeps_unknowns_and_separates_execution_failures"
-          if ($LASTEXITCODE -ne 0) { throw 'Benchmark JSON writes failed on Windows' }
+          if ($LASTEXITCODE -ne 0) { throw 'The test dependencies could not be installed' }
+          python tests/run_windows_tests.py -v -ra --tb=short --durations=10 -o faulthandler_timeout=60 -p no:cacheprovider
+          if ($LASTEXITCODE -ne 0) { throw 'A lock or a file replacement failed on Windows' }
       - name: Exercise knowledge-only installation on Windows
         shell: pwsh
         run: |
@@ -375,7 +447,7 @@ jobs:
 
   ros2-integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -397,7 +469,7 @@ jobs:
 
   ros2-reference:
     # Reference and generator runtime gates run in their own image and budget so
-    # the core suite keeps its 600 s limit. Same isolation, same five distros.
+    # the core suite keeps its own limit. Same isolation, same five distros.
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
@@ -500,7 +572,7 @@ jobs:
   ci-gate:
     name: Required test gates
     if: always()
-    needs: [lint, plugin-validation, unit-tests, windows-installer, ros2-integration, ros2-reference, markdown-lint, lint-scripts]
+    needs: [lint, plugin-validation, unit-tests, unit-coverage, windows-installer, windows-files, ros2-integration, ros2-reference, markdown-lint, lint-scripts]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -514,8 +586,9 @@ jobs:
           import sys
 
           results = json.loads(os.environ['JOB_RESULTS'])
-          required = {'lint', 'plugin-validation', 'unit-tests', 'windows-installer',
-                      'ros2-integration', 'ros2-reference', 'markdown-lint', 'lint-scripts'}
+          required = {'lint', 'plugin-validation', 'unit-tests', 'unit-coverage',
+                      'windows-installer', 'windows-files', 'ros2-integration', 'ros2-reference',
+                      'markdown-lint', 'lint-scripts'}
           bad = {name: results.get(name, {}).get('result', 'missing')
                  for name in required
                  if results.get(name, {}).get('result') != 'success'}

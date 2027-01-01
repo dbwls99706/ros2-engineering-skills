@@ -2,6 +2,7 @@
 
 import asyncio
 import collections
+import contextlib
 import os
 import signal
 import sys
@@ -48,7 +49,7 @@ def test_sigint_cannot_discard_a_dequeued_callback(during_cleanup):
                         await asyncio.sleep(0)
                         events.append('cleanup')
 
-                loop.create_task(background())
+                self.kept = loop.create_task(background())  # the loop alone would let the collector take it
                 await asyncio.sleep(0)
             else:
                 loop.call_soon(selected_callback)
@@ -116,7 +117,14 @@ def test_rejects_a_background_thread():
     assert errors == ['The launch supervisor must run in the main thread']
 
 
+def _signal_this_thread(signum):
+    """A signal to the process may go to a thread that an earlier test left, which does not block it."""
+    signal.pthread_kill(threading.main_thread().ident, signum)
+
+
 def test_prestart_stop_does_not_start_the_service(monkeypatch):
+    release = threading.Event()
+    threading.Thread(target=release.wait, daemon=True).start()
     loop = asyncio.new_event_loop()
     install = loop.add_signal_handler
     events = []
@@ -124,7 +132,7 @@ def test_prestart_stop_does_not_start_the_service(monkeypatch):
 
     def install_with_pending_stop(signum, callback):
         install(signum, callback)
-        os.kill(os.getpid(), signum)
+        _signal_this_thread(signum)
 
     class Service:
         async def run_async(self):
@@ -136,7 +144,10 @@ def test_prestart_stop_does_not_start_the_service(monkeypatch):
 
     monkeypatch.setattr(asyncio, 'new_event_loop', lambda: loop)
     monkeypatch.setattr(loop, 'add_signal_handler', install_with_pending_stop)
-    assert run_service(Service()) == 130
+    try:
+        assert run_service(Service()) == 130
+    finally:
+        release.set()
     assert events == ['shutdown']
     assert loop.is_closed()
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == previous_mask
@@ -154,7 +165,7 @@ def test_sigint_during_handler_restore_reaches_previous_handler(monkeypatch):
 
     def remove_with_pending_stop(signum):
         removed = remove(signum)
-        os.kill(os.getpid(), signum)
+        _signal_this_thread(signum)
         events.append(('sent', signum))
         return removed
 
@@ -211,6 +222,135 @@ def test_handler_setup_failure_still_closes_owned_loop(monkeypatch):
     assert loop.is_closed()
     assert signal.getsignal(signal.SIGINT) is prior
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == previous_mask
+
+
+@pytest.fixture
+def wakeup_fd():
+    """The write end of a pipe that the caller of run_service() has set as wakeup fd."""
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    before = signal.set_wakeup_fd(writer)
+    yield writer
+    signal.set_wakeup_fd(before)
+    for fd in (reader, writer):
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def current_wakeup_fd():
+    fd = signal.set_wakeup_fd(-1)
+    signal.set_wakeup_fd(fd)
+    return fd
+
+
+class Quick:
+    """A service that does *step* and gives 7."""
+
+    def __init__(self, step=lambda: None):
+        self.step = step
+
+    async def run_async(self):
+        self.step()
+        await asyncio.sleep(0)
+        return 7
+
+    def shutdown(self, force_sync=False):
+        pass
+
+
+def test_the_wakeup_fd_of_the_caller_is_back_after_the_run(wakeup_fd):
+    assert run_service(Quick()) == 7
+    assert current_wakeup_fd() == wakeup_fd
+
+
+def test_the_wakeup_fd_is_back_after_an_interrupt(wakeup_fd):
+    assert run_service(Quick(lambda: os.kill(os.getpid(), signal.SIGINT))) == 7
+    assert current_wakeup_fd() == wakeup_fd
+
+
+def test_the_wakeup_fd_is_back_after_a_failure(wakeup_fd):
+    def fail():
+        raise RuntimeError('launch failed')
+
+    with pytest.raises(RuntimeError, match='launch failed'):
+        run_service(Quick(fail))
+    assert current_wakeup_fd() == wakeup_fd
+
+
+def test_the_wakeup_fd_is_back_when_no_handler_can_be_set(wakeup_fd, monkeypatch):
+    loop = asyncio.new_event_loop()
+    install = loop.add_signal_handler
+
+    def fail_late(*args):
+        install(*args)  # it has taken the wakeup fd by now
+        raise RuntimeError('unsupported signal backend')
+
+    monkeypatch.setattr(asyncio, 'new_event_loop', lambda: loop)
+    monkeypatch.setattr(loop, 'add_signal_handler', fail_late)
+    prior = signal.getsignal(signal.SIGINT)
+    try:
+        with pytest.raises(RuntimeError, match='unsupported'):
+            run_service(Quick())
+    finally:
+        signal.signal(signal.SIGINT, prior)
+    assert current_wakeup_fd() == wakeup_fd
+
+
+def test_the_wakeup_fd_is_back_when_the_service_leaves_a_handler(wakeup_fd):
+    def listen():
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, lambda: None)
+
+    prior = signal.getsignal(signal.SIGUSR1)
+    try:
+        assert run_service(Quick(listen)) == 7
+    finally:
+        signal.signal(signal.SIGUSR1, prior)
+    assert current_wakeup_fd() == wakeup_fd
+
+
+def test_a_wakeup_fd_that_is_closed_during_the_run_does_not_hide_the_result(wakeup_fd):
+    assert run_service(Quick(lambda: os.close(wakeup_fd))) == 7
+    assert current_wakeup_fd() == -1
+
+
+def test_a_caller_without_a_wakeup_fd_still_has_none():
+    assert current_wakeup_fd() == -1
+    assert run_service(Quick()) == 7
+    assert current_wakeup_fd() == -1
+
+
+def test_a_loop_of_the_caller_still_gets_its_signals():
+    caller = asyncio.new_event_loop()
+    try:
+        stopped = caller.create_future()
+        caller.add_signal_handler(signal.SIGTERM, stopped.set_result, 'stopped')
+        assert run_service(Quick()) == 7
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert caller.run_until_complete(asyncio.wait_for(stopped, timeout=2.0)) == 'stopped'
+    finally:
+        caller.close()
+
+
+def test_a_signal_during_the_handover_reaches_the_wakeup_fd_of_the_caller(wakeup_fd, monkeypatch):
+    loop = asyncio.new_event_loop()
+    close = loop.close
+    prior = signal.signal(signal.SIGINT, lambda signum, frame: None)
+
+    def close_with_pending_stop():
+        os.kill(os.getpid(), signal.SIGINT)
+        close()
+
+    monkeypatch.setattr(asyncio, 'new_event_loop', lambda: loop)
+    monkeypatch.setattr(loop, 'close', close_with_pending_stop)
+    told = []
+    set_wakeup_fd = signal.set_wakeup_fd
+    monkeypatch.setattr(signal, 'set_wakeup_fd', lambda fd: told.append(fd) or set_wakeup_fd(fd))
+    try:
+        assert run_service(Quick()) == 7
+        assert signal.SIGINT not in signal.sigpending()
+        assert told[-1] == wakeup_fd
+    finally:
+        signal.signal(signal.SIGINT, prior)
 
 
 @pytest.mark.parametrize('argument', ['--help', '--version', '/missing/launch.py'])

@@ -9,9 +9,13 @@ Run in the reference image with ROS sourced; the first argument selects the chec
   tf       node gate: run the tf2-urdf.md frame-listing commands against a
            broadcaster process and compare the parent -> child pairs.
   compile  tool gate: check the tf2_ros and apriltag_msgs Python names the
-           references use, then compile reference C/C++ blocks against the
+           references use and which transforms the Python static broadcaster
+           keeps, then compile reference C/C++ blocks against the
            installed headers with deprecations as errors; the form a distro does
-           not have must fail at the call it shows.
+           not have must fail at the call it shows. The image type adapter is
+           also linked and run with the installed OpenCV and cv_bridge, and the
+           PointCloud2 color iterators with the installed sensor_msgs (function
+           calls only, no node).
 Only an isolated graph on this container's loopback is used: no devices, no
 hardware. A required package that is not installed exits 77 with
 "SKIP: unreleased <apt-package>"; the gate library accepts that only when the
@@ -299,7 +303,8 @@ def check_tf():
 # compile ---------------------------------------------------------------------
 
 _COMPILE_PACKAGES = ['message_filters', 'tf2_ros', 'tf2_sensor_msgs', 'cv_bridge', 'diagnostic_updater',
-                     'moveit_core', 'moveit_ros_planning_interface', 'rclc', 'apriltag_msgs']
+                     'moveit_core', 'moveit_ros_planning_interface', 'rclc', 'apriltag_msgs',
+                     'image_transport']
 
 _MGI_INCLUDES = '''#if __has_include(<moveit/move_group_interface/move_group_interface.hpp>)
 #include <moveit/move_group_interface/move_group_interface.hpp>
@@ -328,6 +333,45 @@ def _python_names():
         failures.append('AprilTagDetection fields %s differ from the fixture' % fields)
     if not {'header', 'detections'} <= set(AprilTagDetectionArray.get_fields_and_field_types()):
         failures.append('AprilTagDetectionArray lacks header/detections')
+    return failures
+
+
+def _static_broadcaster():
+    """What tf2-urdf.md says about the message that the Python StaticTransformBroadcaster keeps for a late
+    joiner. The publisher is a recorder: nothing is sent and no node is made."""
+    from geometry_msgs.msg import TransformStamped
+    from tf2_ros import StaticTransformBroadcaster
+
+    class Recorder:
+        def create_publisher(self, *_args, **_options):
+            return self
+
+        def publish(self, message):
+            self.last = [(t.child_frame_id, t.transform.translation.x) for t in message.transforms]
+
+    def frame(child, x):
+        transform = TransformStamped()
+        transform.child_frame_id = child
+        transform.transform.translation.x = float(x)
+        return transform
+
+    def kept(*calls):
+        recorder = Recorder()
+        broadcaster = StaticTransformBroadcaster(recorder)
+        for call in calls:
+            broadcaster.sendTransform(call)
+        return recorder.last
+
+    single = kept(frame('a', 1), frame('b', 2))
+    resent = kept(frame('a', 1), frame('a', 7))
+    print('static broadcaster: one call per frame keeps %s, a frame sent again keeps %s' % (single, resent))
+    failures = []
+    if kept([frame('a', 1), frame('b', 2)]) != [('a', 1.0), ('b', 2.0)]:
+        failures.append('one sendTransform() call with a list does not keep all its frames')
+    if single != ([('b', 2.0)] if DISTRO == 'humble' else [('a', 1.0), ('b', 2.0)]):
+        failures.append('one sendTransform() call per frame keeps %s' % single)
+    if DISTRO not in ('jazzy', 'kilted') and resent != [('a', 7.0)]:
+        failures.append('a frame that is sent again keeps %s' % resent)
     return failures
 
 
@@ -379,6 +423,113 @@ def _cartesian_body():
     return block, wrap % code, wrap % humble
 
 
+# What the camera block of perception.md leaves to the reader: the device and its calibration.
+_CAMERA_BORDER = '''#include <opencv2/opencv.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+void wait_for_frame();
+cv::Mat decode_frame();
+sensor_msgs::msg::CameraInfo build_camera_info(const std_msgs::msg::Header &);
+'''
+
+# The calls with a node pointer. Up to Kilted the blocks themselves use them; both have to fail later.
+_POINTER_FORM_ERRORS = {'lyrical': 'is deprecated', 'rolling': 'non-const lvalue reference'}
+_IMAGE_TRANSPORT_POINTER_CALLS = '''#include <image_transport/image_transport.hpp>
+#include <rclcpp/rclcpp.hpp>
+struct Old : rclcpp::Node {
+  Old() : Node("old")
+  {
+    pub_ = image_transport::create_publisher(this, "camera/image");
+    sub_ = image_transport::create_subscription(
+      this, "camera/image", [](const sensor_msgs::msg::Image::ConstSharedPtr &) {}, "raw",
+      rmw_qos_profile_sensor_data);
+  }
+  image_transport::Publisher pub_;
+  image_transport::Subscriber sub_;
+};
+'''
+
+# Reads and writes images through the adapter of a block that defines AdaptedImage.
+_IMAGE_ADAPTER_MAIN = r'''
+#include <iostream>
+#include <rclcpp/any_subscription_callback.hpp>
+using Image = sensor_msgs::msg::Image;
+int failures = 0;
+void check(const std::string & name, bool ok) {
+  std::cout << (ok ? "ok   " : "FAIL ") << name << std::endl;
+  failures += !ok;
+}
+Image convert(const cv::Mat & mat, const std::string & encoding) {
+  std_msgs::msg::Header header;
+  header.stamp.sec = 7;
+  header.frame_id = "cam";
+  Image out;
+  AdaptedImage::convert_to_ros_message(cv_bridge::CvImage(header, encoding, mat), out);
+  return out;
+}
+void outgoing(const std::string & name, const cv::Mat & mat, const std::string & encoding) {
+  const Image out = convert(mat, encoding);
+  const size_t row = mat.cols * mat.elemSize();
+  bool ok = out.width == static_cast<uint32_t>(mat.cols) && out.height == static_cast<uint32_t>(mat.rows) &&
+    out.step >= row && out.data.size() == static_cast<size_t>(out.step) * out.height &&
+    out.encoding == encoding && out.header.stamp.sec == 7 && out.header.frame_id == "cam";
+  for (int y = 0; ok && y < mat.rows; ++y) {
+    ok = std::equal(mat.ptr(y), mat.ptr(y) + row, out.data.begin() + static_cast<size_t>(y) * out.step);
+  }
+  check(name, ok);
+}
+template<class F> void throws(const std::string & name, F && call) {
+  bool thrown = false;
+  try { call(); } catch (const std::exception &) { thrown = true; }
+  check(name, thrown);
+}
+Image incoming(const std::string & encoding, uint32_t step, size_t size) {
+  Image in;
+  in.width = 4; in.height = 4; in.encoding = encoding; in.step = step;
+  for (size_t i = 0; i < size; ++i) { in.data.push_back(static_cast<uint8_t>(i)); }
+  return in;
+}
+// The short spelling that communication.md names
+RCLCPP_USING_CUSTOM_TYPE_AS_ROS_MESSAGE_TYPE(cv_bridge::CvImage, sensor_msgs::msg::Image);
+static_assert(rclcpp::TypeAdapter<cv_bridge::CvImage>::is_specialized::value, "the macro has no effect");
+cv::Vec3b first(const Image & in) {
+  cv_bridge::CvImage out;
+  AdaptedImage::convert_to_custom(in, out);
+  return out.image.at<cv::Vec3b>(0, 0);
+}
+int main() {
+  cv::Mat full(8, 10, CV_8UC3);
+  for (int i = 0; i < 240; ++i) { full.data[i] = static_cast<uint8_t>(i); }
+  outgoing("whole image", full, "bgr8");
+  outgoing("full-width rows", full.rowRange(2, 5), "bgr8");
+  outgoing("crop", full(cv::Rect(2, 1, 4, 3)), "bgr8");
+  outgoing("crop at the last corner", full(cv::Rect(6, 5, 4, 3)), "bgr8");
+  outgoing("one-row crop", full(cv::Rect(2, 7, 4, 1)), "bgr8");
+  outgoing("one-column crop", full(cv::Rect(9, 0, 1, 8)), "bgr8");
+  outgoing("padded rows", cv::Mat(2, 2, CV_8UC3, full.data, 12), "bgr8");
+  outgoing("mono8", cv::Mat(4, 6, CV_8UC1, cv::Scalar(9)), "mono8");
+  outgoing("16UC1", cv::Mat(4, 6, CV_16UC1, cv::Scalar(900)), "16UC1");
+  throws("mono8 pixels labelled bgr8", [] { convert(cv::Mat(4, 6, CV_8UC1), "bgr8"); });
+  throws("empty cv::Mat", [] { convert(cv::Mat(), "bgr8"); });
+  check("bgr8 in", first(incoming("bgr8", 12, 48)) == cv::Vec3b(0, 1, 2));
+  check("padded bgr8 in", first(incoming("bgr8", 16, 64)) == cv::Vec3b(0, 1, 2));
+  check("rgb8 in", first(incoming("rgb8", 12, 48)) == cv::Vec3b(2, 1, 0));
+  check("own crop in", first(convert(full(cv::Rect(2, 1, 4, 3)), "bgr8")) == full.at<cv::Vec3b>(1, 2));
+  throws("data shorter than step * height", [] { first(incoming("bgr8", 12, 24)); });
+  bool called = false;
+  rclcpp::AnySubscriptionCallback<AdaptedImage> callback;
+  callback.set([&called](const cv_bridge::CvImage &) { called = true; });
+  callback.dispatch(std::make_shared<Image>(incoming("bgr8", 12, 48)), rclcpp::MessageInfo());
+  check("callback gets a colour image", called);
+  called = false;
+  throws("depth image throws before the callback", [&callback] {
+    callback.dispatch(std::make_shared<Image>(incoming("16UC1", 8, 32)), rclcpp::MessageInfo());
+  });
+  check("callback not called", !called);
+  return failures ? 1 : 0;
+}
+'''
+
+
 def _cpp_units():
     """(name, where, language, source, expect) for this distro. expect is True for a unit that
     compiles, else the text its compile error has to name."""
@@ -419,6 +570,15 @@ def _cpp_units():
                   '  double max_velocity_scaling, double max_acceleration_scaling) {\n%s\n}\n'
                   % (includes, _MGI_INCLUDES, body), True))
 
+    publisher = _one('perception.md', 'cpp', 'class CameraDriver')
+    subscriber = _one('perception.md', 'cpp', 'class ImageProcessor')
+    # One unit for both: each unit with rclcpp costs seconds of the time limit of this gate.
+    units.append(('image_transport', publisher.where, 'c++',
+                  _CAMERA_BORDER + publisher.code + subscriber.code, True))
+    if DISTRO in _POINTER_FORM_ERRORS:
+        units.append(('image_transport_pointer', 'control', 'c++', _IMAGE_TRANSPORT_POINTER_CALLS,
+                      _POINTER_FORM_ERRORS[DISTRO]))
+
     block, current, humble = _cartesian_body()
     if DISTRO == 'humble':
         # The block is the Jazzy+ form; Humble must reject it and accept the form its comment gives.
@@ -450,15 +610,92 @@ def _error_naming(text, stderr):
     return next((line for line in stderr.splitlines() if re.search(r'\berror: .*' + re.escape(text), line)), None)
 
 
+_CXX = ['g++', '-std=c++20' if DISTRO in ('lyrical', 'rolling') else '-std=c++17']
+_ADAPTER_LIBRARIES = ['cv_bridge', 'rclcpp', 'rcl', 'rmw', 'rcutils', 'tracetools', 'rosidl_runtime_c',
+                      'rosidl_typesupport_cpp', 'sensor_msgs__rosidl_typesupport_cpp',
+                      'opencv_core', 'opencv_imgproc']
+
+
+def _run_adapter(flags, workdir):
+    """Build the image type adapter of perception.md with _IMAGE_ADAPTER_MAIN and run it. The node of
+    communication.md is only compiled and linked; test_perception_examples.py compares the two adapters."""
+    block = _one('perception.md', 'cpp', 'struct rclcpp::TypeAdapter<cv_bridge::CvImage')
+    node = _one('communication.md', 'cpp', 'class ImageProcessingNode')
+    path = os.path.join(workdir, 'image_adapter')
+    with open(path + '.cpp', 'w', encoding='utf-8') as handle:
+        handle.write(block.code + node.code + _IMAGE_ADAPTER_MAIN)
+    library = os.path.join(PREFIX, 'lib')
+    start = time.monotonic()
+    command = _CXX + ['-Werror=deprecated-declarations'] + flags + [path + '.cpp', '-o', path]
+    command += ['-L' + library, '-Wl,-rpath,' + library, '-Wl,--allow-shlib-undefined']
+    command += ['-l' + library for library in _ADAPTER_LIBRARIES]
+    built = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    if built.returncode:
+        return 'image type adapter (%s) does not build on %s\n%s' % (block.where, DISTRO, built.stderr[-3000:])
+    run = subprocess.run([path], capture_output=True, text=True, timeout=30)
+    print('%-32s %-28s exit %d in %.1fs\n%s' % ('image_adapter', block.where, run.returncode,
+                                                time.monotonic() - start, run.stdout))
+    if run.returncode:
+        return 'image type adapter (%s) on %s: exit %d\n%s%s' % (
+            block.where, DISTRO, run.returncode, run.stdout, run.stderr[-2000:])
+    return None
+
+
+# The color iterators of message-types.md: both datatypes, both names and both byte orders.
+_COLORS_MAIN = r'''
+#include <iostream>
+#include <string>
+int main() {
+  using Field = sensor_msgs::msg::PointField;
+  int failures = 0;
+  for (const std::string name : {"rgb", "rgba"}) {
+    for (const uint8_t datatype : {Field::FLOAT32, Field::UINT32}) {
+      for (const bool big : {false, true}) {
+        sensor_msgs::msg::PointCloud2 cloud;
+        Field field;
+        field.name = name; field.offset = 4; field.datatype = datatype; field.count = 1;
+        cloud.fields = {field};
+        cloud.height = 1; cloud.width = 2; cloud.point_step = 8; cloud.row_step = 16; cloud.is_bigendian = big;
+        const std::vector<uint8_t> little{0x33, 0x22, 0x11, 0}, large{0, 0x11, 0x22, 0x33};
+        for (int point = 0; point < 2; ++point) {
+          for (int i = 0; i < 4; ++i) { cloud.data.push_back(0xee); }
+          for (const uint8_t byte : big ? large : little) { cloud.data.push_back(byte); }
+        }
+        int right = 0, seen = 0;
+        for_each_color(cloud, [&](uint8_t r, uint8_t g, uint8_t b) {
+          ++seen; right += r == 0x11 && g == 0x22 && b == 0x33; });
+        const bool ok = seen == 2 && right == 2;
+        failures += !ok;
+        std::cout << (ok ? "ok   " : "FAIL ") << name << " datatype " << int(datatype) << " big " << big << std::endl;
+      }
+    }
+  }
+  return failures;
+}
+'''
+
+
+def _run_colors(flags, workdir):
+    block = _one('message-types.md', 'cpp', 'PointCloud2ConstIterator<uint8_t>')
+    path = os.path.join(workdir, 'colors')
+    with open(path + '.cpp', 'w', encoding='utf-8') as handle:
+        handle.write(block.code + _COLORS_MAIN)
+    start = time.monotonic()
+    for command in (_CXX + flags + [path + '.cpp', '-o', path], [path]):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            return 'colors (%s) on %s: exit %d\n%s%s' % (
+                block.where, DISTRO, result.returncode, result.stdout, result.stderr[-3000:])
+    print('%-32s %-28s exit 0 in %.1fs\n%s' % ('colors', block.where, time.monotonic() - start, result.stdout))
+    return None
+
+
 def _compile(unit, flags, workdir):
     name, where, language, source, expect = unit
     path = os.path.join(workdir, name + ('.c' if language == 'c' else '.cpp'))
     with open(path, 'w', encoding='utf-8') as handle:
         handle.write(source)
-    if language == 'c':
-        command = ['gcc', '-std=gnu11']
-    else:
-        command = ['g++', '-std=c++20' if DISTRO in ('lyrical', 'rolling') else '-std=c++17']
+    command = ['gcc', '-std=gnu11'] if language == 'c' else list(_CXX)
     command += ['-fsyntax-only', '-Werror=deprecated-declarations'] + flags + [path]
     start = time.monotonic()
     result = subprocess.run(command, capture_output=True, text=True, timeout=120)
@@ -477,7 +714,7 @@ def _compile(unit, flags, workdir):
 
 def check_compile():
     require(_COMPILE_PACKAGES)
-    failures = _python_names()
+    failures = _python_names() + _static_broadcaster()
     for tool in ('gcc', 'g++'):
         if shutil.which(tool) is None:
             failures.append('%s is not installed in the reference image' % tool)
@@ -487,7 +724,10 @@ def check_compile():
     try:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            adapter = pool.submit(_run_adapter, flags, workdir)
             results = list(pool.map(lambda unit: _compile(unit, flags, workdir), _cpp_units()))
+            results.append(adapter.result())
+            results.append(_run_colors(flags, workdir))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     return failures + [r for r in results if r]

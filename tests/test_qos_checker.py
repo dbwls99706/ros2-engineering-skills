@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -419,6 +420,25 @@ class TestCLI:
         assert result.returncode == 2
         assert "cannot be combined" in result.stderr
 
+    @pytest.mark.parametrize("args", [("--sub", ""), ("--pub", ""), ("--pub=", "--sub=")])
+    def test_preset_rejects_an_empty_pub_or_sub(self, args):
+        # The option was given: an unset variable is not a reason to answer for the preset.
+        result = run_script("--preset", "sensor", *args)
+        assert result.returncode == 2 and result.stdout == ""
+        assert "cannot be combined" in result.stderr
+
+    @pytest.mark.parametrize("pub, sub, label", [("", "reliable", "''"), ("reliable", "", "''"), ("", "", "''"),
+                                                 (" ", "reliable", "' '")])
+    def test_an_empty_profile_is_an_invalid_profile(self, pub, sub, label):
+        result = run_script("--pub", pub, "--sub", sub, "--json")
+        assert result.returncode == 1 and result.stdout == ""
+        assert "QoS profile must have 4 or 8" in result.stderr and f"Got: {label}" in result.stderr
+
+    @pytest.mark.parametrize("args", [(), ("--pub", "reliable"), ("--sub", "reliable"), ("--sub", "")])
+    def test_a_missing_profile_is_said(self, args):
+        result = run_script(*args)
+        assert result.returncode == 1 and "Provide either --preset or both" in result.stderr
+
     def test_extended_format_cli(self):
         result = run_script(
             "--pub", "reliable,volatile,keep_last,1,100,0,automatic,0",
@@ -631,3 +651,74 @@ class TestPolicyPairWording:
         warnings = results["topics"][0]["warnings"]
         assert any("late-joining subscriber receives no retained history" in w for w in warnings)
         assert not any(phrase in w for w in warnings for phrase in self.CONNECTS)
+
+
+# What an advice of the checker asks for, as the changes that a user makes: (publisher, subscriber).
+ADVICE = {
+    "change the subscriber to RELIABLE": ({}, {"reliability": Reliability.RELIABLE}),
+    "change both sides to RELIABLE": ({"reliability": Reliability.RELIABLE}, {"reliability": Reliability.RELIABLE}),
+    "request TRANSIENT_LOCAL on the subscriber. Over Fast DDS and Cyclone DDS both sides then also have to be RELIABLE":
+        ({"reliability": Reliability.RELIABLE},
+         {"reliability": Reliability.RELIABLE, "durability": Durability.TRANSIENT_LOCAL}),
+}
+
+
+class TestAdviceForTheLastSample:
+    """Following an advice must not end in a pair that does not connect."""
+
+    @staticmethod
+    def pair(pub_reliability, pub_durability, sub_reliability, sub_durability):
+        return (QoSProfile(pub_reliability, pub_durability, History.KEEP_LAST, 1),
+                QoSProfile(sub_reliability, sub_durability, History.KEEP_LAST, 1))
+
+    @pytest.mark.parametrize("sub_durability", list(Durability))
+    @pytest.mark.parametrize("sub_reliability", list(Reliability))
+    @pytest.mark.parametrize("pub_durability", list(Durability))
+    @pytest.mark.parametrize("pub_reliability", list(Reliability))
+    def test_every_advice_leads_to_a_pair_that_gets_the_sample(self, pub_reliability, pub_durability,
+                                                               sub_reliability, sub_durability):
+        pub, sub = self.pair(pub_reliability, pub_durability, sub_reliability, sub_durability)
+        result = check_compatibility(pub, sub)
+        texts = result.warnings + result.suggestions
+        assert not any("Request RELIABLE on the subscriber." in text for text in texts)
+        followed = [change for advice, change in ADVICE.items() if any(advice in text for text in texts)]
+        # The publisher keeps its last sample and this subscriber does not get it over DDS.
+        lost = pub_durability == Durability.TRANSIENT_LOCAL and result.compatible and (
+            Reliability.BEST_EFFORT in (pub_reliability, sub_reliability) or sub_durability == Durability.VOLATILE)
+        assert bool(followed) == (lost or pub_durability == Durability.TRANSIENT_LOCAL
+                                  and sub_durability == Durability.VOLATILE)
+        for pub_change, sub_change in followed:
+            after = check_compatibility(replace(pub, **pub_change), replace(sub, **sub_change))
+            assert after.compatible, after.issues
+            assert not any("last sample" in text for text in after.warnings + after.suggestions)
+            # "the publisher first": the pair also connects between the two changes
+            assert not result.compatible or check_compatibility(replace(pub, **pub_change), sub).compatible
+
+    @pytest.mark.parametrize("publisher", list(Reliability))
+    def test_the_warning_is_the_same_for_every_publisher(self, publisher):
+        # qos_audit shows only the warnings, and the bag checker only those that hold for
+        # every reliability the metadata may stand for.
+        pub, sub = self.pair(publisher, Durability.TRANSIENT_LOCAL, Reliability.BEST_EFFORT,
+                             Durability.TRANSIENT_LOCAL)
+        warning, = [w for w in check_compatibility(pub, sub).warnings if "last sample" in w]
+        assert "the publisher has to offer RELIABLE and the subscriber has to request it" in warning
+        assert "Over DDS a RELIABLE subscriber does not connect to a BEST_EFFORT publisher" in warning
+        assert "rmw_zenoh_cpp delivers it" in warning
+
+    @pytest.mark.parametrize("publisher,advice", [
+        ("reliable", "change the subscriber to RELIABLE"), ("best_effort", "change both sides to RELIABLE")])
+    def test_the_command_line_shows_the_advice_for_a_compatible_pair(self, publisher, advice):
+        profiles = ("--pub", f"{publisher},transient_local,keep_last,1",
+                    "--sub", "best_effort,transient_local,keep_last,1")
+        text, data = run_script(*profiles), run_script(*profiles, "--json")
+        assert (text.returncode, data.returncode) == (0, 0)
+        assert advice in text.stdout
+        suggestion, = json.loads(data.stdout)["suggestions"]
+        assert advice in suggestion
+        assert ("If the publisher cannot be changed" in suggestion) == (publisher == "best_effort")
+
+    def test_a_pair_that_gets_the_sample_has_no_advice(self):
+        result = check_compatibility(*self.pair(Reliability.RELIABLE, Durability.TRANSIENT_LOCAL,
+                                                Reliability.RELIABLE, Durability.TRANSIENT_LOCAL))
+        assert result.compatible and result.suggestions == []
+        assert not any("last sample" in w for w in result.warnings)

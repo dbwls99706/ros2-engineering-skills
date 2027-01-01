@@ -16,6 +16,7 @@ import _imp
 import argparse
 import ast
 import contextlib
+import errno
 import importlib.util
 import itertools
 import keyword
@@ -23,18 +24,49 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quoteattr
 import xml.etree.ElementTree as ET
 
-__version__ = "0.2.0"
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+__version__ = "0.3.0"
 
 _KINDS = ("cpp", "python", "interfaces", "hardware_interface")
+
+
+def _is_link(path: str) -> bool:
+    """A symbolic link or a Windows junction, which is_symlink() does not report."""
+    info = os.lstat(path)
+    return (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
+
+
+def _contains_link(directory: str) -> bool:
+    try:
+        with os.scandir(directory) as entries:
+            found = list(entries)
+    except (FileNotFoundError, PermissionError):
+        return False  # gone, or closed: writing there is refused before anything changes
+    for entry in found:
+        try:
+            if _is_link(entry.path):
+                return True
+        except (FileNotFoundError, PermissionError):
+            continue
+        if entry.is_dir(follow_symlinks=False) and _contains_link(entry.path):
+            return True
+    return False
 
 
 def _package_path(name: str, dest: Path) -> Path:
@@ -42,8 +74,8 @@ def _package_path(name: str, dest: Path) -> Path:
     if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
         raise ValueError('Package name must be lowercase snake_case')
     pkg = Path(dest) / name
-    if pkg.is_symlink() or (pkg.is_dir() and any(p.is_symlink() for p in pkg.rglob('*'))):
-        raise ValueError('Refusing to write a package containing a symlink')
+    if os.path.lexists(pkg) and (_is_link(str(pkg)) or (pkg.is_dir() and _contains_link(str(pkg)))):
+        raise ValueError('Refusing to write a package containing a symlink or junction')
     if pkg.exists() and not pkg.is_dir():
         raise ValueError('Package destination is not a directory')
     return pkg
@@ -53,6 +85,29 @@ def _validate_maintainer_name(name: str) -> None:
     # This value is also emitted into source comments, not only escaped XML.
     if not name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise ValueError('Maintainer name must be nonempty and contain no control characters')
+    if not _encodable(name):
+        raise ValueError('Maintainer name must be valid Unicode text')
+
+
+# EmailType of package_common.xsd, the schema of package.xml; catkin_pkg has the same pattern.
+# The ROS build tools cannot read a package.xml with another address, such as dev@localhost.
+_MAINTAINER_EMAIL = re.compile(r'[-a-zA-Z0-9_%+]+(\.[-a-zA-Z0-9_%+]+)*'
+                               r'@[-a-zA-Z0-9%]+(\.[-a-zA-Z0-9%]+)*\.[a-zA-Z]{2,}')
+
+
+def _validate_maintainer_email(email: str) -> None:
+    if not _MAINTAINER_EMAIL.fullmatch(email):
+        raise ValueError(f"Maintainer email {email!a} is not valid in a package.xml: use name@domain.tld "
+                         "with ASCII letters, digits and - _ % + . only")
+
+
+def _encodable(text: str) -> bool:
+    """False for the bytes of a command line that do not decode: no UTF-8 file can hold them."""
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 # --- Rendering ---------------------------------------------------------------
@@ -72,8 +127,11 @@ class _Sink:
             self.dirs.add(rel)
             rel = Path(rel).parent.as_posix()
 
-    def add_file(self, path: Path, text: str) -> None:
+    def add_file(self, path: Path, text: str, replace: bool = False) -> None:
         rel = Path(path).relative_to(self.root).as_posix()
+        if (rel in self.files) is not replace:
+            raise RuntimeError(f"generator error: '{rel}' is written "
+                               + ("before it exists" if replace else "twice"))
         self.files[rel] = text
         self._add_dir(Path(rel).parent.as_posix())
 
@@ -95,12 +153,23 @@ def _capture(root: Path) -> Iterator[_Sink]:
         _SINK = previous
 
 
-def _write(path: Path, text: str) -> None:
-    """Write text to a file with explicit UTF-8 encoding (Windows safe)."""
+def _file_bytes(text: str) -> bytes:
+    """UTF-8 with the line ends of this system."""
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
+_Identity = Tuple[int, int]
+
+
+def _write(path: Path, text: str) -> Optional[_Identity]:
+    """Write a new file, and say which one it is; it never opens a file that exists."""
     if _SINK is not None:
         _SINK.add_file(path, text)
-        return
-    path.write_text(text, encoding='utf-8')
+        return None
+    with path.open('xb') as stream:
+        stream.write(_file_bytes(text))
+        info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino
 
 
 def _mkdir(path: Path) -> None:
@@ -123,8 +192,14 @@ def _say(message: str) -> None:
     print(message)
 
 
-# Apache-2.0 copyright/license headers for generated files
-_APACHE2_PY = """# Copyright 2024 {maintainer}
+# Apache-2.0 copyright/license headers for generated files.
+# Python reads "coding: x" in a comment on line 1 or 2 as the encoding of the file
+# (PEP 263), so the name of the maintainer must not be on these lines. Line 2 stays
+# empty: ament_copyright skips every comment line that contains "coding:" directly
+# below line 1, and would not find the copyright notice.
+_APACHE2_PY = """# -*- coding: utf-8 -*-
+
+# Copyright 2024 {maintainer}
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -169,6 +244,16 @@ except ImportError:  # Foxy predates SignalHandlerOptions
     SignalHandlerOptions = None"""
 
 
+# The end of a generated constructor, after the "try:" that follows super().__init__().
+_PYTHON_FAILED_CONSTRUCTOR = """        except BaseException:
+            # main() never gets a node whose constructor failed, so it is destroyed here.
+            try:
+                self.destroy_node()
+            except Exception:
+                traceback.print_exc()  # the first error is the one to raise
+            raise"""
+
+
 def _python_main(class_name: str) -> str:
     return f"""def main(args=None):
     stop_requested = []
@@ -176,34 +261,50 @@ def _python_main(class_name: str) -> str:
     def request_stop(signum, frame):
         stop_requested.append(signum)  # record only; no cleanup, no exception
 
-    if SignalHandlerOptions is None:
-        rclpy.init(args=args)
-    else:
-        rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
-    previous = {{sig: signal.signal(sig, request_stop)
-                for sig in (signal.SIGINT, signal.SIGTERM)}}
+    owns_context = not rclpy.ok()  # else the caller started rclpy and also ends it
+    initialized = False
+    previous = {{}}
     node = None
     executor = None
     try:
+        # rclpy.init() can wait for the middleware. Until it returns, the default handlers
+        # stay: they end the process, while request_stop() would only record the signal.
+        if SignalHandlerOptions is None:
+            rclpy.init(args=args)
+        else:
+            rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+        initialized = True
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, request_stop)
         node = {class_name}Node()
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         while rclpy.ok() and not stop_requested:
             executor.spin_once(timeout_sec=0.1)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass  # an interrupt before the handler was installed, or an external shutdown
+    except KeyboardInterrupt:  # Ctrl+C before request_stop() was installed
+        initialized = owns_context
+    except ExternalShutdownException:
+        pass
     finally:
+        # In this order, and every step also when an earlier one raises.
         try:
-            if executor is not None:
-                if node is not None:
-                    executor.remove_node(node)
-                executor.shutdown()
-            if node is not None:
-                node.destroy_node()
+            if executor is not None and node is not None:
+                executor.remove_node(node)
         finally:
-            rclpy.try_shutdown()
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+            try:
+                if executor is not None:
+                    executor.shutdown()
+            finally:
+                try:
+                    if node is not None:
+                        node.destroy_node()
+                finally:
+                    try:
+                        if initialized:
+                            rclpy.try_shutdown()
+                    finally:
+                        for sig, handler in previous.items():
+                            signal.signal(sig, handler)
 """
 
 
@@ -214,7 +315,10 @@ def _copyright_py(maintainer: str = "TODO") -> str:
 
 def _copyright_cpp(maintainer: str = "TODO") -> str:
     _validate_maintainer_name(maintainer)
-    return _APACHE2_CPP.format(maintainer=maintainer)
+    header = _APACHE2_CPP.format(maintainer=maintainer)
+    # The copyright test of newer ament_copyright skips such a first line in C++ too.
+    skipped = any(word in header.split("\n", 1)[0] for word in ("coding:", "coding="))
+    return "//\n" + header if skipped else header
 
 
 # Emitted into each lifecycle launch so installed packages are self-contained.
@@ -372,7 +476,7 @@ def generate_launch_description():
 
 
 def _generate_readme(name: str) -> str:
-    """Generate a basic README.md for the package."""
+    """README.md of a package with a node, a launch file and parameters."""
     return f"""# {name}
 
 TODO: Package description
@@ -514,6 +618,8 @@ private:
         component_include = "\n#include <rclcpp_components/register_node_macro.hpp>"
         component_register = f"\n\nRCLCPP_COMPONENTS_REGISTER_NODE({name}::{class_name}Node)\n"
 
+    # The base class is written with its namespace: in a package named lifecycle the class
+    # itself is LifecycleNode, and a callback that names only that would call itself.
     _write(pkg / "src" / f"{name}_node.cpp", cpp_header + f"""
 #include "{name}/{name}_node.hpp"
 {component_include}
@@ -521,7 +627,7 @@ namespace {name}
 {{
 
 {class_name}Node::{class_name}Node(const rclcpp::NodeOptions & options)
-: LifecycleNode("{name}", options)
+: rclcpp_lifecycle::LifecycleNode("{name}", options)
 {{
   declare_parameter("publish_rate", 50.0);
   RCLCPP_INFO(get_logger(), "Node created");
@@ -531,28 +637,28 @@ namespace {name}
 {class_name}Node::on_configure(const rclcpp_lifecycle::State & state)
 {{
   RCLCPP_INFO(get_logger(), "Configuring...");
-  return LifecycleNode::on_configure(state);
+  return rclcpp_lifecycle::LifecycleNode::on_configure(state);
 }}
 
 {class_name}Node::CallbackReturn
 {class_name}Node::on_activate(const rclcpp_lifecycle::State & state)
 {{
   RCLCPP_INFO(get_logger(), "Activating...");
-  return LifecycleNode::on_activate(state);
+  return rclcpp_lifecycle::LifecycleNode::on_activate(state);
 }}
 
 {class_name}Node::CallbackReturn
 {class_name}Node::on_deactivate(const rclcpp_lifecycle::State & state)
 {{
   RCLCPP_INFO(get_logger(), "Deactivating...");
-  return LifecycleNode::on_deactivate(state);
+  return rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
 }}
 
 {class_name}Node::CallbackReturn
 {class_name}Node::on_cleanup(const rclcpp_lifecycle::State & state)
 {{
   RCLCPP_INFO(get_logger(), "Cleaning up...");
-  return LifecycleNode::on_cleanup(state);
+  return rclcpp_lifecycle::LifecycleNode::on_cleanup(state);
 }}
 
 void {class_name}Node::on_offered_qos_incompatible(
@@ -662,7 +768,7 @@ TEST_F({class_name}Test, ManagedPublisherTransitions)
                        maintainer_name=maintainer_name,
                        maintainer_email=maintainer_email,
                        extra_exec=["launch", "launch_ros", "lifecycle_msgs", "rclpy"],
-                       extra_test=["std_msgs"])
+                       extra_test=["ament_cmake_gtest", "std_msgs"])
     _say(f"Created C++ package: {pkg}")
 
 
@@ -673,6 +779,7 @@ def _generate_python_lifecycle_node(name: str, class_name: str,
     return py_header + f"""
 import math
 import signal
+import traceback
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -684,11 +791,13 @@ class {class_name}Node(LifecycleNode):
 
     def __init__(self, **kwargs):
         super().__init__('{name}', **kwargs)
-        # Declare once: cleanup/reconfigure must not redeclare the parameter.
-        self.declare_parameter('publish_rate', 50.0)
-        self.timer = None
-        self._timer_period = None
-        self.get_logger().info('Node created (inactive)')
+        try:
+            self.timer = None
+            self._timer_period = None
+            # Declare once: cleanup/reconfigure must not redeclare the parameter.
+            self.declare_parameter('publish_rate', 50.0)
+            self.get_logger().info('Node created (unconfigured)')
+{_PYTHON_FAILED_CONSTRUCTOR}
 
     def on_configure(self, state: LifecycleState) -> TransitionCallbackReturn:
         rate = self.get_parameter('publish_rate').value
@@ -718,9 +827,12 @@ class {class_name}Node(LifecycleNode):
         return TransitionCallbackReturn.SUCCESS
 
     def on_deactivate(self, state: LifecycleState) -> TransitionCallbackReturn:
-        self._release_timer()
-        self.get_logger().info('Deactivated')
-        return super().on_deactivate(state)
+        # A node that fails to deactivate stays active and keeps its timer.
+        result = super().on_deactivate(state)
+        if result == TransitionCallbackReturn.SUCCESS:
+            self._release_timer()
+            self.get_logger().info('Deactivated')
+        return result
 
     def on_cleanup(self, state: LifecycleState) -> TransitionCallbackReturn:
         self._release_timer()
@@ -764,6 +876,18 @@ def create_python_package(name: str, dest: Path,
             maintainer_name=maintainer_name, maintainer_email=maintainer_email)
 
 
+# The file names of lint tests, the same as LINT_TESTS of skill_workspace_hook.py, which
+# looks for the other tests of a package. The generator writes some of these itself.
+_LINT_TEST_FILES = frozenset({"test_copyright.py", "test_flake8.py", "test_pep257.py",
+                              "test_xmllint.py", "test_mypy.py"})
+
+
+def _node_test_name(name: str) -> str:
+    """The test file of the node, also for a package named like a lint test."""
+    own = f"test_{name}.py"
+    return f"test_{name}_node.py" if own in _LINT_TEST_FILES else own
+
+
 def _python_files(pkg: Path, name: str, lifecycle: bool, maintainer_name: str,
                   maintainer_email: str, enclave: Optional[str]) -> None:
     dirs = [
@@ -791,6 +915,7 @@ def _python_files(pkg: Path, name: str, lifecycle: bool, maintainer_name: str,
         _write(pkg / name / f"{name}_node.py", py_header + f"""
 import math
 import signal
+import traceback
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -811,11 +936,8 @@ class {class_name}Node(Node):
             if not math.isfinite(period) or not 1.0 <= period * 1e9 < 2.0 ** 63:
                 raise ValueError('publish_rate is outside the timer duration range')
             self.timer = self.create_timer(period, self.timer_callback)
-        except Exception:
-            # A failed constructor never reaches main()'s node assignment.
-            self.destroy_node()
-            raise
-        self.get_logger().info('Node started')
+            self.get_logger().info('Node started')
+{_PYTHON_FAILED_CONSTRUCTOR}
 
     def timer_callback(self):
         pass  # Implement your logic here
@@ -849,6 +971,7 @@ if __name__ == '__main__':
     main()
 """)
 
+    # colcon test runs pytest only for a package that declares it here.
     _write(pkg / "setup.py", py_header + f"""
 from glob import glob
 
@@ -867,6 +990,7 @@ setup(
         ('share/' + package_name + '/config', ['config/params.yaml']),
     ],
     install_requires=['setuptools'],
+    extras_require={{'test': ['pytest']}},
     zip_safe=True,
     entry_points={{
         'console_scripts': [
@@ -887,11 +1011,12 @@ install_scripts=$base/lib/{name}
     publish_rate: 50.0
 """)
 
+    # The tests import the node inside the functions: the place of its import among
+    # those at the top would depend on the package name, and ament_flake8 checks it.
     if lifecycle:
-        _write(pkg / "test" / f"test_{name}.py", py_header + f"""
+        _write(pkg / "test" / _node_test_name(name), py_header + f"""
 import pytest
 import rclpy
-from {name}.{name}_node import {class_name}Node
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -902,6 +1027,7 @@ def init_rclpy():
 
 
 def test_node_creation():
+    from {name}.{name}_node import {class_name}Node
     node = {class_name}Node()
     assert node.get_name() == '{name}'
     node.destroy_node()
@@ -909,6 +1035,7 @@ def test_node_creation():
 
 def test_lifecycle_configure():
     from rclpy.lifecycle import TransitionCallbackReturn
+    from {name}.{name}_node import {class_name}Node
     node = {class_name}Node()
     ret = node.trigger_configure()
     assert ret == TransitionCallbackReturn.SUCCESS
@@ -917,6 +1044,7 @@ def test_lifecycle_configure():
 
 def test_lifecycle_activate():
     from rclpy.lifecycle import TransitionCallbackReturn
+    from {name}.{name}_node import {class_name}Node
     node = {class_name}Node()
     node.trigger_configure()
     ret = node.trigger_activate()
@@ -924,10 +1052,9 @@ def test_lifecycle_activate():
     node.destroy_node()
 """)
     else:
-        _write(pkg / "test" / f"test_{name}.py", py_header + f"""
+        _write(pkg / "test" / _node_test_name(name), py_header + f"""
 import pytest
 import rclpy
-from {name}.{name}_node import {class_name}Node
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -938,6 +1065,7 @@ def init_rclpy():
 
 
 def test_node_creation():
+    from {name}.{name}_node import {class_name}Node
     node = {class_name}Node()
     assert node.get_name() == '{name}'
     node.destroy_node()
@@ -1003,6 +1131,40 @@ def test_pep257():
     _say(f"Created Python package: {pkg}")
 
 
+def _generate_interfaces_readme(name: str) -> str:
+    """README.md of a package with message and service definitions only."""
+    return f"""# {name}
+
+TODO: Package description
+
+## Interfaces
+
+- `msg/Status.msg`: a status message with a header
+- `srv/SetMode.srv`: a service that sets a mode
+
+List every file that you add in `rosidl_generate_interfaces()` in `CMakeLists.txt`.
+
+## Usage
+
+Run from the root of the workspace:
+
+```bash
+colcon build --packages-select {name}
+source install/setup.bash
+ros2 interface show {name}/msg/Status
+ros2 interface show {name}/srv/SetMode
+```
+
+A C++ package that uses them needs `<depend>{name}</depend>` in its `package.xml` and, in its
+`CMakeLists.txt`:
+
+```cmake
+find_package({name} REQUIRED)
+target_link_libraries(my_target {name}::{name}__rosidl_typesupport_cpp)
+```
+"""
+
+
 def create_interfaces_package(name: str, dest: Path,
                               maintainer_name: str = "TODO",
                               maintainer_email: str = "todo@todo.com") -> None:
@@ -1052,7 +1214,7 @@ ament_package()
 """)
 
     # Generate README
-    _write(pkg / "README.md", _generate_readme(name))
+    _write(pkg / "README.md", _generate_interfaces_readme(name))
 
     _write_package_xml(pkg, name, "ament_cmake",
                        ["std_msgs"],
@@ -1088,7 +1250,6 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/hw_api_probe.log "${HW_API_PROBE_OUTPUT}"
 if(HW_API_PROBE_COMPILED)
   set(HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES 1 CACHE INTERNAL
     "ros2_control exposes on_export_*_interfaces() and the handle accessors")
-  add_definitions(-DHARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES)
   message(STATUS "ros2_control: framework-managed interfaces (on_export_*_interfaces)")
 else()
   set(HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES "" CACHE INTERNAL
@@ -1172,6 +1333,12 @@ HW_HEADER_MODERN_MEMBERS = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
   std::vector<hardware_interface::CommandInterface::SharedPtr> position_commands_;
   // State publications skipped because a handle lock was contended.
   std::size_t missed_state_updates_{0};
+#else
+  // Exported memory that the controllers write into. on_init() sizes it once,
+  // because the framework keeps the addresses of its elements.
+  std::vector<double> command_interface_values_;
+  // Humble also calls write() while INACTIVE; commands count only while ACTIVE.
+  bool active_{false};
 #endif"""
 
 HW_CONFIGURE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
@@ -1195,13 +1362,13 @@ HW_CONFIGURE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
       position_commands_[i] = get_command_interface_handle(position);
     }
   }
+#else
+  // A failed read() or write() leads here without on_deactivate().
+  active_ = false;
 #endif"""
 
 HW_ACTIVATE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
-  // Command interfaces hold NaN until a controller writes them. Start from the
-  // measured position, never an arbitrary zero, so the first write() has a
-  // finite target. Activation is not the real-time path, so waiting is allowed.
-  std::copy(hw_positions_.begin(), hw_positions_.end(), hw_commands_.begin());
+  // Activation is not the real-time path, so waiting for a handle is allowed.
   for (size_t i = 0; i < hw_commands_.size(); i++) {
     if (position_commands_[i] && !set_command(position_commands_[i], hw_commands_[i], true)) {
       return hardware_interface::CallbackReturn::ERROR;
@@ -1213,6 +1380,9 @@ HW_ACTIVATE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
       return hardware_interface::CallbackReturn::ERROR;
     }
   }
+#else
+  std::copy(hw_commands_.begin(), hw_commands_.end(), command_interface_values_.begin());
+  active_ = true;  // keep this last: a failed activation must not open write()
 #endif"""
 
 HW_DEACTIVATE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
@@ -1221,6 +1391,9 @@ HW_DEACTIVATE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
       return hardware_interface::CallbackReturn::ERROR;
     }
   }
+#else
+  active_ = false;
+  std::copy(hw_commands_.begin(), hw_commands_.end(), command_interface_values_.begin());
 #endif"""
 
 HW_CLEANUP_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
@@ -1255,6 +1428,15 @@ HW_WRITE_MODERN = """#ifdef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
       continue;  // NaN before any controller wrote, or an invalid command: not a target
     }
     hw_commands_[i] = command;
+  }
+#else
+  if (!active_) {
+    return hardware_interface::return_type::OK;
+  }
+  for (size_t i = 0; i < hw_commands_.size(); i++) {
+    if (std::isfinite(command_interface_values_[i])) {  // else keep the last valid command
+      hw_commands_[i] = command_interface_values_[i];
+    }
   }
 #endif"""
 
@@ -1306,7 +1488,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 
 # Detect ros2_control API (Lyrical/Rolling 6.x changed on_init signature)
 if(hardware_interface_VERSION VERSION_GREATER_EQUAL "6.0.0")
-  add_definitions(-DHARDWARE_INTERFACE_HAS_PARAMS_API)
+  set(HARDWARE_INTERFACE_HAS_PARAMS_API TRUE)
 endif()
 
 # Detect the hardware component API by compiling cmake/hw_api_probe, not by
@@ -1323,6 +1505,13 @@ target_include_directories(${{PROJECT_NAME}} PUBLIC
   $<BUILD_INTERFACE:${{CMAKE_CURRENT_SOURCE_DIR}}/include>
   $<INSTALL_INTERFACE:include/${{PROJECT_NAME}}>
 )
+# The installed header depends on these macros. PUBLIC exports them with the target: a package
+# that includes the header without them would see a class with another layout.
+foreach(api_macro HARDWARE_INTERFACE_HAS_PARAMS_API HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES)
+  if(${{api_macro}})
+    target_compile_definitions(${{PROJECT_NAME}} PUBLIC ${{api_macro}})
+  endif()
+endforeach()
 target_link_libraries(${{PROJECT_NAME}} PUBLIC
   hardware_interface::hardware_interface
   pluginlib::pluginlib
@@ -1414,9 +1603,8 @@ public:
     const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 private:
-  // Device-side buffers of this simulated interface. With manual export they
-  // are the interface memory; with framework-managed interfaces they are
-  // copied through the cached handles in read() and write().
+  // Device-side buffers of this simulated interface. hw_commands_ holds the last
+  // valid target of each joint, never a value that a controller only wrote.
   std::vector<double> hw_positions_;
   std::vector<double> hw_velocities_;
   std::vector<double> hw_commands_;
@@ -1432,14 +1620,42 @@ private:
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <string>
 
+#include <hardware_interface/lexical_casts.hpp>
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 namespace {name}
 {{
+
+namespace
+{{
+// The initial_value of the position state interface in the URDF, or 0.0.
+double initial_position(const hardware_interface::ComponentInfo & joint)
+{{
+  for (const auto & interface : joint.state_interfaces) {{
+    if (interface.name != hardware_interface::HW_IF_POSITION || interface.initial_value.empty()) {{
+      continue;
+    }}
+    try {{
+      const double value = hardware_interface::stod(interface.initial_value);
+      if (std::isfinite(value)) {{
+        return value;
+      }}
+    }} catch (const std::invalid_argument &) {{
+      // not a number: reported below
+    }}
+    RCLCPP_WARN(
+      rclcpp::get_logger("{name}"),
+      "initial_value '%s' of joint '%s' is not a finite number",
+      interface.initial_value.c_str(), joint.name.c_str());
+  }}
+  return 0.0;
+}}
+}}  // namespace
 
 hardware_interface::CallbackReturn {class_name}Hardware::on_init(
   const OnInitArgType & init_param)
@@ -1453,6 +1669,9 @@ hardware_interface::CallbackReturn {class_name}Hardware::on_init(
   hw_positions_.resize(info_.joints.size(), 0.0);
   hw_velocities_.resize(info_.joints.size(), 0.0);
   hw_commands_.resize(info_.joints.size(), 0.0);
+#ifndef HARDWARE_INTERFACE_HAS_ON_EXPORT_INTERFACES
+  command_interface_values_.resize(info_.joints.size(), 0.0);
+#endif
 
   RCLCPP_INFO(
     rclcpp::get_logger("{name}"), "Initialized with %zu joints",
@@ -1464,10 +1683,12 @@ hardware_interface::CallbackReturn {class_name}Hardware::on_configure(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {{
   RCLCPP_INFO(rclcpp::get_logger("{name}"), "Configuring...");
-  // Reset command and state values
-  std::fill(hw_positions_.begin(), hw_positions_.end(), 0.0);
-  std::fill(hw_velocities_.begin(), hw_velocities_.end(), 0.0);
-  std::fill(hw_commands_.begin(), hw_commands_.end(), 0.0);
+  // Reset state and command values. Real hardware reports its measured position instead.
+  for (size_t i = 0; i < info_.joints.size(); i++) {{
+    hw_positions_[i] = initial_position(info_.joints[i]);
+    hw_velocities_[i] = 0.0;
+    hw_commands_[i] = hw_positions_[i];
+  }}
 {HW_CONFIGURE_MODERN}
   return hardware_interface::CallbackReturn::SUCCESS;
 }}
@@ -1476,6 +1697,17 @@ hardware_interface::CallbackReturn {class_name}Hardware::on_activate(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {{
   RCLCPP_INFO(rclcpp::get_logger("{name}"), "Activating...");
+  // The first target is the measured position: neither zero nor a command from before the
+  // activation. Without a measurement there is no target, and the hardware stays INACTIVE.
+  for (const double position : hw_positions_) {{
+    if (!std::isfinite(position)) {{
+      RCLCPP_ERROR(
+        rclcpp::get_logger("{name}"),
+        "A joint has no finite position yet");
+      return hardware_interface::CallbackReturn::FAILURE;
+    }}
+  }}
+  std::copy(hw_positions_.begin(), hw_positions_.end(), hw_commands_.begin());
 {HW_ACTIVATE_MODERN}
   return hardware_interface::CallbackReturn::SUCCESS;
 }}
@@ -1520,7 +1752,8 @@ std::vector<hardware_interface::CommandInterface>
   std::vector<hardware_interface::CommandInterface> command_interfaces;
   for (size_t i = 0; i < info_.joints.size(); i++) {{
     command_interfaces.emplace_back(
-      info_.joints[i].name, hardware_interface::HW_IF_POSITION, &hw_commands_[i]);
+      info_.joints[i].name, hardware_interface::HW_IF_POSITION,
+      &command_interface_values_[i]);
   }}
   return command_interfaces;
 }}
@@ -1642,12 +1875,15 @@ Include the xacro snippet in your robot URDF:
 <xacro:include filename="$(find {name})/config/{name}.ros2_control.xacro"/>
 ```
 
-Load controllers:
+This package has no launch file. Start the controller manager from the launch file of your robot,
+with that URDF and `config/controllers.yaml`. Then load the controllers:
 ```bash
-ros2 launch {name} bringup.launch.py  # if using a launch file
-# or manually:
 ros2 control load_controller joint_state_broadcaster --set-state active
 ```
+
+A package that includes the header of this one has to link the CMake target `{name}::{name}`. The
+target has the macros that the header needs for the installed ros2_control. Without them the class
+has another size than in the library, and the program can crash.
 
 ## Configuration
 
@@ -1662,19 +1898,46 @@ ros2 control load_controller joint_state_broadcaster --set-state active
   is built instead.
 - `read()` and `write()` use only non-blocking handle access; a contended
   handle keeps its previous value for that cycle.
+- `on_configure()` sets the simulated position to the `initial_value` of the position state
+  interface in the URDF, or to 0.0.
 - A non-finite command (the NaN a command interface holds before any
   controller writes it, or an invalid value) is not a target: the last valid
-  command is kept. On activation the command is set to the measured position.
+  command is kept. A command that is written while the hardware is not ACTIVE is ignored.
+- On activation the command is set to the measured position. Without a finite
+  position the activation fails and the hardware stays INACTIVE.
 - This is a simulation template. It makes no real-time guarantee and provides
   no driver stop, watchdog, or limit enforcement.
+
+## A package from an older generator
+
+A new version of the generator does not change an existing package. In a hardware package whose
+`CMakeLists.txt` calls `add_definitions()` (`create_package.py` 0.2.0 or older):
+
+- `CMakeLists.txt`: replace the two `add_definitions()` calls by
+  `target_compile_definitions(${{PROJECT_NAME}} PUBLIC ...)` after `add_library()`, as in this
+  package, and build the packages that use the header again.
+- Humble: there `export_command_interfaces()` exports `hw_commands_` itself, so NaN and commands
+  from before the activation become positions. Export a second vector instead, and take over the
+  `#else` parts of `on_configure()`, `on_activate()`, `on_deactivate()` and `write()` and the
+  members `command_interface_values_` and `active_` from this package.
+- `on_configure()`: take over `initial_position()`, which reads the `initial_value` of the URDF.
+
+`create_package.py --force` writes all generated files again. Commit your changes first, because it
+replaces them.
 """)
 
     _write_package_xml(
         pkg, name, "ament_cmake",
         ["hardware_interface", "pluginlib", "rclcpp", "rclcpp_lifecycle"],
         maintainer_name=maintainer_name,
-        maintainer_email=maintainer_email)
+        maintainer_email=maintainer_email,
+        extra_test=["ament_cmake_gtest"])
     _say(f"Created hardware_interface package: {pkg}")
+
+
+def _robot_node(name: str, i: int) -> str:
+    """Node name of robot i in the fleet launch file and in the SROS2 policy."""
+    return f"{name}_robot_{i}"
 
 
 def _generate_fleet_launch(name: str, num_robots: int,
@@ -1704,7 +1967,7 @@ def _generate_fleet_launch(name: str, num_robots: int,
     node_{i} = {node_type}(
         package='{name}',
         executable='{name}_node',
-        name='{name}_robot_{i}',
+        name='{_robot_node(name, i)}',
         namespace='',
         parameters=[config],
         output='screen',
@@ -1782,8 +2045,8 @@ def _generate_sros2_enclave(name: str, dest: Path,
          "the `ros2 launch` process itself"),
         (_enclave_path(name), "/", name, f"`{name}_node` in `bringup.launch.py`"),
     ] + [
-        (_enclave_path(name, f"robot_{i}"), f"/robot_{i}", f"{name}_robot_{i}",
-         f"`{name}_robot_{i}` (namespace `/robot_{i}`) in `fleet.launch.py`")
+        (_enclave_path(name, f"robot_{i}"), f"/robot_{i}", _robot_node(name, i),
+         f"`{_robot_node(name, i)}` (namespace `/robot_{i}`) in `fleet.launch.py`")
         for i in range(1, robots + 1)
     ]
     policy = "".join(f"""    <enclave path="{path}">
@@ -1988,6 +2251,16 @@ def _yaml_key(name: str) -> str:
 _YAML11_NON_STRING_WORDS = frozenset({"yes", "no", "true", "false", "on", "off", "null"})
 
 
+def _excuse_long_lines(text: str) -> str:
+    """*text* with a noqa on each line of code that a long package name brings over the 99 columns of ament_flake8.
+
+    The package runs that linter on itself. The import and the entry point that hold the name cannot be shorter.
+    """
+    return ''.join(
+        line if len(line) <= 100 or line.startswith('#') else line[:-1] + '  # noqa: E501\n'
+        for line in text.splitlines(keepends=True))
+
+
 def _render_tree(name: str, kind: str, *, dest: Optional[Path] = None,
                  component: bool = False, lifecycle: bool = False, robots: int = 0,
                  sros2: bool = False, maintainer_name: str = "TODO",
@@ -2022,7 +2295,8 @@ def _render_tree(name: str, kind: str, *, dest: Optional[Path] = None,
             # This private config is passed explicitly to each generated fleet node.
             # Their remapped names/namespaces cannot match the single-node YAML key.
             config_path = pkg / "config" / "params.yaml"
-            _write(config_path, _read(config_path).replace(_yaml_key(name) + ':', '/**:', 1))
+            sink.add_file(config_path, _read(config_path).replace(_yaml_key(name) + ':', '/**:', 1),
+                          replace=True)
             _say(f"  + fleet launch for {robots} robots: {fleet_path}")
         if sros2:
             _generate_sros2_enclave(name, root, maintainer_name=maintainer_name,
@@ -2030,12 +2304,175 @@ def _render_tree(name: str, kind: str, *, dest: Optional[Path] = None,
                                     component=component and kind == "cpp",
                                     launch_files=launch_files)
             _say(f"  + SROS2 security enclave: {pkg / 'security'}")
+        for rel, text in list(sink.files.items()):
+            if rel.endswith('.py'):
+                sink.add_file(pkg / rel, _excuse_long_lines(text), replace=True)
     return sink
 
 
 def _render(name: str, kind: str, **options) -> Dict[str, str]:
     """Rendered files of one package, {relative path: text}."""
     return dict(_render_tree(name, kind, **options).files)
+
+
+# --- Writing a package ---------------------------------------------------------
+# A new package is completed in a hidden directory next to its place and renamed
+# once. In an existing package every new file is prepared and every file that
+# changes is copied and read back before the first change; then each file is moved
+# into the backup, and the new one takes its place. Where a file cannot be moved (its
+# own mount, a read-only directory), it is overwritten in place, which the copy makes
+# safe, but never when the file has another hard link: that would change too. Any
+# failure or Ctrl+C puts the old files back.
+#
+# Another program, such as an editor, can save a file at any time; the lock is only
+# for runs of this tool. So a file is checked after it was moved, where a new save
+# no longer reaches it, and only what this run wrote is undone. What remains is the
+# moment between the last look at a file and the next operation on it.
+
+# One fixed name in the package, so that a second run stops at the directory of an
+# active or killed one. Discovery by colcon skips names that start with a dot.
+_BACKUP = ".create_package-backup"
+# What flock() says on a file system without locks. Another run gets the same answer there.
+_NO_LOCKS = frozenset(getattr(errno, name, errno.EINVAL) for name in (
+    "EBADF", "EINVAL", "ENOLCK", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"))
+_CHANGED = "the file changed during this run"
+_NOT_REPLACEABLE = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EXDEV, errno.EBUSY})
+# A directory made with mode 0700 gets a private access list on newer Windows
+# Pythons, and the files renamed out of it would keep it.
+_PRIVATE_DIR = 0o700 if os.name == "posix" else 0o777
+
+
+class _WriteFailure(OSError):
+    """A failed write; the text says what the package looks like now."""
+
+
+class _NotWritten(OSError):
+    """A file of someone else, or in a state that is not ours to change: it is in its place as it was found."""
+
+
+def _sync(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):  # a file system without fsync
+            raise
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    """A complete copy with its mode and times, read back from the new file."""
+    data = source.read_bytes()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        _sync(stream.fileno())
+    shutil.copystat(source, target)
+    if target.read_bytes() != data:
+        raise OSError(errno.EIO, "the copy differs from the file", str(source))
+
+
+def _overwrite(target: Path, data: bytes, held: Path, old: Optional[bytes] = None) -> None:
+    """Write in place, which keeps the file's identity. Only for a file with a checked copy.
+
+    `held` is the link that this run may have made. With any other one, or with
+    another content than `old`, the file is not touched.
+    """
+    fd = os.open(target, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "r+b") as stream:
+        info = os.fstat(stream.fileno())
+        own = held.exists() and target.samefile(held)
+        if info.st_nlink > 1 + own:
+            raise _NotWritten(errno.EMLINK, "the file has another hard link and can only be overwritten in place, "
+                              "which would change that one too", str(target))
+        if old is not None:
+            if stream.read() != old:
+                raise _NotWritten(errno.EBUSY, _CHANGED, str(target))
+            stream.seek(0)
+        stream.write(data)
+        stream.flush()
+        os.ftruncate(stream.fileno(), len(data))
+        _sync(stream.fileno())
+
+
+def _take_metadata(source: Path, target: Path) -> None:
+    """Owner, mode and extended attributes (which hold ACLs) of source; the time stays new."""
+    old, new = source.stat(), target.stat()
+    if hasattr(os, "chown") and (old.st_uid, old.st_gid) != (new.st_uid, new.st_gid):
+        try:
+            os.chown(target, old.st_uid, old.st_gid)
+        except OSError as exc:
+            raise PermissionError(errno.EPERM, "cannot keep the owner", str(source)) from exc
+    shutil.copystat(source, target)
+    os.utime(target)
+
+
+def _reason(exc: BaseException) -> str:
+    if not isinstance(exc, OSError):
+        return "interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
+    text = exc.strerror or str(exc)
+    return f"{text}: '{exc.filename}'" if exc.filename else text
+
+
+def _write_failure(exc: BaseException, message: str) -> BaseException:
+    """The exception to raise after the cleanup, with the state of the package in its text."""
+    if isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt(message)
+    if not isinstance(exc, OSError):
+        print(f"Error: {message}", file=sys.stderr)
+        return exc
+    return _WriteFailure(message)
+
+
+def _settle(done: Callable[[], bool], step: Callable[[], None]) -> bool:
+    """Repeat a cleanup step until its check passes. A second Ctrl+C must not stop a restore."""
+    for _ in range(4):
+        try:
+            if done():
+                return True
+            step()
+        except BaseException:
+            continue
+    return False
+
+
+def _remove_tree(directory: Path) -> bool:
+    """Remove a directory that this run made for its own files."""
+    return _settle(lambda: not os.path.lexists(directory), lambda: shutil.rmtree(directory))
+
+
+def _is_ours(path: Path, data: bytes, identity: Optional[_Identity]) -> bool:
+    """Whether a new file is the one that this run wrote; without an identity, it may be incomplete."""
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    content = path.read_bytes()
+    return data.startswith(content) if identity is None else (
+        content == data and (info.st_dev, info.st_ino) == identity)
+
+
+def _remove_made(made: Sequence[Path], written: Dict[Path, Tuple[bytes, Optional[_Identity]]]) -> List[str]:
+    """Remove the new files and empty directories of this run; returns what is left.
+
+    A directory that holds anything stays and is not named: what is ours in it
+    is named itself, and the rest belongs to someone else. So does a file that
+    was changed or replaced since this run wrote it.
+    """
+    def is_gone(path: Path) -> bool:
+        return not os.path.lexists(path) or (not _is_ours(path, *written[path]) if path in written
+                                             else path.is_dir() and any(path.iterdir()))
+
+    return [str(path) for path in reversed(made)
+            if not _settle(lambda: is_gone(path), lambda: path.unlink() if path in written else path.rmdir())]
+
+
+def _make_directory(path: Path, made: List[Path]) -> None:
+    made.append(path)
+    try:
+        path.mkdir()
+    except FileExistsError:  # another process was faster, so it is not ours to remove
+        made.pop()
+        if not path.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path)) from None
 
 
 def _materialize(sink: _Sink, pkg: Path) -> None:
@@ -2046,16 +2483,397 @@ def _materialize(sink: _Sink, pkg: Path) -> None:
         _write(pkg / rel, text)
 
 
-def _generate(name: str, dest: Path, kind: str, **options) -> None:
-    """Write a rendered package. Callers validate the name and destination."""
+def _write_new_package(sink: _Sink, pkg: Path) -> None:
+    """All of the package or nothing: it appears with one rename."""
+    made: List[Path] = []
+    staging = pkg.parent / f".create_package-{uuid.uuid4().hex[:8]}"
+    staged = staging / pkg.name
+    complete = False
+    try:
+        missing = [pkg.parent, *pkg.parent.parents]
+        for directory in reversed(missing[:next((i for i, d in enumerate(missing) if d.is_dir()), None)]):
+            _make_directory(directory, made)
+        staging.mkdir(mode=_PRIVATE_DIR)
+        _materialize(sink, staged)
+        complete = True
+        if os.path.lexists(pkg):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(pkg))
+        try:
+            os.rename(staged, pkg)
+        except OSError:
+            if os.path.lexists(pkg):  # another run was faster
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(pkg)) from None
+            raise
+    except BaseException as exc:
+        placed = complete and not os.path.lexists(staged)
+        left = [] if _remove_tree(staging) else [str(staging)]
+        if not placed:
+            left += _remove_made(made, {})
+        state = "The package is complete." if placed else "No package was written."
+        if left:
+            state += f" Delete what could not be removed: {', '.join(left)}"
+        raise _write_failure(exc, f"cannot write the package '{pkg}': {_reason(exc)}. {state}") from exc
+    if not _remove_tree(staging):
+        print(f"Note: '{staging}' could not be removed; delete it.", file=sys.stderr)
+
+
+# The files that change with their content from before, new files, new directories.
+_Plan = Tuple[Dict[str, bytes], List[str], List[str]]
+
+
+def _plan_update(sink: _Sink, pkg: Path) -> _Plan:
+    """What an update changes; refuses what cannot be written.
+
+    Nothing is written here, so a read-only file stops the run before any change.
+    So does another hard link of a file that cannot be replaced by a rename.
+    """
+    closed = None if os.access(pkg, os.W_OK | os.X_OK) else pkg  # no place for the files to rename
+    changed: Dict[str, bytes] = {}
+    new_files, problems = [], []
+    new_dirs = [rel for rel in sorted(sink.dirs) if not os.path.lexists(pkg / rel)]
+    for rel, text in sink.files.items():
+        target = pkg / rel
+        try:
+            info = os.lstat(target)
+            mode = info.st_mode
+            in_place = closed or (None if os.access(target.parent, os.W_OK | os.X_OK) else target.parent)
+            if not stat.S_ISREG(mode):
+                problems.append((rel, "not a regular file"))
+                continue
+            content = target.read_bytes()
+            if content == _file_bytes(text):
+                continue
+            if not mode & 0o222 or not os.access(target, os.W_OK):  # for root as well
+                problems.append((rel, "read-only"))
+            elif in_place and info.st_nlink > 1:
+                problems.append((rel, f"has another hard link, which would change too in the read-only "
+                                      f"directory '{in_place}'"))
+            else:
+                changed[rel] = content
+        except FileNotFoundError:
+            new_files.append(rel)
+        except OSError as exc:  # what cannot be read cannot be backed up
+            problems.append((rel, exc.strerror or str(exc)))
+    for rel in new_dirs + new_files:
+        parent = (pkg / rel).parent
+        if parent.is_dir() and not os.access(parent, os.W_OK | os.X_OK):
+            problems.append((rel, f"cannot be created in the read-only directory '{parent}'"))
+    if problems:
+        raise _WriteFailure("\n".join([
+            f"cannot write the package '{pkg}'. Nothing was written.",
+            *(f"  {rel}  [{problem}]" for rel, problem in problems)]))
+    return changed, new_files, new_dirs
+
+
+def _unfinished_run(backup: Path) -> _WriteFailure:
+    return _WriteFailure(
+        f"'{backup}' exists, so another run is writing this package or an earlier one was stopped. "
+        "Nothing was written. If no other run is active, its directory 'before' has the earlier "
+        "content of the files that the stopped run was changing, and 'held' the replaced files "
+        "themselves: copy back what you need, delete "
+        f"'{backup}', and run the command again.")
+
+
+def _outer_backup(pkg: Path) -> Path:
+    """The backup of a package that is read-only itself, with one name for each way to write its path."""
+    info = pkg.stat()
+    return Path(tempfile.gettempdir()) / f"create_package-backup-{info.st_dev:x}-{info.st_ino:x}"
+
+
+def _refuse_unfinished(pkg: Path) -> None:
+    places = [pkg / _BACKUP]
+    with contextlib.suppress(OSError):  # no temporary directory is usable, which is no problem yet
+        places.append(_outer_backup(pkg))
+    for backup in places:
+        if os.path.lexists(backup):
+            raise _unfinished_run(backup)
+
+
+def _lock(pkg: Path) -> Optional[int]:
+    """Keep other runs out of the package until the descriptor is closed; None where no lock exists.
+
+    The lock is on the directory itself. So it needs no permission to write, is
+    the same one for every path and user, and ends with the process.
+    """
+    if fcntl is None:
+        return None
+    fd = os.open(pkg, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise _WriteFailure(f"another run is writing this package: '{pkg}'. Nothing was written. Run the "
+                            "command again when it has ended.") from None
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, OSError) and exc.errno in _NO_LOCKS:
+            return None
+        raise
+    return fd
+
+
+def _open_backup(pkg: Path) -> Tuple[Path, Optional[int]]:
+    """(new backup directory, lock to close after its removal)."""
+    lock = _lock(pkg)
+    backup = pkg / _BACKUP
+    try:
+        _refuse_unfinished(pkg)  # again: a run that was active until now may have been killed
+        try:
+            backup.mkdir(mode=_PRIVATE_DIR)
+            return backup, lock
+        except OSError as exc:
+            if exc.errno not in _NOT_REPLACEABLE:
+                raise
+        # The files can be writable in a directory that is not. Another run could then have its backup elsewhere.
+        if lock is None:
+            raise _WriteFailure(f"cannot write the package '{pkg}'. Nothing was written. The directory is read-only, "
+                                "and it cannot be locked against another run here: make it writable.")
+        backup = _outer_backup(pkg)
+        backup.mkdir(mode=_PRIVATE_DIR)
+        return backup, lock
+    except BaseException as exc:
+        if lock is not None:
+            os.close(lock)
+        if isinstance(exc, FileExistsError):
+            raise _unfinished_run(backup) from None
+        raise
+
+
+def _place(source: Path, target: Path) -> None:
+    """Give a file a name that is free, and never replace a file that appears there."""
+    try:
+        if source.is_symlink():
+            raise OSError(errno.EPERM, "a hard link may lead to the file behind it", str(source))
+        os.link(source, target)
+    except FileExistsError:
+        raise
+    except OSError:  # no hard links here
+        if os.path.lexists(target):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target)) from None
+        os.rename(source, target)
+
+
+def _replace_file(pkg: Path, backup: Path, rel: str) -> None:
+    """Give a file its new content: by two renames, or in place where they are not possible.
+
+    The old file is checked once it is in the backup: what was saved until then is in it.
+    """
+    target, new, held = pkg / rel, backup / "new" / rel, backup / "held" / rel
+    old = (backup / "before" / rel).read_bytes()
+    if backup.parent == pkg:
+        try:
+            _take_metadata(target, new)
+            held.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(target, held)  # the old file itself, with its owner and other names
+            if held.is_symlink() or held.read_bytes() != old:
+                _place(held, target)
+                raise _NotWritten(errno.EBUSY, _CHANGED, str(target))
+            _place(new, target)
+            return
+        except _NotWritten:
+            raise
+        except OSError as exc:
+            if exc.errno not in _NOT_REPLACEABLE:
+                raise
+    if held.exists():
+        _place(held, target)
+    _overwrite(target, new.read_bytes(), held, old)
+
+
+# Files whose writing has begun and not ended: the content that _overwrite() starts from, and the one it writes.
+_Unfinished = Dict[str, Tuple[bytes, bytes]]
+
+
+def _is_written(content: bytes, data: bytes, unfinished: Optional[Tuple[bytes, bytes]]) -> bool:
+    """Whether a content comes from this run: the new one, or a part of it over the rest of what was there."""
+    if content == data:
+        return True
+    if unfinished is None:
+        return False
+    start, goal = unfinished
+    done = len(os.path.commonprefix([content, goal]))
+    return content[done:] == start[done:]
+
+
+def _restore_file(pkg: Path, backup: Path, rel: str, data: bytes, unfinished: _Unfinished) -> bool:
+    """Undo _replace_file from any point at which it can stop; True when a file that this run did not write is back.
+
+    A content that this run did not write stays.
+    """
+    target, before, held = pkg / rel, backup / "before" / rel, backup / "held" / rel
+    old = before.read_bytes()
+    if not os.path.lexists(target):
+        if held.exists():
+            _place(held, target)
+        return True  # without the old file in the backup, someone else has deleted it
+    content = target.read_bytes()
+    if held.exists() and not target.samefile(held) and content == data:
+        try:
+            os.replace(held, target)
+            return True
+        except OSError:
+            if held.read_bytes() != old:
+                raise
+    if content != old and _is_written(content, data, unfinished.get(rel)):
+        unfinished[rel] = content, old
+        _overwrite(target, old, held)
+        shutil.copystat(before, target)
+    return False
+
+
+def _same_content(first: Path, second: Path) -> bool:
+    return first.is_file() and first.read_bytes() == second.read_bytes()
+
+
+def _update_package(sink: _Sink, pkg: Path) -> None:
+    """Write over an existing package, or leave every file as it was."""
+    _refuse_unfinished(pkg)
+    failed = f"cannot write the package '{pkg}'"
+    try:
+        changed, new_files, new_dirs = _plan_update(sink, pkg)
+        if not (changed or new_files or new_dirs):
+            return
+        backup, lock = _open_backup(pkg)
+    except _WriteFailure:
+        raise
+    except BaseException as exc:
+        raise _write_failure(exc, f"{failed}: {_reason(exc)}. Nothing was written.") from exc
+    try:
+        _change_package(sink, pkg, backup, (changed, new_files, new_dirs), failed)
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: _Plan, failed: str) -> None:
+    """The changes of a plan, or their undoing, and the removal of the backup."""
+    changed, new_files, new_dirs = plan
+    data = {rel: _file_bytes(sink.files[rel]) for rel in (*changed, *new_files)}
+    made: List[Path] = []
+    written: Dict[Path, Tuple[bytes, Optional[_Identity]]] = {}  # of the new files
+    touched: List[str] = []  # the files that may have another content, or no name, because of this run
+    unfinished: _Unfinished = {}
+    try:
+        if _plan_update(sink, pkg) != plan:  # also when another run ended before the backup was ours
+            raise OSError(errno.EBUSY, "the package changed during this run", str(pkg))
+        for rel in changed:
+            _copy_file(pkg / rel, backup / "before" / rel)
+            if (backup / "before" / rel).read_bytes() != changed[rel]:
+                raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
+            _mkdir((backup / "new" / rel).parent)
+            _write(backup / "new" / rel, sink.files[rel])
+        for rel in new_dirs:
+            _make_directory(pkg / rel, made)
+        for rel in new_files:
+            path = pkg / rel
+            made.append(path)
+            written[path] = data[rel], None
+            try:
+                written[path] = data[rel], _write(path, sink.files[rel])
+            except FileExistsError:  # made by someone else in the meantime
+                made.pop()
+                del written[path]
+                raise
+        for rel in changed:
+            if not _same_content(pkg / rel, backup / "before" / rel):
+                raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
+            touched.append(rel)
+            unfinished[rel] = (backup / "before" / rel).read_bytes(), data[rel]
+            try:
+                _replace_file(pkg, backup, rel)
+            except _NotWritten:
+                touched.remove(rel)
+                raise
+            del unfinished[rel]
+        for rel in changed:  # a program that had the old file open can have written into it since
+            held = backup / "held" / rel
+            if held.exists() and not _same_content(held, backup / "before" / rel):
+                raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
+    except BaseException as exc:
+        state = _undo_package(pkg, backup, changed, data, touched, unfinished, made, written)
+        raise _write_failure(exc, f"{failed}: {_reason(exc)}. {state}") from exc
+    if not _remove_tree(backup):
+        print(f"Note: the package is complete, but '{backup}' with the earlier files could not be "
+              "removed; delete it.", file=sys.stderr)
+
+
+def _undo_package(pkg: Path, backup: Path, start: Dict[str, bytes], data: Dict[str, bytes], touched: List[str],
+                  unfinished: _Unfinished, made: List[Path],
+                  written: Dict[Path, Tuple[bytes, Optional[_Identity]]]) -> str:
+    """Undo what this run wrote, and nothing else; returns what the package looks like now.
+
+    *start* is the content that the files had at the start: a copy in the backup can be incomplete.
+    """
+    returned: Set[str] = set()
+    unread: List[str] = []
+
+    def restore(rel: str) -> None:
+        if _restore_file(pkg, backup, rel, data[rel], unfinished):
+            returned.add(rel)
+
+    def differs(rel: str) -> bool:
+        try:
+            return (pkg / rel).is_symlink() or not (pkg / rel).is_file() or (pkg / rel).read_bytes() != start[rel]
+        except BaseException:  # also a second Ctrl+C: the message is needed now
+            unread.append(rel)
+            return False
+
+    def has_an_edit(rel: str) -> bool:
+        target, held = pkg / rel, backup / "held" / rel
+        try:
+            old = (backup / "before" / rel).read_bytes()
+            return (target.exists() and not _is_written(target.read_bytes(), data[rel], unfinished.get(rel))
+                    or held.exists() and held.read_bytes() != old)
+        except BaseException:
+            return False
+
+    lost = sorted(rel for rel in touched
+                  if not _settle(lambda: rel in returned or _same_content(pkg / rel, backup / "before" / rel),
+                                 lambda: restore(rel)))
+    left = _remove_made(made, written)
+    # What someone else has changed, in files that this run did not write or has given back.
+    others = sorted({rel for rel in start if rel not in lost and differs(rel)}
+                    | {rel for rel in data if rel not in start and os.path.lexists(pkg / rel)
+                       and str(pkg / rel) not in left})
+    state = f"Changed by another program, and left as it is: {', '.join(others)}. " if others else ""
+    if unread:
+        state += f"Could not be read again: {', '.join(sorted(unread))}. "
+    if lost:
+        state += (f"These files could not be put back: {', '.join(lost)}. Their earlier content "
+                  f"is in '{backup / 'before'}': copy it back, then delete '{backup}'.")
+        edited = [rel for rel in lost if has_an_edit(rel)]
+        if edited:
+            state += (f" Compare before you copy: another program has saved {', '.join(edited)} during this run.")
+            if any((backup / "held" / rel).exists() for rel in edited):
+                state += f" '{backup / 'held'}' has the files that were replaced."
+    else:
+        state += f"Every {'other ' if others or unread else ''}file is as it was before."
+        if not _remove_tree(backup):
+            left.append(str(backup))
+    if left:
+        state += f" Delete what could not be removed: {', '.join(left)}"
+    return state
+
+
+def _generate(name: str, dest: Path, kind: str, exists: bool, **options) -> None:
+    """Write a rendered package. Callers validate the name and destination.
+
+    They also say whether the package exists: one that appears after they looked
+    belongs to another process and is not written over.
+    """
     sink = _render_tree(name, kind, dest=Path(dest), **options)
-    _materialize(sink, Path(dest) / name)
+    pkg = Path(dest) / name
+    if exists:
+        _update_package(sink, pkg)
+    else:
+        _write_new_package(sink, pkg)
     for message in sink.messages:
         print(message)
 
 
-def _create(name: str, dest: Path, kind: str, **options) -> None:
-    """Library entry: reject unusable names before anything is written."""
+def _create(name: str, dest: Path, kind: str, *, maintainer_email: str = "todo@todo.com", **options) -> None:
+    """Library entry: reject unusable names and addresses before anything is written."""
+    _validate_maintainer_email(maintainer_email)
     errors, notes = _name_findings(
         name, kind, **{k: v for k, v in options.items()
                        if k in ("component", "lifecycle", "robots", "sros2")})
@@ -2063,8 +2881,7 @@ def _create(name: str, dest: Path, kind: str, **options) -> None:
         print(f"Note: {note}", file=sys.stderr)
     if errors:
         raise ValueError(f"Package name '{name}' is invalid: " + "; ".join(errors))
-    _package_path(name, dest)
-    _generate(name, dest, kind, **options)
+    _generate(name, dest, kind, _package_path(name, dest).exists(), maintainer_email=maintainer_email, **options)
 
 
 # --- Package name checks -------------------------------------------------------
@@ -2136,12 +2953,13 @@ def _run(argv: Sequence[str], cwd: Optional[Path], timeout: float) -> Optional[T
 _PROBE_CACHE: Dict[Tuple[str, ...], Optional[Tuple[int, str]]] = {}
 
 
-def _cached(runner: Runner, argv: Sequence[str], timeout: float) -> Optional[Tuple[int, str]]:
+def _cached(runner: Runner, argv: Sequence[str], timeout: float,
+            cwd: Optional[Path] = None) -> Optional[Tuple[int, str]]:
     if runner is not _run:
-        return runner(argv, None, timeout)
+        return runner(argv, cwd, timeout)
     key = tuple(argv)
     if key not in _PROBE_CACHE:
-        _PROBE_CACHE[key] = _run(argv, None, timeout)
+        _PROBE_CACHE[key] = _run(argv, cwd, timeout)
     return _PROBE_CACHE[key]
 
 
@@ -2226,21 +3044,66 @@ def _required_cxx_standard(cmakelists: str, environ: Dict[str, str]) -> Tuple[in
     return standard, evidence
 
 
+def _cxx_command(environ: Dict[str, str]) -> List[str]:
+    """The host C++ compiler as CMake picks it from CXX, or an empty list."""
+    command = shlex.split(environ.get("CXX") or "c++")
+    compiler = shutil.which(command[0]) if command else None
+    return [compiler, *command[1:]] if compiler else []
+
+
 def _predefined_macros(standard: int, environ: Dict[str, str], runner: Runner) -> Tuple[Set[str], str]:
     """Object-like macros the host C++ compiler predefines in GNU mode.
 
     CMake builds with extensions on by default (CMAKE_CXX_EXTENSIONS), and GNU
     mode predefines plain names such as `linux`. Empty when no compiler runs.
     """
-    command = shlex.split(environ.get("CXX") or "c++")
-    compiler = shutil.which(command[0]) if command else None
-    if compiler is None:
+    command = _cxx_command(environ)
+    if not command:
         return set(), ""
-    result = _cached(runner, [compiler, *command[1:], f"-std=gnu++{max(standard, 17)}",
+    result = _cached(runner, [*command, f"-std=gnu++{max(standard, 17)}",
                               "-dM", "-E", "-x", "c++", os.devnull], _COMPILER_TIMEOUT)
     if result is None or result[0] != 0:
-        return set(), compiler
-    return set(re.findall(r'^#define ([A-Za-z_][A-Za-z0-9_]*)(?=\s|$)', result[1], re.M)), compiler
+        return set(), command[0]
+    return set(re.findall(r'^#define ([A-Za-z_][A-Za-z0-9_]*)(?=\s|$)', result[1], re.M)), command[0]
+
+
+# System headers of the generated C++ code on every supported distribution
+# (Humble, Jazzy, Kilted, Lyrical and Rolling): those that the rosidl sources of a
+# message package read, and those that rclcpp.hpp adds. gtest.h adds regex.h,
+# sys/stat.h and sys/wait.h to the test file of a C++ or hardware package. The
+# names of the ROS C libraries (rcl_*, rmw_*) are not checked.
+_MESSAGE_CXX_HEADERS = ("cctype", "cerrno", "clocale", "cstddef", "cstdint", "cstdio", "cstdlib",
+                        "cstring", "ctime", "cwchar", "pthread.h", "strings.h")
+_NODE_CXX_HEADERS = _MESSAGE_CXX_HEADERS + ("cmath", "csignal", "cwctype", "cxxabi.h", "libintl.h",
+                                            "regex.h", "sys/stat.h", "sys/wait.h", "unistd.h")
+
+
+def _system_name_compiler(name: str, headers: Sequence[str], environ: Dict[str, str], runner: Runner) -> str:
+    """The host compiler if it refuses a namespace of this name after the system headers.
+
+    Those headers declare functions and types such as signal(), index() and
+    struct stat globally. An empty answer means no clash or no evidence: the
+    candidate has to fail where a neutral name passes.
+    """
+    command = _cxx_command(environ)
+    if not command:
+        return ""
+    source = "".join(f"#if __has_include(<{header}>)\n#include <{header}>\n#endif\n"
+                     for header in headers) + "namespace PROBE_NAMESPACE {}\n"
+    file_name = "messages.cpp" if headers == _MESSAGE_CXX_HEADERS else "node.cpp"
+    try:
+        with tempfile.TemporaryDirectory(prefix="create_package_probe_") as tmp:
+            _write(Path(tmp) / file_name, source)
+            for candidate, compiles in ((name, False), (_CONTROL_NAME, True)):
+                # The global names do not depend on the standard; C++14 reads <cmath> fastest.
+                result = _cached(runner, [*command, "-std=gnu++14", "-fsyntax-only",
+                                          f"-DPROBE_NAMESPACE={candidate}", file_name],
+                                 _COMPILER_TIMEOUT, Path(tmp))
+                if result is None or (result[0] == 0) is not compiles:
+                    return ""
+    except OSError:
+        return ""
+    return command[0]
 
 
 def _startup_modules(runner: Runner) -> Optional[Set[str]]:
@@ -2281,6 +3144,19 @@ def _python_imports(files: Dict[str, str]) -> Dict[str, str]:
             for module in names:
                 imports.setdefault(module.split(".")[0], rel)
     return imports
+
+
+# Modules that no generated file names, but that rclpy, or pytest with its plugins and the
+# linters, import in turn. colcon runs the tests from the package directory, so a package
+# of that name hides them. For each of these the generated package was seen to fail on
+# Humble, Jazzy, Kilted, Lyrical and Rolling; a module that only some of them import is
+# not listed.
+_IMPORTED_BY_RCLPY = frozenset({
+    "builtin_interfaces", "rcl_interfaces", "rosgraph_msgs", "rosidl_parser", "rpyutils"})
+_IMPORTED_BY_TESTS = frozenset({
+    "ament_index_python", "ament_lint", "ament_xmllint", "colcon_core", "flake8", "iniconfig",
+    "lark", "launch_testing", "launch_testing_ros_pytest_entrypoint", "mccabe", "osrf_pycommon",
+    "pluggy", "py", "pycodestyle", "pydocstyle", "pyflakes", "snowballstemmer"})
 
 
 def _excluded_packages(setup_py: str) -> Set[str]:
@@ -2353,6 +3229,12 @@ def _name_findings(name: str, kind: str, *, component: bool = False, lifecycle: 
         errors.append("REP 144 requires at least two characters")
     if kind == "interfaces" and "__" not in name and not _ROSIDL_PACKAGE_NAME.match(name):
         errors.append("rosidl rejects interface package names that end with an underscore")
+    if kind == "python" and name.endswith("_"):
+        errors.append("setuptools rejects the distribution name of a Python package that ends with an "
+                      "underscore, so it does not build")
+    elif robots and kind == "cpp" and "__" not in name and "__" in _robot_node(name, 1):
+        errors.append(f"--robots would name a node '{_robot_node(name, 1)}', and ROS does not start a node "
+                      "with two underscores in a row in its name")
     python_module = kind in ("python", "interfaces")
     cxx_namespace = kind in ("cpp", "hardware_interface", "interfaces")
     if python_module and keyword.iskeyword(name):
@@ -2379,6 +3261,26 @@ def _name_findings(name: str, kind: str, *, component: bool = False, lifecycle: 
             errors.append(f"the C++ compiler {compiler} predefines the macro '{name}' in "
                           "the GNU mode that CMake uses by default, so the generated C++ "
                           "namespace does not compile")
+    if cxx_namespace and not errors:
+        compiler = _system_name_compiler(name, _NODE_CXX_HEADERS, env, run)
+        rejects = f"the C++ compiler {compiler} rejects a namespace '{name}' because the system headers "
+        if compiler and (kind != "interfaces"
+                         or _system_name_compiler(name, _MESSAGE_CXX_HEADERS, env, run)):
+            errors.append(rejects + "that the generated files include declare that name, so the generated "
+                          "C++ namespace does not compile")
+        elif compiler:
+            notes.append(rejects + "of rclcpp or gtest declare that name: whether the message package "
+                         "builds depends on the distribution, and a C++ node or test that includes its messages "
+                         "does not compile")
+    if kind in ("cpp", "hardware_interface") and name.endswith("_") and not errors:
+        notes.append("the schema of package.xml has no names that end with an underscore: the package builds, but "
+                     "its xmllint test fails")
+    if kind == "cpp" and name == "main":
+        errors.append("the generated src/main.cpp defines main(), and a namespace of that name "
+                      "in the same file does not compile")
+    if kind == "interfaces" and name == "main":
+        notes.append("'main' becomes the C++ namespace of the messages, so a C++ source file that "
+                     "defines main() cannot include them")
     if kind == "python":
         excluded = _excluded_packages(candidate.files["setup.py"])
         if name in excluded:
@@ -2414,9 +3316,16 @@ def _name_findings(name: str, kind: str, *, component: bool = False, lifecycle: 
         if name in imported and location not in ("built-in", "frozen"):
             errors.append(f"the generated {imported[name]} imports '{name}', which would "
                           "resolve to this package instead")
+        elif name in _IMPORTED_BY_RCLPY | _IMPORTED_BY_TESTS:
+            user = "rclpy imports" if name in _IMPORTED_BY_RCLPY else "the generated lint tests need"
+            errors.append(f"{user} the module '{name}', which would resolve to this package instead")
     stdlib = name in getattr(sys, "stdlib_module_names", ()) and location == "path"
     if stdlib and not errors and kind == "python":
-        error, note = _shadowing_evidence(name, options, run)
+        try:
+            error, note = _shadowing_evidence(name, options, run)
+        except OSError as exc:
+            error, note = None, (f"could not check in a temporary directory whether '{name}' hides the "
+                                 f"standard library module for setup.py and pytest ({_reason(exc)})")
         if error:
             errors.append(error)
         if note:
@@ -2424,7 +3333,9 @@ def _name_findings(name: str, kind: str, *, component: bool = False, lifecycle: 
     if stdlib and not errors:
         notes.append(f"'{name}' is also a standard library module: any process with this "
                      "package's install space on PYTHONPATH imports this package instead "
-                     "of the standard library module")
+                     "of the standard library module"
+                     + (", and its flake8 test fails on Lyrical and Rolling (A005)"
+                        if kind == "python" else ""))
     return errors, notes
 
 
@@ -2566,11 +3477,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                              "package directory; stops without writing if files from other "
                              "options would remain (it never deletes files)")
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # a path may hold what the terminal cannot show
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     # Reject flag combinations that would otherwise be silently ignored
     problem = _option_problem(args.type, args.component, args.lifecycle, args.robots, args.sros2)
     if problem:
         parser.error(problem)
+    if not args.dest:  # an unset shell variable; Path("") would be the current directory
+        parser.error("--dest must not be empty (use . for the current directory)")
     options = dict(component=args.component, lifecycle=args.lifecycle,
                    robots=args.robots, sros2=args.sros2)
 
@@ -2582,41 +3497,41 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if errors:
         sys.exit(1)
 
-    # Lightweight email check: just reject whitespace and characters that
-    # would still be problematic inside an XML attribute. We intentionally
-    # allow internal addresses without a TLD (e.g. `dev@localhost`) and
-    # leave full RFC 5322 validation out of scope.
-    if not re.fullmatch(r'[^\s<>"\']+@[^\s<>"\']+', args.maintainer_email):
-        print(f"Error: Maintainer email '{args.maintainer_email}' appears "
-              f"invalid (must contain '@' and no whitespace or quote chars).",
-              file=sys.stderr)
+    try:
+        _validate_maintainer_email(args.maintainer_email)
+    except ValueError as exc:
+        print(f"Error: {exc}.", file=sys.stderr)
         sys.exit(1)
 
     dest = Path(args.dest)
     try:
         _validate_maintainer_name(args.maintainer_name)
-        _package_path(args.name, dest)
+        pkg_dir = _package_path(args.name, dest)
+        exists = pkg_dir.exists()
     except ValueError as exc:
         parser.error(str(exc))
-    if not dest.exists():
-        dest.mkdir(parents=True)
+    except OSError as exc:
+        print(f"Error: cannot read the destination: {_reason(exc)}", file=sys.stderr)
+        sys.exit(1)
 
     # Overwrite protection
-    pkg_dir = dest / args.name
-    if pkg_dir.exists() and not args.force:
+    if exists and not args.force:
         print(f"Warning: Package directory '{pkg_dir}' already exists. "
               f"Use --force to overwrite.", file=sys.stderr)
         sys.exit(1)
-    if pkg_dir.exists():
+    try:
         refusal = _force_refusal(args.name, pkg_dir, _Combo(args.type, args.component, args.lifecycle,
                                                             args.robots, args.sros2),
-                                 args.maintainer_name, args.maintainer_email)
+                                 args.maintainer_name, args.maintainer_email) if exists else None
         if refusal:
             print(refusal, file=sys.stderr)
             sys.exit(1)
-
-    _generate(args.name, dest, args.type, maintainer_name=args.maintainer_name,
-              maintainer_email=args.maintainer_email, **options)
+        _generate(args.name, dest, args.type, exists, maintainer_name=args.maintainer_name,
+                  maintainer_email=args.maintainer_email, **options)
+    except (OSError, KeyboardInterrupt) as exc:
+        unknown = f"interrupted. If '{pkg_dir / _BACKUP}' exists, it has the earlier files"
+        print(f"Error: {str(exc) or unknown}", file=sys.stderr)
+        sys.exit(130 if isinstance(exc, KeyboardInterrupt) else 1)
 
 
 if __name__ == "__main__":

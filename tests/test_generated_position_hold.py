@@ -31,6 +31,8 @@ class HoldProbeHardware {
 public:
   std::vector<double> hw_positions_;
   std::vector<double> hw_commands_;
+  std::vector<double> command_interface_values_;
+  bool active_{true};
   hardware_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State &);
 };
 ''' + method + '''
@@ -39,10 +41,13 @@ int main() {
   const std::vector<double> observed = {''' + values + '''};
   hw.hw_positions_ = observed;
   hw.hw_commands_.assign(observed.size(), 100.0);
+  hw.command_interface_values_.assign(observed.size(), 200.0);
   if (hw.on_deactivate(rclcpp_lifecycle::State{}) !=
       hardware_interface::CallbackReturn::SUCCESS) return 1;
   if (hw.hw_positions_ != observed) return 2;
   if (hw.hw_commands_ != observed) return 3;
+  if (hw.command_interface_values_ != observed) return 4;  // what Humble exports
+  if (hw.active_) return 5;
   return 0;
 }
 ''', encoding='utf-8')

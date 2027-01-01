@@ -147,107 +147,214 @@ sudo apt install ros-humble-rmf-fleet-adapter ros-humble-rmf-traffic-ros2
 ### Fleet adapter implementation pattern
 
 ```python
-from rclpy.node import Node
-from rmf_fleet_msgs.msg import FleetState, RobotState, RobotMode, Location
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from nav2_msgs.action import NavigateToPose
-from rclpy.action import ActionClient
 import math
 
+from action_msgs.msg import GoalStatus
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.time import Time
+from rmf_fleet_msgs.msg import FleetState, Location, RobotMode, RobotState
+from tf2_ros import Buffer, TransformException, TransformListener
+
+RESULTS = {GoalStatus.STATUS_SUCCEEDED: 'completed',
+           GoalStatus.STATUS_ABORTED: 'failed',
+           GoalStatus.STATUS_CANCELED: 'canceled'}
+
+
 class Nav2FleetAdapter(Node):
-    """Bridges Open-RMF and Nav2-based robots."""
+    """Bridges Open-RMF and Nav2-based robots.
+
+    A new goal replaces the current goal of the robot (Nav2 preempts it). Goals are
+    numbered: a late answer to an old goal does not change the state of the new one.
+    """
+
     def __init__(self):
         super().__init__('nav2_fleet_adapter')
         self.declare_parameter('fleet_name', 'my_fleet')
         self.declare_parameter('robot_names', ['robot_01', 'robot_02'])
+        self.declare_parameter('max_pose_age', 2.0)    # seconds
+        self.declare_parameter('answer_timeout', 5.0)  # seconds until a goal is accepted or rejected
         self.fleet_name = self.get_parameter('fleet_name').value
+        self.max_pose_age = self.get_parameter('max_pose_age').value
+        self.answer_timeout = self.get_parameter('answer_timeout').value
 
+        # Not amcl_pose: AMCL publishes it only while the robot moves. TF stays current.
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.fleet_state_pub = self.create_publisher(FleetState, 'fleet_states', 10)
         self.robots = {}
         for name in self.get_parameter('robot_names').value:
             self.robots[name] = {
                 'nav_client': ActionClient(self, NavigateToPose, f'/{name}/navigate_to_pose'),
-                'pose': None, 'mode': RobotMode.MODE_IDLE,
+                'goal': 0,        # number of the newest goal
+                'state': 'none',  # of the newest goal: pending, accepted, completed, failed,
+                                  # canceled or unknown
+                'sent': None,     # when the newest goal was sent
+                'open': set(),    # goals without a known end: they may still move the robot
             }
-            # AMCL publishes PoseWithCovarianceStamped, not PoseStamped
-            self.create_subscription(
-                PoseWithCovarianceStamped, f'/{name}/amcl_pose',
-                lambda msg, n=name: self._pose_cb(n, msg), 10)
         self.create_timer(0.5, self._publish_fleet_state)
 
-    def _pose_cb(self, robot_name, msg):
-        self.robots[robot_name]['pose'] = msg
+    def _location(self, robot_name):
+        """Where the robot is on the map, with the time of the measurement; None if not known."""
+        try:
+            tf = self.tf_buffer.lookup_transform('map', f'{robot_name}/base_link', Time())
+        except TransformException:
+            return None
+        age = (self.get_clock().now() - Time.from_msg(tf.header.stamp)).nanoseconds / 1e9
+        if abs(age) > self.max_pose_age:  # negative: the clocks do not agree
+            return None
+        q = tf.transform.rotation
+        loc = Location()
+        loc.t = tf.header.stamp
+        loc.x = tf.transform.translation.x
+        loc.y = tf.transform.translation.y
+        loc.yaw = math.atan2(2.0*(q.w*q.z + q.x*q.y), 1.0 - 2.0*(q.y*q.y + q.z*q.z))
+        loc.level_name = 'L1'
+        return loc
 
     def _publish_fleet_state(self):
         fleet_msg = FleetState()
         fleet_msg.name = self.fleet_name
-        for name, state in self.robots.items():
+        lost = []
+        for name, robot in self.robots.items():
+            self._check_answer(name, robot)
+            location = self._location(name)
+            if location is None:
+                # An empty Location would report the robot at the origin of the map
+                lost.append(name)
+                continue
             robot_msg = RobotState()
             robot_msg.name = name
-            robot_msg.mode.mode = state['mode']
-            if state['pose']:
-                loc = Location()
-                loc.x = state['pose'].pose.pose.position.x
-                loc.y = state['pose'].pose.pose.position.y
-                q = state['pose'].pose.pose.orientation
-                loc.yaw = math.atan2(2.0*(q.w*q.z + q.x*q.y), 1.0 - 2.0*(q.y*q.y + q.z*q.z))
-                loc.t = self.get_clock().now().to_msg()
-                loc.level_name = 'L1'
-                robot_msg.location = loc
+            robot_msg.mode.mode = self._mode(robot)
+            robot_msg.location = location
             fleet_msg.robots.append(robot_msg)
+        if lost:  # one message: the throttle counts per line of code, not per robot
+            self.get_logger().warning(
+                f'No current position, not reported: {", ".join(lost)}', throttle_duration_sec=10.0)
         self.fleet_state_pub.publish(fleet_msg)
 
+    def _mode(self, robot):
+        if robot['open']:
+            return RobotMode.MODE_MOVING  # also when the state is unknown
+        if robot['state'] == 'failed':
+            return RobotMode.MODE_ADAPTER_ERROR  # asks RMF for a new plan
+        return RobotMode.MODE_IDLE
+
+    def _check_answer(self, robot_name, robot):
+        if robot['state'] == 'pending':
+            waited = (self.get_clock().now() - robot['sent']).nanoseconds / 1e9
+            lost = waited > self.answer_timeout
+        else:
+            lost = robot['state'] == 'accepted' and not robot['nav_client'].server_is_ready()
+        if lost:
+            self._set_state(robot_name, robot['goal'], 'unknown', 'no answer from Nav2')
+
     def send_robot_to(self, robot_name, x, y, yaw):
+        """Send a goal and return its number, or None when Nav2 is not there to receive it."""
+        robot = self.robots[robot_name]
+        if not robot['nav_client'].server_is_ready():
+            self.get_logger().warning(f'{robot_name}: Nav2 is not available, goal not sent')
+            return None
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
         goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
-        self.robots[robot_name]['mode'] = RobotMode.MODE_MOVING
-        future = self.robots[robot_name]['nav_client'].send_goal_async(goal)
-        future.add_done_callback(lambda f, n=robot_name: self._nav_done(n, f))
+        # Before sending: a callback added to a finished future can run at once
+        number = robot['goal'] = robot['goal'] + 1
+        robot['state'], robot['sent'] = 'pending', self.get_clock().now()
+        robot['open'].add(number)
+        try:
+            robot['nav_client'].send_goal_async(goal).add_done_callback(
+                lambda f: self._nav_done(robot_name, number, f))
+        except Exception as error:
+            self._set_state(robot_name, number, 'unknown', error)
+        return number
 
-    def _nav_done(self, robot_name, future):
-        goal_handle = future.result()
-        if not goal_handle.accepted:
-            self.get_logger().warn(f'{robot_name}: goal rejected')
-            self.robots[robot_name]['mode'] = RobotMode.MODE_IDLE
-            return
-        # Wait for actual navigation completion before marking IDLE
-        goal_handle.get_result_async().add_done_callback(
-            lambda f, n=robot_name: self._on_nav_result(n, f))
+    def _nav_done(self, robot_name, number, future):
+        try:
+            goal_handle = future.result()
+            if not goal_handle.accepted:
+                self._set_state(robot_name, number, 'failed', 'rejected')
+                return
+            self._set_state(robot_name, number, 'accepted')
+            # Also for an old goal: only its result says that it is over
+            goal_handle.get_result_async().add_done_callback(
+                lambda f: self._on_nav_result(robot_name, number, f))
+        except Exception as error:
+            self._set_state(robot_name, number, 'unknown', error)
 
-    def _on_nav_result(self, robot_name, future):
-        self.robots[robot_name]['mode'] = RobotMode.MODE_IDLE
+    def _on_nav_result(self, robot_name, number, future):
+        try:
+            status = future.result().status
+            state = RESULTS.get(status, 'unknown')
+            self._set_state(robot_name, number, state, f'action status {status}')
+        except Exception as error:
+            self._set_state(robot_name, number, 'unknown', error)
+
+    def _set_state(self, robot_name, number, state, reason=''):
+        robot = self.robots[robot_name]
+        if state == 'completed':
+            # Nav2 runs one goal at a time, so the goals before this one are over, too
+            robot['open'] = {n for n in robot['open'] if n > number}
+        elif state in ('failed', 'canceled'):
+            robot['open'].discard(number)
+        if number != robot['goal']:
+            return  # an old goal: 'state' belongs to the newest one
+        robot['state'] = state
+        text = f'{robot_name}: goal {number} {state} {reason}'
+        if state in ('failed', 'unknown'):
+            self.get_logger().error(text)
+        else:
+            self.get_logger().info(text)
 ```
+
+- `unknown` is not idle. When an answer is missing or an exception hides it, the robot may
+  still be driving to the goal: the adapter reports `MODE_MOVING` and sends nothing by itself.
+- A newer goal that is rejected or aborted does not prove that the older one has stopped. Nav2
+  can refuse a preemption and go on with the goal it has, so every goal stays open until its
+  own result arrives or a later goal succeeds.
+- An action result is what Nav2 says about the goal. It does not prove that the robot stands
+  still: do not use it, or `MODE_IDLE`, to let people or machines into the path of the robot
+  (`references/safety-estop.md`).
+- The positions come from the shared `/tf` with one frame name per robot (section 2). With one
+  TF topic per robot, this node does not see them.
+- Run the node in a single-threaded executor (`rclpy.spin`). The callbacks take no locks.
 
 ---
 
 ## 4. Free Fleet adapter pattern
 
-Free Fleet provides a simpler alternative to full Open-RMF for basic fleet coordination without traffic deconfliction. Client-server model: the server tracks all robots centrally; a client on each robot reports state and accepts navigation commands.
+Free Fleet is a ready-made Open-RMF fleet adapter for Nav2 robots. Version 2 is a Python node that runs centrally and reaches each robot through a Zenoh bridge, so no Free Fleet node runs on the robot. The Nav2 stack of the robot stays without a namespace; `zenoh-bridge-ros2dds` on the robot gets the robot name as its namespace, and the same name is under `robots:` in the fleet configuration.
+
+No distribution has an apt package. Upstream supports Jazzy, built from source:
 
 ```bash
-sudo apt install ros-humble-free-fleet ros-humble-free-fleet-client-ros2  # may need source build on Jazzy
+sudo apt install python3-pip ros-jazzy-rmw-cyclonedds-cpp
+pip3 install nudged eclipse-zenoh==1.5.0 pycdr2 rosbags --break-system-packages
+mkdir -p ~/ff_ws/src && cd ~/ff_ws/src
+git clone -b jazzy https://github.com/open-rmf/free_fleet
+cd ~/ff_ws
+rosdep install --from-paths src --ignore-src --rosdistro jazzy -yr
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
 
-### Client launch
+The adapter alone reaches no robot. It also needs two programs that this build does not contain:
 
-```python
-Node(
-    package='free_fleet_client_ros2',
-    executable='free_fleet_client_ros2',
-    name='free_fleet_client',
-    parameters=[{
-        'fleet_name': 'my_fleet',
-        'robot_name': 'robot_01',
-        'navigate_to_pose_action': '/robot_01/navigate_to_pose',
-        'update_frequency': 2.0,
-        'robot_frame': 'robot_01/base_footprint',
-        'map_frame': 'map',
-    }],
-)
+- A Zenoh router (`zenohd`) on the machine of the adapter, from the [Zenoh installation guide](https://zenoh.io/docs/getting-started/installation/).
+- `zenoh-bridge-ros2dds` 1.5.0 on each robot, from the [release page](https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/tag/1.5.0). Give it the robot name as `namespace` and the address of the router. `free_fleet_examples/config/zenoh` has example configurations.
+
+### Adapter launch
+
+Start from the configuration files in `free_fleet_examples/config` of that repository:
+
+```bash
+ros2 launch free_fleet_adapter fleet_adapter.launch.xml use_sim_time:=false \
+    config_file:=/path/to/fleet_config.yaml nav_graph_file:=/path/to/nav_graph.yaml
 ```
+
+The older client and server (`free_fleet_client_ros2`, C++ on CycloneDDS) are on the `legacy` branch, which was written for Galactic.
 
 ---
 
@@ -264,60 +371,139 @@ Node(
 ### Nearest-robot task allocator
 
 ```python
-from rclpy.node import Node
-from rclpy.action import ActionClient
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from nav2_msgs.action import NavigateToPose
 import math
 
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
+
+RESULTS = {GoalStatus.STATUS_SUCCEEDED: 'completed',
+           GoalStatus.STATUS_ABORTED: 'failed',
+           GoalStatus.STATUS_CANCELED: 'canceled'}
+
+
 class TaskAllocator(Node):
-    """Assigns waypoint goals to the nearest idle robot."""
+    """Offers each waypoint goal to the nearest usable robot, one goal per robot at a time."""
+
     def __init__(self):
         super().__init__('task_allocator')
         self.declare_parameter('robot_names', ['robot_01', 'robot_02', 'robot_03'])
-        self.robot_poses, self.robot_status, self.nav_clients = {}, {}, {}
+        self.declare_parameter('max_pose_age', 2.0)    # seconds
+        self.declare_parameter('answer_timeout', 5.0)  # seconds until a goal is accepted or rejected
+        self.max_pose_age = self.get_parameter('max_pose_age').value
+        self.answer_timeout = self.get_parameter('answer_timeout').value
+        # Not amcl_pose: AMCL publishes it only while the robot moves. TF stays current.
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.robot_status = {}  # idle, pending (goal sent), busy (goal accepted) or unknown
+        self.sent, self.nav_clients = {}, {}
         for name in self.get_parameter('robot_names').value:
             self.robot_status[name] = 'idle'
-            self.create_subscription(
-                PoseWithCovarianceStamped, f'/{name}/amcl_pose',
-                lambda msg, n=name: self._pose_cb(n, msg), 10)
             self.nav_clients[name] = ActionClient(
                 self, NavigateToPose, f'/{name}/navigate_to_pose')
         self.create_subscription(PoseStamped, 'task_queue', self._task_queue_cb, 10)
-
-    def _pose_cb(self, robot_name, msg):
-        self.robot_poses[robot_name] = PoseStamped(header=msg.header, pose=msg.pose.pose)
+        self.create_timer(1.0, self._check_answers)
 
     def _task_queue_cb(self, msg):
-        assigned = self.allocate_task(msg)
-        self.get_logger().info(f'Assigned to {assigned}' if assigned else 'No idle robots')
+        offered = self.allocate_task(msg)
+        if offered:
+            self.get_logger().info(f'Task sent to {offered}, not accepted yet')
+        else:
+            self.get_logger().error('Task not assigned: no usable robot')
+
+    def _distance(self, robot_name, target_pose):
+        """Distance to the target in the frame of the target; None if it is not known."""
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                target_pose.header.frame_id, f'{robot_name}/base_link', Time())
+        except TransformException:  # no position, or no connection to that frame
+            return None
+        age = (self.get_clock().now() - Time.from_msg(tf.header.stamp)).nanoseconds / 1e9
+        if abs(age) > self.max_pose_age:  # negative: the clocks do not agree
+            return None
+        distance = math.hypot(tf.transform.translation.x - target_pose.pose.position.x,
+                              tf.transform.translation.y - target_pose.pose.position.y)
+        return distance if math.isfinite(distance) else None
 
     def allocate_task(self, target_pose):
-        idle = [r for r, s in self.robot_status.items() if s == 'idle' and r in self.robot_poses]
-        if not idle:
+        """Send the goal to the nearest usable robot and return its name, or None.
+
+        The robot has the task only when Nav2 accepts the goal ('busy').
+        """
+        distances = {}
+        for name, client in self.nav_clients.items():
+            # server_is_ready() returns at once; wait_for_server() would block this callback
+            if self.robot_status[name] == 'idle' and client.server_is_ready():
+                distance = self._distance(name, target_pose)
+                if distance is not None:
+                    distances[name] = distance
+        if not distances:
             return None
-        nearest = min(idle, key=lambda r: math.hypot(
-            self.robot_poses[r].pose.position.x - target_pose.pose.position.x,
-            self.robot_poses[r].pose.position.y - target_pose.pose.position.y))
+        nearest = min(distances, key=distances.get)
         goal = NavigateToPose.Goal()
         goal.pose = target_pose
-        self.nav_clients[nearest].wait_for_server(timeout_sec=5.0)
-        future = self.nav_clients[nearest].send_goal_async(goal)
-        future.add_done_callback(lambda f, n=nearest: self._goal_response_cb(n, f))
-        self.robot_status[nearest] = 'busy'
+        # Before sending: a callback added to a finished future can run at once
+        self.robot_status[nearest], self.sent[nearest] = 'pending', self.get_clock().now()
+        try:
+            self.nav_clients[nearest].send_goal_async(goal).add_done_callback(
+                lambda f: self._goal_response_cb(nearest, f))
+        except Exception as error:
+            self._set_status(nearest, 'unknown', error)
         return nearest
 
     def _goal_response_cb(self, robot_name, future):
-        gh = future.result()
-        if not gh.accepted:
-            self.robot_status[robot_name] = 'idle'
-            return
-        gh.get_result_async().add_done_callback(
-            lambda f, n=robot_name: self._mark_idle(n))
+        try:
+            goal_handle = future.result()
+            if not goal_handle.accepted:
+                self._set_status(robot_name, 'idle', 'task rejected')
+                return
+            self._set_status(robot_name, 'busy', 'task accepted')
+            goal_handle.get_result_async().add_done_callback(
+                lambda f: self._result_cb(robot_name, f))
+        except Exception as error:
+            self._set_status(robot_name, 'unknown', error)
 
-    def _mark_idle(self, robot_name):
-        self.robot_status[robot_name] = 'idle'
+    def _result_cb(self, robot_name, future):
+        try:
+            status = future.result().status
+            if status in RESULTS:
+                self._set_status(robot_name, 'idle', f'task {RESULTS[status]}')
+            else:
+                self._set_status(robot_name, 'unknown', f'action status {status}')
+        except Exception as error:
+            self._set_status(robot_name, 'unknown', error)
+
+    def _check_answers(self):
+        for name, status in self.robot_status.items():
+            if status == 'pending':
+                waited = (self.get_clock().now() - self.sent[name]).nanoseconds / 1e9
+                lost = waited > self.answer_timeout
+            else:
+                lost = status == 'busy' and not self.nav_clients[name].server_is_ready()
+            if lost:
+                self._set_status(name, 'unknown', 'no answer from Nav2')
+
+    def _set_status(self, robot_name, status, reason):
+        self.robot_status[robot_name] = status
+        text = f'{robot_name}: {reason}, now {status}'
+        if status == 'unknown':
+            self.get_logger().error(text)
+        else:
+            self.get_logger().info(text)
 ```
+
+- A robot is a candidate only if its action server is there and TF has a current position for
+  it in the frame of the task. Coordinates from different frames are never compared.
+- An `unknown` robot gets no new task, and its task goes to no other robot: the first one may
+  still be doing it. A late answer from Nav2 clears the state. If none comes, check the robot,
+  then restart the allocator.
+- A task that was rejected, failed or found no robot is only logged. The sender decides whether
+  to publish it again.
+- The TF layout and the executor are the same as for the fleet adapter in section 3.
 
 ---
 
@@ -343,8 +529,14 @@ ros2 run nav2_map_server map_saver_cli -f warehouse  # save map
 
 ### Map merging for dynamic environments
 
+No distribution has an apt package. The ROS 2 port (Humble and newer) is built from source:
+
 ```bash
-sudo apt install ros-jazzy-multirobot-map-merge  # check availability per distro
+cd ~/ros2_ws/src
+git clone https://github.com/robo-friends/m-explore-ros2
+cd ~/ros2_ws
+rosdep install --from-paths src --ignore-src -yr
+colcon build --packages-up-to multirobot_map_merge
 ```
 
 Key parameters for `map_merge` node: `known_init_poses` (True = provide each robot's initial pose, False = feature-based alignment, less reliable), `merging_rate` (Hz), `estimation_confidence` (0.0-1.0). Each robot runs its own SLAM instance publishing to a namespaced `/robot_XX/map` topic; the merge node subscribes to all of them.
@@ -521,7 +713,7 @@ sudo phc2sys -s /dev/ptp0 -w -m # sync system clock to PTP hardware clock
 | Clock drift causes TF errors | No clock sync between hosts | Install chrony or linuxptp; verify with `chronyc tracking` |
 | Gazebo spawns robots on top of each other | Initial poses not set per robot | Pass unique `x`, `y`, `yaw` per robot in launch |
 | Duplicate TF frames | No `frame_prefix` in robot_state_publisher | Add `frame_prefix: robot_name/` to each instance |
-| Fleet manager reports stale poses | Client update frequency too low or network drops | Increase `update_frequency`; add heartbeat timeout monitoring |
+| Fleet manager reports stale poses | Update frequency too low or network drops | Increase `robot_state_update_frequency` (Free Fleet); check the time of the reported location |
 
 ### Debugging commands
 

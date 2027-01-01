@@ -8,13 +8,19 @@ profile keeps client-only hook, model, context, and invocation settings out of
 that frontmatter. Additional standard fields are `license`, `compatibility`,
 `metadata`, and experimental `allowed-tools`; the last is intentionally unused
 because the skill should not pre-authorize tools. Custom metadata values are
-strings. Names, descriptions, and compatibility text follow the specification's
-64-, 1024-, and 500-character limits respectively. Duplicate keys are errors.
+strings. `metadata.version` is optional in the specification and required here, also
+in a portable copy; `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`
+have to give the same version. Names, descriptions, and compatibility text follow the
+specification's 64-, 1024-, and 500-character limits respectively. Duplicate keys are
+errors.
 
 The validator enforces this repository's profile, not every extension accepted
 by every client. It checks local file references and rejects paths escaping the
-bundle. It never fetches a link or imports a user's launch file. A missing file,
-invalid document, or unavailable parser is not a successful validation.
+bundle. The `default_prompt` in `agents/openai.yaml` has to mention the skill as
+`$ros2-engineering-skills`; as in Codex, a letter, digit, `_`, `-`, or `:` right after
+it makes it another name. The validator never fetches a link or imports a user's
+launch file. A missing file, invalid document, or unavailable parser is not a
+successful validation.
 
 ```bash
 python3 scripts/validate_skill.py --root . --check-sources
@@ -130,13 +136,16 @@ repeated, so neither check hides the other.
 A start that saw the whole of a workspace with no package is recorded, so a
 package made in the session counts as new; a home directory and the filesystem
 root are not recorded, and a record made for another checked root is not used.
+When `SKILL_WORKSPACE` names a directory that is not there or cannot be listed,
+both checks say so in `checks_skipped`, with the path as it was written, and the
+start is recorded as one that saw nothing whole: a later Stop with a corrected
+path calls nothing new.
 
 The record says two things apart. What the start did not list may have been
 there all along, so each is needed for its own answer:
 
 - `baseline_complete`: no limit and no unread file kept a finding out of the
-  list. Without it, no finding is called new. Missing PyYAML does not count: when
-  it is installed later in the session, old parameter findings are called new.
+  list. Without it, no finding is called new.
 - `packages_complete`: every package was recorded with its fingerprint. Without
   it, no package counts as made in the session.
 
@@ -146,7 +155,34 @@ a package made later is still known as the session's, and its findings are hande
 those of any changed package. A package whose files were all listed both at the start and
 now still counts as changed when its fingerprint differs, so a session that edits its
 sources is held to them even when an archive beside them cuts the start short. A package
-listed whole at one end only is neither changed nor unchanged. A record written by 1.10.0 or
+listed whole at one end only is neither changed nor unchanged.
+
+The record also keeps what the start did not look at, because a finding or a package that
+appears only since then is no work of the session:
+
+- `left_out`: the directories left out by `ROS2_SKILL_WORKSPACE_EXCLUDE` or an ignore
+  marker (at most 1000 directories and 64 KiB; with more, the record says neither what was
+  left out nor `packages_complete`). A package found later in one of them does not count as
+  made in the session, also when the session did make it there. When a package was searched
+  at one end only for such a reason, no finding is called new, since the findings of other
+  packages come and go with it. When an excluded directory lies inside a package and was
+  excluded at one end only, that package counts neither as changed nor as unchanged.
+- `bundle_version`: the release that made the record. Another release may find more, or say
+  a finding in other words, so with another or an unknown one no finding is called new. A
+  record made before 1.14.0 names no release.
+- `not_run`: the checks that did not run, now those of parameter files without PyYAML. Their
+  findings are not called new; those of the other checks are.
+
+A finding is known again by its file, its check and its text without the line numbers in it, so
+an edit that only moves lines, also in another package that the text names, makes no finding new.
+Two findings of one report that differ only in such a line, for example two publishers in a file
+that do not match the same subscription, are still two: a second one that comes later is new.
+
+In each case the findings and tests of a package whose fingerprint differs are handed over as
+usual, and the other findings go to the user. The report keeps findings under its limit of 40 by
+the same rule.
+
+A record written by 1.10.0 or
 earlier is read as a partial start, and none of its findings is carried over: its keys do
 not say which copy of a package a finding came from, so such a finding is shown to the user
 once more rather than hidden.
@@ -192,10 +228,21 @@ colcon accepts, or `unittest discover` with a second directory to start in. A
 selection option given twice counts with its last names only, as colcon reads
 it, while every name after a `--packages-skip` is taken as left out, and a line
 with a word that belongs to no option, which colcon refuses, reaches nothing. A
+run that reaches the package counts also when it leaves out some or all of its
+tests: with `-k`, `-m`, `--lf`, `--ignore` for a single file, `--deselect
+FILE::TEST` or one test file as the path, and with such words behind colcon's
+`--pytest-args` or `--ctest-args`. That the only test was left out would be
+known only from the test files and the result, and the hook reads neither. A
 command is no test run when its arguments or test paths come from elsewhere: a
 `PYTEST_ADDOPTS=` (pytest, colcon), `COLCON_DEFAULTS_FILE=` or `COLCON_HOME=`
-(colcon) with a value in front of it, `pytest @file`, `--pyargs`,
-`-o addopts=...` or `-o testpaths=...`. The same holds for `python -m unittest`
+(colcon) with a value in front of it, `pytest @file`, `--pyargs`, `-c FILE` or
+`--config-file FILE`, or `-o` with `addopts`, `testpaths`, `norecursedirs`,
+`python_files`, `python_classes` or `python_functions`, in any spelling pytest
+has for them and also behind colcon's `--pytest-args`. The file is not read, so
+a run with `-c pytest.ini`, which pytest reads anyway, does not count either;
+`-c /dev/null`, which asks for no file, does. A configuration file that pytest
+finds by itself, and a variable exported earlier, are not looked at: a run that
+they narrow counts. The same holds for `python -m unittest`
 with an option that is not read here (`-c`, `-sDIR` or `--start-directory=DIR`
 in one word, a shortened one, `--`) and with `discover` anywhere but in first
 place.
@@ -258,7 +305,12 @@ The command named is `cd <package> && python3 -m pytest test -q`, with every
 path quoted, and, when the name is unique in the package's workspace,
 `colcon test --packages-select <name>` started in that workspace. A package is
 followed whatever the length of its path (a record key longer than 200
-characters is kept as a digest). When no command can be written for it, because
+characters is kept as a digest) and whatever its name. The name is shown, and
+put into the `colcon` command, only when it consists of letters, digits, `_` and
+`-` and starts with a letter or a digit, which is what `catkin_pkg` accepts, and
+letters of other scripts. For any other name the tests are not asked for, and one
+note says for how many packages. A name of more than 100 characters is shown
+shortened, without the `colcon` command. When no command can be written for it, because
 its path holds characters a command here is not built from or is too long for
 one line, the handover names the package, says why, and asks for
 `python3 -m pytest -q` in the package directory. A package whose path is not a
@@ -396,9 +448,11 @@ A `setup.py` that Python cannot parse is the exception: no line and no check of
 its own names it, and the checks that need its console scripts say nothing about
 the package. Parameter files are read as `rcl_yaml_param_parser` reads them: a
 key is the text as written (`on:`, `yes:`, `017:`) and an unquoted date stays a
-string. A file holding a value PyYAML cannot build (an explicit tag such as
-`!!bool maybe`) is named as not read, with the reason
-`YAML value that cannot be read` and its line.
+string. Every section counts, however many namespace keys stand above it, a node
+below another node among them, and a section written twice is read as one. A file
+with a YAML alias is not judged: `rcl` refuses it. A file holding a value PyYAML
+cannot build (an explicit tag such as `!!bool maybe`) is named as not read, with
+the reason `YAML value that cannot be read` and its line.
 
 The check compares declarations between files of `ament_python` packages and
 their Python launch files. A Python launch file is a `*.launch.py` file, a
@@ -416,41 +470,44 @@ check call a file a test by a narrower rule (named `test_*`, or under `test` or
 the outermost directory with a `package.xml`. Its `<build_type>` says which
 setup file installs it: `ament_python` reads `setup.py`, `ament_cmake` and
 `cmake` read `CMakeLists.txt`. An element that its condition keeps for ROS 1
-(`$ROS_VERSION == 1` or `$ROS_VERSION != 2`) is left out; other conditions are
-not evaluated. A `package.xml` without the element is read by the setup file
-that is there. The package's install rules and executables are not judged when
-more than one element is left, when all of them are left out, or when there is no
-element and the package has both setup files. Launch actions and substitutions
-are known by the imports of the launch file: `Node as RosNode` is a `Node`, and
-a class of another library with the name of a launch one is not.
+(`$ROS_VERSION == 1` or `$ROS_VERSION != 2`) is left out, a dependency too;
+other conditions are not evaluated, and the element then counts. Names in the
+default namespace of the root (`<package xmlns="...">`) are read like names
+without one, and names of another namespace (`<x:depend>`) are not read. A
+`package.xml` without the element is read by the setup file that is there. The
+package's install rules and executables are not judged when more than one
+element is left, when all of them are left out, or when there is no element and
+the package has both setup files. Launch actions and substitutions are known by
+the imports of the launch file: `Node as RosNode` is a `Node`, and a class of
+another library with the name of a launch one is not.
 
 | Check | Reported when |
 |---|---|
-| `install-rules` | A `launch/`, `config/` or similar directory that a launch file needs has no entry in `setup.py` or `CMakeLists.txt`. Whether an entry covers every file of the directory is not judged: with a rule for `config/other.yaml` alone, a missing `config/params.yaml` is not reported. A `data_files` list written out in `setup()` is read on its own, so the word elsewhere in `setup.py` (`install_requires`, `find_packages(exclude=...)`) does not count as an entry; `data_files` in `setup.cfg` or `pyproject.toml` counts too |
+| `install-rules` | A `launch/`, `config/` or similar directory that a launch file needs has no entry in `setup.py` or `CMakeLists.txt`. Whether an entry covers every file of the directory is not judged: with a rule for `config/other.yaml` alone, a missing `config/params.yaml` is not reported. A `data_files` list written out in `setup()` is read on its own, so the word elsewhere in `setup.py` (`install_requires`, `find_packages(exclude=...)`) does not count as an entry; `data_files` in `setup.cfg` or `pyproject.toml` counts too. A comment or docstring is neither an entry in `setup.py` nor a use in a launch file, and a path into another package (`FindPackageShare('nav2_bringup')`, `'rviz'`) or below an absolute directory is no use of the directory of this one. In `CMakeLists.txt` a comment does not count, nor do the arguments of commands that install no directory, such as `message()`, `find_package()`, `project()`, `add_executable()` and `target_*()`, or an `install()` into `include`. The files of the package that `include()`, `add_subdirectory()` and `install(SCRIPT)` name are read too, and a file with an open quote, bracket or parenthesis is searched as text. A directory is not judged when a rule may install it without its name: the whole source directory (`install(DIRECTORY ./ ...)`, `os.walk('.')`), a pattern that matches it (`file(GLOB dirs *)`, `glob('*/*.yaml')`), a value that is computed or comes from another module, a `data_files` list that other code may fill (a function that is not defined in `setup.py`, the output of a program), or a CMake file of the package that cannot be read. The finding names the file of the directory that the launch file needs, when the launch file writes it out |
 | `launch-executable` | A launch `Node` of the package names an executable the package does not install: console and GUI scripts of `setup.py`, `setup.cfg` or `pyproject.toml`, `scripts=`, or `data_files` into `lib/<package>`, with what `append()`, `extend()`, `insert()` or `+=` adds to that list later. A `setup.py` without the `entry_points` keyword declares none, and the other places decide. A package whose executables cannot all be read is not judged. The main cases are `**kwargs`, `cmdclass` in any setup file, a setup file that cannot be read, and scripts, entry points or files for `lib/<package>` that are not written out: a computed list in `setup.py` (also one a function returns, as in `data_files=package_files(data_files, ['launch/'])`), `file:` or `attr:` in `setup.cfg`, `dynamic` in `pyproject.toml`, or a glob pattern. Where the keyword is missing, the same holds for a `setup()` that is not setuptools' own, more than one `setup()` call, a keyword that is not known to leave the scripts unchanged (`pbr=`, `distclass=`), a `data_files` list that is bound again or put into another list, another build backend, or a build requirement other than setuptools and wheel. A `data_files` destination counts by its first directory: one under `share/` that is completed with `%`, `.format()`, `pathlib`, `os.path.join()` or a loop variable leaves the package judged, one under `lib/` or `./` does not. A destination held in a name is read this way only when nothing else in `setup.py` binds that name, unless it is written out whole |
-| `entry-point` | A console script points at a module or function the package does not contain. Any module-level binding counts, `entry_points` is read as Python builds it (`**`, the last of repeated keys), and a module that takes hold of its own namespace (`globals()`, `sys.modules[...]`, the module object) other than by a plain read is not judged: storing it, returning it or handing it to other code counts, even when that code only reads it. A module that calls `setattr()` on a module, or writes a module's `__dict__`, is not judged either, whether it has that module from an import, `importlib.import_module()`, `__import__()` or `inspect.getmodule()`; `setattr()` on another object, such as `self` or a message, does not count unless its name is also bound to a module. A module that calls `exec()` is not judged unless `exec()` is given only dictionaries written out in the call (`{}`, `dict()`) or names that one plain assignment (`names = {}`, without an annotation) binds to such a dictionary |
-| `parameter-section` | A parameter file given to a node, directly or as the default of the launch argument it reads, has no section that applies to the node. A section applies to the node whose fully qualified name it matches: `demo` is `/demo` and does not apply to `/robot1/demo`, `*` stands for one token and `**` for any number. A `namespace` written with a leading slash is taken as the whole namespace; a relative one, or none, may sit under namespaces pushed around the node, which is allowed for. Section and package names are compared as written, and a parameter file held in a launch variable is read like one written inline. The `default=` of a `LaunchConfiguration` counts only for an argument the launch file neither declares nor sets. A file whose name a template completes (`'%s_params.yaml' % robot`) is not judged |
-| `parameter-name` | A section that applies to the node as it is written sets a parameter the node's source does not declare. A section that would apply only under a pushed namespace may belong to another robot and is not read for this. The node's declarations are read from its entry module and the package modules it imports, with the namespace given to `declare_parameters`. A node handed to code that is not read is not judged, nor is one that reads more than 64 package modules, its entry module among them, or whose modules call `__import__()` or import a module by a relative or computed name (`importlib.import_module(name)`, but not a message module written in the call as `package + '.msg'`), nor one whose class, or a class of the package it derives from, has no `__init__` of its own (`Talker('talker')`) |
-| `dependencies` | The code imports a ROS package that `package.xml` does not declare, or an `ament_python` package imports, unconditionally at module level, one of a fixed list of third-party modules (`serial`, `cv2`, `scipy`, `requests` and others) and declares nothing that provides it. `yaml` and `numpy` are not reported for a package that declares `rclpy`, which brings both. An import is optional, and not reported, when the `except` that catches its `ImportError` or `ModuleNotFoundError` by name gives a replacement (binds the imported name, a flag set to `None`, `True` or `False`, or imports the name from elsewhere) or leaves the function or loop; an import under `if TYPE_CHECKING:` is not one at run time. When that `except` only passes or logs, later code may still use the module, and the finding is `info`: declare it, or give the branch a fallback. A broad `except`, a branch that raises something else or exits, and a `try` around a function, which does not guard what the function imports when it runs, leave the import required; a bare `raise` hands it to the `try` around |
-| `missing-qos` | `create_publisher` or `create_subscription` is called on an rclpy node without the QoS argument. A base class of another package that is imported by name is read where `import-name` looks. A class whose base is not found there or cannot be followed to its own base (a star import, a base named through its module), and that has no other base that is a node, counts as a node only when it uses itself as one: it calls `declare_parameter()`, `get_parameter()` or their plurals, `add_on_set_parameters_callback()`, `get_logger()`, `get_clock()`, `create_timer()`, `create_client()` or `create_service()` on `self`, hands itself to an action client or server or to a spin function, or gives `__init__()` a `node_name` or a one-word string as its name. A call on an object that a function or an attribute of `self` shows to be of such a class is not judged |
-| `timer-period` | A literal `create_timer` period contradicts the rate written in the comment on that call |
-| `blocking-call` | A synchronous service call or `rclpy.spin*` is inside a subscription, timer or service callback |
-| `keyword-argument` | `create_timer`, `create_publisher`, `create_subscription`, `create_service`, `create_client` or `declare_parameter` is given a keyword that the method has in no supported distribution. Also a function defined once at module level in the same file, called by its name with a keyword it has no parameter for |
-| `callback-signature` | A callback defined in the same module cannot be called with what rclpy passes in any supported distribution (`TimerInfo` is known under any import name) |
-| `name-mismatch` | A topic, service or action is used under a name nothing in the workspace offers, one or two characters from a name offered with the same type, whatever name a module imports the type under. Silent when an endpoint of the same kind is offered under a computed name or type that may be the one used |
-| `interface-field` | A callback reads or writes a field its message or service does not have, when the `.msg` or `.srv` file is in the workspace or under `AMENT_PREFIX_PATH`. A package of the workspace is read from the workspace only; a definition read from an installed distribution is named in the message. A subscription created with `raw` is left alone: its callback receives bytes. Names of lambdas, nested functions and type parameters are not taken for fields, and annotations are not judged |
+| `entry-point` | A console script points at a module or function the package does not contain, or `setup.cfg` puts the scripts into the directory of another package. The scripts of `setup.py` are read, and those of `setup.cfg` and `pyproject.toml` when no other file declares any: a `[project]` table beside `setup.cfg` scripts, `cmdclass` or another build backend leaves them unjudged. Of `demo/driver.py` and `demo/driver/__init__.py`, the package counts when `packages=` installs it and the module when it does not; when that is not written out, a function either file has is accepted. An `install_scripts` of `$base/lib/<name>` with a name other than the package's is an error, and such a `script_dir` a warning, as only `colcon build --symlink-install` can use it; every other directory, and a missing `setup.cfg`, is not judged. Any module-level binding counts, `entry_points` is read as Python builds it (`**`, the last of repeated keys), and a module that takes hold of its own namespace (`globals()`, `sys.modules[...]`, the module object) other than by a plain read is not judged: storing it, returning it or handing it to other code counts, even when that code only reads it. A module that calls `setattr()` on a module, or writes a module's `__dict__`, is not judged either, whether it has that module from an import, `importlib.import_module()`, `__import__()` or `inspect.getmodule()`; `setattr()` on another object, such as `self` or a message, does not count unless its name is also bound to a module. A module that calls `exec()` is not judged unless `exec()` is given only dictionaries written out in the call (`{}`, `dict()`) or names that one plain assignment (`names = {}`, without an annotation) binds to such a dictionary |
+| `parameter-section` | A parameter file given to a node, directly or as the default of the launch argument it reads, has no section that applies to the node. A section applies to the node whose fully qualified name it matches: `demo` is `/demo` and does not apply to `/robot1/demo`, `*` stands for one token and `**` for any number. A `namespace` written with a leading slash is taken as the whole namespace; a relative one, or none, may sit under namespaces pushed around the node, which is allowed for. Section and package names are compared as written, and a parameter file held in a launch variable is read like one written inline. The `default=` of a `LaunchConfiguration` counts only for an argument the launch file neither declares nor sets. A file whose name a template completes (`'%s_params.yaml' % robot`) is not judged, and neither is a path that leads somewhere else than to the file of this package: another package (`FindPackageShare('other')`), an absolute path such as `/etc/robot/params.yaml`, the home directory, or another directory of the package. A file below a nested directory counts under the last name of it as well, because `install(DIRECTORY bringup/config ...)` installs it as `config/`. A list that is changed after it is written (`parameters.append(...)`, `parameters[0:0] = ...`, handed to a function) may hold values for the node, so the node is not judged. A node that another rule may rename (`__node` in `arguments`, `ros_arguments` or the program's own arguments, or in `remappings` or `SetRemap` when the action gives no `name`) is not judged. The message speaks of this file only: another file, an argument or `SetParameter()` may still set the parameters |
+| `parameter-name` | A section that applies to the node as it is written sets a parameter the node's source does not declare. Parameters of `qos_overrides` are not judged, however their name is written (`qos_overrides./scan.publisher.depth` or in groups). Of any other name only a parameter written directly below `ros__parameters` is read: `limits.rate: 1` is, `limits:` with `rate: 1` below it is not. A section that would apply only under a pushed namespace may belong to another robot and is not read for this, and for a node that a rule may rename or move to another namespace only a section for every node (`/**`) is. The node's declarations are read from its entry module and the package modules it imports, with the namespace given to `declare_parameters`. A node handed to code that is not read is not judged, nor is one that reads more than 64 package modules, its entry module among them, or whose modules call `__import__()` or import a module by a relative or computed name (`importlib.import_module(name)`, but not a message module written in the call as `package + '.msg'`), nor one whose class, or a class of the package it derives from, has no `__init__` of its own (`Talker('talker')`). A node whose code turns on, or may turn on, `automatically_declare_parameters_from_overrides` or `allow_undeclared_parameters` takes any parameter and is not judged |
+| `dependencies` | The code imports a ROS package that `package.xml` does not declare, or an `ament_python` package imports, unconditionally at module level, one of a fixed list of third-party modules (`serial`, `cv2`, `scipy`, `requests` and others) and declares nothing that provides it. What the package ships itself is not reported: a package in its root or where `package_dir`, `ament_python_install_package()` or `install()` places it, a folder without `__init__.py` only when the imported module lies in it, and a single module such as `serial.py` only when `py_modules` or `scripts` names it, or when what installs it cannot be read. A plain file or a data folder with the name of a module hides nothing. Every dependency tag below `<package>` counts (`depend`, `exec_depend`, `run_depend`, `build_depend`, `build_export_depend`, `test_depend`), so a run-time import declared only for the build or the tests is not reported; `buildtool_depend`, `doc_depend` and `group_depend` do not count, nor does an element below `<export>`. What provides a third-party module is compared by its whole name: `python3-serial`, `python3-serial-pip`, `pyserial` or `serial` for `serial`, not `serial_driver`; `libopencv-dev` is accepted for `cv2`, although it holds no Python module. A package declared only for ROS 1 is reported, in words of its own, when a file imports it unconditionally at module level, unless the file is ROS 1 code: it imports a ROS 1 module such as `rospy`, `actionlib` or `tf`, or, without `rclpy`, two packages declared only for ROS 1. `yaml` and `numpy` are not reported for a package that declares `rclpy`, which brings both. An import is optional, and not reported, when the `except` that catches its `ImportError` or `ModuleNotFoundError` by name gives each imported name a value (an assignment, a class, a function, an import from elsewhere), sets a flag or leaves the function or loop. A flag is a name set to `None`, `True` or `False`, one the `try` sets too, or one that a condition of the file tests by itself (`if HAVE_CAMERA:`); a name the `try` imports is no flag for the other modules, and an annotation without a value gives nothing. Also not reported is an import that only a type checker reads (under `if TYPE_CHECKING:` or in the `else` of `if not TYPE_CHECKING:`, whatever name the file imports the constant under), but a `TYPE_CHECKING` that the file gives a value of its own is a condition like any other. When the `except` does none of this, as when it only passes or logs, later code may still use the module, and the finding is `info`: declare it, or give the branch a fallback. A broad `except`, a branch that raises something else or exits, and a `try` around a function, which does not guard what the function imports when it runs, leave the import required; a bare `raise` hands it to the `try` around |
+| `missing-qos` | `create_publisher`, `create_lifecycle_publisher` or `create_subscription` is called on an rclpy node without the QoS argument. A base class of another package that is imported by name is read where `import-name` looks. A class whose base is not found there or cannot be followed to its own base (a star import, a base named through its module), and that has no other base that is a node, counts as a node only when it uses itself as one: it calls `declare_parameter()`, `get_parameter()` or their plurals, `add_on_set_parameters_callback()`, `get_logger()`, `get_clock()`, `create_timer()`, `create_client()` or `create_service()` on `self`, hands itself to an action client or server or to a spin function, or gives `__init__()` a `node_name` or a one-word string as its name. A call on an object that a function or an attribute of `self` shows to be of such a class is not judged |
+| `timer-period` | A literal `create_timer` period contradicts the rate in Hz or ms written in the comment on that call. The first rate counts. It is not judged when it is a range, a tolerance, a fraction or a product (`10-20 Hz`, `10 +/- 1 Hz`, `1/50 Hz`), when its number has a comma or a space in it (`1,500 ms`), or when a later rate of the comment agrees with the period (`was 10 Hz, now 50 Hz`) |
+| `blocking-call` | A synchronous service call or `rclpy.spin*` is inside a subscription, timer or service callback, one written with `async def` included. An awaited call is not reported, and a function inside the callback counts only when the callback calls it or hands it to a future, a timer, a subscription or a service. A callback group or `MultiThreadedExecutor` that the code names keeps the check silent |
+| `keyword-argument` | `create_timer`, `create_publisher`, `create_lifecycle_publisher`, `create_subscription`, `create_service`, `create_client` or `declare_parameter` is given a keyword that the method has in no supported distribution, or `create_lifecycle_publisher` a `publisher_class` that is certainly a class: it makes a `LifecyclePublisher`, and rclpy raises `TypeError`. `None` and a value that is not known are not reported. Also a `def` or `async def` at module level in the same file, called by its name or by another name for it with a keyword it has no parameter for |
+| `callback-signature` | A callback defined in the same module cannot be called with what rclpy passes in any supported distribution, by the number of its positional parameters or because a keyword-only one has no default (`TimerInfo` is known under any import name). A timer callback may be called in three ways: with no argument; from Kilted on with a `TimerInfo` for the parameter annotated with that class; and, by the `EventsExecutor` of Kilted and later, with one for its first parameter. The last way counts for a callback that names `TimerInfo` in an annotation (also as a string or in `Optional`), and for every callback of a package whose code names `EventsExecutor`. A method that the class body or a method of the class binds again is not judged |
+| `name-mismatch` | A topic, service or action is used under a name nothing in the workspace offers, one or two characters from a name offered with the same type, whatever name a module imports the type under. Silent when an endpoint of the same kind is offered under a computed name, or under a near name with a type that is not known |
+| `interface-field` | A callback reads or writes a field its message or service does not have, when the `.msg` or `.srv` file is in the workspace or under `AMENT_PREFIX_PATH`; or it writes or deletes a constant, a default (`X__DEFAULT`) or another member of the generated class, which an instance can only read, or deletes a field. A package of the workspace is read from the workspace only; a definition read from an installed distribution is named in the message. A subscription created with `raw` is left alone: its callback receives bytes. The type is the one the name holds at the call, through a local import, a second name or an import of the `msg` module. Names of lambdas, nested functions and type parameters are not taken for fields, and annotations are not judged. A name the definition does not have is left alone where the code asks for it: under `hasattr(msg, "x")`, `getattr(msg, "x", None)` or `"x" in msg.get_fields_and_field_types()`, written as the test of an `if`, a `while`, a conditional expression, a comprehension or an `and`/`or`, or below an `if` that leaves without it; and in a `try` with `except AttributeError` that raises nothing, or under `suppress(AttributeError)`. A broad `except`, a test of the class and a test kept in a variable do not count |
 | `missing-self` | A method uses `self` and does not take it as a parameter |
-| `invariant-loop` | A `while` tests membership in a container that the function created and nothing else holds, and the body neither rebinds the names in the condition nor names the container |
-| `environment-number` | `int()` or `float()` of a `ROS_` or `RMW_` environment variable read with a default: the default is not used when the variable is set but empty |
-| `import-name` | `from module import name` where the module's source is in the workspace, or under `PYTHONPATH` or `AMENT_PREFIX_PATH`, and defines no such name, or where the package has no such submodule. A name the module binds in any way (assignment, `global`, `:=`, `match`, `except`, `type`) is defined, as are the attributes every module has (`__doc__`, `__name__`, `__file__` and others), and a module that takes hold of its own namespace other than by a plain read, or that calls `exec()` (see `entry-point`), is not judged. A module the workspace provides is read from the workspace, also when an installed distribution has one of the same name, and a workspace package whose Python is generated at build time or kept under `python/` or `src/` is not judged by an installed copy. A finding against an installed module is a warning, not an error: it names the installed release and its prefix, says that the code may be written for another release, and is made once per package with the number of further imports. When the module of the same path of another package the file imports or the package declares defines the name (`launch_ros.substitutions` asked for `FileContent`, which `launch.substitutions` defines), the finding says where it is defined instead. Such a module is named only when it binds the name at its top level whichever branch runs (not under `if TYPE_CHECKING:`, in a `try` or a loop, and not by importing it from the module that lacks it); several are all named and none is chosen; the one finding of a package takes them from every file that repeats the import; no other module is searched |
-| `returns-none` | `__str__` or `__repr__` has a path that returns `None`: `str()`, `print()` and string formatting raise `TypeError` |
-| `other-client` | A function waits for one client attribute of `self` and sends its only request through another, which it never waits for |
+| `invariant-loop` | A `while` tests membership in a container that the function created and nothing else holds, and the body neither rebinds the names in the condition nor names the container. A condition that also reads a name of the module, or something a call in the body may change, is not judged |
+| `environment-number` | `int()` or `float()` of a `ROS_` or `RMW_` environment variable read with a default, by position or as `default=` and under any import name of `os.getenv` or `os.environ`: the default is not used when the variable is set but empty |
+| `import-name` | `from module import name` where the module's source is in the workspace, or under `PYTHONPATH` or `AMENT_PREFIX_PATH`, and defines no such name, or where the package has no such submodule. A relative import (`from . import name`, `from ..sub import name`) counts like the absolute one inside a directory with an `__init__.py`. A package is read before a `.py` file of the same name beside it, as Python does; where `setup.py` leaves the package out, or it is not clear whether it does, a name is reported only when neither has it. A file of data with the name of the module (`protocol.yaml`) is no module. Not judged is a module that may exist without a source here: a directory, a compiled module, a stub or a template of the name, a name that ends in `_pb2`, and one that the build files of the package make: an `Extension`, a path such as `demo/_version.py`, what `setup.py` hands to a function of another library (`parameter_cmdclass('name', ...)`), and the CMake commands of pybind11, nanobind, Cython, SWIG and FindPython, `generate_parameter_module()`, `configure_file()`, `add_custom_command()` and an `install()` into the Python directory. Where such a name is computed, or `setup()` has a `cmdclass` of its own, no module of that package is reported as missing; nor for a package that changes its `__path__`. The same word elsewhere in a build file, such as an installed `config/` directory or an executable, says nothing. An import under `try`, `if` or `with suppress(ImportError)` is not judged. A name the module binds in any way (assignment, `global`, `:=`, `match`, `except`, `type`) is defined, as are the attributes every module has (`__doc__`, `__name__`, `__file__` and others), and a module that takes hold of its own namespace other than by a plain read, or that calls `exec()` (see `entry-point`), is not judged. A module the workspace provides is read from the workspace, also when an installed distribution has one of the same name, and a workspace package whose Python is generated at build time or kept under `python/` or `src/` is not judged by an installed copy. A finding against an installed module is a warning, not an error: it names the installed release and its prefix, says that the code may be written for another release, and is made once per package with the number of further imports. When the module of the same path of another package the file imports or the package declares defines the name (`launch_ros.substitutions` asked for `FileContent`, which `launch.substitutions` defines), the finding says where it is defined instead. Such a module is named only when it binds the name at its top level whichever branch runs (not under `if TYPE_CHECKING:`, in a `try` or a loop, and not by importing it from the module that lacks it); several are all named and none is chosen; the one finding of a package takes them from every file that repeats the import; no other module is searched |
+| `returns-none` | `__str__` or `__repr__` has a path that returns `None`, with a `return` that can run or by coming to its end without one: `str()`, `print()` and string formatting raise `TypeError`. The end counts when every call comes to it, or when one test on `self` decides. After two tests, a loop, a `try`, a `with`, a `match` or a call it is not certain and not reported, nor is the `None` of a conditional expression (`return name if self.ok else None`) |
+| `other-client` | A function waits for one client attribute of `self` and sends its only request through another, which it never waits for. The class must show two separate clients, and must not wait for the second one (also not in the method of the file that makes it, or through `self.clients`), ask whether its server is ready or hand it on anywhere |
 | `class-attribute` | A function makes an instance of an imported class and then assigns an attribute on the class itself |
-| `scan-ranges` | A file imports `LaserScan`, reads `.ranges` as distances (indexing, iteration, `min` and the like) and nowhere reads `range_min` or `range_max`. The message says whether the file excludes `inf` and `NaN` at all or only leaves out the range limits |
-| `remapping` | A launch file remaps a name the node's source never creates. Both names are made fully qualified as rcl does it, with the node's name and namespace, and a rule may carry a node name (`driver:scan`) or `rostopic://` or `rosservice://`. A namespace pushed in a Python launch file of the package or set there with `SetRemap('__ns', ...)`, or set by the node or by a `__ns` rule, is allowed for; without one, a rule that only a pushed namespace would make match is reported with that reason. A rule rcl does not accept (a wildcard, `service://`) is reported because the node does not start, or, when the program gives `rclpy.init()` arguments of its own, because the rule has no effect. The endpoints rclpy creates for every node and lifecycle node count as created; one the node's constructor turns off is reported with that reason, and a node that `parameter-name` cannot follow is not judged |
-| `lifecycle` | A lifecycle node is launched and nothing in that launch file configures and activates it |
+| `scan-ranges` | A file imports `LaserScan`, reads `.ranges` as distances (indexing, iteration, `min` and the like) and its code nowhere reads `range_min` or `range_max`: as an attribute, a variable, a parameter name or in the name of a function. Setting the two fields of a message does not count. The message says whether the code excludes `inf` and `NaN` at all (`isfinite`, `inf`, `nan`, `r == r`) or only leaves out the range limits. The whole file is judged, not each function |
+| `remapping` | A launch file remaps a name the node's source never creates. Both names are made fully qualified as rcl does it, with the node's name and namespace, and a rule may carry a node name (`driver:scan`) or `rostopic://` or `rosservice://`. A namespace pushed in a Python launch file of the package or set there with `SetRemap('__ns', ...)`, or set by the node or by a `__ns` rule, is allowed for; without one, a rule that only a pushed namespace would make match is reported with that reason. A rule rcl does not accept, in the name it matches (a wildcard, `service://`) or in the new name, namespace or node name (`my-output`, `/x//y`, a namespace without a leading slash), is reported, also when the topics of the node are not all known, because the node does not start, or, when the program gives `rclpy.init()` arguments of its own, because the rule has no effect. The endpoints rclpy creates for every node and lifecycle node count as created; one the node's constructor turns off is reported with that reason, and a node that `parameter-name` cannot follow is not judged |
+| `lifecycle` | A lifecycle node is launched and nothing in that launch file configures and activates it. The launch file counts as doing so when its code uses `LifecycleNode`, `ChangeState`, `lifecycle_msgs`, a `lifecycle_manager`, `change_state` or `autostart`, by name or in a string, runs `ros2 lifecycle set`, or emits an event other than `Shutdown`; so does the node when its code calls `trigger_configure()` or `trigger_activate()`. For which node that is, is not worked out. An import that nothing uses, the text of a `LogInfo` and the description of a launch argument do not count |
 | `qos-incompatible`, `qos-late-joiner` | A declared publisher and subscription cannot connect under the request/offered rules of DDS (the message says that `rmw_zenoh_cpp` connects them), or a subscription cannot receive the retained sample of a TRANSIENT_LOCAL publisher: it is VOLATILE, or it is TRANSIENT_LOCAL and BEST_EFFORT, which Fast DDS and Cyclone DDS serve no past samples. A late joiner is not reported for a pair that cannot connect, for an endpoint in a test file, or where QoS overrides may change the policy, and it names the publisher |
-| `launch` | An error from `launch_validator.py`; its warnings and information are left out. Nodes of one name that variables hold are compared where the launch description places them. When the validator cannot tell that place in a launch file that pushes a namespace, it gives a warning, which is left out here |
+| `launch` | An error from `launch_validator.py`; its warnings and information are left out. Nodes of one name that variables hold are compared where the launch description places them. When the validator cannot tell that place in a launch file that pushes a namespace, it gives a warning, which is left out here. So is its warning about nodes of one name of which only one can start, such as a fallback in `except ImportError` |
 
 What it cannot see: most of logic. Some checks find plain Python defects that can
 be read off one function or one import, such as `missing-self`, `invariant-loop`
@@ -461,26 +518,40 @@ thresholds, what a value means, an edge case that is not handled, C++ nodes
 for, see below), XML and YAML launch files and anything computed at run time are
 not seen. No finding is not a pass.
 
+Callbacks, types, nodes and functions are looked up by the scope rules of Python, where the
+code reads the name. When a name has a binding that cannot be read there (a parameter, a
+loop, a star import that may bring it) or two that differ, nothing is said about it.
+
 Input the check cannot decide is left alone, never guessed: a computed name or namespace,
-`*args` or `**kwargs`, a node class with a base other than `Node` or `LifecycleNode` unless
-the table says how it is read (rclpy's experimental `AsyncNode` has methods of the same
-names with other parameters), a callback group or `MultiThreadedExecutor` in the module,
-`entry_points` that is not a literal, a parameter file name that matches more than one file,
-a node that also receives inline parameters, and test code. Where distributions differ, a
-callback signature or an `rclpy` keyword is reported only when it fails in all of them
-(`import-name` and `interface-field` read what is installed, see the table): a subscription
-callback with two parameters works from Jazzy on, and a timer callback with a parameter
-annotated `TimerInfo` works from Kilted on, so neither is a finding. A near-miss name is not
-reported when the name stands in quotes in another file of the scanned packages, because a C++
-node, a parameter file or a remapping may be its counterpart. Python, `.cpp`, `.cc`, `.cxx`,
-`.hpp`, `.h`, YAML, XML and JSON files are searched, and a match in a comment counts as
-well. A loop is not judged when a nested function names what its condition reads, when the
-container was passed to a call, given another name or came from outside the function, or
-when the body has a `break`, `return`, `raise` or `try`. An import is not judged inside
-`try` or `if`, when the module has a star import, `__getattr__` or writes to its own
-namespace, when it is compiled or a namespace package, or when two modules of that name are
-found. A `launch/` or `config/` directory with an `__init__.py` is not taken for the module
-of that name.
+`*args` or `**kwargs`, a node class with a base other than `Node` or `LifecycleNode` unless the
+table says how it is read (rclpy's experimental `AsyncNode` has methods of the same names with
+other parameters), a callback group or `MultiThreadedExecutor` in the code of the module,
+`entry_points` that is not a literal, a parameter file name that matches more than one file, a
+node that also receives parameters written in the launch file (a dict, `dict()`, a union or a
+condition with one, `Parameter(...)`, also in a starred list), and test code. Test code is a file under a `test` or
+`tests` directory or named `test*` or `*_test.py`. A module of that name that a console script
+runs is an installed program: `dependencies`, `import-name` and the checks of plain Python, such
+as `returns-none`, read it. Its endpoints are still not compared with those of other files.
+
+What a file does is read from its code. A comment, a docstring and a string held in a name that
+nothing reads are not evidence, neither for a defect nor against one; the rate of `timer-period`
+is the one thing taken from a comment.
+
+Where distributions differ, a callback signature or an `rclpy` keyword is reported only when it
+fails in all of them (`import-name` and `interface-field` read what is installed, see the
+table): a subscription callback with two parameters works from Jazzy on, and a timer callback
+with a parameter annotated `TimerInfo` works from Kilted on, so neither is a finding. A
+near-miss name is not reported when the name stands in quotes in another file of the scanned
+packages, because a C++ node, a parameter file or a remapping may be its counterpart. Python,
+`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`, YAML, XML and JSON files are searched,
+whatever the case of the suffix. A comment in Python
+or C++ does not count; one in YAML or XML does, and so do a docstring and code under `#if 0`. A
+loop is not judged when a nested function names what its condition reads, when the container was
+passed to a call, given another name or came from outside the function, or when the body has a
+`break`, `return`, `raise` or `try`. An import is not judged inside `try` or `if`, when the
+module has a star import, `__getattr__` or writes to its own namespace, when it is compiled or a
+namespace package, or when two modules of that name are found. A `launch/` or `config/`
+directory with an `__init__.py` is not taken for the module of that name.
 
 Why at the end. Given the findings when the conversation starts, a model fixes
 what is listed and stops reading the rest of the workspace. In informal trials
@@ -523,7 +594,10 @@ but cannot be cut short. The report holds at most 40 findings, of which 24 and
 holds at most 4000 characters after its `ROS 2 validation:` prefix. Test
 commands, `Skipped:` lines and the findings of the changed-file check are placed
 within the same bounds, and a finding longer than its room is shortened in the
-middle, keeping its beginning and end. A run that stops at a limit says so in a
+middle, keeping its beginning and end. The changed-file check gives at most 12
+findings and 12 `Skipped:` lines in the message of one Stop, first the lines about
+the whole check (a time limit, PyYAML missing), then those about single files;
+what is left follows at the next Stops, and what was never given comes first. A run that stops at a limit says so in a
 `Skipped:` line; a partial result is labelled as partial. A home directory and
 the filesystem root are not searched. In a directory with no `package.xml` under
 it the check reports nothing and nothing is said; the adapter keeps only the
@@ -551,9 +625,13 @@ every directory left out on purpose (`[NOT SEARCHED]`) and what the run tells
 besides (`[NOTE]`: the workspaces of the tree, the `--full` command); `--json`
 adds `unread`, `not_searched` and `notes`, and `external` to each finding. The exit status is 1 when a finding
 has severity `error`, 2 when the path is not a directory, and 0 otherwise. The
-start report uses the hook-report contract (version 1.10.0): it adds `packages`,
+start report uses the hook-report contract (version 1.11.0): it adds `packages`,
 `package_state` and `bundle_version`, and each finding carries the `check`
-identifier from the table above and, since 1.10.0, `external`. Since 1.9.0 it
+identifier from the table above and, since 1.10.0, `external`. Since 1.11.0 it
+carries `left_out`, the directories the search leaves out on purpose, each as
+`{"path", "reason"}`: `excluded` (by `ROS2_SKILL_WORKSPACE_EXCLUDE`, listed also
+when the directory does not exist), `ignored` (an ignore marker) or `link` (a
+link that is not followed). Since 1.9.0 it
 also carries `root` (the directory checked, which the paths are relative to),
 `workspaces` (each workspace of the tree, relative to `root`), `notes` (what
 the run tells besides findings and gaps; never a partial result),
@@ -753,17 +831,26 @@ none of this, so no bound changes its verdicts.
 
 Known gaps, where `status` is `none` and `ask` does not ask:
 
-- `ros2 run` is judged by a word with `teleop` in it and by the command in its
-  `--prefix`, not by what the program does. `spawner`, `unspawner`,
-  `hardware_spawner` and `ros2_control_node` of `controller_manager` are not
-  recognized, although they can activate or stop controllers and hardware.
+- `ros2 run` is judged by a word with `teleop` in it, by the command in its
+  `--prefix`, and by the programs `spawner`, `unspawner`, `hardware_spawner` and
+  `ros2_control_node` of `controller_manager`, not by what another program does.
+  A program started by its path (`.../lib/controller_manager/spawner`) is not
+  seen.
 - The command topic of a controller is recognized when the name of the
-  controller ends in `controller` or the message type is a motion type.
-  `/gpio_controller/commands` and `/pid_controller/reference` are found; a GPIO
-  controller named `gpio` (`/gpio/commands`) and a PID controller named `pid`
-  (`/pid/reference`) are not.
+  controller ends in `controller`, when the message type is a motion type, and
+  for the pairs that ros2_controllers uses: `commands` with `Float64MultiArray`
+  or `DynamicInterfaceGroupValues`, and `reference` with `MultiDOFCommand`. So
+  `/gpio/commands` and `/pid/reference` are found with those types; the topics
+  `joint_references` and `wrench_reference` of an admittance controller are
+  found only below a name that ends in `controller`.
 - A topic of one application, such as `/safety/motion_permit`, is not known to
   the check.
+
+The other way round, the four programs of `controller_manager` are findings in
+every form: `spawner` with `--inactive`, `--load-only` or `--help`, for
+`joint_state_broadcaster`, which only reads state, and with mock hardware too. An
+option or a name that is misread must not make a finding go away, so `ask` asks
+for all of them.
 
 So `none` is no permission to run a command, and `ask` is neither an approval
 step for every command nor a physical safety boundary.
@@ -786,20 +873,22 @@ the table is not guessed at: whether it takes a value is unknown, so the command
 position is too.
 
 The literal part of a `ros2` command is classified first — `/$NS/cmd_vel` and
-`ROS_DOMAIN_ID=$ID ros2 topic pub /cmd_vel ...` are still findings. What cannot
-be judged is listed in `checks_skipped` as `actuation: <reason>` and never
-counted as clean: unbalanced quoting, a command name that is a variable or
-substitution (which covers `bash -c "$CMD"`, `ssh host "$CMD"`,
-`trap "$CMD" EXIT` and `env -S "$CMD"`), an `eval` with a dynamic part (reported
-alongside any finding from its literal part), a dynamic word where `sg` decides
-its command, commands piped into a shell, a `ros2` target that is not literal
-and matches no known pattern, an unrecognized option of the tools above,
-`kubectl exec` without `--`, the arguments of `parallel`, `script`, `flock`,
-`chroot`, and `screen`, a `ros2` command in the arguments of another program
-(see above), a request that cannot be read, `ros2 param load`, an unrecognized
-ros2 option, PowerShell, and `cmd`. An unrelated dynamic command in the same
-call, such as `eval "$(ssh-agent -s)"` before a `ros2` command, is reported as
-unread as well.
+`ROS_DOMAIN_ID=$ID ros2 topic pub /cmd_vel ...` are still findings. In a command
+that contains the text `ros2`, what cannot be judged is listed in
+`checks_skipped` as `actuation: <reason>` and never counted as clean (without
+that text, `bash -c "$CMD"` gives `none`): unbalanced quoting, a command name
+that is a variable or substitution (which covers `bash -c "$CMD"`, `ssh host
+"$CMD"`, `trap "$CMD" EXIT` and `env -S "$CMD"`), an `eval` with a dynamic part
+(reported alongside any finding from its literal part), a dynamic word where
+`sg` decides its command, commands piped into a shell, a `ros2` target that is
+not literal and matches no known pattern (for `ros2 run`, the package, or the
+program of `controller_manager`; `ros2 run my_package "$EXE"` is `none`), an
+unrecognized option of the tools above, `kubectl exec` without `--`, the
+arguments of `parallel`, `script`, `flock`, `chroot`, and `screen`, a `ros2`
+command in the arguments of another program (see above), a request that cannot
+be read, `ros2 param load`, an unrecognized ros2 option, PowerShell, and `cmd`.
+An unrelated dynamic command in the same call, such as `eval "$(ssh-agent -s)"`
+before a `ros2` command, is reported as unread as well.
 
 `ROS2_SKILL_ACTUATION` selects the delivery: `advise` (default) adds context
 for the model and leaves the permission flow alone; `ask` requests the user's
@@ -822,28 +911,51 @@ Automatic checks apply only where ROS context is confirmed for the file itself.
 PreToolUse source advice needs an unambiguous ROS import or include in the text
 being written (`rclpy`, `launch_ros`, `rclcpp/...`, a `*_msgs`/`*_interfaces`
 message module), a valid ROS package manifest in the file's directory or above
-it, or such an import in the first 64 KiB of the file already on disk. A
-`package.xml` counts only when it parses as a `<package>` that declares an
-`ament_*` build; the file name alone, `from launch import ...`, and names
-starting with `ament_` are not evidence. A payload without a path needs the
-import in its text. Without confirmed context the hook says nothing: missing a
-helper file outside any package is preferred to advising a web project to use
-node timers. The manual `--file` check is not scoped, because the user named the
-file. `global` and the deprecated launch_ros keywords (`node_executable=`,
-`node_name=`, `node_namespace=`) are read from the Python syntax tree; text
-that does not parse is matched with a narrower pattern. An Edit or MultiEdit
-is checked on the file as the edit leaves it: only the lines it writes are
-reported, at the line they take in that file (line 0 when that cannot be told).
-When that file has no syntax tree (it does not parse, is larger than 1 MiB, is
-missing without being created by the edit, or the edit does not apply), the
-edited text is checked alone. Text that is only `name=value` then counts as
-keyword arguments cut out of a call, so a lone assignment such as
+it, or such an import in the first 64 KiB of the file already on disk.
+The import statements of a Python file are read from its syntax tree, in any
+order and form; text in a docstring or string is no import, and a message
+package alone (`import sensor_msgs`) does not count. Text that does not parse
+is read for import statements line by line, without its comments and strings;
+an `#include` in a block comment of a C/C++ file still counts. For an
+Edit or MultiEdit the text being written is the lines it writes, as the edited
+file has them, so an import that an edit completes counts and one that a later
+edit takes back does not. A `package.xml` counts only when it parses as a
+`<package>` that declares an `ament_*` build; the file name alone, `from launch
+import ...`, and names starting with `ament_` are not evidence. A payload
+without a path needs the import in its text. Without confirmed context the hook
+says nothing: missing a helper file outside any package is preferred to advising
+a web project to use node timers. The manual `--file` check is not scoped,
+because the user named the file. `global` and the deprecated launch_ros keywords
+(`node_executable=`, `node_name=`, `node_namespace=`) are read from the Python
+syntax tree; text that does not parse is matched with a narrower pattern.
+
+An Edit or MultiEdit is checked on the file as the edits leave it, and gives
+what a Write of that file gives on the lines the edits write, at their line in
+that file. A line is written when an edit put text in it, took text out of it,
+joined it with another or cut it in two; a whole line that is removed leaves the
+lines around it as they were. A pattern that already stood on a written line is
+reported with it, also when only a comment on that line changed. Each message
+convention names the place where the edited file imports the type, in its first
+64 KiB or on a written line; an edit that only removes text gives none. Removed
+text takes the line break behind it along, as Claude Code does it.
+
+When the edited file cannot be rebuilt (it is larger than 1 MiB, cannot be
+decoded, is missing without being created by the edit, or the edit does not
+apply), each new text is checked alone and its findings name line 0. The same
+holds for `global` and the launch_ros keywords when the edited file does not
+parse, with the line where it can be told. Text that is only `name=value` then
+counts as keyword arguments cut out of a call, so a lone assignment such as
 `node_name = LaunchConfiguration('name')` is reported, and a deprecated keyword
 passed through an alias that only the file imports (`RosNode`) is reported only
 while the file on disk is at most 1 MiB and parses.
 
+One write can give many findings, and the adapter passes on 12: the first of each
+kind comes first, then the message conventions, then the repeats. A convention
+that is cut off is shown at a later write.
+
 Stop validates a launch-named file under the same per-file rule: a valid ROS package above
-it, or a launch import or `generate_launch_description` in its own text. A ROS package
+it, or a launch import or `generate_launch_description` in its own text (an import statement
+that only stands in a comment or a string is none). A ROS package
 elsewhere in the repository does not put an unrelated `deploy.launch.py` in scope, and the
 manifest is read from disk, so one committed earlier still scopes a launch file added beside
 it. Naming the workspace with `SKILL_WORKSPACE` turns this filter off, and the one for
@@ -853,17 +965,31 @@ validated. The validation functions are unchanged; only the selection for automa
 Stop selects existing Git-modified/untracked candidates before validation; a
 documentation-only change needs no Python directory walk. The changes inside
 submodules, repositories nested in the work tree and clones under an ignored
-directory are listed too; in a workspace that is no repository, each clone in
+directory are listed too, each asked as the repository it is: `GIT_DIR`,
+`GIT_WORK_TREE` and the other variables that name a repository, which Git sets for its
+hooks, count for the workspace itself only; in a workspace that is no repository, each clone in
 it is asked, and the files outside them are scanned. When Git cannot identify
 the change set of the workspace, or not in time, one depth-limited scan collects
-candidates; when it cannot tell the changes of a repository further in, or not
+candidates (a file that Git lists is one at any depth); when it cannot tell the changes of a repository further in, or not
 in time, the files of that repository are scanned, changed or not, after the
 files Git did list were checked. Both paths retain build/vendor/hidden-directory
 exclusions, also when they look for clones in an ignored directory, and stay
-within the task workspace. Repositories nested more than four levels deep, and
-those past the first 256, are neither asked nor scanned. When a repository was
+within the task workspace. In an ignored directory, what colcon built or installed
+is not searched: it holds `COLCON_IGNORE` with `.built_by` or `.colcon_install_layout`.
+Any other directory with `COLCON_IGNORE` is searched last, after every other file
+was checked; a renamed colcon log directory is one of these. `AMENT_IGNORE` and `CATKIN_IGNORE` change nothing here.
+Repositories nested more than four levels deep, and those past the first 256
+(counted by themselves in the directories searched last), are neither asked nor scanned. When a repository was
 not asked, could not be read or did not answer in time, or the Stop time runs
-out, a `checks_skipped` note says what was not listed or checked. The Git
+out, a `checks_skipped` note says what was not listed or checked. A changed file
+that cannot be read, or a directory that cannot be listed, is named in such a note with the
+reason, also when only `git status` met it; it is no finding, and a file that is gone is
+not mentioned. An automatic run says this only when a ROS package holds the path or is in the
+workspace, and always for a `package.xml` and for a path that names Nav2. When a single
+package is the workspace and its own directory is closed, only the workspace check says so.
+The plugin leaves the note out when the workspace check of the same directory names every path in it.
+A read that the disk does not answer ends the check at its time limit, with what was found.
+The Git
 settings that hide a changed submodule (`submodule.<name>.ignore`,
 `diff.ignoreSubmodules`) do not apply to the submodules of a repository that is
 asked. A submodule that Git shows as unchanged is not asked: clones in its
@@ -880,16 +1006,28 @@ parse, one of these decides: its own text (`<package format="1">` to `"3"`, or a
 `buildtool_depend` or `build_type` that starts with `ament_` or `catkin`), a ROS
 package above it, a `CMakeLists.txt` that calls `ament_package()` or
 `catkin_package()`, or a `setup.py` that installs the ament index marker.
-Otherwise a note says it was not checked. A launch file that does not parse is
-reported at the line of its syntax error.
+Otherwise a note says it was not checked. A launch file that Python does not
+parse or compile is reported at the line of its syntax error.
+
+The Stop check and `launch_validator.py` judge the entry point by one rule: what
+the launch loader finds once it has run the file. It compiles the file, looks up
+`generate_launch_description` and calls it without arguments. A name that is
+missing, not callable, a coroutine function, a generator, or that requires an
+argument is an error, and so is a function that returns `None` on every path
+(no `return`, or `return ld.add_action(...)`); when only some execution paths of
+the file leave the name so, it is a warning. A function that may return
+something else on one of its paths is not reported. Neither tool runs or imports the file. They say nothing about a name
+that a star import from another package, a decorator, `exec()` or `globals()` may
+provide. A file that is too deeply nested to be compiled is named in
+`checks_skipped`.
 
 In the Stop report, `file` is a display string. On POSIX a path that holds a
 backslash or a byte that is not UTF-8 is shown with the backslash doubled and
 such a byte as `\xNN` (another unpaired surrogate as `\uNNNN`); every other
 path, and every path on Windows, is shown unchanged. The mapping is
 one-to-one, so `file` still names exactly one file, and
-`hook_contract.from_display` gives the path back. The contract stays at
-1.10.0 because no key, type or field changes: before, a name that is not
+`hook_contract.from_display` gives the path back. That did not change the
+contract, because no key, type or field changed: before, a name that is not
 UTF-8 stopped the hook with no report, and the only value that changes is
 that of a POSIX name with a backslash.
 
@@ -905,8 +1043,9 @@ reported, not only the first. `--overdue warn` reports them without failing and
 is used only by the pull-request job, because a contributor cannot clear a
 review date; the weekly Source review and the Release gate keep the default and
 fail. A malformed or future review date, a window that ends before it starts, a
-missing covered file, a non-HTTPS URL, and a duplicate id are errors in both
-modes. Reviews due within 14 days are listed as warnings.
+missing covered file, a URL that is not a valid HTTPS URL (its host and port are
+checked, nothing is fetched), and a duplicate id are errors in both modes. The
+JSON files must be standard JSON, without `NaN` or `Infinity`. Reviews due within 14 days are listed as warnings.
 
 Primary references: [Agent Skills](https://agentskills.io/specification),
 [authoring practices](https://agentskills.io/skill-creation/best-practices),

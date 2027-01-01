@@ -18,8 +18,8 @@ uniquely named `docker-container` builder, loads the completed image, inspects i
 and executes the suite in a fresh `--init --network none` container. All names are
 owned by that invocation; cleanup does not prune unrelated Docker resources.
 
-The gates of the reference suite that create nodes use ordinary topic and node names, so they
-refuse to start outside such a container (`tests/gate_isolation.py`): an interface other than
+The core suite and the gates of the reference suite that create nodes use ordinary topic and
+node names, so they refuse to start outside such a container (`tests/gate_isolation.py`): an interface other than
 loopback is up, no container mark is present, or one of the serial, I2C, SPI, GPIO, and USB
 device files that it looks for is. The limiter gate also refuses when something already uses
 its ROS domain. This is no proof of isolation. A robot process in the same network namespace
@@ -50,8 +50,12 @@ The runtime suite executes the repository Python tests (`tests/run_unit_tests.py
 runs them in four processes at once, each test file in one of them), generates all four
 package types, compiles them with testing enabled, runs CTest and checks its
 results. Each gtest the generator writes must be completed exactly once, without a
-skip or a failure. The hardware test creates its object directly; it does not load
-the plugin through pluginlib. The suite then runs the generated Python tests,
+skip or a failure. The generated hardware test only creates its object. For the rest there is
+`tests/hardware_consumer`, a second package that uses the installed hardware package: it
+creates and extends the class, loads it through pluginlib, and compares the size of the class
+with the one in the library. It then checks what happens to commands before, during and after
+activation, and after a fault, through the `ResourceManager` of the installed `ros2_control`.
+It starts no node and no controller manager. The suite then runs the generated Python tests,
 validates both launch directories, and checks all seven QoS presets.
 Stable distributions additionally run live node discovery and the
 positive-control QoS mismatch/repair experiment.
@@ -104,7 +108,8 @@ evidence must not be treated as success.
 
 The `Required test gates` job requires every declared Test-workflow dependency
 to report success. Failure, cancellation, skip, or a missing result fails the
-summary. Client discovery is a separate workflow and must also be inspected for
+summary; a job with a matrix, such as the unit tests, succeeds only when each of its
+jobs did. Client discovery is a separate workflow and must also be inspected for
 the exact revision. Older commits keep their historical results; a later passing
 commit does not retroactively validate an earlier one. A lone green check is not
 evidence that all workflow suites ran.
@@ -122,6 +127,35 @@ provide the corresponding execution evidence. Hardware behavior remains untested
 Sources: [Docker build drivers](https://docs.docker.com/build/builders/drivers/),
 [Docker init process](https://docs.docker.com/reference/cli/docker/container/run/#init),
 and [GNU timeout](https://www.gnu.org/software/coreutils/manual/html_node/timeout-invocation.html).
+
+## Unit tests outside the containers
+
+The `unit-tests` job of the Test workflow runs the repository Python tests on Python 3.10 to 3.14.
+Each version is divided into three jobs (shards), and each shard into four processes:
+
+```bash
+python tests/run_unit_tests.py 4 --shard 1/3
+python tests/run_unit_tests.py 4 --shard 2/3
+python tests/run_unit_tests.py 4 --shard 3/3
+```
+
+- `tests/run_unit_tests.py` divides the test files that it finds, so a new file needs no entry. It
+  gives the same shares on every machine. A shard that does not exist or has no file is an error.
+  A large file can get its measured time in `SECONDS`, to keep the shares about equal.
+- A shard has 8 minutes for the tests. When they do not fit, add a shard to the matrix and to the
+  command; do not raise the limit.
+- Each shard uploads `unit-evidence-<version>-<shard>`, also after a failure or a timeout: the
+  output, the JUnit reports, the environment, and the coverage data.
+- The `unit-coverage` job of the same version downloads these artifacts. First
+  `tests/check_unit_evidence.py` requires every test file of the checkout in exactly one JUnit
+  report, and coverage data for each process. Then the coverage data of that version is combined.
+  The floor of 90 % applies to the total, to each hook validator and to the other modules that the
+  workflow lists, for each version by itself. A shard alone has no floor.
+
+Two jobs run on Windows. `windows-installer` runs its checks once with PowerShell 7 and once with
+Windows PowerShell 5.1. `windows-files` runs the tests of the installer, the benchmark lock and the
+replacement of files that `tests/run_windows_tests.py` lists. A test in that list that is renamed,
+removed or skipped fails the job; after such a change, update the list.
 
 ## Offline XML schema validation
 

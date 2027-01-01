@@ -7,6 +7,9 @@
 #   * P05 (compile gate P): the communication.md action server fence, unchanged,
 #     with the runtime driver run later by gate 5a-graph; the action interface is
 #     generated from the communication.md MoveToPosition.action fence.
+#   * the communication.md service and action clients and the realtime.md executor,
+#     unchanged, with drivers that gate 5a-graph runs, and every block of the
+#     real-time program of realtime.md.
 #   * R33: the nodes-executors.md WaitSet fence (its Humble alternative on Humble)
 #     and the executor headers the references name for this rclcpp version.
 set -euo pipefail
@@ -47,7 +50,7 @@ fi
 
 if colcon --log-base "$WS/log" build --base-paths "$WS/src" --build-base "$WS/build" \
     --install-base "$WS/install" --cmake-args -DBUILD_TESTING=OFF; then
-    echo "PASS colcon-build: action interface, P05 server and driver, WaitSet example, executor headers"
+    echo "PASS colcon-build: action interface, P05 server and driver, clients, RT executor and program, WaitSet example, executor headers"
 else
     echo "FAIL colcon-build"
     failed=1
