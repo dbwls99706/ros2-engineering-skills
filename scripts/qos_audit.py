@@ -756,7 +756,8 @@ def _placeholders(node: Any) -> list:
 _PUBLISHER_ARGUMENTS = ("msg_type", "topic", "qos_profile")
 _SUBSCRIPTION_ARGUMENTS = ("msg_type", "topic", "callback", "qos_profile")
 # The endpoint factories of an rclpy node: what each makes, and its arguments up to the QoS.
-# LifecycleNode.create_lifecycle_publisher() is create_publisher() with another publisher class.
+# LifecycleNode.create_lifecycle_publisher() is create_publisher() with another publisher class, and takes no
+# other one (see _no_such_class).
 ENDPOINT_FACTORIES = {"create_publisher": ("publisher", _PUBLISHER_ARGUMENTS),
                       "create_lifecycle_publisher": ("publisher", _PUBLISHER_ARGUMENTS),
                       "create_subscription": ("subscription", _SUBSCRIPTION_ARGUMENTS)}
@@ -1512,6 +1513,7 @@ class PythonExtractor:
             args.setdefault(keyword.arg or "", keyword.value)
         # Such a call raises an error, or it is one of another class: no profile is certain then.
         misfits = _misfits(call, kind, order)
+        misfits += self._no_such_class(call.func.attr, args.get(f"{kind}_class"), scope, at)
         if misfits:
             endpoint.reasons.append(f"the arguments do not fit rclpy's {call.func.attr}(): {', '.join(misfits)}")
         overriding = args.get("qos_overriding_options")
@@ -1545,6 +1547,25 @@ class PythonExtractor:
             endpoint.qos = self._qos(qos_node, scope, at, call)
         except Unresolved as exc:
             endpoint.reasons.append(f"QoS: {exc}")
+
+    def _no_such_class(self, factory: str, given: Optional[ast.AST], scope: _Scope, at: tuple) -> list:
+        """Why the publisher_class or subscription_class of an endpoint call makes rclpy raise TypeError.
+
+        create_lifecycle_publisher() passes its own class on. It refuses the argument on Humble and Jazzy, and
+        every value but a false one from Kilted on (rclpy/lifecycle/node.py), so a value that may be a class gives
+        no endpoint anywhere. The other factories call what they are given, which a constant does not allow.
+        """
+        if given is None:
+            return []
+        try:
+            value: Optional[ast.AST] = self._resolve(given, scope, at)[0]
+        except Unresolved:
+            value = None
+        if factory == "create_lifecycle_publisher":
+            return [] if isinstance(value, ast.Constant) and not value.value else [
+                "'publisher_class' is not shown to be None, and rclpy refuses any class there"]
+        option = "subscription_class" if factory == "create_subscription" else "publisher_class"
+        return [f"'{option}' is no class"] if isinstance(value, ast.Constant) else []
 
     def _override_kinds(self, node: ast.AST, scope: _Scope, at: tuple) -> Optional[frozenset]:
         """The policy kinds an options object written in the call lets overrides replace.
@@ -2006,6 +2027,7 @@ def _policy_argument(policy: str, tokens: list) -> str:
 
     Only one enumerator of rmw or rclcpp, in its exact spelling: a variable, a
     condition or a name of another namespace has a value that is not read here.
+    Whether the file gives the first name another meaning is for the caller to check.
     """
     name = "".join(t.text for t in tokens)
     member = tokens[-1].text
@@ -2038,11 +2060,19 @@ class CppNames:
     """
 
     NAMES = {"QoS", "KeepLast", "KeepAll", *CPP_STANDARD_PROFILES, *DEFAULT_OPTIONS_TYPES}
+    # These count without a `using` too, unless the file declares something of that name: those of rmw stand
+    # outside of every namespace, and a policy type of rclcpp is taken for it as before.
+    VALUES = set(CPP_RMW_PROFILES)  # and RMW_QOS_POLICY_...
+    GIVEN = VALUES | {name for policy in ("reliability", "durability", "liveliness")
+                      for name in (f"{policy.capitalize()}Policy", f"rmw_qos_{policy}_policy_t")}
     # A name after one of these words is used. After any other word, such as `auto` or a type, it is declared.
     BEFORE_USE = {"using", "typedef", "return", "co_return", "co_yield", "co_await", "throw", "else", "do", "case",
                   "new", "const", "constexpr", "static", "inline", "volatile", "mutable", "thread_local", "explicit",
                   "public", "private", "protected", "virtual", "and", "or", "not", "operator", "extern", "constinit"}
     TYPE_WORDS = {"class", "struct", "union", "enum", "namespace"}
+    # The same for a name of a value: no type and no `const` can stand before its use.
+    BEFORE_VALUE = BEFORE_USE - {"const", "constexpr", "static", "inline", "volatile", "mutable", "thread_local",
+                                 "constinit"} | {"sizeof", "goto", "if", "elif", "ifdef", "ifndef", "defined", "undef"}
     AFTER_DECLARED = {"(", "{", "=", ";", ",", ")", "[", "]", ":", ">"}
     HEADER = 200  # tokens at most that are read back from a brace to see what it opens
 
@@ -2098,7 +2128,15 @@ class CppNames:
             return what.pop() if len(what) == 1 and name not in self.hidden else None
         if isinstance(found, tuple):
             return found[0]
-        return name if found and name not in self.hidden else None
+        return name if (found or self.is_given(name)) and name not in self.hidden else None
+
+    @classmethod
+    def is_value(cls, name: str) -> bool:
+        return name in cls.VALUES or name.startswith("RMW_QOS_POLICY_")
+
+    @classmethod
+    def is_given(cls, name: str) -> bool:
+        return name in cls.GIVEN or cls.is_value(name)
 
     def _declared_in(self, name: str, scope: Optional[int], use: int) -> Any:
         """What *scope* alone shows, as `found` above."""
@@ -2152,7 +2190,7 @@ class CppNames:
                         self._declare("", i, "rclcpp")
                     elif space:
                         self.used_namespaces.add((space[-1],))
-            elif token.kind == "ident" and token.text in self.NAMES:
+            elif token.kind == "ident" and (token.text in self.NAMES or self.is_given(token.text)):
                 self._occurrence(i, typedef, using)
 
     def _occurrence(self, i: int, typedef: Optional[int], using: bool) -> None:
@@ -2169,7 +2207,13 @@ class CppNames:
         qualifier = "".join(self.texts[start:i]).lstrip(":")
         before = self.texts[start - 1] if start else ""
         around = self.around[i]
-        if before == "define":
+        value = self.is_value(name)
+        typed = bool(start) and self.tokens[start - 1].kind == "ident" and before not in (
+            self.BEFORE_VALUE if value else self.BEFORE_USE)
+        if value and (before in ("*", "&", "&&") and not self._ends_type(start - 1) or (
+                start > 1 and self.texts[start - 2] == "define")):
+            pass  # f(&rmw_qos_profile_default); or #define PROFILE rmw_qos_profile_default
+        elif before == "define":
             self.everywhere.setdefault(name, set()).add(None)
         elif after == "::":
             pass
@@ -2177,30 +2221,68 @@ class CppNames:
             if before == "using" and after == "=":
                 self._declare(name, i, self._aliased(i + 2, i))
             elif before in ("using", ",") and after in (";", ","):
-                self._declare(name, i, name if qualifier == "rclcpp::" else None)
+                home = "" if value or name.startswith("rmw_") else "rclcpp::"
+                self._declare(name, i, name if qualifier == home else None)
         elif qualifier == "rclcpp::":
             pass
         elif typedef is not None and after == ";":
             self._declare(name, i, self._aliased(typedef + 1, i))
         elif before in self.TYPE_WORDS:
             self._declare(name, i, None)
+        elif value and around is not None and before in ("{", ",") and self._opens_enum(around):
+            self._declare(name, around, None)  # an enumerator belongs to the scope around its enum
+        elif value and typed or value and before == ")" and self._is_decltype(start - 1):
+            self._declare(name, i, None)
         elif after not in self.AFTER_DECLARED:
             pass
-        elif before in (">", "*", "&", "&&") or start and self.tokens[start - 1].kind == "ident" and (
-                before not in self.BEFORE_USE):
+        elif before in (">", "*", "&", "&&") or typed:
             self._declare(name, i, None)
-        elif before == "," and (around is None or self.texts[around] == "{"):  # int a, QoS = 1;
+        elif before == "," and (around is None or self.texts[around] == "{") and (  # int a, QoS = 1;
+                not value or after == "=" or self._is_declaration(start - 1)):
             self._declare(name, i, None)
         elif before in ("[", ",") and around is not None and self.texts[around] == "[" and (
                 after == "=" or "auto" in self.texts[max(around - 2, 0):around]):  # [QoS = 1]() {}, auto [a, QoS] = b;
             self._declare(name, i, None)
+
+    def _ends_type(self, i: int) -> bool:
+        """The `*` or `&` at *i* belongs to a type, not to an expression such as `&name`."""
+        while i and self.texts[i] in ("*", "&", "&&"):
+            i -= 1
+        return self.texts[i] == ">" or self.tokens[i].kind == "ident" and self.texts[i] not in self.BEFORE_VALUE
+
+    def _opens_enum(self, scope: int) -> bool:
+        for i in range(scope - 1, max(scope - self.HEADER, -1), -1):
+            if self.texts[i] in ("{", "}", ";", "("):
+                return False
+            if self.texts[i] == "enum":
+                return True
+        return False
+
+    def _is_decltype(self, close: int) -> bool:
+        return any(self.partner.get(i) == close and self.texts[i - 1] in ("decltype", "typeof", "__typeof__")
+                   for i in range(close - 1, max(close - self.HEADER, 0), -1))
+
+    def _is_declaration(self, i: int) -> bool:
+        """The list that the comma at *i* is in starts with a type and a name, and not with a value."""
+        around, known = self.around[i], False
+        for k in range(i - 1, max(i - self.HEADER, 0), -1):
+            if self.around[k] == around:
+                if self.texts[k] == ";" or self.texts[k] == "}" and self.texts[k + 1] != ",":
+                    break
+                known = self.tokens[k].kind == "ident" and (self.tokens[k - 1].kind == "ident" or (
+                    self.texts[k - 1] in (">", "*", "&"))) or known
+            elif k == around:
+                break
+        return known
 
     def _aliased(self, start: int, end: int) -> Optional[str]:
         """The name in rclcpp that a type starting at *start* is; it ends at *end* or at the next `;`."""
         texts = self.texts[start:start + 5]
         texts = texts[:end - start] if end > start else texts[:texts.index(";")] if ";" in texts else []
         pos = _after_rclcpp(texts)
-        if len(texts) != pos + 1 or texts[pos] not in self.NAMES:
+        if texts[:1] == ["::"] and len(texts) == 2 and texts[1].startswith("rmw_"):
+            return texts[1]
+        if len(texts) != pos + 1 or texts[pos] not in self.NAMES | self.GIVEN:
             return None
         return texts[pos] if pos else self._find(texts[0], start)
 
@@ -2331,6 +2413,14 @@ class CppExtractor:
             self._names = CppNames(self.tokens, self.partner)
         return self._names.meaning(tokens[0]), 0
 
+    def _check_meaning(self, tokens: list) -> None:
+        """Refuse an expression that starts with a name of rmw or rclcpp which the file gives another meaning."""
+        if CppNames.is_given(tokens[0].text):
+            if self._names is None:
+                self._names = CppNames(self.tokens, self.partner)
+            if self._names.meaning(tokens[0]) != tokens[0].text:
+                raise Unresolved(f"'{tokens[0].text}' is declared in this file as something else")
+
     def _is_default_options(self, tokens: list) -> bool:
         """True only for `{}` or a default-constructed options type of rclcpp."""
         texts = [t.text for t in tokens]
@@ -2450,6 +2540,7 @@ class CppExtractor:
             name = "".join(t.text for t in args[1]).lstrip(":")
             if name not in CPP_RMW_PROFILES:
                 raise Unresolved(f"rclcpp::QoS base profile {name}")
+            self._check_meaning(args[1])
             base = CPP_RMW_PROFILES[name]
         profile = _standard(base)
         self._apply_init(profile, args[0])
@@ -2501,7 +2592,9 @@ class CppExtractor:
             elif method == "keep_all" and not inner:
                 profile.history, profile.depth = KEEP_ALL, None
             elif method in self.POLICY_CHAIN and inner:
-                setattr(profile, method, _policy_argument(method, inner))
+                value = _policy_argument(method, inner)
+                self._check_meaning(inner)
+                setattr(profile, method, value)
             elif "best_available" in method:
                 raise Unresolved(f"{DISTRO_SENSITIVE}: .{method}()")
             else:

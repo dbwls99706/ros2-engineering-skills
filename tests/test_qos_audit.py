@@ -263,7 +263,9 @@ CALLABLE = {
     "subscription": ["String, '/data', cb, G", "String, '/data', cb, qos_profile=G",
                      "String, '/data', qos_profile=G, callback=cb", "String, '/data', cb, G, raw=True"],
 }
-CALLABLE = {kind: calls + [f"{calls[0]}, {name}=None" for name in RCLPY_OPTIONS[kind]]
+# rclpy calls a publisher_class or subscription_class, which None does not allow.
+CALLABLE = {kind: calls + [f"{calls[0]}, {name}={'Custom' if name.endswith('_class') else 'None'}"
+                           for name in RCLPY_OPTIONS[kind]]
             for kind, calls in CALLABLE.items()}
 NOT_CALLABLE = {
     "publisher": [
@@ -297,7 +299,7 @@ def rclpy_accepts(kind: str, arguments: str) -> bool:
     names = {}
     exec(f"def create({first}, *, {', '.join(f'{name}=None' for name in RCLPY_OPTIONS[kind])}): pass", names)
     try:
-        eval(f"create({arguments})", dict.fromkeys(("String", "cb", "G", "B")) | names)
+        eval(f"create({arguments})", dict.fromkeys(("String", "cb", "G", "B", "Custom")) | names)
     except (TypeError, SyntaxError):  # SyntaxError: the same keyword twice
         return False
     return True
@@ -4285,6 +4287,79 @@ def run(node):
         assert code == 1 and data["unresolved"] == []
 
 
+class TestPublisherClass:
+    """create_lifecycle_publisher() refuses a publisher_class in every distribution (rclpy/lifecycle/node.py).
+
+    Humble and Jazzy refuse the keyword, Kilted and later any true value; there None makes a publisher.
+    """
+
+    NODE = """
+NONE = None
+
+
+class Own(Publisher):
+    pass
+
+
+class Driver(LifecycleNode):
+    def __init__(self, given=None):
+        super().__init__('driver')
+        alias = Publisher
+        self.tx = {receiver}.{create}(String, '/state', {profile}{more})
+        self.rx = self.create_subscription(String, '/state', print, {reliable})
+"""
+    HEADER = PY_HEADER + ("import rclpy.publisher\nfrom rclpy.lifecycle import LifecycleNode\n"
+                          "from rclpy.publisher import Publisher\n")
+    CLASSES = ["Publisher", "rclpy.publisher.Publisher", "alias", "Own", "Publisher if given else None", "given",
+               "make_class()", "True"]
+
+    def check(self, tmp_path, create, more, policy="RELIABLE", receiver="self"):
+        """(exit code, exit code with --strict, compatibility of the pair, unresolved endpoints)."""
+        source = self.NODE.format(create=create, more=more and ", " + more, profile=explicit(policy),
+                                  reliable=explicit(), receiver=receiver)
+        path = write(tmp_path, "driver.py", source, self.HEADER)
+        (code, data), (strict, _) = audit(path), audit(path, "--strict")
+        pair, = pairs(data)
+        assert data["summary"]["unresolved_endpoints"] == len(data["unresolved"])
+        return code, strict, pair["compatibility"], data["unresolved"]
+
+    @pytest.mark.parametrize("policy", ["RELIABLE", "BEST_EFFORT"])
+    @pytest.mark.parametrize("value", CLASSES)
+    @pytest.mark.parametrize("receiver", ["self", "super()"])
+    def test_an_endpoint_that_rclpy_does_not_make_gets_no_verdict(self, tmp_path, value, policy, receiver):
+        code, strict, compatibility, unresolved = self.check(
+            tmp_path, "create_lifecycle_publisher", f"publisher_class={value}", policy, receiver)
+        assert (code, strict, compatibility) == (0, 1, None)
+        assert "'publisher_class' is not shown to be None" in json.dumps(unresolved)
+
+    @pytest.mark.parametrize("policy, code, compatibility", [
+        ("RELIABLE", 0, COMPATIBLE), ("BEST_EFFORT", 1, INCOMPATIBLE)])
+    @pytest.mark.parametrize("create, more", [
+        ("create_lifecycle_publisher", ""), ("create_lifecycle_publisher", "callback_group=None"),
+        ("create_lifecycle_publisher", "publisher_class=None"), ("create_lifecycle_publisher", "publisher_class=NONE"),
+        *(("create_publisher", f"publisher_class={value}") for value in CLASSES[:-1])])
+    def test_the_others_are_judged(self, tmp_path, create, more, policy, code, compatibility):
+        assert self.check(tmp_path, create, more, policy) == (code, code, compatibility, [])
+
+    @pytest.mark.parametrize("value", ["None", "NONE", "True"])
+    def test_what_rclpy_cannot_call_is_no_class(self, tmp_path, value):
+        code, strict, compatibility, unresolved = self.check(
+            tmp_path, "create_publisher", f"publisher_class={value}")
+        assert (code, strict, compatibility) == (0, 1, None)
+        assert "'publisher_class' is no class" in json.dumps(unresolved)
+
+    def test_a_method_of_the_file_takes_what_it_says(self, tmp_path):
+        source = self.NODE.format(create="create_lifecycle_publisher", more=", publisher_class=Publisher",
+                                  profile=explicit(), reliable=explicit(), receiver="self")
+        source += """
+    def create_lifecycle_publisher(self, kind, name, profile, publisher_class=None):
+        return None
+"""
+        code, data = audit(write(tmp_path, "driver.py", source, self.HEADER))
+        assert code == 0 and "publisher_class" not in json.dumps(data)
+        assert "create_lifecycle_publisher is defined by class Driver" in json.dumps(data["unresolved"])
+
+
 HAND_ON = "return super().create_publisher(kind, name, profile)"
 # (the classes, how the call is written, whether rclpy gets the arguments of the call: None when nothing gets there)
 METHODS_OF_THE_FILE = {
@@ -5143,6 +5218,148 @@ def policy_pair(tmp_path: Path, method: str, argument: str, requested: str) -> P
     """A publisher with *argument* for the policy, and a subscription that needs *requested* of it."""
     return write(tmp_path, "node.cpp", PUB.replace("best_effort()", f"{method}({argument})")
                  + SUB.replace("5", f"rclcpp::QoS(10).{method}({requested})"))
+
+
+class TestCppNamesThatTheFileGivesAnotherMeaning:
+    """An rmw profile or a policy name without `::` or `rclcpp::` is the one of ROS only where the file declares no
+    other thing of that name. That a local variable, a parameter, an enumerator, an alias and a type of the namespace
+    hide it, and that `::` passes a local variable by, was checked with rclcpp of Humble, Jazzy and Rolling."""
+
+    FILE = """{outside}
+void attach({parameter}rclcpp::Node& n) {{
+  {inside}
+  auto p = n.create_publisher<std_msgs::msg::String>("/scan",
+    rclcpp::QoS({given}).liveliness(rclcpp::LivelinessPolicy::Automatic){chain});
+  auto s = n.create_subscription<std_msgs::msg::String>("/scan",
+    rclcpp::QoS(10).reliable().liveliness(rclcpp::LivelinessPolicy::Automatic),
+    [](std_msgs::msg::String::SharedPtr){{}});
+}}
+{after}
+"""
+    DEFAULT = "rclcpp::KeepLast(10), rmw_qos_profile_default"
+    LOCAL = "rmw_qos_profile_default.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;"
+
+    def source(self, given=DEFAULT, chain="", **parts):
+        text = self.FILE.format(given=given, chain=chain, **{
+            "outside": "", "parameter": "", "inside": "", "after": "", **parts})
+        return text.replace("auto p", "}\nvoid site::Node::attach() {\n  auto p") if "after" in parts else text
+
+    def check(self, tmp_path, source, compatible):
+        code, data = audit(write(tmp_path, "sample.cpp", source))
+        strict, _ = audit(write(tmp_path, "sample.cpp", source), "--strict")
+        found = data["summary"]["confirmed_compatible"], data["summary"]["confirmed_incompatible"]
+        assert (found, code, strict) == (((1, 0), 0, 0) if compatible else ((0, 0), 0, 1)), data
+
+    @pytest.mark.parametrize("parts", [
+        {"inside": "auto rmw_qos_profile_default = ::rmw_qos_profile_default;\n  " + LOCAL},
+        {"inside": "auto const rmw_qos_profile_default = other();"},
+        {"inside": "const rmw_qos_profile_t rmw_qos_profile_default = other();"},
+        {"inside": "const rmw_qos_profile_t & rmw_qos_profile_default = other();"},
+        {"inside": "const auto & rmw_qos_profile_default{other()};"},
+        {"inside": "static rmw_qos_profile_t rmw_qos_profile_default;"},
+        {"inside": "decltype(other()) rmw_qos_profile_default = other();"},
+        {"inside": "std::decay_t<Profile> rmw_qos_profile_default = other();"},
+        {"inside": "rmw_qos_profile_t other_one, rmw_qos_profile_default;"},
+        {"inside": "rmw_qos_profile_t other_one = {1, 2}, rmw_qos_profile_default, last;"},
+        {"inside": "auto [a, rmw_qos_profile_default] = both();"},
+        {"inside": "auto [rmw_qos_profile_default, a] = both();"},
+        {"inside": "using site::rmw_qos_profile_default;"},
+        {"inside": "if (true) {} auto rmw_qos_profile_default = other();"},
+        {"parameter": "rmw_qos_profile_t rmw_qos_profile_default, "},
+        {"parameter": "const rmw_qos_profile_t & rmw_qos_profile_default, "},
+        {"parameter": "rmw_qos_profile_t && rmw_qos_profile_default, "},
+        {"outside": "template<const rmw_qos_profile_t & rmw_qos_profile_default>"},
+        {"outside": "namespace site { extern rmw_qos_profile_t rmw_qos_profile_default; }\nusing namespace site;"},
+        {"outside": "namespace site { rmw_qos_profile_t rmw_qos_profile_default; }\nnamespace site {", "after": "}"},
+        {"outside": "#define rmw_qos_profile_default other()\n"},
+        {"outside": "namespace site { struct Node { rmw_qos_profile_t rmw_qos_profile_default; void attach(); }; }",
+         "after": ""},
+    ], ids=lambda parts: " ".join(parts.values()).replace("\n", " ")[:90])
+    def test_an_rmw_profile(self, tmp_path, parts):
+        self.check(tmp_path, self.source(**parts), False)
+        # The name of the global scope is not hidden by any of them; a macro replaces that too.
+        if "#define" not in parts.get("outside", ""):
+            self.check(tmp_path, self.source("rclcpp::KeepLast(10), ::rmw_qos_profile_default", **parts), True)
+
+    @pytest.mark.parametrize("parts", [
+        {"outside": "void other() { rmw_qos_profile_t rmw_qos_profile_default; }"},
+        {"outside": "void other(rmw_qos_profile_t rmw_qos_profile_default);"},
+        {"outside": "namespace site { extern const rmw_qos_profile_t rmw_qos_profile_default; }"},
+        {"inside": "{ auto rmw_qos_profile_default = other(); }"},
+        {"inside": "auto f = [](rmw_qos_profile_t rmw_qos_profile_default) { return rmw_qos_profile_default; };"},
+        {"inside": "using ::rmw_qos_profile_default;"},
+        {"inside": "const rmw_qos_profile_t * chosen = &rmw_qos_profile_default;"},
+        {"inside": "subscriber.subscribe(&n, \"/image\", &rmw_qos_profile_default);"},
+        {"inside": "const rmw_qos_profile_t & chosen = rmw_qos_profile_default;"},
+        {"inside": "std::vector<Profile> all = {rmw_qos_profile_default, rmw_qos_profile_default, other()};"},
+        {"inside": "auto all = list(first, rmw_qos_profile_default, rmw_qos_profile_default);"},
+        {"inside": "auto chosen = flag ? rmw_qos_profile_default : rmw_qos_profile_sensor_data;"},
+        {"inside": "auto f = [chosen = rmw_qos_profile_default]() {};"},
+        {"inside": "auto size = sizeof rmw_qos_profile_default;"},
+        {"inside": "if (flag) return use(rmw_qos_profile_default);"},
+        {"outside": "#define PROFILE rmw_qos_profile_default\n"},
+        {"outside": "const rmw_qos_profile_t mine = {RMW_QOS_POLICY_HISTORY_KEEP_LAST, 10, "
+                    "RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE, false};"},
+        {"outside": "using namespace rclcpp;"},
+    ], ids=lambda parts: " ".join(parts.values())[:90])
+    def test_what_does_not_hide_it(self, tmp_path, parts):
+        self.check(tmp_path, self.source(**parts), True)
+        self.check(tmp_path, self.source("10", ".reliability(RMW_QOS_POLICY_RELIABILITY_RELIABLE)", **parts), True)
+
+    ENUM = "enum class ReliabilityPolicy { Reliable };"
+    RMW = "RMW_QOS_POLICY_RELIABILITY_RELIABLE"
+
+    @pytest.mark.parametrize("value, parts", [
+        ("ReliabilityPolicy::Reliable", {"outside": f"namespace site {{ {ENUM}", "after": "}"}),
+        ("ReliabilityPolicy::Reliable", {"outside": f"namespace site {{ {ENUM} }}\nusing namespace site;"}),
+        ("ReliabilityPolicy::Reliable", {"outside": "using ReliabilityPolicy = site::Reliability;"}),
+        ("ReliabilityPolicy::Reliable", {"outside": "typedef site::Reliability ReliabilityPolicy;"}),
+        ("ReliabilityPolicy::Reliable", {"outside": "namespace ReliabilityPolicy { extern rmw_t Reliable; }"}),
+        ("ReliabilityPolicy::Reliable", {"outside": "using site::ReliabilityPolicy;"}),
+        ("ReliabilityPolicy::Reliable", {"inside": "struct ReliabilityPolicy { static rmw_t Reliable; };"}),
+        ("ReliabilityPolicy::Reliable", {"inside": "using ReliabilityPolicy = site::Reliability;"}),
+        ("ReliabilityPolicy::Reliable", {"outside": f"struct Other {{ {ENUM} }};"}),
+        (RMW, {"inside": f"const auto {RMW} = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;"}),
+        (RMW, {"inside": f"constexpr auto {RMW} = ::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;"}),
+        (RMW, {"parameter": f"rmw_qos_reliability_policy_t {RMW}, "}),
+        (RMW, {"inside": f"enum Mine {{ {RMW} = 2 }};"}),
+        (RMW, {"inside": f"enum Mine : int {{ First, {RMW}, Last }};"}),
+        (RMW, {"outside": f"namespace site {{ enum {{ First = 1, {RMW} }};", "after": "}"}),
+        (RMW, {"outside": f"#define {RMW} RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT\n"}),
+        (f"rmw_qos_reliability_policy_t::{RMW}", {"inside": f"enum rmw_qos_reliability_policy_t {{ {RMW} = 2 }};"}),
+    ])
+    def test_a_policy(self, tmp_path, value, parts):
+        self.check(tmp_path, self.source("10", f".reliability({value})", **parts), False)
+        if "#define" not in parts.get("outside", ""):
+            named = "rclcpp::" + value if value.startswith("Rel") else "::" + value
+            self.check(tmp_path, self.source("10", f".reliability({named})", **parts), True)
+
+    @pytest.mark.parametrize("parts", [
+        {"outside": "using rclcpp::ReliabilityPolicy;"},
+        {"outside": "using ReliabilityPolicy = rclcpp::ReliabilityPolicy;"},
+        {"outside": "typedef rclcpp::ReliabilityPolicy ReliabilityPolicy;"},
+        {"outside": "using namespace rclcpp;"},
+        {"outside": f"namespace site {{ {ENUM} }}"},
+        {"outside": "void set(ReliabilityPolicy policy, const ReliabilityPolicy & other);"},
+        {"inside": "auto policy = static_cast<ReliabilityPolicy>(1);"},
+        {"inside": "ReliabilityPolicy policy{ReliabilityPolicy::Reliable};"},
+    ], ids=lambda parts: " ".join(parts.values())[:90])
+    def test_a_policy_type_that_is_the_one_of_rclcpp(self, tmp_path, parts):
+        self.check(tmp_path, self.source("10", ".reliability(ReliabilityPolicy::Reliable)", **parts), True)
+
+    def test_an_alias_of_another_policy_type(self, tmp_path):
+        self.check(tmp_path, self.source("10", ".reliability(ReliabilityPolicy::Reliable)",
+                                         outside="using ReliabilityPolicy = rclcpp::DurabilityPolicy;"), False)
+
+    def test_the_global_sensor_profile_is_still_a_mismatch(self, tmp_path):
+        local = "auto rmw_qos_profile_sensor_data = other();"
+        for name, inside in (("rmw_qos_profile_sensor_data", ""), ("::rmw_qos_profile_sensor_data", local)):
+            path = write(tmp_path, "sample.cpp", self.source(f"rclcpp::KeepLast(10), {name}", inside=inside))
+            code, data = audit(path, "--strict")
+            assert code == 1 and data["summary"]["confirmed_incompatible"] == 1, data
+        path = write(tmp_path, "sample.cpp", self.source("rclcpp::KeepLast(10), rmw_qos_profile_sensor_data",
+                                                         inside=local))
+        assert audit(path)[1]["summary"]["confirmed_incompatible"] == 0
 
 
 @pytest.mark.parametrize("method,name,strong,weak", POLICIES, ids=[p[0] for p in POLICIES])

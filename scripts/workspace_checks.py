@@ -179,7 +179,8 @@ RCLPY_KEYWORDS = {
     "create_client": {"srv_type", "srv_name", "qos_profile", "callback_group", "client_class"},
     "declare_parameter": {"name", "value", "descriptor", "ignore_override"},
 }
-# LifecycleNode.create_lifecycle_publisher(*args, **kwargs) hands all of them to create_publisher.
+# LifecycleNode.create_lifecycle_publisher() hands all of them to create_publisher but publisher_class: it refuses
+# one on Humble and Jazzy, and one that is not false from Kilted on (see _refused_class).
 PUBLISHERS = ("create_publisher", "create_lifecycle_publisher")
 RCLPY_KEYWORDS["create_lifecycle_publisher"] = RCLPY_KEYWORDS["create_publisher"]
 # How many positional arguments rclpy passes to a callback, as (fewest, most)
@@ -6003,6 +6004,15 @@ def _callback_nodes(method: ast.AST) -> list:
     return found
 
 
+def _refused_class(call: ast.Call, tree: ast.AST) -> bool:
+    """create_lifecycle_publisher() is given a publisher_class that is certainly a class, or a true constant."""
+    given = _keyword(call, "publisher_class") if _call_name(call) == "create_lifecycle_publisher" else None
+    held = _held(tree, given) if given is not None else None
+    return bool(held) and all(
+        isinstance(one, ast.ClassDef) or isinstance(one, str) and one.startswith("rclpy.")
+        or isinstance(one, ast.Constant) and bool(one.value) for one in held or ())
+
+
 def check_node_source(package: Package, path: Path) -> list:
     """rclpy calls that are wrong as written, whatever the rest of the system does."""
     source, tree = _source_tree(path)
@@ -6023,6 +6033,10 @@ def check_node_source(package: Package, path: Path) -> list:
                     f"{_call_name(call)}() has no parameter '{keyword.arg}' (its parameters "
                     f"are: {', '.join(sorted(allowed))}); rclpy raises TypeError when this "
                     "line runs.")
+        if _refused_class(call, tree) and not _local_receiver(call, tree, package, path):
+            add(call, "error", "keyword-argument",
+                "create_lifecycle_publisher() takes no publisher_class: it makes a LifecyclePublisher, and rclpy "
+                "raises TypeError when this line runs. Leave the argument out, or call create_publisher().")
     for call in _nodes(tree):
         if not isinstance(call, ast.Call) or _opaque(call):
             continue

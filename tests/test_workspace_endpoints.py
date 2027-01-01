@@ -16,7 +16,7 @@ def no_installed_sources(monkeypatch):
 
 @PUBLISHERS
 class TestLifecyclePublisher:
-    """LifecycleNode.create_lifecycle_publisher() takes what create_publisher() takes, in every distribution."""
+    """LifecycleNode.create_lifecycle_publisher() takes what create_publisher() takes, except a publisher_class."""
 
     def check(self, root, create, call, check, *, base="LifecycleNode", header=LIFECYCLE, **options):
         body = f"self.pub = self.{create}({call})"
@@ -103,3 +103,41 @@ class TestNamespaceNone:
             f"Node(package='demo', executable='driver', name='driver'{namespace}, "
             "remappings=[('/command', '/x')])")})
         assert found(tmp_path) == []
+
+
+class TestPublisherClass:
+    """rclpy refuses a class for create_lifecycle_publisher(); what the value is has to be certain for an error."""
+
+    HEADER = LIFECYCLE + ("import rclpy.publisher\nfrom rclpy.publisher import Publisher\n"
+                          "from other_library import Foreign\n\nNONE = None\n\n\nclass Own(Publisher):\n    pass\n")
+
+    def check(self, root, call, base="LifecycleNode", more=""):
+        make_package(root, depends=("rclpy", "std_msgs", "other_library"), files={
+            "demo/driver.py": node_source(
+                f"alias = Publisher\nself.pub = {call}", base=base, header=self.HEADER).replace(
+                    "    def tick(self):", f"{more}    def tick(self):")})
+        return found(root, "keyword-argument")
+
+    @pytest.mark.parametrize("value", ["Publisher", "rclpy.publisher.Publisher", "alias", "Own", "True"])
+    def test_a_class_is_an_error(self, tmp_path, value):
+        issue, = self.check(
+            tmp_path, f"self.create_lifecycle_publisher(String, 'status', 10, publisher_class={value})")
+        assert issue["severity"] == "error" and "takes no publisher_class" in issue["message"]
+
+    @pytest.mark.parametrize("call", [
+        "self.create_lifecycle_publisher(String, 'status', 10, publisher_class=None)",
+        "self.create_lifecycle_publisher(String, 'status', 10, publisher_class=NONE)",
+        "self.create_lifecycle_publisher(String, 'status', 10, publisher_class=Foreign)",
+        "self.create_lifecycle_publisher(String, 'status', 10, publisher_class=Publisher if self.own else None)",
+        "self.create_lifecycle_publisher(String, 'status', 10, publisher_class=self.kind())",
+        "self.create_lifecycle_publisher(String, 'status', 10, **options)",
+        "self.other.create_lifecycle_publisher(String, 'status', 10, publisher_class=Publisher)",
+        "self.create_publisher(String, 'status', 10, publisher_class=Publisher)"])
+    def test_what_may_work_is_silent(self, tmp_path, call):
+        assert self.check(tmp_path, call) == []
+
+    def test_a_method_of_the_class_is_silent(self, tmp_path):
+        own = ("    def create_lifecycle_publisher(self, kind, name, profile, publisher_class=None):\n"
+               "        return super().create_lifecycle_publisher(kind, name, profile)\n\n")
+        call = "self.create_lifecycle_publisher(String, 'status', 10, publisher_class=Publisher)"
+        assert self.check(tmp_path, call, more=own) == []
