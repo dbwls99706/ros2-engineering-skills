@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## 1.14.0 - 2027-01-01
+## 1.14.0 - 2027-01-02
 
 Source bundle version 1.14.0. This release corrects defects that an audit of
 1.13.1 found: errors reported for correct code, defects that were not reported,
