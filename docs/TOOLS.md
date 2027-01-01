@@ -283,16 +283,17 @@ It works out the namespace of a node as `launch` does. It counts what `PushRosNa
 with `scoped=False` or `forwarding=False`, and a launch configuration named `ros_namespace` do to
 the nodes behind them, and leaves out what a fixed condition such as `IfCondition('false')` turns
 off. The order in which the actions run decides, not how the list is written: a list literal,
-`append()`, `extend()`, `+=`, and `add_action()` give the same result. When the tool cannot work
-out that order, for example for a list that another function fills, the finding is a warning. When
-a launch argument decides the namespace that is pushed, nodes behind the push are reported only
-when they certainly share it. A namespace that depends on a condition is an error only when the
-names are equal for each outcome, otherwise a warning. An event handler starts its nodes outside of
-the group around it; on Humble a `TimerAction` does so too. A node without a namespace counts as
-one in `/`. A component container counts as a node; the names of components are not compared. A
-second copy of a node that `OnProcessExit` starts after the first one has ended is at most a
-warning. The tool does not open included files: `launch` keeps a namespace that an included file
-pushes outside of a group for everything behind the include, and the tool does not see this.
+`append()`, `extend()`, `+=`, and `add_action()` give the same result. When the tool cannot work out
+that order, for example for a list that another function fills or that is used through `reversed()`
+or a slice, the finding is a warning. When a launch argument decides the namespace that is pushed,
+nodes behind the push are reported only when they certainly share it. A namespace that depends on a
+condition is an error only when the names are equal for each outcome, otherwise a warning. An event
+handler starts its nodes outside of the group around it; on Humble a `TimerAction` does so too. A
+node without a namespace counts as one in `/`. A component container counts as a node; the names of
+components are not compared. A second copy of a node that `OnProcessExit` starts after the first one
+has ended is at most a warning. The tool does not open included files: `launch` keeps a namespace
+that an included file pushes outside of a group for everything behind the include, and the tool does
+not see this.
 
 It reports arguments that make a constructor of `launch` or `launch_ros` raise `TypeError` in
 every supported distribution: a required argument that is missing, a positional argument too
@@ -401,8 +402,8 @@ the target distribution.
   `--force` stops and leaves the file as it is when it sees the change: in a file that it has not
   written yet, in one that it has replaced, and in a new one. The error names these files. The check
   and the write are two steps, so a change between them can be lost, most likely in a read-only
-  directory, where the file is overwritten in place. A file is missing for a moment while it is
-  replaced.
+  directory, where the file is overwritten in place. So can a change to a new file while
+  `--force` writes it. A file is missing for a moment while it is replaced.
 - On one computer, only one `--force` at a time can write to a package. A second one stops before
   its first change, also when it uses another path or temporary directory. On Windows, and on a file
   system without `flock()`, `--force` refuses a package directory that is read-only.
