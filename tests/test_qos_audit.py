@@ -5265,6 +5265,8 @@ void attach({parameter}rclcpp::Node& n) {{
         {"inside": "auto [rmw_qos_profile_default, a] = both();"},
         {"inside": "using site::rmw_qos_profile_default;"},
         {"inside": "if (true) {} auto rmw_qos_profile_default = other();"},
+        {"inside": "auto && rmw_qos_profile_default = other();"},
+        {"inside": "std::vector<int> x{1}; std::decay_t<Profile> & rmw_qos_profile_default = other();"},
         {"parameter": "rmw_qos_profile_t rmw_qos_profile_default, "},
         {"parameter": "const rmw_qos_profile_t & rmw_qos_profile_default, "},
         {"parameter": "rmw_qos_profile_t && rmw_qos_profile_default, "},
@@ -5301,10 +5303,32 @@ void attach({parameter}rclcpp::Node& n) {{
         {"outside": "const rmw_qos_profile_t mine = {RMW_QOS_POLICY_HISTORY_KEEP_LAST, 10, "
                     "RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE, false};"},
         {"outside": "using namespace rclcpp;"},
+        *({"inside": text.replace("X", name)}
+          for name in ("rmw_qos_profile_default", "RMW_QOS_POLICY_RELIABILITY_RELIABLE")
+          for text in ("bool b = strict && X;", "bool b = given > X;", "const bool b{strict && X == given};",
+                       "if (strict && X == given) { use(); }", "if (given & X) { use(); }",
+                       "while (given > X) { use(); }", "if (strict && X >= given) use();", "b = a * X;",
+                       "EXPECT_TRUE(strict && X);", "return a && b && X;")),
     ], ids=lambda parts: " ".join(parts.values())[:90])
     def test_what_does_not_hide_it(self, tmp_path, parts):
         self.check(tmp_path, self.source(**parts), True)
         self.check(tmp_path, self.source("10", ".reliability(RMW_QOS_POLICY_RELIABILITY_RELIABLE)", **parts), True)
+
+    @pytest.mark.parametrize("head", ["if (strict && X == given)", "if (given > X)", "while (given & X)"])
+    def test_a_mismatch_behind_a_comparison_is_found(self, tmp_path, head):
+        name = "RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT"
+        source = self.source("10", f".reliability({name})")
+        source = source.replace("  auto p", f"  {head.replace('X', name)} {{\n  auto p")
+        code, data = audit(write(tmp_path, "sample.cpp", source.replace("{});\n}", "{});\n}\n}")))
+        assert code == 1 and data["summary"]["confirmed_incompatible"] == 1, data
+
+    @pytest.mark.parametrize("head", ["if (auto * X = other())", "if (const auto & X = other(); X)",
+                                      "for (const auto & X : all)", "for (auto X = first; X; ++X)"])
+    def test_a_name_that_a_condition_declares(self, tmp_path, head):
+        name = "RMW_QOS_POLICY_RELIABILITY_RELIABLE"
+        source = self.source("10", f".reliability({name})")
+        source = source.replace("  auto p", f"  {head.replace('X', name)} {{\n  auto p")
+        self.check(tmp_path, source.replace("{});\n}", "{});\n}\n}"), False)
 
     ENUM = "enum class ReliabilityPolicy { Reliable };"
     RMW = "RMW_QOS_POLICY_RELIABILITY_RELIABLE"

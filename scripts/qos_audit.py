@@ -2210,7 +2210,7 @@ class CppNames:
         value = self.is_value(name)
         typed = bool(start) and self.tokens[start - 1].kind == "ident" and before not in (
             self.BEFORE_VALUE if value else self.BEFORE_USE)
-        if value and (before in ("*", "&", "&&") and not self._ends_type(start - 1) or (
+        if value and (before in (">", "*", "&", "&&") and self._is_operand(i, start - 1) or (
                 start > 1 and self.texts[start - 2] == "define")):
             pass  # f(&rmw_qos_profile_default); or #define PROFILE rmw_qos_profile_default
         elif before == "define":
@@ -2243,6 +2243,20 @@ class CppNames:
         elif before in ("[", ",") and around is not None and self.texts[around] == "[" and (
                 after == "=" or "auto" in self.texts[max(around - 2, 0):around]):  # [QoS = 1]() {}, auto [a, QoS] = b;
             self._declare(name, i, None)
+
+    def _is_operand(self, name: int, sign: int) -> bool:
+        """The `>`, `*`, `&` or `&&` at *sign* before the name of a value is an operator, and not the end of a type."""
+        around, after = self.around[sign], self.texts[name + 1:name + 3]
+        if self.texts[sign] != ">" and not self._ends_type(sign) or after in (["=", "="], [">", "="]):
+            return True
+        if around is not None and around and self.texts[around - 1] in ("if", "while", "switch", "assert"):
+            return after[:1] not in (["="], ["{"], ["("])  # if (T * name = f())
+        for k in range(sign - 1, max(sign - self.HEADER, -1), -1):  # bool b = a && name;
+            if self.texts[k] in ("=", "return") and self.around[k] == around:
+                return True
+            if k == around or self.around[k] == around and self.texts[k] in (";", "{", "}", ","):
+                break
+        return False
 
     def _ends_type(self, i: int) -> bool:
         """The `*` or `&` at *i* belongs to a type, not to an expression such as `&name`."""
