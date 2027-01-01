@@ -158,13 +158,18 @@ def _file_bytes(text: str) -> bytes:
     return text.replace("\n", os.linesep).encode("utf-8")
 
 
-def _write(path: Path, text: str) -> None:
-    """Write a new file; it never opens a file that exists."""
+_Identity = Tuple[int, int]
+
+
+def _write(path: Path, text: str) -> Optional[_Identity]:
+    """Write a new file, and say which one it is; it never opens a file that exists."""
     if _SINK is not None:
         _SINK.add_file(path, text)
-        return
+        return None
     with path.open('xb') as stream:
         stream.write(_file_bytes(text))
+        info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino
 
 
 def _mkdir(path: Path) -> None:
@@ -2313,11 +2318,16 @@ def _render(name: str, kind: str, **options) -> Dict[str, str]:
 # --- Writing a package ---------------------------------------------------------
 # A new package is completed in a hidden directory next to its place and renamed
 # once. In an existing package every new file is prepared and every file that
-# changes is copied and read back before the first change; then each file is
-# replaced by a rename. Where a rename cannot replace a file (its own mount, a
-# read-only directory), it is overwritten in place, which the copy makes safe, but
-# never when the file has another hard link: that would change too. Any failure or
-# Ctrl+C puts the old files back.
+# changes is copied and read back before the first change; then each file is moved
+# into the backup, and the new one takes its place. Where a file cannot be moved (its
+# own mount, a read-only directory), it is overwritten in place, which the copy makes
+# safe, but never when the file has another hard link: that would change too. Any
+# failure or Ctrl+C puts the old files back.
+#
+# Another program, such as an editor, can save a file at any time; the lock is only
+# for runs of this tool. So a file is checked after it was moved, where a new save
+# no longer reaches it, and only what this run wrote is undone. What remains is the
+# moment between the last look at a file and the next operation on it.
 
 # One fixed name in the package, so that a second run stops at the directory of an
 # active or killed one. Discovery by colcon skips names that start with a dot.
@@ -2325,6 +2335,7 @@ _BACKUP = ".create_package-backup"
 # What flock() says on a file system without locks. Another run gets the same answer there.
 _NO_LOCKS = frozenset(getattr(errno, name, errno.EINVAL) for name in (
     "EBADF", "EINVAL", "ENOLCK", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"))
+_CHANGED = "the file changed during this run"
 _NOT_REPLACEABLE = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EXDEV, errno.EBUSY})
 # A directory made with mode 0700 gets a private access list on newer Windows
 # Pythons, and the files renamed out of it would keep it.
@@ -2333,6 +2344,10 @@ _PRIVATE_DIR = 0o700 if os.name == "posix" else 0o777
 
 class _WriteFailure(OSError):
     """A failed write; the text says what the package looks like now."""
+
+
+class _NotWritten(OSError):
+    """A file of someone else, or in a state that is not ours to change: it is in its place as it was found."""
 
 
 def _sync(fd: int) -> None:
@@ -2367,11 +2382,11 @@ def _overwrite(target: Path, data: bytes, held: Path, old: Optional[bytes] = Non
         info = os.fstat(stream.fileno())
         own = held.exists() and target.samefile(held)
         if info.st_nlink > 1 + own:
-            raise OSError(errno.EMLINK, "the file has another hard link and can only be overwritten in place, "
-                          "which would change that one too", str(target))
+            raise _NotWritten(errno.EMLINK, "the file has another hard link and can only be overwritten in place, "
+                              "which would change that one too", str(target))
         if old is not None:
             if stream.read() != old:
-                raise OSError(errno.EBUSY, "the file changed during this run", str(target))
+                raise _NotWritten(errno.EBUSY, _CHANGED, str(target))
             stream.seek(0)
         stream.write(data)
         stream.flush()
@@ -2425,15 +2440,29 @@ def _remove_tree(directory: Path) -> bool:
     return _settle(lambda: not os.path.lexists(directory), lambda: shutil.rmtree(directory))
 
 
-def _remove_made(made: Sequence[Path]) -> List[str]:
+def _is_ours(path: Path, data: bytes, identity: Optional[_Identity]) -> bool:
+    """Whether a new file is the one that this run wrote; without an identity, it may be incomplete."""
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    content = path.read_bytes()
+    return data.startswith(content) if identity is None else (
+        content == data and (info.st_dev, info.st_ino) == identity)
+
+
+def _remove_made(made: Sequence[Path], written: Dict[Path, Tuple[bytes, Optional[_Identity]]]) -> List[str]:
     """Remove the new files and empty directories of this run; returns what is left.
 
     A directory that holds anything stays and is not named: what is ours in it
-    is named itself, and the rest belongs to someone else.
+    is named itself, and the rest belongs to someone else. So does a file that
+    was changed or replaced since this run wrote it.
     """
+    def is_gone(path: Path) -> bool:
+        return not os.path.lexists(path) or (not _is_ours(path, *written[path]) if path in written
+                                             else path.is_dir() and any(path.iterdir()))
+
     return [str(path) for path in reversed(made)
-            if not _settle(lambda: not os.path.lexists(path) or path.is_dir() and any(path.iterdir()),
-                           lambda: path.rmdir() if path.is_dir() else path.unlink())]
+            if not _settle(lambda: is_gone(path), lambda: path.unlink() if path in written else path.rmdir())]
 
 
 def _make_directory(path: Path, made: List[Path]) -> None:
@@ -2479,7 +2508,7 @@ def _write_new_package(sink: _Sink, pkg: Path) -> None:
         placed = complete and not os.path.lexists(staged)
         left = [] if _remove_tree(staging) else [str(staging)]
         if not placed:
-            left += _remove_made(made)
+            left += _remove_made(made, {})
         state = "The package is complete." if placed else "No package was written."
         if left:
             state += f" Delete what could not be removed: {', '.join(left)}"
@@ -2533,7 +2562,8 @@ def _unfinished_run(backup: Path) -> _WriteFailure:
     return _WriteFailure(
         f"'{backup}' exists, so another run is writing this package or an earlier one was stopped. "
         "Nothing was written. If no other run is active, its directory 'before' has the earlier "
-        "content of the files that the stopped run was changing: copy back what you need, delete "
+        "content of the files that the stopped run was changing, and 'held' the replaced files "
+        "themselves: copy back what you need, delete "
         f"'{backup}', and run the command again.")
 
 
@@ -2602,38 +2632,84 @@ def _open_backup(pkg: Path) -> Tuple[Path, Optional[int]]:
         raise
 
 
+def _place(source: Path, target: Path) -> None:
+    """Give a file a name that is free, and never replace a file that appears there."""
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise
+    except OSError:  # no hard links here
+        if os.path.lexists(target):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target)) from None
+        os.rename(source, target)
+
+
 def _replace_file(pkg: Path, backup: Path, rel: str) -> None:
-    """Give a file its new content by a rename, or in place where no rename is possible."""
+    """Give a file its new content: by two renames, or in place where they are not possible.
+
+    The old file is checked once it is in the backup: what was saved until then is in it.
+    """
     target, new, held = pkg / rel, backup / "new" / rel, backup / "held" / rel
+    old = (backup / "before" / rel).read_bytes()
     if backup.parent == pkg:
         try:
             _take_metadata(target, new)
             held.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(target, held)  # the old file itself, with its owner and other names
-            except OSError:
-                os.rename(target, held)
-            os.replace(new, target)
+            os.rename(target, held)  # the old file itself, with its owner and other names
+            if held.read_bytes() != old:
+                _place(held, target)
+                raise _NotWritten(errno.EBUSY, _CHANGED, str(target))
+            _place(new, target)
             return
+        except _NotWritten:
+            raise
         except OSError as exc:
             if exc.errno not in _NOT_REPLACEABLE:
                 raise
-    if not target.exists():
-        os.replace(held, target)
-    _overwrite(target, new.read_bytes(), held, (backup / "before" / rel).read_bytes())
+    if held.exists():
+        _place(held, target)
+    _overwrite(target, new.read_bytes(), held, old)
 
 
-def _restore_file(pkg: Path, backup: Path, rel: str) -> None:
-    """Undo _replace_file from any point at which it can stop."""
+# Files whose writing has begun and not ended: the content that _overwrite() starts from, and the one it writes.
+_Unfinished = Dict[str, Tuple[bytes, bytes]]
+
+
+def _is_written(content: bytes, data: bytes, unfinished: Optional[Tuple[bytes, bytes]]) -> bool:
+    """Whether a content comes from this run: the new one, or a part of it over the rest of what was there."""
+    if content == data:
+        return True
+    if unfinished is None:
+        return False
+    start, goal = unfinished
+    done = len(os.path.commonprefix([content, goal]))
+    return content[done:] == start[done:]
+
+
+def _restore_file(pkg: Path, backup: Path, rel: str, data: bytes, unfinished: _Unfinished) -> bool:
+    """Undo _replace_file from any point at which it can stop; True when a file that this run did not write is back.
+
+    A content that this run did not write stays.
+    """
     target, before, held = pkg / rel, backup / "before" / rel, backup / "held" / rel
-    if held.exists() and not (target.exists() and target.samefile(held)):
-        with contextlib.suppress(OSError):
+    old = before.read_bytes()
+    if not os.path.lexists(target):
+        if held.exists():
+            _place(held, target)
+        return True  # without the old file in the backup, someone else has deleted it
+    content = target.read_bytes()
+    if held.exists() and not target.samefile(held) and content == data:
+        try:
             os.replace(held, target)
-    if not target.exists():
-        _copy_file(before, target)
-    elif target.read_bytes() != before.read_bytes():
-        _overwrite(target, before.read_bytes(), held)
+            return True
+        except OSError:
+            if held.read_bytes() != old:
+                raise
+    if content != old and _is_written(content, data, unfinished.get(rel)):
+        unfinished[rel] = content, old
+        _overwrite(target, old, held)
         shutil.copystat(before, target)
+    return False
 
 
 def _same_content(first: Path, second: Path) -> bool:
@@ -2664,15 +2740,11 @@ def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: Tuple[List[str],
                     failed: str) -> None:
     """The changes of a plan, or their undoing, and the removal of the backup."""
     changed, new_files, new_dirs = plan
+    data = {rel: _file_bytes(sink.files[rel]) for rel in (*changed, *new_files)}
     made: List[Path] = []
-    touched: List[str] = []
-    replaced: List[str] = []
-
-    def restore(rel: str) -> None:
-        # Only what this run wrote. A file that is complete and has another content now was saved by someone else.
-        if rel not in replaced or not (pkg / rel).exists() or (pkg / rel).read_bytes() == _file_bytes(sink.files[rel]):
-            _restore_file(pkg, backup, rel)
-
+    written: Dict[Path, Tuple[bytes, Optional[_Identity]]] = {}  # of the new files
+    touched: List[str] = []  # the files that may have another content, or no name, because of this run
+    unfinished: _Unfinished = {}
     try:
         if _plan_update(sink, pkg) != plan:  # another run ended before the backup was ours
             raise OSError(errno.EBUSY, "the package changed during this run", str(pkg))
@@ -2683,36 +2755,91 @@ def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: Tuple[List[str],
         for rel in new_dirs:
             _make_directory(pkg / rel, made)
         for rel in new_files:
-            made.append(pkg / rel)
+            path = pkg / rel
+            made.append(path)
+            written[path] = data[rel], None
             try:
-                _write(pkg / rel, sink.files[rel])
+                written[path] = data[rel], _write(path, sink.files[rel])
             except FileExistsError:  # made by someone else in the meantime
                 made.pop()
+                del written[path]
                 raise
         for rel in changed:
             if not _same_content(pkg / rel, backup / "before" / rel):
-                raise OSError(errno.EBUSY, "the file changed during this run", str(pkg / rel))
+                raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
             touched.append(rel)
-            _replace_file(pkg, backup, rel)
-            replaced.append(rel)
+            unfinished[rel] = (backup / "before" / rel).read_bytes(), data[rel]
+            try:
+                _replace_file(pkg, backup, rel)
+            except _NotWritten:
+                touched.remove(rel)
+                raise
+            del unfinished[rel]
+        for rel in changed:  # a program that had the old file open can have written into it since
+            held = backup / "held" / rel
+            if held.exists() and not _same_content(held, backup / "before" / rel):
+                raise OSError(errno.EBUSY, _CHANGED, str(pkg / rel))
     except BaseException as exc:
-        lost = [rel for rel in reversed(touched)
-                if not _settle(lambda: _same_content(pkg / rel, backup / "before" / rel),
-                               lambda: restore(rel))]
-        left = _remove_made(made)
-        if lost:
-            state = (f"These files could not be put back: {', '.join(sorted(lost))}. Their earlier content "
-                     f"is in '{backup / 'before'}': copy it back, then delete '{backup}'.")
-        else:
-            state = "Every file is as it was before."
-            if not _remove_tree(backup):
-                left.append(str(backup))
-        if left:
-            state += f" Delete what could not be removed: {', '.join(left)}"
+        state = _undo_package(pkg, backup, data, touched, unfinished, made, written)
         raise _write_failure(exc, f"{failed}: {_reason(exc)}. {state}") from exc
     if not _remove_tree(backup):
         print(f"Note: the package is complete, but '{backup}' with the earlier files could not be "
               "removed; delete it.", file=sys.stderr)
+
+
+def _undo_package(pkg: Path, backup: Path, data: Dict[str, bytes], touched: List[str],
+                  unfinished: _Unfinished, made: List[Path],
+                  written: Dict[Path, Tuple[bytes, Optional[_Identity]]]) -> str:
+    """Undo what this run wrote, and nothing else; returns what the package looks like now."""
+    returned: Set[str] = set()
+    unread: List[str] = []
+
+    def restore(rel: str) -> None:
+        if _restore_file(pkg, backup, rel, data[rel], unfinished):
+            returned.add(rel)
+
+    def differs(rel: str) -> bool:
+        before = backup / "before" / rel
+        try:
+            return before.exists() and not _same_content(pkg / rel, before)
+        except BaseException:  # also a second Ctrl+C: the message is needed now
+            unread.append(rel)
+            return False
+
+    def has_an_edit(rel: str) -> bool:
+        target, held = pkg / rel, backup / "held" / rel
+        try:
+            old = (backup / "before" / rel).read_bytes()
+            return (target.exists() and not _is_written(target.read_bytes(), data[rel], unfinished.get(rel))
+                    or held.exists() and held.read_bytes() != old)
+        except BaseException:
+            return False
+
+    lost = sorted(rel for rel in touched
+                  if not _settle(lambda: rel in returned or _same_content(pkg / rel, backup / "before" / rel),
+                                 lambda: restore(rel)))
+    left = _remove_made(made, written)
+    # What someone else has changed, in files that this run did not write or has given back.
+    others = sorted({rel for rel in data if rel not in lost and differs(rel)}
+                    | {path.relative_to(pkg).as_posix() for path in written
+                       if os.path.lexists(path) and str(path) not in left})
+    state = f"Changed by another program, and left as it is: {', '.join(others)}. " if others else ""
+    if unread:
+        state += f"Could not be read again: {', '.join(sorted(unread))}. "
+    if lost:
+        state += (f"These files could not be put back: {', '.join(lost)}. Their earlier content "
+                  f"is in '{backup / 'before'}': copy it back, then delete '{backup}'.")
+        edited = [rel for rel in lost if has_an_edit(rel)]
+        if edited:
+            state += (f" Compare before you copy: another program has saved {', '.join(edited)} during this run. "
+                      f"'{backup / 'held'}' has the files that were replaced.")
+    else:
+        state += f"Every {'other ' if others or unread else ''}file is as it was before."
+        if not _remove_tree(backup):
+            left.append(str(backup))
+    if left:
+        state += f" Delete what could not be removed: {', '.join(left)}"
+    return state
 
 
 def _generate(name: str, dest: Path, kind: str, exists: bool, **options) -> None:

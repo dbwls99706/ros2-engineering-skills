@@ -866,6 +866,140 @@ def test_without_locks_only_a_writable_package_is_changed(tmp_path, missing):
     assert contents(ws / 'demo') == expected(tmp_path, 'python', 'Bob')
 
 
+# --- another program saves a file during the run ---------------------------------------
+
+EDIT = b'# saved by editor\n'
+# How an editor saves: into the file itself, or as a new file with the name of the old one.
+SAVES = {'in place': 'open(path, "wb").write(text)',
+         'as a new file': 'open(path + "~", "wb").write(text); os.replace(path + "~", path)'}
+
+
+def saves(tmp_path, rel, how='in place', text=EDIT):
+    """Code for read_only_run(): a statement in which another process saves a file of the package."""
+    path = str(tmp_path / 'ws' / 'demo' / rel)
+    code = f'import os; path, text = {path!r}, {text!r}; {SAVES[how]}'
+    return f'subprocess.run([sys.executable, "-c", {code!r}], check=True)'
+
+
+def saves_after(function, when, *statements):
+    """Code for read_only_run(): the statements run once, when a call of the function has ended and `when` holds.
+
+    The function itself and its result stay as they are.
+    """
+    return ('import subprocess\n'
+            f'real, calls = {function}, []\n'
+            'def then_save(*args):\n'
+            '    result = real(*args)\n'
+            f'    if not calls and {when}:\n'
+            '        calls.append(1)\n'
+            + ''.join(f'        {statement}\n' for statement in statements)
+            + '    return result\n'
+            f'{function} = then_save\n')
+
+
+def ended(run):
+    out, err = run.communicate(timeout=60)
+    assert 'Traceback' not in err, err
+    return run.returncode, out + err
+
+
+def backups(tmp_path):
+    return [*(tmp_path / 'tmp').glob('create_package-backup-*'), *(tmp_path / 'ws').rglob(generator._BACKUP)]
+
+
+COMPARED = 'result and os.path.basename(args[0]) == "setup.py"'
+
+
+@posix_only
+@pytest.mark.parametrize('value, how', [(0o555, 'in place'), (0o755, 'in place'), (0o755, 'as a new file')])
+def test_what_is_saved_between_the_last_check_and_the_write_is_kept(tmp_path, value, how):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    old = contents(ws / 'demo')
+    with mode(ws / 'demo', value):
+        code, text = ended(read_only_run(tmp_path, saves_after('g._same_content', COMPARED,
+                                                               saves(tmp_path, 'setup.py', how))))
+    assert code == 1 and 'changed during this run' in text
+    assert contents(ws / 'demo') == {**old, 'setup.py': EDIT}
+    assert 'left as it is: setup.py. Every other file is as it was before.' in text
+    assert backups(tmp_path) == []
+    assert cli(ws, *FORCE).returncode == 0  # nothing is in the way of the next run
+
+
+@posix_only
+@pytest.mark.parametrize('function, when', [
+    ('os.rename', 'os.path.basename(args[1]) == "setup.py"'),  # directly after the old file was taken away
+    ('g._replace_file', 'args[2] == "setup.py"'), ('g._replace_file', 'args[2] == "test/test_pep257.py"')])
+def test_what_a_program_writes_into_the_old_file_that_it_had_open_is_kept(tmp_path, function, when):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    old = contents(ws / 'demo')
+    opened = f'handle = open({str(ws / "demo" / "setup.py")!r}, "r+b")\n'
+    child = ('subprocess.run([sys.executable, "-c", "import os, sys; os.ftruncate(int(sys.argv[1]), 0); '
+             f'os.pwrite(int(sys.argv[1]), {EDIT!r}, 0)", str(handle.fileno())], pass_fds=[handle.fileno()], '
+             'check=True)'.replace('\\', '\\\\'))
+    code, text = ended(read_only_run(tmp_path, opened + saves_after(function, when, child)))
+    assert code == 1 and 'changed during this run' in text
+    assert contents(ws / 'demo') == {**old, 'setup.py': EDIT}
+    assert 'left as it is: setup.py. Every other file is as it was before.' in text and backups(tmp_path) == []
+
+
+@posix_only
+def test_a_file_that_appears_while_the_old_one_is_away_is_not_replaced(tmp_path):
+    """Both are kept: the new one in its place, the old one in the backup that the message names."""
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    old = contents(ws / 'demo')
+    code, text = ended(read_only_run(tmp_path, saves_after(
+        'os.rename', 'os.path.basename(args[1]) == "setup.py"', saves(tmp_path, 'setup.py'))))
+    backup, = backups(tmp_path)
+    assert code == 1 and f"'{backup / 'before'}'" in text and 'Every file is as it was' not in text
+    assert 'put back: setup.py. ' in text and 'Compare' in text
+    assert (backup / 'before' / 'setup.py').read_bytes() == old['setup.py']
+    shutil.rmtree(backup)
+    assert contents(ws / 'demo') == {**old, 'setup.py': EDIT}
+
+
+@posix_only
+@pytest.mark.parametrize('value', [0o555, 0o755])
+def test_what_is_saved_over_a_new_content_is_kept_when_the_run_fails(tmp_path, value):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    old = contents(ws / 'demo')
+    with mode(ws / 'demo', value):
+        code, text = ended(read_only_run(tmp_path, saves_after(
+            'g._replace_file', 'args[2] == "setup.py"', saves(tmp_path, 'setup.py'), 'raise OSError(5, "stopped")')))
+    backup, = backups(tmp_path)
+    assert code == 1 and f"'{backup / 'before'}'" in text and 'Every file is as it was' not in text
+    assert 'put back: setup.py. ' in text and 'Compare' in text
+    assert (backup / 'before' / 'setup.py').read_bytes() == old['setup.py']
+    shutil.rmtree(backup)
+    assert contents(ws / 'demo') == {**old, 'setup.py': EDIT}
+
+
+@posix_only
+@pytest.mark.parametrize('how, text', [('in place', EDIT), ('as a new file', EDIT), ('as a new file', None),
+                                       (None, None)])
+@pytest.mark.parametrize('closed', [None, '.'])
+def test_a_new_file_is_removed_only_while_it_is_the_one_of_this_run(tmp_path, how, text, closed):
+    """Text None: the same bytes in another file, which may belong to someone else."""
+    ws = tmp_path / 'ws'
+    rel = 'launch/bringup.launch.py' if closed else 'setup.py'  # the package itself can be read-only
+    generate(ws, 'python', 'Alice')
+    (ws / 'demo' / rel).unlink()
+    old, new = contents(ws / 'demo'), expected(tmp_path, 'python', 'Bob')
+    edits = [saves(tmp_path, 'package.xml')] + ([saves(tmp_path, rel, how, text or new[rel])] if how else [])
+    target = ws / 'demo' / rel  # _write() also renders the text, before the file exists
+    with mode(ws / 'demo', 0o555 if closed else 0o755):
+        code, said = ended(read_only_run(tmp_path, saves_after(
+            'g._write', f'str(args[0]) == {str(target)!r} and os.path.exists(args[0])', *edits)))
+    assert code == 1 and 'changed during this run' in said and backups(tmp_path) == []
+    kept = {rel: text or new[rel]} if how else {}
+    assert contents(ws / 'demo') == {**old, 'package.xml': EDIT, **kept}
+    names = ', '.join(sorted(['package.xml', *kept]))
+    assert f'left as it is: {names}. Every other file is as it was before.' in said
+
+
 # --- a new package -----------------------------------------------------------------
 
 @pytest.mark.parametrize('error', FAULTS)
@@ -1027,8 +1161,9 @@ def test_only_the_write_helpers_touch_the_disk_and_each_deletes_only_its_own_fil
     # A directory with files of the run itself, and the new paths of a failed run.
     assert owners['rmtree'] == {'_remove_tree'}
     assert owners['unlink'] == owners['rmdir'] == {'_remove_made'}
-    assert owners['os.rename'] == {'_write_new_package', '_replace_file'}
-    assert owners['os.replace'] == {'_replace_file', '_restore_file'}
+    assert owners['os.rename'] == {'_write_new_package', '_replace_file', '_place'}
+    assert owners['os.link'] == {'_place'}
+    assert owners['os.replace'] == {'_restore_file'}  # the only one that can replace a file
     for other in ('write_text', 'write_bytes', 'os.remove', 'os.unlink', 'os.rmdir', 'move', 'touch'):
         assert other not in owners
 
