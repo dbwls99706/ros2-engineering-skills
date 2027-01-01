@@ -144,21 +144,28 @@ keeps workspaces with their own `src/` apart.
   written in the same file, as `self.create_publisher` does in a class that defines
   `create_publisher`, the endpoint is unresolved, unless that method passes message type, topic,
   and profile on to `super()` as it got them. So is a call whose arguments do not fit those of
-  `rclpy` in any supported distribution, such as one with the profile given twice.
+  `rclpy` in any supported distribution, such as one with the profile given twice. A
+  `publisher_class` is right for `create_publisher`, but `create_lifecycle_publisher` raises
+  `TypeError` for every class. That endpoint is unresolved unless the value is certainly `None`,
+  which Kilted and later accept and Humble and Jazzy refuse.
 - **C++** is read without a compiler. Joined lines (a backslash at the end), comments, string
-  literals with their escapes, and integer literals have the meaning they have in C++. Code that
-  a condition with one literal turns off, such as `#if 0`, is left out; the literal is an integer,
-  `true` or `false`. For any other condition, as in `#ifdef DEBUG`, all its groups are read, so
-  the audit can pair two endpoints that are never built together. Macros are not expanded: a
-  `create_publisher` call in a `#define` counts once, where it is defined. A policy is
-  taken only from an enumerator, such as `rclcpp::ReliabilityPolicy::BestEffort` or
-  `RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT`; a variable, a condition, a cast, a namespace alias,
-  or a name from `using enum` is unresolved. So is a call whose end is not found, for example
-  because both groups of an `#ifdef` open the same block. A comma between template arguments
-  does not separate the arguments of a call; `a<b, c>(d)` is taken for a template. `QoS(10)` or
-  `SensorDataQoS()` without `rclcpp::` counts only where the same file has
-  `using rclcpp::SensorDataQoS;`, `using namespace rclcpp;`, or an alias of that name for a class of
-  `rclcpp`, and no function, variable, or type of that name hides it. A `using` in an included
+  literals with their escapes, and integer literals have the meaning they have in C++. Code that a
+  condition with one literal turns off, such as `#if 0`, is left out; the literal is an integer,
+  `true` or `false`. For any other condition, as in `#ifdef DEBUG`, all its groups are read, so the
+  audit can pair two endpoints that are never built together. Macros are not expanded: a
+  `create_publisher` call in a `#define` counts once, where it is defined. A policy is taken only
+  from an enumerator, such as `rclcpp::ReliabilityPolicy::BestEffort` or
+  `RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT`; a variable, a condition, a cast, a namespace alias, or
+  a name from `using enum` is unresolved. An rmw profile, an `RMW_QOS_POLICY_*` constant, and a
+  policy type such as `ReliabilityPolicy` count without `::` or `rclcpp::` too, unless the file
+  declares something else of that name in reach: a local variable, a parameter, a class member, a
+  type, an enumerator, an alias, or a macro. Then the QoS is unresolved, and
+  `::rmw_qos_profile_default` still means the one of rmw. A call is also unresolved when its end is
+  not found, for example because both groups of an `#ifdef` open the same block. A comma between
+  template arguments does not separate the arguments of a call; `a<b, c>(d)` is taken for a
+  template. `QoS(10)` or `SensorDataQoS()` without `rclcpp::` counts only where the same file has
+  `using rclcpp::SensorDataQoS;`, `using namespace rclcpp;`, or an alias of that name for a class
+  of `rclcpp`, and no function, variable, or type of that name hides it. A `using` in an included
   header is not seen, so the QoS is unresolved.
 - **`qos_overrides` in YAML files** are listed as candidates and not applied. Nested keys, dotted
   keys (`qos_overrides./scan.publisher.depth: 5`), and a mix of both give the same candidate. If a
@@ -275,14 +282,17 @@ variable, or the turns of a loop: an `IfCondition` and an `UnlessCondition` in o
 It works out the namespace of a node as `launch` does. It counts what `PushRosNamespace`, a group
 with `scoped=False` or `forwarding=False`, and a launch configuration named `ros_namespace` do to
 the nodes behind them, and leaves out what a fixed condition such as `IfCondition('false')` turns
-off. When a launch argument decides the namespace that is pushed, nodes behind the push are reported
-only when they certainly share it. A namespace that depends on a condition is an error only when the
+off. The order in which the actions run decides, not how the list is written: a list literal,
+`append()`, `extend()`, `+=`, and `add_action()` give the same result. When the tool cannot work
+out that order, for example for a list that another function fills, the finding is a warning. When
+a launch argument decides the namespace that is pushed, nodes behind the push are reported only
+when they certainly share it. A namespace that depends on a condition is an error only when the
 names are equal for each outcome, otherwise a warning. An event handler starts its nodes outside of
-the group around it; on Humble a `TimerAction` does so too. A node without a namespace counts as one
-in `/`. A component container counts as a node; the names of components are not compared. A second
-copy of a node that `OnProcessExit` starts after the first one has ended is at most a warning. The
-tool does not open included files: `launch` keeps a namespace that an included file pushes outside
-of a group for everything behind the include, and the tool does not see this.
+the group around it; on Humble a `TimerAction` does so too. A node without a namespace counts as
+one in `/`. A component container counts as a node; the names of components are not compared. A
+second copy of a node that `OnProcessExit` starts after the first one has ended is at most a
+warning. The tool does not open included files: `launch` keeps a namespace that an included file
+pushes outside of a group for everything behind the include, and the tool does not see this.
 
 It reports arguments that make a constructor of `launch` or `launch_ros` raise `TypeError` in
 every supported distribution: a required argument that is missing, a positional argument too
@@ -380,13 +390,19 @@ the target distribution.
   `name@domain.tld` in ASCII. They cannot read a package with `dev@localhost`.
 - `--force` overwrites every file that the selected options generate, including your edits,
   and does not warn about them. Commit or back up your changes first. Other files are kept.
-- When `--force` fails, or you press Ctrl+C, it puts the old files back and exits with 1 or
-  130. A read-only file, or a directory that is too full for a copy of the files that change,
+- When `--force` fails, or you press Ctrl+C, it puts back the files that it changed and exits with 1
+  or 130. A read-only file, or a directory that is too full for a copy of the files that change,
   stops it before the first change. If a file cannot be put back, or the run was killed, the
   old files are in `.create_package-backup/before` in the package. The error names that
   directory, and the next `--force` stops there until you delete it. For a package directory that
   is read-only itself, the backup is a directory `create_package-backup-*` in the temporary
   directory of the system. The next `--force` finds it there if `TMPDIR` is the same.
+- Do not edit the package while `--force` runs. If another program saves a file in that time,
+  `--force` stops and leaves the file as it is when it sees the change: in a file that it has not
+  written yet, in one that it has replaced, and in a new one. The error names these files. The check
+  and the write are two steps, so a change between them can be lost, most likely in a read-only
+  directory, where the file is overwritten in place. A file is missing for a moment while it is
+  replaced.
 - On one computer, only one `--force` at a time can write to a package. A second one stops before
   its first change, also when it uses another path or temporary directory. On Windows, and on a file
   system without `flock()`, `--force` refuses a package directory that is read-only.

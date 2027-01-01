@@ -124,6 +124,10 @@ Package generator (`scripts/create_package.py`):
   same, and it writes a changed file as a new file: mode and owner are kept,
   and another hard link to the old file keeps the old content. It needs space
   for a second copy of the files that change.
+- `create_package.py --force` no longer overwrites a file that another program
+  saves during the run, when it can see the change. It stops, leaves that file
+  as it is, also when it undoes its own changes, and names it. A change between
+  the last check and the write can still be lost.
 - In a read-only directory, where a file can only be overwritten in place,
   `create_package.py --force` refuses to change a file that has another hard
   link, because the other name would change too. Without one it writes the file
@@ -231,6 +235,8 @@ Workspace check (`scripts/workspace_checks.py`):
   (`testbench.py`, `motor_test.py`) are checked when a console script runs it.
 - `create_lifecycle_publisher` is checked like `create_publisher`: a missing
   QoS profile, a wrong keyword and a name that differs slightly are reported.
+  So is a class given as its `publisher_class`, which only `create_publisher`
+  takes.
 - `namespace=None` of a launch node is read as no namespace.
 - `class-attribute` judges the class that each name holds, not its spelling,
   and reports an assignment once. It no longer reports a name that belongs to
@@ -434,6 +440,9 @@ Launch files (`scripts/launch_validator.py`, `scripts/launch_supervisor.py`):
   `UnsetLaunchConfiguration` and `ResetLaunchConfigurations` that change
   `ros_namespace`, a nested `LaunchDescription`, and functions that push a
   namespace.
+- The result for a namespace that `SetLaunchConfiguration('ros_namespace',
+  ...)` or a push sets no longer depends on how the list of actions is written:
+  a literal, `append()`, `insert()`, `extend()`, `+=` or `add_action()`.
 - A `PushRosNamespace`, group or node with a fixed condition such as
   `IfCondition('false')` is counted as `launch` does it. A push that depends on
   a launch argument is an error only when the names are equal for each value.
@@ -563,7 +572,12 @@ QoS tools (`scripts/qos_audit.py`, `scripts/qos_checker.py`, `scripts/rosbag2_qo
   are read as well, `08` is unresolved, and a number of thousands of digits no
   longer ends the tool.
 - Publishers made with `create_lifecycle_publisher` were not listed, so their
-  incompatible subscriptions were not found.
+  incompatible subscriptions were not found. One with a `publisher_class`,
+  which makes `rclpy` raise `TypeError`, is unresolved.
+- C++: an rmw profile such as `rmw_qos_profile_default`, an `RMW_QOS_POLICY_*`
+  constant or `ReliabilityPolicy` was read as the one of ROS although a local
+  variable, a parameter, an enumerator or a type of the file has that name. It
+  is now unresolved; `::` and `rclcpp::` still name the one of ROS.
 - A call to a `create_publisher` or `create_subscription` that the file itself
   defines, for example in a wrapper class with another argument order, was read
   as the call of `rclpy`. It is now unresolved, with the class and line, unless
@@ -981,8 +995,10 @@ Evaluation and benchmark tools:
   outside the checkout.
 - `grade-sheet --force` deleted the recorded grades before it wrote the new
   sheets, so a full disk lost them. It finishes all new files first, and puts
-  the old ones back when a step fails or is interrupted. After a kill the next
-  call names the directory with the old files.
+  the old ones back when a step fails or is interrupted. After a kill, or when
+  the old files cannot be put back, the next call names the directory with the
+  old files and the steps to recover them, and `score` warns. It calls the new
+  files complete only when a mark that is set after the last one shows it.
 - `benchmark_capture.py score` reported `critical_failure: null` when one
   critical criterion was graded `fail` and another was not graded. It reports
   `true`.
@@ -1086,8 +1102,11 @@ References and documents:
   came before the thread was spinning was lost, and the program hung in its
   destructor. A second `run()` is refused, an exception on the RT thread is
   reported instead of ending the process, and a refused priority or CPU is an
-  error. The example also shows a complete `main()`, keeps the control group
-  out of the other executor, and no longer calls a subscription a 500 Hz timer.
+  error. `stop()` does not call `cancel()`, which can throw and then ended the
+  process before the thread was joined, and `main()` also handles an exception
+  that is not a `std::exception`. The example also shows a complete `main()`,
+  keeps the control group out of the other executor, and no longer calls a
+  subscription a 500 Hz timer.
 - `references/realtime.md`: a node no longer locks and unlocks the memory of
   the whole process. `munlockall()` in its destructor also released what other
   components had locked. The lock belongs to `main()`, and a refused lock ends
