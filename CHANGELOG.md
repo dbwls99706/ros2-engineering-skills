@@ -124,6 +124,15 @@ Package generator (`scripts/create_package.py`):
   same, and it writes a changed file as a new file: mode and owner are kept,
   and another hard link to the old file keeps the old content. It needs space
   for a second copy of the files that change.
+- In a read-only directory, where a file can only be overwritten in place,
+  `create_package.py --force` refuses to change a file that has another hard
+  link, because the other name would change too. Without one it writes the file
+  as before.
+- Only one `create_package.py --force` at a time can write to a package, also
+  when the package directory is read-only and when the runs use other paths or
+  temporary directories. A second run stops before its first change. On
+  Windows, and on a file system without `flock()`, a package directory that is
+  read-only is refused.
 
 Installers and skill validation:
 

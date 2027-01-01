@@ -384,10 +384,16 @@ the target distribution.
   130. A read-only file, or a directory that is too full for a copy of the files that change,
   stops it before the first change. If a file cannot be put back, or the run was killed, the
   old files are in `.create_package-backup/before` in the package. The error names that
-  directory, and the next `--force` stops there until you delete it.
+  directory, and the next `--force` stops there until you delete it. For a package directory that
+  is read-only itself, the backup is a directory `create_package-backup-*` in the temporary
+  directory of the system. The next `--force` finds it there if `TMPDIR` is the same.
+- On one computer, only one `--force` at a time can write to a package. A second one stops before
+  its first change, also when it uses another path or temporary directory. On Windows, and on a file
+  system without `flock()`, `--force` refuses a package directory that is read-only.
 - `--force` keeps the mode and owner of a file. If the file has another hard link, that link
-  keeps the old content. `--force` refuses a package that contains a symbolic link or a
-  Windows junction.
+  keeps the old content. Where the file could only be overwritten in place, as in a read-only
+  directory, `--force` refuses to change a file that has another hard link. `--force` also refuses
+  a package that contains a symbolic link or a Windows junction.
 - A new package appears only when it is complete.
 - A new version of the generator changes no existing package. The README of a new hardware
   interface package lists what to take over by hand into one from version 0.2.0 or older.

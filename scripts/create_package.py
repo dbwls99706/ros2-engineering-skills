@@ -35,6 +35,11 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quoteattr
 import xml.etree.ElementTree as ET
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
 __version__ = "0.3.0"
 
 _KINDS = ("cpp", "python", "interfaces", "hardware_interface")
@@ -2310,12 +2315,16 @@ def _render(name: str, kind: str, **options) -> Dict[str, str]:
 # once. In an existing package every new file is prepared and every file that
 # changes is copied and read back before the first change; then each file is
 # replaced by a rename. Where a rename cannot replace a file (its own mount, a
-# read-only directory), it is overwritten in place, which the copy makes safe. Any
-# failure or Ctrl+C puts the old files back.
+# read-only directory), it is overwritten in place, which the copy makes safe, but
+# never when the file has another hard link: that would change too. Any failure or
+# Ctrl+C puts the old files back.
 
 # One fixed name in the package, so that a second run stops at the directory of an
 # active or killed one. Discovery by colcon skips names that start with a dot.
 _BACKUP = ".create_package-backup"
+# What flock() says on a file system without locks. Another run gets the same answer there.
+_NO_LOCKS = frozenset(getattr(errno, name, errno.EINVAL) for name in (
+    "EBADF", "EINVAL", "ENOLCK", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"))
 _NOT_REPLACEABLE = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EXDEV, errno.EBUSY})
 # A directory made with mode 0700 gets a private access list on newer Windows
 # Pythons, and the files renamed out of it would keep it.
@@ -2347,10 +2356,23 @@ def _copy_file(source: Path, target: Path) -> None:
         raise OSError(errno.EIO, "the copy differs from the file", str(source))
 
 
-def _overwrite(target: Path, data: bytes) -> None:
-    """Write in place, which keeps the file's identity. Only for a file with a checked copy."""
+def _overwrite(target: Path, data: bytes, held: Path, old: Optional[bytes] = None) -> None:
+    """Write in place, which keeps the file's identity. Only for a file with a checked copy.
+
+    `held` is the link that this run may have made. With any other one, or with
+    another content than `old`, the file is not touched.
+    """
     fd = os.open(target, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     with os.fdopen(fd, "r+b") as stream:
+        info = os.fstat(stream.fileno())
+        own = held.exists() and target.samefile(held)
+        if info.st_nlink > 1 + own:
+            raise OSError(errno.EMLINK, "the file has another hard link and can only be overwritten in place, "
+                          "which would change that one too", str(target))
+        if old is not None:
+            if stream.read() != old:
+                raise OSError(errno.EBUSY, "the file changed during this run", str(target))
+            stream.seek(0)
         stream.write(data)
         stream.flush()
         os.ftruncate(stream.fileno(), len(data))
@@ -2470,19 +2492,26 @@ def _plan_update(sink: _Sink, pkg: Path) -> Tuple[List[str], List[str], List[str
     """(files that change, new files, new directories); refuses what cannot be written.
 
     Nothing is written here, so a read-only file stops the run before any change.
+    So does another hard link of a file that cannot be replaced by a rename.
     """
+    closed = None if os.access(pkg, os.W_OK | os.X_OK) else pkg  # no place for the files to rename
     changed, new_files, problems = [], [], []
     new_dirs = [rel for rel in sorted(sink.dirs) if not os.path.lexists(pkg / rel)]
     for rel, text in sink.files.items():
         target = pkg / rel
         try:
-            mode = os.lstat(target).st_mode
+            info = os.lstat(target)
+            mode = info.st_mode
+            in_place = closed or (None if os.access(target.parent, os.W_OK | os.X_OK) else target.parent)
             if not stat.S_ISREG(mode):
                 problems.append((rel, "not a regular file"))
             elif target.read_bytes() == _file_bytes(text):
                 continue
             elif not mode & 0o222 or not os.access(target, os.W_OK):  # for root as well
                 problems.append((rel, "read-only"))
+            elif in_place and info.st_nlink > 1:
+                problems.append((rel, f"has another hard link, which would change too in the read-only "
+                                      f"directory '{in_place}'"))
             else:
                 changed.append(rel)
         except FileNotFoundError:
@@ -2508,21 +2537,69 @@ def _unfinished_run(backup: Path) -> _WriteFailure:
         f"'{backup}', and run the command again.")
 
 
-def _open_backup(pkg: Path) -> Path:
+def _outer_backup(pkg: Path) -> Path:
+    """The backup of a package that is read-only itself, with one name for each way to write its path."""
+    info = pkg.stat()
+    return Path(tempfile.gettempdir()) / f"create_package-backup-{info.st_dev:x}-{info.st_ino:x}"
+
+
+def _refuse_unfinished(pkg: Path) -> None:
+    places = [pkg / _BACKUP]
+    with contextlib.suppress(OSError):  # no temporary directory is usable, which is no problem yet
+        places.append(_outer_backup(pkg))
+    for backup in places:
+        if os.path.lexists(backup):
+            raise _unfinished_run(backup)
+
+
+def _lock(pkg: Path) -> Optional[int]:
+    """Keep other runs out of the package until the descriptor is closed; None where no lock exists.
+
+    The lock is on the directory itself. So it needs no permission to write, is
+    the same one for every path and user, and ends with the process.
+    """
+    if fcntl is None:
+        return None
+    fd = os.open(pkg, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise _WriteFailure(f"another run is writing this package: '{pkg}'. Nothing was written. Run the "
+                            "command again when it has ended.") from None
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, OSError) and exc.errno in _NO_LOCKS:
+            return None
+        raise
+    return fd
+
+
+def _open_backup(pkg: Path) -> Tuple[Path, Optional[int]]:
+    """(new backup directory, lock to close after its removal)."""
+    lock = _lock(pkg)
     backup = pkg / _BACKUP
     try:
+        _refuse_unfinished(pkg)  # again: a run that was active until now may have been killed
+        try:
+            backup.mkdir(mode=_PRIVATE_DIR)
+            return backup, lock
+        except OSError as exc:
+            if exc.errno not in _NOT_REPLACEABLE:
+                raise
+        # The files can be writable in a directory that is not. Another run could then have its backup elsewhere.
+        if lock is None:
+            raise _WriteFailure(f"cannot write the package '{pkg}'. Nothing was written. The directory is read-only, "
+                                "and it cannot be locked against another run here: make it writable.")
+        backup = _outer_backup(pkg)
         backup.mkdir(mode=_PRIVATE_DIR)
-        return backup
-    except FileExistsError:
-        raise _unfinished_run(backup) from None
-    except OSError as exc:
-        if exc.errno not in _NOT_REPLACEABLE:
-            raise
-    # The files can be writable in a directory that is not.
-    # tempfile.mkdtemp() would try on nearly without end on Windows when this one is not writable either.
-    backup = Path(tempfile.gettempdir()) / f"create_package-backup-{uuid.uuid4().hex[:8]}"
-    backup.mkdir(mode=_PRIVATE_DIR)
-    return backup
+        return backup, lock
+    except BaseException as exc:
+        if lock is not None:
+            os.close(lock)
+        if isinstance(exc, FileExistsError):
+            raise _unfinished_run(backup) from None
+        raise
 
 
 def _replace_file(pkg: Path, backup: Path, rel: str) -> None:
@@ -2543,7 +2620,7 @@ def _replace_file(pkg: Path, backup: Path, rel: str) -> None:
                 raise
     if not target.exists():
         os.replace(held, target)
-    _overwrite(target, new.read_bytes())
+    _overwrite(target, new.read_bytes(), held, (backup / "before" / rel).read_bytes())
 
 
 def _restore_file(pkg: Path, backup: Path, rel: str) -> None:
@@ -2555,7 +2632,7 @@ def _restore_file(pkg: Path, backup: Path, rel: str) -> None:
     if not target.exists():
         _copy_file(before, target)
     elif target.read_bytes() != before.read_bytes():
-        _overwrite(target, before.read_bytes())
+        _overwrite(target, before.read_bytes(), held)
         shutil.copystat(before, target)
 
 
@@ -2565,22 +2642,39 @@ def _same_content(first: Path, second: Path) -> bool:
 
 def _update_package(sink: _Sink, pkg: Path) -> None:
     """Write over an existing package, or leave every file as it was."""
-    if os.path.lexists(pkg / _BACKUP):
-        raise _unfinished_run(pkg / _BACKUP)
+    _refuse_unfinished(pkg)
     failed = f"cannot write the package '{pkg}'"
     try:
         changed, new_files, new_dirs = _plan_update(sink, pkg)
         if not (changed or new_files or new_dirs):
             return
-        backup = _open_backup(pkg)
+        backup, lock = _open_backup(pkg)
     except _WriteFailure:
         raise
     except BaseException as exc:
         raise _write_failure(exc, f"{failed}: {_reason(exc)}. Nothing was written.") from exc
+    try:
+        _change_package(sink, pkg, backup, (changed, new_files, new_dirs), failed)
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def _change_package(sink: _Sink, pkg: Path, backup: Path, plan: Tuple[List[str], List[str], List[str]],
+                    failed: str) -> None:
+    """The changes of a plan, or their undoing, and the removal of the backup."""
+    changed, new_files, new_dirs = plan
     made: List[Path] = []
     touched: List[str] = []
+    replaced: List[str] = []
+
+    def restore(rel: str) -> None:
+        # Only what this run wrote. A file that is complete and has another content now was saved by someone else.
+        if rel not in replaced or not (pkg / rel).exists() or (pkg / rel).read_bytes() == _file_bytes(sink.files[rel]):
+            _restore_file(pkg, backup, rel)
+
     try:
-        if _plan_update(sink, pkg) != (changed, new_files, new_dirs):  # another run ended before the backup was ours
+        if _plan_update(sink, pkg) != plan:  # another run ended before the backup was ours
             raise OSError(errno.EBUSY, "the package changed during this run", str(pkg))
         for rel in changed:
             _copy_file(pkg / rel, backup / "before" / rel)
@@ -2600,10 +2694,11 @@ def _update_package(sink: _Sink, pkg: Path) -> None:
                 raise OSError(errno.EBUSY, "the file changed during this run", str(pkg / rel))
             touched.append(rel)
             _replace_file(pkg, backup, rel)
+            replaced.append(rel)
     except BaseException as exc:
         lost = [rel for rel in reversed(touched)
                 if not _settle(lambda: _same_content(pkg / rel, backup / "before" / rel),
-                               lambda: _restore_file(pkg, backup, rel))]
+                               lambda: restore(rel))]
         left = _remove_made(made)
         if lost:
             state = (f"These files could not be put back: {', '.join(sorted(lost))}. Their earlier content "

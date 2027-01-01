@@ -633,6 +633,239 @@ def test_ctrl_c_in_the_middle_restores_the_package(tmp_path):
     assert tree(tmp_path / 'demo') == before
 
 
+# --- directories that are read-only: hard links, parallel and killed runs ------------
+
+def read_only_run(tmp_path, before='', who='Bob', temp='tmp', **kwargs):
+    """Popen of `--force` in which the code `before` has changed the generator `g`."""
+    (tmp_path / temp).mkdir(exist_ok=True)
+    options = ['demo', '--dest', str(tmp_path / 'ws'), '--type', 'python', '--force', '--maintainer-name', who]
+    code = (f'import os, signal, sys, time\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n'
+            f'import create_package as g\n{before}\ng.main({options!r})\n')
+    return subprocess.Popen([*unprivileged(), sys.executable, '-B', '-c', code], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env={**os.environ, 'TMPDIR': str(tmp_path / temp)}, **kwargs)
+
+
+def waits_in(function, tmp_path, then=''):
+    """Code for read_only_run(): the first call of the function ends, and the run waits for the file `go`."""
+    return (f'real, calls = g.{function}, []\n'
+            'def wait(*args):\n'
+            '    result = real(*args)\n'
+            '    calls.append(1)\n'
+            '    if len(calls) == 1:\n'
+            f'        open({str(tmp_path / "waits")!r}, "x").close()\n'
+            f'        while not os.path.exists({str(tmp_path / "go")!r}):\n'
+            '            time.sleep(0.01)\n'
+            f'        {then or "pass"}\n'
+            '    return result\n'
+            f'g.{function} = wait\n')
+
+
+def until_it_waits(run, tmp_path):
+    end = time.monotonic() + 50
+    while not (tmp_path / 'waits').exists():
+        assert run.poll() is None and time.monotonic() < end, run.communicate()
+        time.sleep(0.01)
+
+
+@posix_only
+@pytest.mark.parametrize('kind, closed, rel', [
+    *[(kind, '.', 'package.xml') for kind in KINDS], ('cpp', '.', 'src/main.cpp'),
+    ('cpp', 'launch', 'launch/bringup.launch.py'), ('python', 'launch', 'launch/bringup.launch.py'),
+    ('cpp', 'include/demo', 'include/demo/demo_node.hpp'), ('hardware_interface', 'src', 'src/demo_hardware.cpp')])
+def test_force_never_writes_through_a_hard_link_in_a_read_only_directory(tmp_path, kind, closed, rel):
+    """Such as a backup made with cp -al. A rename is not possible there, and an overwrite would change both."""
+    ws, saved = tmp_path / 'ws', tmp_path / 'saved'
+    generate(ws, kind, 'Before')
+    os.link(ws / 'demo' / rel, saved)
+    options = ('--type', kind, '--maintainer-name', 'After', '--force')
+    with mode(ws / 'demo' / closed, 0o555):
+        before = tree(tmp_path)
+        result = cli(ws, *options, prefix=unprivileged())
+        assert tree(tmp_path) == before
+    assert result.returncode == 1 and 'Traceback' not in result.stderr
+    assert f'  {rel}  [' in result.stderr and 'hard link' in result.stderr and 'Nothing was written' in result.stderr
+    old = saved.read_bytes()
+    assert cli(ws, *options, prefix=unprivileged()).returncode == 0  # the directory is writable again
+    assert saved.read_bytes() == old != (ws / 'demo' / rel).read_bytes()
+
+
+@posix_only
+@pytest.mark.parametrize('closed', ['.', 'launch'])
+def test_hard_links_that_no_write_can_change_do_not_stop_force(tmp_path, closed):
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    pkg = ws / 'demo'
+    (pkg / 'launch' / 'mine.txt').write_text('mine\n', encoding='utf-8')
+    linked = ['setup.cfg', 'launch/mine.txt'] + (['package.xml'] if closed == 'launch' else [])
+    for rel in linked:  # not generated, not changed, or in a directory that is writable
+        os.link(pkg / rel, tmp_path / Path(rel).name)
+    saved = {rel: (tmp_path / Path(rel).name).read_bytes() for rel in linked}
+    with mode(pkg / closed, 0o555):
+        result = cli(ws, *FORCE, prefix=unprivileged())
+    assert result.returncode == 0, result.stderr
+    assert contents(pkg) == {**expected(tmp_path, 'python', 'Bob'), 'launch/mine.txt': b'mine\n'}
+    assert {rel: (tmp_path / Path(rel).name).read_bytes() for rel in linked} == saved
+
+
+@posix_only
+@pytest.mark.parametrize('denied', [('os.rename',), ('os.link', 'os.rename')])
+@pytest.mark.parametrize('late', [False, True])
+def test_a_hard_link_is_seen_directly_before_an_overwrite(tmp_path, monkeypatch, denied, late):
+    """No rename works although the directory is writable. The link of the run itself does not count."""
+    generate(tmp_path / 'ws', 'python', 'Alice')
+    pkg, saved = tmp_path / 'ws' / 'demo', tmp_path / 'saved.py'
+    old, replace = contents(pkg), generator._replace_file
+
+    def link_then_replace(package, backup, rel):
+        if rel == 'setup.py' and late:
+            os.link(pkg / rel, saved)
+        if os.path.basename(rel) != 'setup.py' or saved.exists():
+            with Fault(tmp_path, errno.EXDEV, at=1, lasting=True, events=frozenset(denied)):
+                replace(package, backup, rel)
+    if not late:
+        os.link(pkg / 'setup.py', saved)
+    monkeypatch.setattr(generator, '_replace_file', link_then_replace)
+    with pytest.raises(OSError, match='hard link.*as it was before'):
+        generate(tmp_path / 'ws', 'python', 'Bob')
+    assert contents(pkg) == old and saved.read_bytes() == old['setup.py']
+
+
+@posix_only
+def test_a_restore_does_not_write_through_a_hard_link_made_during_the_run(tmp_path, monkeypatch):
+    generate(tmp_path / 'ws', 'python', 'Alice')
+    pkg, saved, done = tmp_path / 'ws' / 'demo', tmp_path / 'saved', []
+    old, replace = contents(pkg), generator._replace_file
+
+    def replace_then_link(package, backup, rel):
+        if done:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        replace(package, backup, rel)
+        os.link(pkg / rel, saved)
+        done.append((rel, saved.read_bytes()))
+    monkeypatch.setattr(generator, '_replace_file', replace_then_link)
+    with Fault(tmp_path, errno.EXDEV, at=1, lasting=True, events=frozenset({'os.rename'})):
+        with pytest.raises(OSError, match='could not be put back') as failure:
+            generate(tmp_path / 'ws', 'python', 'Bob')
+    (rel, linked), = done
+    before = pkg / generator._BACKUP / 'before'
+    assert saved.read_bytes() == linked != old[rel]
+    assert f'put back: {rel}. ' in str(failure.value) and str(before) in str(failure.value)
+    assert (before / rel).read_bytes() == old[rel]
+
+
+def test_a_restore_keeps_what_someone_else_saved_in_the_meantime(tmp_path, monkeypatch):
+    generate(tmp_path / 'ws', 'python', 'Alice')
+    pkg, done = tmp_path / 'ws' / 'demo', []
+    old, replace = contents(pkg), generator._replace_file
+
+    def replace_then_edit(package, backup, rel):
+        if len(done) == 2:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        replace(package, backup, rel)
+        if not done:
+            (pkg / rel).write_bytes(b'saved in an editor')
+        done.append(rel)
+    monkeypatch.setattr(generator, '_replace_file', replace_then_edit)
+    with pytest.raises(OSError, match='could not be put back') as failure:
+        generate(tmp_path / 'ws', 'python', 'Bob')
+    before = pkg / generator._BACKUP / 'before'
+    assert f'put back: {done[0]}. ' in str(failure.value) and (before / done[0]).read_bytes() == old[done[0]]
+    shutil.rmtree(before.parent)
+    assert contents(pkg) == {**old, done[0]: b'saved in an editor'}
+
+
+@posix_only
+@pytest.mark.parametrize('function, fails', [('_replace_file', False), ('_replace_file', True),
+                                             ('_restore_file', True), ('_remove_tree', False)])
+@pytest.mark.parametrize('second', ['absolute', 'relative', 'through a link', 'writable again'])
+def test_a_second_run_is_refused_until_the_first_one_has_ended(tmp_path, function, fails, second):
+    """In a read-only package: from the first change to the end of the restore and the cleanup."""
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    want = {who: expected(tmp_path / who, 'python', who) for who in ('Alice', 'Bob', 'Clara')}
+    (tmp_path / 'link').symlink_to(ws)
+    (tmp_path / 'other').mkdir()
+    code = waits_in(function, tmp_path, 'raise OSError(5, "stopped")' if fails and function == '_replace_file' else '')
+    if function == '_restore_file':
+        code += ('def broken(*args, replace=g._replace_file):\n'
+                 '    replace(*args)\n'
+                 '    raise OSError(5, "stopped")\n'
+                 'g._replace_file = broken\n')
+    clara = ('--type', 'python', '--maintainer-name', 'Clara', '--force')
+    dest, cwd = {'relative': ('ws', tmp_path), 'through a link': (tmp_path / 'link', None)}.get(second, (ws, None))
+    with mode(ws / 'demo', 0o555):
+        bob = read_only_run(tmp_path, code)
+        try:
+            until_it_waits(bob, tmp_path)
+            if second == 'writable again':
+                (ws / 'demo').chmod(0o755)
+            during = contents(ws / 'demo')
+            refused = cli(dest, *clara, prefix=unprivileged(), cwd=cwd,
+                          env={**os.environ, 'TMPDIR': str(tmp_path / 'other')})
+            assert contents(ws / 'demo') == during
+        finally:
+            (tmp_path / 'go').touch()
+            _, err = bob.communicate(timeout=60)
+        assert refused.returncode == 1 and 'another run is writing this package' in refused.stderr, refused.stderr
+        assert 'Nothing was written' in refused.stderr and 'Traceback' not in refused.stderr
+        assert bob.returncode == (1 if fails else 0), err
+        assert ('Every file is as it was before.' in err) is fails
+        assert contents(ws / 'demo') == want['Alice' if fails else 'Bob']
+        assert os.listdir(tmp_path / 'tmp') == os.listdir(tmp_path / 'other') == []
+        result = cli(ws, *clara, prefix=unprivileged())
+        assert result.returncode == 0, result.stderr
+        assert contents(ws / 'demo') == want['Clara']
+
+
+@posix_only
+@pytest.mark.parametrize('value', [0o555, 0o755])
+def test_a_run_killed_in_a_read_only_package_is_named_by_the_next_one(tmp_path, value):
+    """Its backup is not in the package, so the next run has to look for it, also when the mode was changed."""
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    pkg, start = ws / 'demo', contents(ws / 'demo')
+    with mode(pkg, 0o555):
+        killed = read_only_run(tmp_path, waits_in('_replace_file', tmp_path, 'os.kill(os.getpid(), signal.SIGKILL)'))
+        (tmp_path / 'go').touch()
+        _, err = killed.communicate(timeout=60)
+        assert killed.returncode == -9, err
+    mixed = tree(pkg)
+    assert contents(pkg) != start
+    backup, = (tmp_path / 'tmp').iterdir()
+    with mode(pkg, value):
+        again = read_only_run(tmp_path, who='Clara')
+        _, err = again.communicate(timeout=60)
+        assert again.returncode == 1 and 'Traceback' not in err
+        assert f"'{backup}'" in err and "'before'" in err and 'Nothing was written' in err
+        assert tree(pkg) == mixed
+        shutil.copytree(backup / 'before', pkg, dirs_exist_ok=True)  # what the message says
+        shutil.rmtree(backup)
+        assert contents(pkg) == start
+        again = read_only_run(tmp_path, who='Clara')
+        _, err = again.communicate(timeout=60)
+        assert again.returncode == 0, err
+    assert contents(pkg) == expected(tmp_path, 'python', 'Clara')
+
+
+@posix_only
+@pytest.mark.parametrize('missing', [
+    'g.fcntl = None', 'def no(*args):\n    raise OSError(g.errno.ENOLCK, "No locks")\ng.fcntl.flock = no'])
+def test_without_locks_only_a_writable_package_is_changed(tmp_path, missing):
+    """Windows, or a file system that has none: the backup directory in the package is the lock there."""
+    ws = tmp_path / 'ws'
+    generate(ws, 'python', 'Alice')
+    with mode(ws / 'demo', 0o555):
+        before = tree(ws / 'demo')
+        run = read_only_run(tmp_path, missing)
+        _, err = run.communicate(timeout=60)
+        assert run.returncode == 1 and 'Nothing was written' in err and 'Traceback' not in err
+        assert 'read-only' in err and tree(ws / 'demo') == before and os.listdir(tmp_path / 'tmp') == []
+    run = read_only_run(tmp_path, missing)
+    _, err = run.communicate(timeout=60)
+    assert run.returncode == 0, err
+    assert contents(ws / 'demo') == expected(tmp_path, 'python', 'Bob')
+
+
 # --- a new package -----------------------------------------------------------------
 
 @pytest.mark.parametrize('error', FAULTS)
@@ -788,7 +1021,7 @@ def test_only_the_write_helpers_touch_the_disk_and_each_deletes_only_its_own_fil
                     name = f'os.{node.attr}' if base == 'os' else node.attr
                     owners.setdefault(name, set()).add(function.name)
     assert owners['open'] == {'_write', '_copy_file'}  # both only with mode 'xb', a new file
-    assert owners['os.open'] == {'_overwrite'}
+    assert owners['os.open'] == {'_overwrite', '_lock'}  # the second one reads a directory
     assert owners['mkdir'] == {'_mkdir', '_make_directory', '_copy_file', '_replace_file', '_open_backup',
                                '_write_new_package'}
     # A directory with files of the run itself, and the new paths of a failed run.
