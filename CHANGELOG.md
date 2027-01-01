@@ -2,14 +2,157 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 1.14.0 - 2027-01-01
 
-Tool versions: `workspace_checks.py` 0.6.0, `launch_validator.py`,
-`qos_audit.py`, `qos_checker.py`, `rosbag2_qos_checker.py` and
-`create_package.py` 0.3.0, `install_skill.py` 0.4.0, `eval_runner.py` 1.3.0,
-`benchmark_capture.py` 0.2.0 and `launch_supervisor.py` 0.1.1. The hook-report
-contract is 1.11.0. Packages that an earlier version generated are not changed
-by an update: the corrections of the generator reach only new packages.
+Source bundle version 1.14.0. This release corrects defects that an audit of
+1.13.1 found: errors reported for correct code, defects that were not reported,
+and cases in which the package generator, an installer or the benchmark tools
+could lose files or grades. Each tool defect was reproduced, or checked against
+the upstream release it names, before it was changed. The ROS container gates
+run in CI, which reports each one as executed, skipped or excluded per
+distribution; a skipped or excluded distribution is not counted as passed.
+Every reference gate is executed on Humble, Jazzy, Kilted and Lyrical; on
+Rolling the gates that start nodes are excluded and the others are executed;
+none is skipped. Every step of the core suite is executed on Humble, Jazzy,
+Kilted and Lyrical; on Rolling the steps that create a node or load the DDS
+middleware are excluded and the others are executed.
+
+Read the upgrade notes before you update: some code that passed before is now
+an error. The detailed record of every change follows the known limitations.
+
+### Highlights
+
+- **Workspace check.** Callbacks, message types, nodes and functions are looked
+  up by the scope rules of Python, so a local name that happens to match no
+  longer causes an error, and a comment or an unused name no longer hides one.
+  Imports, manifests, install rules, console scripts, parameter files and remap
+  rules are read more like Python, CMake and `rcl` read them.
+- **Launch check.** Duplicate node names are compared in the namespaces that
+  `launch` gives the nodes. The order in which the actions run decides, however
+  the list of actions is filled. Groups, conditions, event handlers and
+  component containers count. An entry point that the launch loader cannot use
+  and constructor arguments that raise `TypeError` are errors.
+- **QoS tools.** The audit resolves more Python names and C++ literals, and
+  reads publishers made with `create_lifecycle_publisher`. It gives no verdict
+  on a call that `rclpy` refuses or on a C++ profile or policy name that the
+  file itself declares as something else. Recorded profiles are read the way
+  rosbag2 reads them.
+- **Stop hook.** Every reason why something was not checked is given, and the
+  report names the directories that the search left out. Changed packages are
+  followed under any name, in nested repositories and after an update in the
+  middle of a session. Session records of 1.13.1 are still read.
+- **PreToolUse hook.** An edit is checked in the file as it leaves it. More
+  commands that can move hardware are recognized, such as `ros2 run
+  controller_manager spawner` and more controller topics.
+- **Installers.** `install.sh --force` and `install.ps1 -Force` keep an
+  installation with local changes as a backup instead of deleting it.
+- **Package generator.** A new package appears only when it is complete. A
+  failed or interrupted `--force` puts the old files back, two runs cannot
+  write to one package at the same time, and a file that another program saves
+  during the run is left alone when the change is seen.
+- **Benchmark and evaluation.** Records and grades are bound to the prompts,
+  files and thresholds that were used. `grade-sheet --force` keeps the earlier
+  grades until the new files are marked as complete.
+- **Reference examples.** The camera, point cloud, transform, simulation, fleet,
+  navigation, real-time, service client and action client examples are corrected
+  for each distribution. The real-time executor ends without `cancel()`, which
+  can throw.
+- **Tests and CI.** The unit tests of each Python version run in three jobs,
+  with a check that every test file ran once. More examples are compiled and run
+  against the installed ROS packages.
+
+### Upgrade notes
+
+Code that can now get an error:
+
+- A launch file whose `generate_launch_description` returns `None`, needs an
+  argument or contains `yield`, that Python cannot compile, or that gives a
+  `launch` constructor arguments it refuses, such as `OpaqueFunction(setup)`.
+- Two nodes that certainly get the same full name, also through
+  `SetLaunchConfiguration('ros_namespace', ...)`, a component container, or a
+  function that is called twice.
+- A `__str__` or `__repr__` that can end without a `return`, an `async def`
+  called with a keyword it does not take, a `publisher_class` given to
+  `create_lifecycle_publisher`, a relative import of something that does not
+  exist, and a broken console script in `setup.cfg` or `pyproject.toml`.
+
+In the Claude Code plugin such an error can keep a turn open until it is fixed.
+`docs/TOOLS.md` says how to silence a finding of the launch check. There are
+also new warnings, for example for a remap rule that `rcl` refuses.
+
+Behavior that changes:
+
+- `ROS2_SKILL_ACTUATION=ask` asks for more commands: for every controller
+  spawner, also for `joint_state_broadcaster`, with `--inactive` and with mock
+  hardware. The default mode `advise` warns about the same commands.
+- `--force` and `--discard-local-changes` are different. With `install.sh
+  --force` or `install.ps1 -Force`, files that you changed or added in the
+  installation are kept in a backup, and its path is printed. Only
+  `--discard-local-changes` (`-DiscardLocalChanges`) together with `--force`
+  deletes them. `install_skill.py --force` still stops when it finds local
+  changes. `create_package.py --force` overwrites your edits in the files that
+  it generates, so commit them first.
+- `create_package.py` refuses a maintainer email that the ROS build tools cannot
+  read, such as `dev@localhost`, and package names that cannot build or whose
+  tests cannot run, such as `main`, `signal` (C++) or `flake8` (Python).
+- An `eval_runner.py --parity` deprecation streak starts again. With the default
+  setting, three new runs are needed. The old records stay in the files.
+- An empty option value, as from an unset shell variable, is now an error in
+  most tools instead of the current directory.
+
+What you need to do:
+
+- Claude Code plugin: run `claude plugin marketplace update
+  ros2-engineering-skills`, then `claude plugin update
+  ros2-engineering@ros2-engineering-skills`, and start a new session. Without the
+  first command the second can report the old version as up to date.
+- Codex, Cursor and Gemini CLI: run `git pull` in your clone and repeat the
+  install command with `--force`, for example `python3 scripts/install_skill.py
+  --client codex --force`. Then run it with `--verify` in place of `--force`.
+- `install.sh` or `install.ps1`: a copy made by 1.13.1 or earlier has no record
+  of its files. The first update therefore keeps it once as a backup, unless it
+  equals the new copy. Take over what you need, then delete the backup.
+- An update changes neither packages that an earlier version generated nor code
+  that was copied from the references. In a hardware interface package, take over
+  the changes that the README of a newly generated one lists. On Humble this is
+  important: the old template accepted a command that was written before the
+  hardware was active. Compare copied examples with the current references.
+- Finish a benchmark that is in progress with the version that started it.
+
+### Known limitations
+
+- `create_package.py --force` checks a file and then writes it. A change that
+  another program makes between these two steps can be lost. Do not edit the
+  package during the run.
+- The lock of `create_package.py --force` holds on one computer. Runs on several
+  computers that share a network directory are not kept apart. On Windows and on
+  a file system without `flock()`, a package directory that is read-only is
+  refused. `benchmark_capture.py add-run` needs a file system with file locks.
+- The C++ part of the QoS audit does not read included headers, so it does not
+  notice a profile or policy name that a header declares as something else.
+- The launch check does not run the file. When only one branch or a helper
+  function pushes a namespace, a real duplicate can be a warning or not be
+  reported at all. Two groups that each push the same launch argument are not
+  compared. Included files are not opened.
+- The hardware command check matches names. It does not see `ros2 launch`,
+  `ros2 bag play`, a program started by its path, or commands inside a script
+  file. It is advice, not a safety function.
+- A generated C++ package with a name of 24 or more characters, or a hardware
+  interface package with 29 or more, can fail the line length test of its own
+  linters, as in 1.13.1.
+- `verify_eval_capture.py` accepts a completed run that also has an `error` text,
+  which only a record written by hand or by another tool can have.
+- Not run for this release: any robot, hardware, CAN or EtherCAT device; any
+  microcontroller; Gazebo itself; the preregistered model benchmark; the hooks in
+  an interactive client session; and `install.ps1` on a local Windows machine,
+  where only the Windows jobs of CI ran it.
+
+### Versions of the tools
+
+`workspace_checks.py` 0.6.0; `launch_validator.py`, `qos_audit.py`,
+`qos_checker.py`, `rosbag2_qos_checker.py` and `create_package.py` 0.3.0;
+`install_skill.py` 0.4.0; `eval_runner.py` 1.3.0; `benchmark_capture.py` 0.2.0;
+`launch_supervisor.py` 0.1.1. The hook-report contract is 1.11.0.
 
 ### Added
 
