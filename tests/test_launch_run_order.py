@@ -13,11 +13,12 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from tests.test_launch_namespaces import IMPORTS, severity
+from tests.test_launch_namespaces import IMPORTS, launch_validator, severity
 from tests.test_stop_end_to_end import git, session  # noqa: F401
 from tests.test_workspace_checks import make_package
 from tests.test_workspace_hook import run_hook
@@ -166,6 +167,59 @@ OPEN = {
     'a function that fills it': ['ld = LaunchDescription([{first}])', 'fill(ld)', 'ld.add_action({second})',
                                  'return ld'],
 }
+
+
+# The last use does not take the list as it is. Each description has two different names.
+TAKEN = {
+    'reversed': 'list(reversed(actions))', 'backwards': 'actions[::-1]', 'without the last': 'actions[:2]',
+    'without the first': 'actions[1:]', 'filtered': 'list(filter(keep, actions))', 'by a function': 'pick(actions)',
+    'by a comprehension': '[one for one in actions if keep(one)]', 'sorted': 'sorted(actions, key=str)'}
+
+
+@pytest.mark.parametrize('add', ['append', 'plus', 'insert'])
+@pytest.mark.parametrize('effect', [SET, "PushRosNamespace('/robot')"])
+@pytest.mark.parametrize('how', TAKEN)
+def test_a_list_that_is_not_taken_as_it_is_gives_no_error(tmp_path, how, effect, add):
+    adds = {'append': 'actions.append({0})', 'plus': 'actions = actions + [{0}]', 'insert': 'actions.insert(9, {0})'}
+    text = body(f"actions = [{node('/robot')}]", *(adds[add].format(one) for one in (effect, node(''))),
+                f'return LaunchDescription({TAKEN[how]})')
+    helpers = 'def keep(one):\n    return one.condition is None\n\n\ndef pick(actions):\n    return actions[:2]\n\n\n'
+    assert severity(tmp_path, launch_file(helpers + text)) != 'error'
+
+
+@pytest.mark.parametrize('add', ["actions.append({})", "actions += [{}]", "actions.extend([{}])",
+                                 "actions = actions + [{}]", "actions.insert(2, {})"])
+@pytest.mark.parametrize('second, right', [('robot', None), ('/robot', 'error')])
+def test_a_list_that_starts_with_a_push(tmp_path, add, second, right):
+    text = body(f"actions = [PushRosNamespace('robot'), {node('')}]", add.format(node(second)),
+                'return LaunchDescription(actions)')
+    assert severity(tmp_path, launch_file(text)) == right
+
+
+def test_a_list_without_a_push_that_goes_into_one_with_a_push(tmp_path):
+    text = body(f"actions = [PushRosNamespace('a'), {node('')}]", f"more = [{node('b')}]",
+                f"actions += [{node('b')}]", 'actions.extend(more)', 'return LaunchDescription(actions)')
+    assert severity(tmp_path, launch_file(text)) == 'error'
+
+
+@pytest.mark.parametrize('add', ['actions.insert(0, front)', 'actions = actions + [front]'])
+def test_an_import_alone_changes_nothing(tmp_path, add):
+    text = body(f"front = {node('/robot')}", f"actions = [{node('/robot')}]", add, 'return LaunchDescription(actions)')
+    for more in ('', 'from launch_ros.actions import PushRosNamespace\n'):
+        assert severity(tmp_path, more + launch_file(text)) == 'error'
+
+
+@pytest.mark.no_cover
+def test_lists_that_hold_the_list_before_take_no_noticeable_time(tmp_path):
+    lines = [f'l0 = [{SET}]']
+    for index in range(1000):
+        other = node('').replace('driver', f'driver{index}')
+        lines += [f'l{index + 1} = [{other}]', f'l{index + 1}.extend(l{index})']
+    path = tmp_path / 'demo.launch.py'
+    path.write_text(launch_file(body(*lines, 'return LaunchDescription(l1000)')))
+    started = time.process_time()
+    launch_validator.validate_file(str(path))
+    assert time.process_time() - started < 5
 
 
 @pytest.mark.parametrize('first', ['', '/robot'])

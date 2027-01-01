@@ -3965,6 +3965,19 @@ def generate_launch_description():
     return LaunchDescription([
         SetLaunchConfiguration('ros_namespace', '/one'), a, GroupAction([PUSH('/one'), b])])
 """,
+    "a list added to a list": _ENTRY + _NODES + """
+    prefix = [PUSH('one')]
+    actions = []
+    actions += prefix
+    actions.append(a)
+    return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one'), b])])
+""",
+    "a list by a second name": _ENTRY + _NODES + """
+    prefix = [PUSH('one')]
+    actions = prefix
+    actions.append(a)
+    return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one'), b])])
+""",
     "a push inserted in front": _ENTRY + _NODES + """
     actions = [a]
     actions.insert(0, PUSH('one'))
@@ -4100,13 +4113,6 @@ def setup():
         ld.add_action(node)
     ld.add_action(NODE)
     return ld
-""",
-    "a list added to a list": _ENTRY + _NODES + """
-    prefix = [PUSH('one')]
-    actions = []
-    actions += prefix
-    actions.append(a)
-    return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one'), b])])
 """,
     "a subscript": _ENTRY + """
     nodes = [NODE, NODE]
@@ -4255,12 +4261,6 @@ def robot():
     c = NODE
     return LaunchDescription([
         GroupAction([PUSH('one'), *front]), GroupAction([PUSH('two'), a, b]), GroupAction([PUSH('one'), c])])
-""",
-    "a list by a second name": _ENTRY + _NODES + """
-    prefix = [PUSH('one')]
-    actions = prefix
-    actions.append(a)
-    return LaunchDescription([GroupAction(actions), GroupAction([PUSH('one'), b])])
 """,
     "a list that the file does not bind": _ENTRY + _NODES + """
     actions += [a]

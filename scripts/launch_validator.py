@@ -3320,17 +3320,19 @@ class _InRunOrder:
     `return LaunchDescription([a, b])`, which the tree then holds. This is done
     only where it says the same: the list, or the description, is bound once
     in its function, every use but the last one is a statement of the same
-    block that adds to it, and nothing that the moved expressions read is bound
-    or changed between the two places. An action in a variable is moved into
+    block that adds to it, the last one takes the list as it is, and nothing that
+    the moved expressions read is bound or changed between the two places. An action in a variable is moved into
     the list in the same way when nothing else uses it. Everything else stays
     as it is, and the other readings decide it with care.
     """
 
     ADDS = {"append": 1, "extend": 1, "insert": 2, "add_action": 1, "add_entity": 1}
+    MOST_STEPS = 200_000  # expressions that are looked at in one file; lists in lists are read again at each level
 
-    def __init__(self, tree: ast.Module, names: ImportNames, sets: bool):
+    def __init__(self, tree: ast.Module, names: ImportNames, every: bool):
         self.names = names
-        self.sets = sets       # False: _PlaceVisitor follows a push through all but the lists of _unusual()
+        self.every = every     # False: only the lists that _PlaceVisitor does not follow, such as _unusual() ones
+        self._steps = 0
         self.swaps: dict = {}  # id(name) -> the expression that comes in its place
         gone: set = set()      # id(statement) that is not needed any more
         for scope in [one for one in ast.walk(tree) if isinstance(one, (ast.Module, ast.FunctionDef))]:
@@ -3381,7 +3383,7 @@ class _InRunOrder:
                     self._touched.setdefault(name, []).append(index)
             assigned = [(statement, *self._assigned(statement)) for statement in block]
             for statement, name, value in assigned:
-                if self.sets and self._is_action(value) and self._moves_alone(statement, name, value):
+                if self.every and self._is_action(value) and self._moves_alone(statement, name, value):
                     gone.add(id(statement))
             for statement, name, value in assigned:
                 gone.update(self._filled(block, statement, name, value))
@@ -3421,7 +3423,8 @@ class _InRunOrder:
         places = sorted({self._place(one) for one in named})
         if not places or places[0] != home or len(places) < 3 and described:
             return set()
-        if not self.sets and not any(self._unusual(block[index]) for index in places[1:-1]):
+        if not self.every and not any(self._unusual(block[index]) for index in places[1:-1]) and not any(
+                map(_changes_namespace, elements)):
             return set()
         for index in places[1:-1]:
             added = self._added(block[index], name, described, elements)
@@ -3431,7 +3434,7 @@ class _InRunOrder:
             moved += [(index, one) for one in more]
             named = named[count:]  # only how many are left is asked
         uses = [one for one in self._uses.get(name, ()) if self._place(one) == places[-1]]
-        if len(named) != 2 or len(uses) != 1:  # the first binding, and the last use
+        if len(named) != 2 or len(uses) != 1 or not self._takes_all(uses[0]):  # the first binding, and the last use
             return set()
         new: Any = ast.copy_location(ast.List(elements, ast.Load()), value)
         self._parent.update((id(one), new) for one in elements)
@@ -3439,6 +3442,17 @@ class _InRunOrder:
             new = ast.copy_location(ast.Call(value.func, [new], []), value)
             self._parent[id(new.args[0])] = new
         return {id(block[index]) for index in places[:-1]} if self._move(moved, uses[0], new) else set()
+
+    def _takes_all(self, use: ast.Name) -> bool:
+        """The list goes on with all its elements in their order, and not through `reversed(actions)` or a slice."""
+        around = self._parent[id(use)]
+        while isinstance(around, (ast.List, ast.Tuple, ast.Starred, ast.keyword)) or (
+                isinstance(around, ast.BinOp) and isinstance(around.op, ast.Add)):
+            around = self._parent[id(around)]
+        return isinstance(around, (ast.Return, ast.Assign, ast.AnnAssign, ast.AugAssign)) or (
+            isinstance(around, ast.Call) and (self.names.known(around) or (
+                isinstance(around.func, ast.Attribute) and around.func.attr in self.ADDS
+                and isinstance(around.func.value, ast.Name))))
 
     @staticmethod
     def _unusual(statement: Any) -> bool:
@@ -3503,7 +3517,9 @@ class _InRunOrder:
             waiting = [expression]
             while waiting:
                 one = self._swapped(waiting.pop())
-                if isinstance(one, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+                self._steps += 1
+                if self._steps > self.MOST_STEPS or isinstance(
+                        one, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
                     return False
                 if isinstance(one, ast.Name):
                     touched = self._touched.get(one.id, [])
@@ -3551,23 +3567,29 @@ _PUSHES_OR_SETS = re.compile(r"Push(Ros|ROS)Namespace|ros_namespace|ResetLaunchC
 
 def _in_run_order(source: str, tree: ast.Module, names: ImportNames) -> ast.Module:
     """The tree to read the actions from: that of the file, or a copy with its lists written out (see _InRunOrder)."""
-    if not _PUSHES_OR_SETS.search(source):  # then the order does not matter
-        return tree
-    ordered = ast.parse(source)
-    return ordered if _InRunOrder(ordered, import_names(ordered), _sets_namespace(tree)).swaps else tree
+    if not _PUSHES_OR_SETS.search(source) or not any(map(_changes_namespace, ast.walk(tree))):
+        return tree  # the order does not matter
+    for every in (True,) if _sets_namespace(tree) else (False, True):  # when one list needs it, all are written out
+        ordered = ast.parse(source)
+        if not _InRunOrder(ordered, import_names(ordered), every).swaps:
+            return tree
+    return ordered
 
 
 def _sets_namespace(tree: ast.Module) -> bool:
     """An action of the file gives the launch configuration ros_namespace another value, and is no push."""
-    for call in ast.walk(tree):
-        if isinstance(call, ast.Call):
-            name = (_dotted(call.func) or [""])[-1]
-            given = [*call.args[:1], *(kw.value for kw in call.keywords if kw.arg == "name")] if name in _WRITERS else [
-                kw.value for kw in call.keywords if kw.arg == "launch_configurations"]
-            if name == "ResetLaunchConfigurations" or any(
-                    _literal(one) == "ros_namespace" for value in given for one in ast.walk(value)):
-                return True
-    return False
+    return any(_changes_namespace(node, pushes=False) for node in ast.walk(tree))
+
+
+def _changes_namespace(node: ast.AST, pushes: bool = True) -> bool:
+    """A call that makes an action of this kind, or with *pushes* a push."""
+    if not isinstance(node, ast.Call):
+        return False
+    name = (_dotted(node.func) or [""])[-1]
+    given = [*node.args[:1], *(kw.value for kw in node.keywords if kw.arg == "name")] if name in _WRITERS else [
+        kw.value for kw in node.keywords if kw.arg == "launch_configurations"]
+    return name == "ResetLaunchConfigurations" or pushes and bool(re.fullmatch("Push(Ros|ROS)Namespace", name)) or any(
+        _literal(one) == "ros_namespace" for value in given for one in ast.walk(value))
 
 
 def _beside_setters(visitor: LaunchFileVisitor, tree: ast.Module) -> None:
