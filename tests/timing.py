@@ -52,3 +52,25 @@ def cpu_clock():
         slower = (before + _work()) / 2 / _USUAL
         return spent / min(max(slower, 1), _SLOWEST)
     return used
+
+
+def calls(run):
+    """How many functions run() calls, in Python and in C: the same on every machine, however busy it is."""
+    count = 0
+
+    def profile(_frame, event, _function):
+        nonlocal count
+        count += event in ('call', 'c_call')
+    before = sys.getprofile()
+    sys.setprofile(profile)
+    try:
+        run()
+    finally:
+        sys.setprofile(before)
+    return count
+
+
+def assert_linear(run, limit, sizes=(250, 1000)):
+    """run(size) makes fewer than limit calls per item, and as many per item when there are four times as many items."""
+    small, large = (calls(lambda size=size: run(size)) / size for size in sizes)
+    assert large < limit and large < small * 1.1, (small, large)

@@ -357,15 +357,22 @@ BACKUP_ROOT=""
 KEPT=""
 # How far the replacement is, for cleanup(). A signal is handled only after the
 # running command returns, so the step that the name says may or may not have
-# happened: aside, swap, decide, delete.
+# happened: aside, swap, decide, delete. It is cleared only when nothing is left
+# to undo and the user knows where everything is.
 STEP=""
 PREVIOUS=""
 
+# Each signal trap calls this itself instead of leaving it to the EXIT trap: a
+# second signal that arrives before the first line has run then starts a cleanup
+# of its own, which runs to the end, where an "exit" would end the first one.
+# That is no rare case. Bash sends a SIGHUP that hits a command substitution to
+# the whole process group again, and a closed terminal can send two.
 cleanup() {
-  local status=$? place
   # Neither a second signal nor a message that a closed terminal does not take
   # may stop this halfway.
   trap '' HUP INT PIPE TERM
+  trap - EXIT
+  local status="$1" place
   set +e
   case "$STEP" in
     aside|swap)
@@ -419,10 +426,10 @@ unchanged() {
   exit 1
 }
 
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'cleanup "$?"' EXIT
+trap 'cleanup 129' HUP
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 mkdir -p -- "$PARENT"
 # mkdir is atomic: the same lock directory install_skill.py takes.
@@ -514,24 +521,24 @@ if [[ -e "$TARGET" ]]; then
   }
   STEP="aside"
   if ! mv -- "$TARGET" "$BACKUP_ROOT/previous"; then
-    STEP=""
     if rmdir -- "$BACKUP_ROOT" 2>/dev/null; then
       echo "error: could not move the previous installation aside" >&2
       unchanged
     fi
     half_moved
+    STEP=""
     exit 1
   fi
 fi
 STEP="${PREVIOUS:+swap}"
 if [[ -e "$TARGET" || -L "$TARGET" ]] || ! mv -- "$NEW" "$TARGET"; then
   if [[ -n "$PREVIOUS" ]]; then
-    STEP=""
     if [[ ! -e "$TARGET" && ! -L "$TARGET" ]] && mv -- "$BACKUP_ROOT/previous" "$TARGET"; then
       rmdir -- "$BACKUP_ROOT" 2>/dev/null || true
       echo "error: could not move the new installation into place; the previous installation was restored at $TARGET" >&2
     else
       echo "error: installation and rollback failed; the previous installation is preserved at $BACKUP_ROOT/previous" >&2
+      STEP=""
     fi
   else
     echo "error: could not move the new installation into place at $TARGET" >&2

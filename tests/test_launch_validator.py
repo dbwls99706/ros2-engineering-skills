@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.timing import cpu_clock
+from tests.timing import assert_linear, cpu_clock
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "scripts", "launch_validator.py")
 
@@ -1348,13 +1348,15 @@ class TestCandidateSelectionUsesTheSyntaxTree:
 @pytest.mark.no_cover
 def test_many_nodes_of_one_name_are_compared_in_linear_time(tmp_path):
     from launch_validator import validate_file
-    nodes = "".join("        Node(package='p', executable='e', name='worker'),\n" for _ in range(5000))
     path = tmp_path / "crowd.launch.py"
-    path.write_text("from launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n"
-                    "def generate_launch_description():\n    return LaunchDescription([\n" + nodes + "    ])\n")
-    used = cpu_clock()
-    issues = validate_file(str(path))
-    assert used() < 3
+
+    def check(count):
+        nodes = "        Node(package='p', executable='e', name='worker'),\n" * count
+        path.write_text("from launch import LaunchDescription\nfrom launch_ros.actions import Node\n\n"
+                        "def generate_launch_description():\n    return LaunchDescription([\n" + nodes + "    ])\n")
+        return validate_file(str(path))
+    assert_linear(check, 4000)
+    issues = check(5000)
     duplicates = [issue for issue in issues if "Duplicate node name 'worker'" in issue.message]
     assert len(duplicates) == 4999 and all("first defined at line 6" in issue.message for issue in duplicates)
 
@@ -5601,11 +5603,12 @@ def {name}():
     @pytest.mark.no_cover
     @pytest.mark.parametrize("bound", ["a{n}", "a"], ids=["each", "again"])
     def test_five_thousand_names_are_followed_in_linear_time(self, tmp_path, push, bound):
-        lines = "".join(f"    {name} = NODE\n    ld.add_action(GroupAction([PUSH('r{n}'), {name}]))\n"
-                        for n in range(5000) for name in [bound.format(n=n)])
-        used = cpu_clock()
-        found = self._found(tmp_path, _ENTRY + "    ld = LaunchDescription()\n" + lines + "    return ld\n", push)
-        assert used() < 10
+        def check(count):
+            lines = "".join(f"    {name} = NODE\n    ld.add_action(GroupAction([PUSH('r{n}'), {name}]))\n"
+                            for n in range(count) for name in [bound.format(n=n)])
+            return self._found(tmp_path, _ENTRY + "    ld = LaunchDescription()\n" + lines + "    return ld\n", push)
+        assert_linear(check, 9000)
+        found = check(5000)
         assert [severity for severity, _ in found] == ["warning"] * (4999 if bound == "a" else 0)
 
 
